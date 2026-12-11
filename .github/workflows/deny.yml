@@ -22,10 +22,10 @@ jobs:
       # cargo-deny runs on the runner with the pinned toolchain, not inside
       # the cargo-deny-action container, which does not ship the toolchain
       # that rust-toolchain.toml names.
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-deny@0.22.0
       # --all-features is explicit, not inherited. aya arrives through the
