@@ -306,36 +306,6 @@ fn resolve_inner(
     })
 }
 
-/// Find a current descriptor holder for a socket matching the given 5-tuple.
-///
-/// TCP tries sock_diag first. UDP requires a unique inode across all relevant
-/// tables before a diagnostic cookie or an fd walk may identify the owner.
-/// Returns None if no match found within a short budget; caller falls
-/// back to `Process::unknown`.
-///
-/// `direction` is not decoration. Every step below looks for a socket whose
-/// 4-tuple is already this flow - which is a thing that exists for an outbound
-/// `connect()` and does not exist for an inbound SYN. Nothing has accepted it
-/// yet; the only socket involved is the listener, whose tuple is different.
-/// So on the inbound path every step was guaranteed to miss, and the search
-/// was not free:
-///
-/// ```text
-/// /proc/net/tcp   1.32 ms
-/// /proc/net/tcp6  1.09 ms   (read even for a v4 flow, for v4-mapped sockets)
-/// ------------------------
-///                 2.40 ms   per inbound packet, to learn nothing
-/// ```
-///
-/// Measured on the owner's machine, and it showed up exactly where you would
-/// expect: inbound connect latency was 2.78 ms median against 0.28 ms for
-/// outbound over the same veth pair. Returning early takes inbound to 0.19 ms.
-///
-/// This costs no attribution that previously worked - the search returned
-/// `None` before, it returns `None` now, 14x faster. Attributing an inbound
-/// flow to the process *listening* on the port is a real and separate thing,
-/// and it would be one netlink round trip rather than two /proc scans; it is
-/// not done here because it would change which rules match, not just how fast.
 /// The process's arguments, at most [`CMDLINE_MAX_BYTES`] of them. A cut
 /// argument ends in `...`.
 fn read_cmdline(p: &ProcFsProcess) -> Vec<String> {
@@ -367,6 +337,37 @@ fn split_cmdline(buf: &[u8]) -> Vec<String> {
     args
 }
 
+/// Find a current descriptor holder for a socket matching the given 5-tuple.
+///
+/// TCP tries sock_diag first. UDP first collects every socket of the packet's
+/// uid on the flow's local port, across all relevant tables, and accepts an
+/// owner only if it holds all of them (see [`udp_candidates`]).
+/// Returns None if no match found within a short budget; caller falls
+/// back to `Process::unknown`.
+///
+/// `direction` is not decoration. Every step below looks for a socket whose
+/// 4-tuple is already this flow - which is a thing that exists for an outbound
+/// `connect()` and does not exist for an inbound SYN. Nothing has accepted it
+/// yet; the only socket involved is the listener, whose tuple is different.
+/// So on the inbound path every step was guaranteed to miss, and the search
+/// was not free:
+///
+/// ```text
+/// /proc/net/tcp   1.32 ms
+/// /proc/net/tcp6  1.09 ms   (read even for a v4 flow, for v4-mapped sockets)
+/// ------------------------
+///                 2.40 ms   per inbound packet, to learn nothing
+/// ```
+///
+/// Measured on the owner's machine, and it showed up exactly where you would
+/// expect: inbound connect latency was 2.78 ms median against 0.28 ms for
+/// outbound over the same veth pair. Returning early takes inbound to 0.19 ms.
+///
+/// This costs no attribution that previously worked - the search returned
+/// `None` before, it returns `None` now, 14x faster. Attributing an inbound
+/// flow to the process *listening* on the port is a real and separate thing,
+/// and it would be one netlink round trip rather than two /proc scans; it is
+/// not done here because it would change which rules match, not just how fast.
 pub fn socket_owner(
     protocol: Protocol,
     direction: Direction,
@@ -382,12 +383,10 @@ pub fn socket_owner(
     let deadline = Instant::now() + RESOLVE_BUDGET;
 
     // UDP diagnostics return one socket, not proof that it sent this packet.
-    // An exact connected socket can overlap an unconnected or wildcard one.
-    // Check every compatible inode across both address-family tables first.
-    let udp_inode = if protocol == Protocol::Udp {
-        Some(proc_net_inode(
-            protocol, src_ip, src_port, dst_ip, dst_port, uid, deadline,
-        )?)
+    // Any socket on the local port can have sent it, so collect them all
+    // across both address-family tables first.
+    let udp_inodes = if protocol == Protocol::Udp {
+        Some(udp_inodes(src_ip, src_port, uid, deadline)?)
     } else {
         None
     };
@@ -397,18 +396,29 @@ pub fn socket_owner(
     // falls through to the table scan.
     let info = crate::sock_diag::query(protocol, src_ip, src_port, dst_ip, dst_port)
         .filter(|info| uid.is_none_or(|uid| info.uid == uid))
-        .filter(|info| udp_inode.is_none_or(|inode| info.inode == inode));
+        .filter(|info| udp_inodes.as_ref().is_none_or(|c| c.contains(&info.inode)));
 
     let cookie_pid = info
         .as_ref()
         .and_then(|i| i.cookie)
         .and_then(crate::ebpf::cookie_pid);
 
-    let inode = udp_inode
-        .or_else(|| info.map(|i| i.inode))
+    let inode = info
+        .map(|i| i.inode)
+        .or_else(|| udp_inodes.as_ref().and_then(|c| c.first().copied()))
         .or_else(|| proc_net_inode(protocol, src_ip, src_port, dst_ip, dst_port, uid, deadline))?;
 
-    pid_owning_inode(inode, cookie_pid, deadline)
+    let owner = pid_owning_inode(inode, cookie_pid, deadline)?;
+    match udp_inodes {
+        Some(candidates) if candidates.len() > 1 => {
+            let one_owner = pid_holds_sockets(owner.pid, &candidates, deadline);
+            if !one_owner {
+                debug!(local = ?(src_ip, src_port), "udp attribution ambiguous");
+            }
+            one_owner.then_some(owner)
+        }
+        _ => Some(owner),
+    }
 }
 
 /// Pids that recently owned a resolved socket, most recent first.
@@ -468,11 +478,31 @@ fn pid_has_socket_inode(pid: u32, inode: u64, deadline: Instant) -> Option<Socke
     None
 }
 
-/// Slow path: scan the relevant /proc/net tables for the tuple's inode.
+/// Whether `pid` holds every socket in `inodes`, read in one walk of its
+/// descriptor table.
+fn pid_holds_sockets(pid: u32, inodes: &[u64], deadline: Instant) -> bool {
+    let Ok(fds) = ProcFsProcess::new(pid as i32).and_then(|p| p.fd()) else {
+        return false;
+    };
+    let mut missing: Vec<u64> = inodes.to_vec();
+    for fd in fds {
+        if missing.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        if let Ok(fd) = fd {
+            if let FDTarget::Socket(i) = fd.target {
+                missing.retain(|m| *m != i);
+            }
+        }
+    }
+    missing.is_empty()
+}
+
+/// Slow path: scan the relevant /proc/net tables for a TCP tuple's inode.
 ///
 /// For a V4 flow the v6 table is scanned as well: dual-stack AF_INET6
 /// sockets (Java, Go, node) carry v4 traffic but only appear in
-/// /proc/net/{tcp6,udp6} as v4-mapped `::ffff:a.b.c.d` entries.
+/// /proc/net/tcp6 as v4-mapped `::ffff:a.b.c.d` entries.
 fn proc_net_inode(
     protocol: Protocol,
     src_ip: IpAddr,
@@ -485,20 +515,8 @@ fn proc_net_inode(
     let tables: &[&str] = match (protocol, src_ip.to_canonical()) {
         (Protocol::Tcp, IpAddr::V4(_)) => &["/proc/net/tcp", "/proc/net/tcp6"],
         (Protocol::Tcp, IpAddr::V6(_)) => &["/proc/net/tcp6"],
-        (Protocol::Udp, IpAddr::V4(_)) => &["/proc/net/udp", "/proc/net/udp6"],
-        (Protocol::Udp, IpAddr::V6(_)) => &["/proc/net/udp6"],
         _ => return None,
     };
-
-    if protocol == Protocol::Udp {
-        return udp_inode_from_tables(
-            tables,
-            (src_ip, src_port),
-            (dst_ip, dst_port),
-            uid,
-            deadline,
-        );
-    }
 
     for table in tables {
         if Instant::now() > deadline {
@@ -507,32 +525,42 @@ fn proc_net_inode(
         let Ok(contents) = fs::read_to_string(table) else {
             continue;
         };
-        if let Some(inode) = scan_table_content(
-            &contents,
-            protocol,
-            (src_ip, src_port),
-            (dst_ip, dst_port),
-            uid,
-        ) {
+        if let Some(inode) =
+            scan_table_content(&contents, (src_ip, src_port), (dst_ip, dst_port), uid)
+        {
             return Some(inode);
         }
     }
     None
 }
 
-/// A partial table read cannot establish uniqueness. Failure or expiry means
-/// unknown, including when the first table already contained one candidate.
-/// An absent table is complete and empty: a kernel booted with
+/// Every UDP socket of `uid` bound to the flow's local port, across the
+/// tables that can carry a flow from `src_ip`. See [`udp_candidates`].
+fn udp_inodes(
+    src_ip: IpAddr,
+    src_port: u16,
+    uid: Option<u32>,
+    deadline: Instant,
+) -> Option<Vec<u64>> {
+    let tables: &[&str] = match src_ip.to_canonical() {
+        IpAddr::V4(_) => &["/proc/net/udp", "/proc/net/udp6"],
+        IpAddr::V6(_) => &["/proc/net/udp6"],
+    };
+    udp_inodes_from_tables(tables, src_port, uid, deadline)
+}
+
+/// A partial table read cannot establish who else holds the port. Failure or
+/// expiry means unknown, including when the first table already contained
+/// one candidate. An absent table is complete and empty: a kernel booted with
 /// `ipv6.disable=1` (or built without IPv6) has no `/proc/net/udp6` and so
 /// no IPv6 sockets, and reading that as a failure would leave every IPv4 UDP
 /// flow unattributed.
-fn udp_inode_from_tables(
+fn udp_inodes_from_tables(
     tables: &[&str],
-    local: (IpAddr, u16),
-    remote: (IpAddr, u16),
+    port: u16,
     uid: Option<u32>,
     deadline: Instant,
-) -> Option<u64> {
+) -> Option<Vec<u64>> {
     // Each `None` below leaves the flow unattributed; it is then prompted
     // with the identity shown as unknown. Named, so the journal says which.
     let expired = || {
@@ -557,11 +585,8 @@ fn udp_inode_from_tables(
     if Instant::now() > deadline {
         return expired();
     }
-    let inode = scan_table_entries(&entries, Protocol::Udp, local, remote, uid);
-    if Instant::now() > deadline {
-        return expired();
-    }
-    inode
+    let inodes = udp_candidates(&entries, port, uid);
+    (!inodes.is_empty()).then_some(inodes)
 }
 
 /// One parsed row of a /proc/net table.
@@ -574,71 +599,51 @@ struct TableEntry {
     uid: u32,
 }
 
-/// Match a socket table (the text of /proc/net/{tcp,udp}{,6}) against a
-/// flow. UDP requires one unique compatible inode across all match classes.
-/// TCP requires an exact connected tuple and never selects a listener.
-/// UDP also includes zero-remote and wildcard-local sockets for sendto()
-/// users (mDNS, NTP, syslog, QUIC); every compatible inode must agree.
+/// The distinct inodes of every UDP socket of `uid` on local `port`.
+///
+/// A row's addresses say nothing about which datagrams it can send. A
+/// connected socket can still `sendto()` any destination, and `IP_PKTINFO`
+/// (`IPV6_PKTINFO`) gives a datagram any local source address whatever the
+/// socket is bound to. Only the source port ties a datagram to a socket. So
+/// any socket on the port may be the sender, and the caller accepts an owner
+/// only if it holds every one of them.
+fn udp_candidates(entries: &[TableEntry], port: u16, uid: Option<u32>) -> Vec<u64> {
+    // inode 0 rows (orphans) cannot identify a process. The queued packet's
+    // socket UID excludes candidates from a different owner.
+    let mut inodes: Vec<u64> = entries
+        .iter()
+        .filter(|e| e.inode != 0 && e.local.1 == port && uid.is_none_or(|uid| e.uid == uid))
+        .map(|e| e.inode)
+        .collect();
+    inodes.sort_unstable();
+    inodes.dedup();
+    inodes
+}
+
+/// Match a TCP socket table (the text of /proc/net/tcp{,6}) against a flow:
+/// an exact connected tuple, never a listener.
 ///
 /// All address comparisons canonicalize v4-mapped v6 (::ffff:a.b.c.d) to
 /// plain v4 first, which is how dual-stack sockets appear in the v6 tables.
 fn scan_table_content(
     content: &str,
-    protocol: Protocol,
     local: (IpAddr, u16),
     remote: (IpAddr, u16),
     uid: Option<u32>,
 ) -> Option<u64> {
-    let entries: Vec<TableEntry> = content
+    content
         .lines()
         .skip(1)
         .filter_map(parse_table_line)
-        .collect();
-
-    scan_table_entries(&entries, protocol, local, remote, uid)
-}
-
-fn scan_table_entries(
-    entries: &[TableEntry],
-    protocol: Protocol,
-    local: (IpAddr, u16),
-    remote: (IpAddr, u16),
-    uid: Option<u32>,
-) -> Option<u64> {
-    // inode 0 rows (TIME_WAIT, orphans) cannot identify a process. The queued
-    // packet's socket UID excludes candidates from a different owner.
-    let entries = entries
-        .iter()
-        .filter(|e| e.inode != 0 && uid.is_none_or(|uid| e.uid == uid));
-
-    if protocol == Protocol::Udp {
-        let mut inode = None;
-        for e in entries {
-            if (endpoint_eq(e.local, local)
-                || (e.local.1 == local.1 && e.local.0.to_canonical().is_unspecified()))
-                && (endpoint_eq(e.remote, remote) || endpoint_is_zero(e.remote))
-            {
-                if inode.is_some_and(|inode| inode != e.inode) {
-                    debug!(local = ?local, remote = ?remote, "udp attribution ambiguous");
-                    return None;
-                }
-                inode = Some(e.inode);
-            }
-        }
-        return inode;
-    }
-
-    for e in entries {
-        if e.state != 0x0A // TCP_LISTEN
-            && !endpoint_is_zero(e.remote)
-            && endpoint_eq(e.local, local)
-            && endpoint_eq(e.remote, remote)
-        {
-            return Some(e.inode);
-        }
-    }
-
-    None
+        // inode 0 rows (TIME_WAIT, orphans) cannot identify a process.
+        .filter(|e| e.inode != 0 && uid.is_none_or(|uid| e.uid == uid))
+        .find(|e| {
+            e.state != 0x0A // TCP_LISTEN
+                && !endpoint_is_zero(e.remote)
+                && endpoint_eq(e.local, local)
+                && endpoint_eq(e.remote, remote)
+        })
+        .map(|e| e.inode)
 }
 
 fn endpoint_eq(a: (IpAddr, u16), b: (IpAddr, u16)) -> bool {
@@ -1318,15 +1323,17 @@ mod tests {
         (IpAddr::V4(Ipv4Addr::new(a, b, c, d)), port)
     }
 
+    fn udp_table(table: &str, port: u16, uid: Option<u32>) -> Vec<u64> {
+        let entries: Vec<TableEntry> = table.lines().skip(1).filter_map(parse_table_line).collect();
+        udp_candidates(&entries, port, uid)
+    }
+
     #[test]
     fn exact_match_found() {
         let local = v4(10, 0, 2, 15, 41000);
         let remote = v4(1, 1, 1, 1, 443);
         let table = format!("{HEADER}{}", line(local, remote, "01", 777));
-        assert_eq!(
-            scan_table_content(&table, Protocol::Tcp, local, remote, None),
-            Some(777)
-        );
+        assert_eq!(scan_table_content(&table, local, remote, None), Some(777));
     }
 
     #[test]
@@ -1337,10 +1344,7 @@ mod tests {
         let table = format!(
             "{HEADER}  272: 0F02000A:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 4242 2 0000000000000000 0\n"
         );
-        assert_eq!(
-            scan_table_content(&table, Protocol::Udp, local, v4(224, 0, 0, 251, 5353), None),
-            Some(4242)
-        );
+        assert_eq!(udp_table(&table, local.1, None), [4242]);
     }
 
     #[test]
@@ -1349,7 +1353,7 @@ mod tests {
         let local = v4(10, 0, 2, 15, 5353);
         let table = format!("{HEADER}{}", line(local, v4(0, 0, 0, 0, 0), "0A", 4242));
         assert_eq!(
-            scan_table_content(&table, Protocol::Tcp, local, v4(224, 0, 0, 251, 5353), None),
+            scan_table_content(&table, local, v4(224, 0, 0, 251, 5353), None),
             None
         );
     }
@@ -1362,16 +1366,7 @@ mod tests {
             "{HEADER}{}",
             line(v4(0, 0, 0, 0, 68), v4(0, 0, 0, 0, 0), "07", 555)
         );
-        assert_eq!(
-            scan_table_content(
-                &table,
-                Protocol::Udp,
-                v4(192, 168, 1, 5, 68),
-                v4(192, 168, 1, 1, 67),
-                None
-            ),
-            Some(555)
-        );
+        assert_eq!(udp_table(&table, 68, None), [555]);
     }
 
     #[test]
@@ -1381,13 +1376,7 @@ mod tests {
         let remote = (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
         let table = format!("{HEADER}{}", line(local, remote, "0A", 909));
         assert_eq!(
-            scan_table_content(
-                &table,
-                Protocol::Tcp,
-                v4(10, 0, 0, 7, 8080),
-                v4(1, 2, 3, 4, 55000),
-                None
-            ),
+            scan_table_content(&table, v4(10, 0, 0, 7, 8080), v4(1, 2, 3, 4, 55000), None),
             None
         );
     }
@@ -1401,16 +1390,10 @@ mod tests {
                 "{HEADER}{}",
                 line(listener_local, v4(0, 0, 0, 0, 0), "0A", 909)
             );
-            assert_eq!(
-                scan_table_content(&table, Protocol::Tcp, local, remote, Some(1000)),
-                None
-            );
+            assert_eq!(scan_table_content(&table, local, remote, Some(1000)), None);
         }
         let table = format!("{HEADER}{}", line(local, remote, "0A", 909));
-        assert_eq!(
-            scan_table_content(&table, Protocol::Tcp, local, remote, Some(1000)),
-            None
-        );
+        assert_eq!(scan_table_content(&table, local, remote, Some(1000)), None);
     }
 
     #[test]
@@ -1423,7 +1406,7 @@ mod tests {
         // ::ffff:1.142.85.209? Group "D1558E01" -> bytes 01 8E 55 D1.
         let remote = v4(1, 142, 85, 209, 0xC350);
         assert_eq!(
-            scan_table_content(&table, Protocol::Tcp, v4(10, 0, 0, 5, 443), remote, None),
+            scan_table_content(&table, v4(10, 0, 0, 5, 443), remote, None),
             Some(31337)
         );
     }
@@ -1437,63 +1420,110 @@ mod tests {
             line(v4(0, 0, 0, 0, 9000), v4(0, 0, 0, 0, 0), "0A", 1),
             line(local, remote, "01", 2),
         );
-        assert_eq!(
-            scan_table_content(&table, Protocol::Tcp, local, remote, None),
-            Some(2)
-        );
+        assert_eq!(scan_table_content(&table, local, remote, None), Some(2));
     }
 
     #[test]
-    fn udp_rejects_ambiguous_compatible_sockets() {
+    fn udp_counts_every_socket_on_the_local_port() {
+        // A connected socket can sendto() anywhere, and IP_PKTINFO sets any
+        // local source address, so neither the remote nor the bound address
+        // rules a row out. Only the port does.
         let local = v4(10, 0, 2, 15, 9000);
         let remote = v4(9, 9, 9, 9, 443);
-        for other_local in [local, v4(0, 0, 0, 0, 9000)] {
-            let table = format!(
-                "{HEADER}{}{}",
-                line(local, remote, "01", 1),
-                line(other_local, v4(0, 0, 0, 0, 0), "07", 2),
-            );
-            assert_eq!(
-                scan_table_content(&table, Protocol::Udp, local, remote, None),
-                None,
-                "an exact match cannot identify the sender when another socket also fits"
-            );
-        }
+        let table = format!(
+            "{HEADER}{}{}{}{}{}{}",
+            line(local, remote, "01", 1),
+            line(v4(0, 0, 0, 0, 9000), v4(0, 0, 0, 0, 0), "07", 2),
+            line(local, v4(10, 9, 9, 9, 9), "01", 3),
+            line(v4(127, 0, 0, 1, 9000), v4(0, 0, 0, 0, 0), "07", 4),
+            line(
+                (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 9000),
+                (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+                "07",
+                5
+            ),
+            line(local, remote, "01", 1),
+        );
+        assert_eq!(udp_table(&table, local.1, None), [1, 2, 3, 4, 5]);
+        assert!(udp_table(&table, 9001, None).is_empty());
     }
 
     #[test]
-    fn udp_keeps_a_unique_compatible_inode_for_the_socket_uid() {
+    fn udp_candidates_belong_to_the_socket_uid() {
         let local = v4(10, 0, 2, 15, 9000);
         let remote = v4(9, 9, 9, 9, 443);
         let other =
             line(local, v4(0, 0, 0, 0, 0), "07", 2).replace("  1000        0", "  1001        0");
         let table = format!("{HEADER}{}{other}", line(local, remote, "01", 1));
-        assert_eq!(
-            scan_table_content(&table, Protocol::Udp, local, remote, Some(1000)),
-            Some(1)
-        );
-        assert_eq!(
-            scan_table_content(&table, Protocol::Udp, local, remote, Some(1001)),
-            Some(2)
-        );
-        assert_eq!(
-            scan_table_content(&table, Protocol::Udp, local, remote, None),
-            None
-        );
-
-        let duplicate = format!(
-            "{HEADER}{}{}",
-            line(local, remote, "01", 1),
-            line(local, v4(0, 0, 0, 0, 0), "07", 1)
-        );
-        assert_eq!(
-            scan_table_content(&duplicate, Protocol::Udp, local, remote, None),
-            Some(1)
-        );
+        assert_eq!(udp_table(&table, local.1, Some(1000)), [1]);
+        assert_eq!(udp_table(&table, local.1, Some(1001)), [2]);
+        assert_eq!(udp_table(&table, local.1, None), [1, 2]);
+        let orphan = format!("{HEADER}{}", line(local, remote, "07", 0));
+        assert!(udp_table(&orphan, local.1, None).is_empty());
     }
 
     #[test]
-    fn udp_needs_a_complete_unique_search_across_both_tables() {
+    fn udp_needs_one_owner_for_every_socket_on_the_port() {
+        use std::net::UdpSocket;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt as _;
+        let uid = nix::unistd::getuid().as_raw();
+        let ours = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = ours.local_addr().unwrap().port();
+        // Bound to another address on the same port: IP_PKTINFO lets it send
+        // as 127.0.0.1:port.
+        let Ok(other) = UdpSocket::bind(("127.0.0.2", port)) else {
+            return;
+        };
+        let owner = || {
+            socket_owner(
+                Protocol::Udp,
+                Direction::Outbound,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port,
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)),
+                9,
+                Some(uid),
+            )
+            .map(|o| o.pid())
+        };
+        assert_eq!(owner(), Some(std::process::id()), "both sockets are ours");
+
+        // Hand the second socket to another process and close our copy.
+        let raw = other.as_raw_fd();
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        // SAFETY: fcntl is async-signal-safe and touches only the child's
+        // copy of the descriptor table.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(raw, libc::F_SETFD, 0) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+        let Ok(mut child) = command.spawn() else {
+            return;
+        };
+        drop(other);
+        let held = format!("/proc/{}/fd/{raw}", child.id());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read_link(&held).is_ok_and(|t| t.to_string_lossy().starts_with("socket:"))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let shared = owner();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(shared, None, "two processes hold sockets on the port");
+        drop(ours);
+    }
+
+    #[test]
+    fn udp_needs_a_complete_search_across_both_tables() {
         let dir = tempfile::tempdir().unwrap();
         let table4 = dir.path().join("udp");
         let table6 = dir.path().join("udp6");
@@ -1505,20 +1535,20 @@ mod tests {
         // A table that exists but cannot be read leaves the search partial.
         fs::create_dir(&table6).unwrap();
         assert_eq!(
-            udp_inode_from_tables(&tables, local, remote, Some(1000), deadline),
+            udp_inodes_from_tables(&tables, local.1, Some(1000), deadline),
             None
         );
         // An absent table (ipv6.disable=1) holds no sockets at all.
         fs::remove_dir(&table6).unwrap();
         assert_eq!(
-            udp_inode_from_tables(&tables, local, remote, Some(1000), deadline),
-            Some(1)
+            udp_inodes_from_tables(&tables, local.1, Some(1000), deadline),
+            Some(vec![1])
         );
 
         fs::write(&table6, HEADER).unwrap();
         assert_eq!(
-            udp_inode_from_tables(&tables, local, remote, Some(1000), deadline),
-            Some(1)
+            udp_inodes_from_tables(&tables, local.1, Some(1000), deadline),
+            Some(vec![1])
         );
         let mapped = (
             IpAddr::V6(Ipv4Addr::new(10, 0, 2, 15).to_ipv6_mapped()),
@@ -1533,18 +1563,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            udp_inode_from_tables(&tables, local, remote, Some(1000), deadline),
-            None
+            udp_inodes_from_tables(&tables, local.1, Some(1000), deadline),
+            Some(vec![1, 2]),
+            "a dual-stack socket on the port is a candidate too"
         );
         fs::write(&table6, HEADER).unwrap();
         assert_eq!(
-            udp_inode_from_tables(
+            udp_inodes_from_tables(
                 &tables,
-                local,
-                remote,
+                local.1,
                 Some(1000),
                 Instant::now() - Duration::from_secs(1)
             ),
+            None
+        );
+        // No socket on the port at all.
+        assert_eq!(
+            udp_inodes_from_tables(&tables, 9001, Some(1000), deadline),
             None
         );
     }
@@ -1556,10 +1591,7 @@ mod tests {
         let local = v4(10, 0, 2, 15, 41000);
         let remote = v4(1, 1, 1, 1, 443);
         let table = format!("{HEADER}{}", line(local, remote, "06", 0));
-        assert_eq!(
-            scan_table_content(&table, Protocol::Tcp, local, remote, None),
-            None
-        );
+        assert_eq!(scan_table_content(&table, local, remote, None), None);
     }
 
     // -- /proc/{pid}/stat parsing -----------------------------------------
