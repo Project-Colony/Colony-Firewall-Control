@@ -109,10 +109,10 @@ enum Command {
     /// Temporarily allow all flows (needs sudo; the app and tray ask for an
     /// administrator password instead).
     Pause {
-        /// How long to stay paused, e.g. 30m, 2h. Omitted means the
-        /// daemon's configured default; the daemon clamps the maximum.
-        #[arg(long = "for", value_name = "DURATION",
-              value_parser = humantime::parse_duration)]
+        /// How long to stay paused, e.g. 30m, 2h, at least 1s. Omitted
+        /// means the daemon's configured default; the daemon clamps the
+        /// maximum.
+        #[arg(long = "for", value_name = "DURATION", value_parser = pause_duration)]
         duration: Option<std::time::Duration>,
     },
     /// Resume normal filtering immediately (needs sudo).
@@ -132,6 +132,16 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
     },
+}
+
+/// `--for`: zero is a usage error, because on the wire 0 asks for the
+/// daemon's default pause, which an explicit `--for 0` must not become.
+fn pause_duration(input: &str) -> Result<std::time::Duration, String> {
+    let duration = humantime::parse_duration(input)?;
+    if duration.is_zero() {
+        return Err("must be at least 1s; omit --for for the daemon's default".into());
+    }
+    Ok(duration)
 }
 
 #[derive(Debug, Subcommand)]
@@ -466,6 +476,20 @@ mod tests {
             other => panic!("expected pause, got {other:?}"),
         }
         assert!(Cli::try_parse_from(["cfc", "pause", "--for", "banana"]).is_err());
+    }
+
+    // 0 on the wire means "the daemon's default", up to 24 hours without prompts.
+    #[test]
+    fn pause_for_zero_is_a_usage_error() {
+        for zero in ["0", "0s", "0m", "0h0s"] {
+            let error = Cli::try_parse_from(["cfc", "pause", "--for", zero]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{zero}"
+            );
+        }
+        assert!(Cli::try_parse_from(["cfc", "pause", "--for", "1s"]).is_ok());
     }
 
     #[test]
