@@ -966,13 +966,14 @@ impl<Q: PacketQueue> Worker<Q> {
                 connection,
                 process,
                 verdict,
+                undecided,
             } => self.deliver(
                 msg,
                 ObservedConnection {
                     connection,
                     process,
                     verdict,
-                    undecided: None,
+                    undecided,
                 },
             ),
             PacketOutcome::Prompt {
@@ -1316,10 +1317,12 @@ enum PacketOutcome {
     /// can't parse). Not counted in stats.
     Silent(NfqVerdict),
     /// Parsed decision, verdicted, recorded and counted by [`Worker::deliver`].
+    /// `undecided` names a rule that may apply but could not be decided.
     Deliver {
         connection: Connection,
         process: Process,
         verdict: Verdict,
+        undecided: Option<uuid::Uuid>,
     },
     /// No rule answered and prompting is enabled: ask the user, applying
     /// `fallback` if the prompt router is gone (a packet that cannot park
@@ -1438,7 +1441,8 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
         _ => None,
     };
     if let Some(tree) = tree {
-        let verdict = confined_verdict(&tree, &conn, &proc, meta.loopback, deps.engine);
+        let (verdict, undecided) =
+            confined_verdict(&tree, &conn, &proc, meta.loopback, deps.engine);
         if let VerdictSource::Rule(id) = verdict.source {
             deps.engine.count_hit(id);
         }
@@ -1446,6 +1450,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
             connection: conn,
             process: proc,
             verdict,
+            undecided,
         };
     }
 
@@ -1454,6 +1459,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
             connection: conn,
             process: proc,
             verdict,
+            undecided: None,
         },
         Decision::NeedsPrompt {
             fallback,
@@ -1483,6 +1489,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
                     connection: conn,
                     process: proc,
                     verdict,
+                    undecided: None,
                 };
             }
             // Preserve desktop IPC for unmatched local flows after explicit
@@ -1493,6 +1500,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
                     connection: conn,
                     process: proc,
                     verdict: Verdict::default_allow(),
+                    undecided: None,
                 };
             }
             if deps.stats.is_paused() && undecided.is_none() {
@@ -1505,6 +1513,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
                     connection: conn,
                     process: proc,
                     verdict,
+                    undecided: None,
                 };
             }
             PacketOutcome::Prompt {
@@ -1517,7 +1526,8 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
     }
 }
 
-/// The verdict for a flow from a confined application tree.
+/// The verdict for a flow from a confined application tree, and the rule
+/// that could not be decided for it, if any.
 ///
 /// The tree's manifest decides, and an ordinary rule can only narrow it: a
 /// rule's refusal applies, a rule's Allow only to an approved peer. Nothing
@@ -1525,22 +1535,31 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
 /// prompt about a DynamicUser uid, so a prompt resolved to `no_ui_action`,
 /// which refused the approved peers too; and pause does not widen a tree. A
 /// route over lo is refused even to an approved address, as the unit's
-/// `RestrictNetworkInterfaces=~lo` refuses it.
+/// `RestrictNetworkInterfaces=~lo` refuses it. A rule that may apply but
+/// cannot be decided (a hash-pinned Deny over an unhashed image) may be a
+/// refusal, and a tree cannot be asked, so the flow is refused.
 fn confined_verdict(
     tree: &confinement::Tree,
     conn: &Connection,
     proc: &Process,
     loopback: bool,
     engine: &Engine,
-) -> Verdict {
+) -> (Verdict, Option<uuid::Uuid>) {
     let approved = tree.approves(conn.dst_ip) && !loopback;
     match engine.peek(conn, proc) {
-        Decision::Resolved(rule) if rule.action != Action::Allow || approved => rule,
-        _ => Verdict::from_policy(if approved {
-            Action::Allow
-        } else {
-            Action::Deny
-        }),
+        Decision::Resolved(rule) if rule.action != Action::Allow || approved => (rule, None),
+        Decision::NeedsPrompt {
+            undecided: Some(id),
+            ..
+        } => (Verdict::from_policy(Action::Deny), Some(id)),
+        _ => (
+            Verdict::from_policy(if approved {
+                Action::Allow
+            } else {
+                Action::Deny
+            }),
+            None,
+        ),
     }
 }
 

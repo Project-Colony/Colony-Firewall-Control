@@ -1102,6 +1102,27 @@ fn a_rule_refusal_still_narrows_a_confined_tree() {
     assert_eq!(env.engine.snapshot().rules[0].hit_count, 1);
 }
 
+/// A rule that may refuse the flow but cannot be decided (a hash-pinned
+/// Deny over an image with no digest) refuses an approved peer, and the
+/// feed names it.
+#[test]
+fn an_undecided_rule_refuses_an_approved_peer() {
+    let mut rule = deny_port_rule(443);
+    rule.scope.exe_path = Some(PathBuf::from("/usr/bin/curl"));
+    rule.scope.exe_sha256 = Some("bb".repeat(32));
+    let mut env = confined_env(vec![rule.clone()], dp_allow(), &["5.6.7.8"]);
+    env.resolver.process.sha256 = None;
+    match env.handle(&tcp_packet(443), &TREE_META) {
+        PacketOutcome::Deliver {
+            verdict, undecided, ..
+        } => {
+            assert_eq!(verdict, Verdict::from_policy(Action::Deny));
+            assert_eq!(undecided, Some(rule.id));
+        }
+        other => panic!("a confined flow is never prompted, got {other:?}"),
+    }
+}
+
 /// A route over lo is refused even to an approved address, like the
 /// unit's own interface filter refuses it.
 #[test]
