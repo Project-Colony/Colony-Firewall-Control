@@ -73,16 +73,6 @@ const IPPROTO_ICMP: u8 = 1;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_ICMPV6: u8 = 58;
 
-/// IPv6 extension headers, mirrored from [`crate::packet`] so the L4
-/// offset can be recovered from the queued packet.
-const IPPROTO_HOPOPTS: u8 = 0;
-const IPPROTO_ROUTING: u8 = 43;
-const IPPROTO_FRAGMENT: u8 = 44;
-const IPPROTO_AH: u8 = 51;
-const IPPROTO_DSTOPTS: u8 = 60;
-/// Same bound as the parser: crafted chains must not make us loop.
-const MAX_EXT_HEADERS: usize = 8;
-
 const IPV4_HEADER_LEN: usize = 20;
 const IPV6_HEADER_LEN: usize = 40;
 const TCP_HEADER_LEN: usize = 20;
@@ -694,46 +684,13 @@ fn checksum16(parts: &[&[u8]]) -> u16 {
 ///
 /// The worker's [`crate::packet`] parser reports the 5-tuple but not where
 /// L4 starts, and we need that both for the TCP sequence arithmetic and
-/// for the ICMPv4 quotation length. Mirrors the parser's IPv6
-/// extension-header walk (same bound) so the two agree on what "the L4
+/// for the ICMPv4 quotation length. The parser and this function share that
+/// walk, [`crate::packet::upper_layer`], so they agree on what "the L4
 /// header" means.
 fn l4_offset(packet: &[u8]) -> Option<usize> {
-    match packet.first()? >> 4 {
-        4 => {
-            if packet.len() < IPV4_HEADER_LEN {
-                return None;
-            }
-            let ihl = (packet[0] & 0x0f) as usize * 4;
-            if ihl < IPV4_HEADER_LEN || packet.len() < ihl {
-                return None;
-            }
-            Some(ihl)
-        }
-        6 => {
-            if packet.len() < IPV6_HEADER_LEN {
-                return None;
-            }
-            let mut next_header = packet[6];
-            let mut offset = IPV6_HEADER_LEN;
-            for _ in 0..=MAX_EXT_HEADERS {
-                let len = match next_header {
-                    IPPROTO_HOPOPTS | IPPROTO_ROUTING | IPPROTO_DSTOPTS => {
-                        (*packet.get(offset + 1)? as usize + 1) * 8
-                    }
-                    IPPROTO_AH => (*packet.get(offset + 1)? as usize + 2) * 4,
-                    IPPROTO_FRAGMENT => 8,
-                    _ => return Some(offset),
-                };
-                next_header = *packet.get(offset)?;
-                offset = offset.checked_add(len)?;
-                if packet.len() < offset {
-                    return None;
-                }
-            }
-            None
-        }
-        _ => None,
-    }
+    crate::packet::upper_layer(packet)
+        .ok()
+        .map(|(_, offset)| offset)
 }
 
 // ---------------------------------------------------------------------
@@ -1974,7 +1931,7 @@ mod tests {
         assert_eq!(l4_offset(&ipv6_packet(6, &tcp_header(1, 0, 0))), Some(40));
 
         // IPv6 behind a hop-by-hop header.
-        let mut hbh = ipv6_packet(IPPROTO_HOPOPTS, &[]);
+        let mut hbh = ipv6_packet(0, &[]); // 0: hop-by-hop options
         hbh.extend_from_slice(&[IPPROTO_TCP, 0, 0, 0, 0, 0, 0, 0]);
         hbh.extend_from_slice(&tcp_header(1, 0, 0));
         assert_eq!(l4_offset(&hbh), Some(48));
