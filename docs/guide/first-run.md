@@ -143,14 +143,22 @@ sudo cfc rules bundle add updates     # apt, dnf, flatpak, yay
 sudo cfc rules bundle remove web      # exactly the rules that bundle owns
 ```
 
-Two properties worth knowing. **Every rule names an executable** - there
-is no way to write "allow tcp/443" here, because a payload phoning home
-uses 443 exactly like a browser does and a port-shaped rule cannot tell
-them apart. And entries whose program is not installed on this machine
-are **skipped and reported**, so "4 added, 8 skipped" is the normal
-outcome of `bundle add web` on a box with two browsers. Each rule names the
-binary that actually connects, never a launcher script, so tools where only
-an interpreter connects (npm, pip) have no bundle entry.
+Two properties worth knowing. **Every bundle rule names an
+executable** - a bundle has no "allow tcp/443" entry, because a payload
+phoning home uses 443 exactly like a browser does and a port-shaped rule
+cannot tell them apart. (`cfc rules add` can write such a rule; an Allow that
+names no program needs root, or an administrator password from the app.)
+Entries whose program is not installed on this machine are **skipped and
+reported**, so "4 added, 8 skipped" is the normal outcome of
+`bundle add web` on a box with two browsers. Each rule names the binary that
+actually connects, never a launcher script, so tools where only an
+interpreter connects (npm, pip) have no bundle entry.
+
+`bundle add` sends all its new entries in one batch: if the daemon refuses
+one, nothing changes (``bundle `NAME` refused; no rules were changed``).
+`bundle remove --json` prints what it had already removed, with an `error`
+field, when a delete fails, and exits non-zero (1 for a refused delete, 3 if
+the rule is already gone, 4 if the daemon cannot be reached).
 
 **3. Give prompts somewhere to go.** On a desktop, launch the GUI:
 
@@ -170,14 +178,16 @@ profile.** "Nobody is connected" is a permanent condition on a headless
 box, not a passing one, and answering it with an allow would mean those
 hosts had no outbound firewall whatsoever. Stored rules are what such a
 machine runs on; `sudo cfc prompts` is how you add more without a GUI. A
-`cfc prompts` without sudo only watches: the daemon neither counts it as a UI
-nor accepts its answers.
+`cfc prompts` without sudo still shows the answer keys, but the daemon
+refuses its first answer (`read-only access: ...`), and it only watches from
+then on. The daemon never counts it as a UI, so `no_ui_action` keeps
+applying.
 
-This does not refuse inbound SSH: the ruleset hooks `output` on
-`ct state new` only, so an inbound SSH session's replies are
-`ct state established` and are never queued. Outbound lookups the login
-itself makes (reverse DNS, LDAP or Kerberos from `sshd`'s PAM stack) are
-new flows and are judged like any other; see
+This does not refuse inbound SSH: the ruleset hooks `output` and queues
+only new connections (and those a conntrack helper expects), so an inbound
+SSH session's replies are `ct state established` and are never queued.
+Outbound lookups the login itself makes (reverse DNS, LDAP or Kerberos from
+`sshd`'s PAM stack) are new flows and are judged like any other; see
 [troubleshooting](troubleshooting.md#testing-over-ssh-without-locking-yourself-out).
 
 **Boot behaviour.** The nft units load independently before the daemon,
@@ -188,11 +198,23 @@ managers: a failed nft load blocks their startup. A failed daemon start leaves
 the loaded tables dropping new flows. The daemon also requires the outbound
 table before initialization. Tables survive daemon stops and restarts; to
 remove one, `sudo systemctl disable --now` its nft unit (a plain stop also
-stops the network managers that require it). Inbound stays opt-in. Its lockout
-guard reads saved SQLite rules without a running daemon. With inbound
+stops the network managers that require it). To lift filtering altogether,
+disable the inbound unit too when it is enabled:
+`sudo systemctl disable --now colony-firewall-nft-inbound colony-firewall-nft colony-firewalld`.
+While the inbound unit is enabled, it starts the daemon at boot, and the
+daemon loads the outbound table even when both other units are disabled.
+With the eBPF layer up, pinned in-kernel denials outlive all three units; see
+[troubleshooting](troubleshooting.md#daemon-restarts-and-rule-upgrades).
+Inbound stays opt-in. Its lockout guard reads saved SQLite rules without a
+running daemon; a start it refuses leaves the unit enabled, so it loads at
+the next boot unless you disable it. With inbound
 enabled, ping and other ICMP requests need a rule like any other inbound
 flow, so allow your monitoring hosts:
 `sudo cfc rules add --direction in --action allow --protocol icmp --src-net <monitor> --name monitoring`.
+The inbound table admits UDP 546 from link-local peers (the DHCPv6 client
+port) without a rule, but not UDP 547: a host that runs a DHCPv6 server or
+relay (dnsmasq, kea) needs an inbound rule for UDP 547 from its link-local
+clients.
 
 This contract covers systemd-managed NetworkManager and systemd-networkd
 after enforcement is enabled. It does not cover networking configured in an
@@ -200,8 +222,10 @@ initramfs, interfaces already configured before these units, other network
 managers, or a later external ruleset flush. Early unmatched flows use
 `no_ui_action`; bootstrap DHCP/DNS/NTP rules keep strict configurations usable.
 
-**Scope.** Normal mode decides new tracked IP flows from socket attribution;
-established and related traffic retains its connection-wide authorization.
+**Scope.** Normal mode decides new tracked IP flows from socket attribution,
+including connections a conntrack helper expects (FTP data, SIP media);
+established traffic, and ICMP errors about it, keep the flow's
+authorization.
 With inbound filtering off (the default) a connection a remote peer opens is
 never judged at all, so a program that outbound rules deny still answers on
 any port it listens on.
@@ -224,9 +248,10 @@ by default, so a `--network=host` container has it; drop it with
 
 Executables over 64 MiB (Chromium, Electron apps, VS Code) are never hashed.
 A hash-pinned rule naming one cannot be decided, so its flows are prompted
-(or take `no_ui_action` with no UI connected), and outside a root-owned
-path an "Allow always" for one cannot be saved, so it prompts for every new
-flow. See [hardening](hardening.md#rule-design-principles).
+(or take `no_ui_action` with no UI connected), and outside a root-sealed
+path the daemon has confirmed to name the running image, an "Allow always"
+for one cannot be saved, so it prompts for every new flow. See
+[hardening](hardening.md#rule-design-principles).
 The complete list of non-goals is in
 [hardening](hardening.md#what-this-firewall-does-not-protect-against).
 
@@ -264,6 +289,25 @@ Changing permissions requires stopping the complete tree and launching a fresh
 one. This first interface does not provide live grant changes or GUI prompts
 for the native tree filter.
 
+While the daemon enforces, it judges a tree's flows by the tree's sealed
+manifest (`/run/colony-firewall-apps/<id>/manifest.json`), not by prompts: an
+approved peer is allowed with no prompt and no CFC rule, and every other
+destination is refused with no prompt, whatever the pause state or the
+default policy. A CFC Deny or Reject rule still refuses a flow to an approved
+peer, and so does a rule the daemon cannot decide for the tree's program (a
+Deny pinned with `--sha256` over an image larger than 64 MiB, for one). An
+Allow rule never opens a peer the manifest does not approve, and a route over
+`lo` is refused even to an approved address. A manifest that fails the sealed
+checks approves nothing. The daemon finds a flow's tree by the cgroup of the
+process holding its socket or, failing that, by its uid
+(the live `cfc-app-<id>.service` cgroup that holds a process of that uid). A
+flow with neither, which happens only when the kernel refused uid reporting,
+takes the ordinary path, where a desktop UI cannot see its prompt and
+`no_ui_action` applies. The live feed and the event log show the manifest's
+own verdicts (approved peer allowed, any other peer refused, an undecidable
+rule refused) with source `default`; a verdict from a matching CFC rule keeps
+source `rule`.
+
 The initial supported platform is x86_64 Linux with cgroup v2, systemd 262 or
 newer, a working system D-Bus, Bubblewrap 0.13.0 or newer, and libbpf-backed
 interface filtering. CFC verifies actual IP/interface BPF attachments, their
@@ -271,6 +315,20 @@ policy maps and synthetic decisions before starting the application. Missing
 support or failed verification refuses the launch: the launcher reports
 status 125 and the reason is in `journalctl -u cfc-app-ID.service`. Local routes through `lo`
 remain blocked even when an approved address later belongs to the host.
+
+The filters are checked again while the tree runs. The launcher reads the
+cgroup's program ids on every 2-second poll. When they change, and at least
+every 60 seconds, it re-checks the cgroup properties of the unit and both
+ancestor slices, the program ids, the maps and the synthetic test runs.
+Three failed checks in a row (about 6 seconds) stop the tree. If the host has
+no network interface besides `lo` at that moment, the re-check still runs the
+address-filter controls on loopback and the loopback-deny control, and skips
+only the check that external traffic passes the interface filter; the launch
+itself still needs a non-`lo` interface. The same 2-second poll reads the
+unit's state, so the launcher can notice the tree's exit up to 2 seconds
+late, and a failed `systemctl` call (during `systemctl daemon-reexec`, for
+instance) or an unexpected state is tolerated twice in a row before the third
+stops the tree. A launcher killed with SIGKILL checks nothing.
 
 Prepare an administrator-owned runtime containing the executable and all its
 dependencies as regular files and directories. Every entry must be owned by
@@ -290,11 +348,17 @@ overlay mounts are rejected because ownership metadata alone cannot exclude
 an external filesystem broker or concealed lower storage.
 
 To approve a peer, repeat the launch with `--allow IP` before `--`; repeat the
-flag for additional peers. The launcher prints the tree identity. Use
+flag for additional peers. The launcher prints the tree identity,
+`Confined application: ID`, on stderr before the tree starts, also with
+`--json`, where stdout still carries one JSON object written when the tree
+ends. Use
 `sudo cfc applications stop ID` to terminate it from another terminal, or
 Ctrl-C in the launching terminal; closing that terminal or losing its SSH
 session also stops the tree. A launcher killed outright (SIGKILL) cannot
-clean up: the tree keeps running until `cfc applications stop ID`.
+clean up: the tree keeps running until `cfc applications stop ID`. Stopping
+a tree runs `systemctl reset-failed` on its unit, so failed launches do not
+stay in `systemctl --failed`; `journalctl -u cfc-app-ID.service` still shows
+the gate's reason after exit status 125.
 
 Each active tree receives a reserved host UID and private PID, mount, user,
 IPC, UTS and cgroup namespaces. Its writable state is private and its runtime

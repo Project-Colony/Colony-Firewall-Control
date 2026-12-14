@@ -39,9 +39,11 @@ tells you which kind of trouble you are in.
 |---|---|
 | netlink_netfilter, raw sockets | **everything.** The daemon exits before `READY=1`, and the ruleset is fail-closed (except new loopback flows), so the machine loses non-loopback outbound network |
 | unix socket under `/run` | the CLI, tray and GUI cannot reach the daemon; filtering continues, unattended |
-| `bpf`, `perf_event`, tracefs, cgroup | the ring-0 layer. Attribution falls back to `sock_diag` + `/proc`, hostnames to PTR lookups. Logged once, then filtering continues |
+| `bpf`, `perf_event`, tracefs, cgroup | the ring-0 layer. Attribution falls back to `sock_diag` + `/proc`, and flows lose the host names observed in DNS answers (only `[dns] reverse_lookups = true` still names them). Logged once, then filtering continues |
 | bpffs (`/sys/fs/bpf`) | in-kernel denials no longer survive the daemon being killed. Silent apart from `enforcement=process` in the startup line |
 | `/proc` of other domains | process attribution. Connections resolve to "unknown" |
+| program images: every exec type (`bin_t`, `chronyd_exec_t`, `NetworkManager_exec_t`...), `usr_t` (`/opt`), `tmp_t`, `user_tmp_t`, `user_home_t`, `home_bin_t`, and with the gnome module `data_home_t`, `cache_home_t`, `gconf_home_t` | attribution opens `/proc/<pid>/exe` and hashes the file, and SELinux checks that open against the image's own label. Denied, the flow resolves to `exe=<unknown>`, no exe rule matches it, and a root daemon falls to `no_ui_action`. `user_home_t` is the default label of most files in a home directory, so this is read access to home content, not only to binaries. Images under `~/.config` (`config_home_t`), AppImage mounts (`fusefs_t`), container storage and `/var/lib/flatpak` stay denied |
+| `var_run_t` files (confined-tree manifests under `/run/colony-firewall-apps`) | every flow of a `cfc applications run` tree is refused, approved peers included |
 | `rpm_exec_t`, `rpm_var_lib_t` | provenance. Every binary reports `Unpackaged` |
 
 Only the first two are fatal. Everything else is a narrower feature set and one
@@ -76,7 +78,14 @@ like a policy while behaving like `setenforce 0` for one domain.
 
 The module builds against `selinux-policy-devel` in CI (`.github/workflows/rhel.yml`,
 Rocky 9 and Fedora containers), which proves the syntax is right and every type
-and interface it names exists on those releases.
+and interface it names exists on those releases. The same job installs
+`selinux-policy-targeted`, links the module into that store with
+`semodule -n` (built, not loaded), and checks with `sesearch` that
+`colony_firewalld_t` may open and read files labelled `bin_t`,
+`chronyd_exec_t`, `NetworkManager_exec_t`, `usr_t`, `user_home_t`,
+`home_bin_t`, `user_tmp_t`, `tmp_t`, `data_home_t`, `cache_home_t`,
+`gconf_home_t` and `var_run_t`. Loading the module and its behaviour under
+AVCs are still untested.
 
 It has **not** been exercised against a running enforcing system with the daemon
 under load. Expect a round of `audit2allow -w` on first deployment, and please
@@ -194,12 +203,19 @@ chance to be needed.
 | raw sockets | answer one prompt with **r** (Reject - it sends the refusal via a raw socket; Deny does not) | Reject behaves like Deny (silent drop instead of an immediate refusal); AVC on `rawip_socket` |
 | sock_diag fallback | exercised by every connection while ring 0 is down - which is the RPM's normal state, see next row | attribution falls to /proc alone; AVC on `netlink_tcpdiag_socket` |
 | bpf/perf ring 0 | **degraded by design in the RPM**: no eBPF object ships (see the spec's `%build` comment), so the journal says `ring0=unavailable degrade=object_missing` once at startup and the bpf/perf/bpffs/tracefs rules are never reached. That log line *is* the expected result. To exercise the group for real: build the object (`cargo xtask build-ebpf`, pinned nightly + bpf-linker), drop it at `/usr/lib/colony-firewall/cfc-ebpf.o`, restart, and expect `ring0=active` | with the object installed: `degrade=not_permitted` where `object_missing` was, and AVCs on `bpf`, `perf_event`, `tracefs_t`/`debugfs_t` or `bpf_t` |
-| /proc attribution walk | `curl` from a second user account; the prompt must name curl's real path and pid | every prompt says `exe=<unknown> pid=0`; AVCs from `domain_read_all_domains_state` targets. Enforcing, this is the outage mode: no exe rule can ever match |
+| /proc attribution walk | after `sudo cfc rules bootstrap-defaults`, let chronyd sync: `cfc log` must show the NTP flow with `exe=/usr/sbin/chronyd` matching the `default-chrony` rule. Restart NetworkManager and check that its DHCP flow names `/usr/sbin/NetworkManager`. As a normal user, run a network client copied into `~/bin` and one under `~/.local/share`; each prompt must name its real path | those flows show `exe=<unknown>`, and the AVC is `{ open read }` with `tclass=file` on `chronyd_exec_t`, `NetworkManager_exec_t`, `home_bin_t`, `user_home_t` or `data_home_t`. Enforcing, this is the outage mode: no exe rule can match those programs |
+| confined trees | `sudo cfc applications run --allow <peer> -- <command>`: a flow to the approved peer must be allowed with no prompt | the journal says `confined tree's manifest cannot be used, refusing all its flows`, with an AVC for `getattr`, `open` or `read` on a `var_run_t` file named `manifest.json` |
 | rpm provenance | automatic: one `rpm -qa` at startup and after any `dnf install`. Install any small package, wait ~2 minutes, then check a prompt or `cfc log` shows package names | everything reports `Unpackaged` plus one provenance warning in the journal; AVC on `rpm_exec_t` or `rpm_var_lib_t` |
 | control socket, unconfined client | `cfc status` and `cfc rules list` as a normal logged-in user in the `colony-firewall` group (not root, not sudo) | connection refused/denied; AVC with the client's domain (`unconfined_t`) and `colony_firewall_runtime_t` |
 | official clients | run the installed `colony-firewall` GUI as a group member, then delete a rule from it; then run `cfc rules remove <id>` without sudo, which must be refused with "read-only access" | the GUI's change is refused with a reason naming a stat or "unix_diag"; AVCs with `getattr` on `bin_t`/`lib_t`/`usr_t` or on `netlink_tcpdiag_socket` |
 | polkit over D-Bus | press Pause in the GUI: your polkit agent must show "Authentication is required to pause or resume the firewall"; cancel it, then press Pause again and authenticate | "system D-Bus is unreachable" or "polkit check failed" instead of the dialog; AVCs on `system_dbusd_t` (`unix_stream_socket connectto`, `dbus send_msg`) or `policykit_t` |
 | sqlite WAL in /var/lib | answer any prompt with a persistent choice (**a**, then `3`=always), then `ls /var/lib/colony-firewall/` - `rules.db-wal` and `rules.db-shm` must exist while the daemon runs | the `map` denial is the quiet one: no error anywhere, just journal-mode SQLite and a 2.5x write regression. An AVC with class `file` permission `map` on `colony_firewall_var_lib_t` is the tell |
+
+Program images under `~/.config` (`config_home_t`), AppImage FUSE mounts
+(`fusefs_t`), container storage (`container_file_t`, `container_ro_file_t`
+with MCS categories) and system Flatpak installs under `/var/lib/flatpak` are
+not granted. An AVC on one of these labels during validation is expected,
+and that program shows `exe=<unknown>`; report it with the program's path.
 
 Let the daemon run for at least a few minutes of normal use - browse
 something, let NTP and DNS happen, `sudo dnf check-update` for the provenance

@@ -166,8 +166,10 @@ end to end on kernel 7.1.8.
       `sched_process_exit` eviction and start-time binding so PID reuse
       cannot serve a stale record. task_struct offsets come from BTF
       parsed by the loader (Rust has no CO-RE relocation)
-- [x] DNS sniff -> observed A/AAAA answers outrank PTR-derived names in
-      the hostname cache. The kernel gates and copies; the parser runs
+- [x] DNS sniff -> observed A/AAAA answers label flows, marked unverified,
+      when no forward-confirmed PTR name exists; a confirmed PTR name wins,
+      and PTR lookups run only with `[dns] reverse_lookups = true`. The
+      kernel gates and copies; the parser runs
       in userspace, because the in-kernel version hit the verifier's
       1,000,000-instruction complexity limit (see
       [Why the DNS parsing is in userspace](../internals/architecture.md#why-the-dns-parsing-is-in-userspace))
@@ -202,12 +204,28 @@ Found by using it, ordered by what would change the most.
       whose remaining cost still warrants measurement and optimisation with
       the same policy semantics (see [benchmarks](../internals/benchmarks.md)).
 - [ ] **In-kernel enforcement for rules that depend on a destination.**
-      `process_wide_action` deliberately answers `None` for them, which is
-      correct and also means a program with a port-scoped rule gets no
-      in-kernel enforcement at all. A destination-keyed map would fix it and
-      is a much larger design: the kernel side would need to match addresses,
-      and every DNS-name rule would have to be resolved to addresses in
-      advance.
+      `process_wide_action` deliberately answers `None` for a conditional
+      Allow, which is correct and also means a program with a port-scoped
+      Allow gets no in-kernel enforcement at all. A conditional Deny or
+      Reject is walked past, so a program Deny below it is still enforced in
+      the kernel; the conditional refusal itself is not. A destination-keyed
+      map would fix it and is a much larger design: the kernel side would
+      need to match addresses, and every DNS-name rule would have to be
+      resolved to addresses in advance.
+- [ ] **Tie established UDP and ICMP traffic to the socket that was
+      judged.** Conntrack keys on the tuple, so a new socket of any user that
+      reuses a tuple an allowed program just closed rides its authorization
+      for the conntrack timeout, and a UDP sender that closes its socket
+      right after `sendto()` can be attributed to another holder of the port.
+      Both need the packet to name its socket: a socket cookie recorded at
+      verdict time, and a `cgroup_skb/egress` check against it (see
+      [hardening](../guide/hardening.md#in-detail)).
+- [ ] **Detach a previous ABI's connect links the daemon cannot unpin.**
+      When removing an old `/sys/fs/bpf/colony-firewall/v<N>` fails, its
+      links stay attached and keep refusing. `BPF_OBJ_GET` on a readable pin
+      and `BPF_LINK_DETACH` would lift them; a link with no pin needs
+      `BPF_LINK_GET_FD_BY_ID` and so `CAP_SYS_ADMIN`, which the unit does not
+      grant. Today an error in the journal is the only sign.
 - [ ] **Run the SELinux policy on an enforcing host.** It compiles against
       the real `selinux-policy-devel` of Rocky 9 and Fedora, which proves
       every type and interface it names exists there, not that its rules are
