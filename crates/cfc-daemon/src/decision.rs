@@ -229,10 +229,15 @@ impl Engine {
     /// (most-specific first, deny before allow), and the walk stops at the
     /// *first* rule that could apply to this process:
     ///
-    /// * if that rule constrains a destination, there is no process-wide
-    ///   answer - a higher-precedence conditional rule would be overridden by
-    ///   anything precomputed from a lower one, so the packet path keeps the
-    ///   decision;
+    /// * if that rule is an Allow that constrains a destination, there is no
+    ///   process-wide answer - a higher-precedence conditional Allow would be
+    ///   overridden by anything precomputed from a lower one, so the packet
+    ///   path keeps the decision;
+    /// * if it is a Deny or Reject that constrains a destination, it refuses
+    ///   the flows it covers and the walk goes on: a refusal found below
+    ///   answers for every flow, anything else gives `None`. A generic
+    ///   `reject --protocol udp --dst-port 9999` used to switch off in-kernel
+    ///   enforcement of every program Deny ranked below it;
     /// * otherwise its action is the answer, because nothing above it can
     ///   match and it matches everything below it would have.
     ///
@@ -297,10 +302,20 @@ impl Engine {
             if saw_generic_allow && !is_program_refusal(rule) {
                 return None;
             }
+            if rule.scope.constrains_destination() {
+                // A conditional Allow decides some flows open: only the
+                // packet path can tell which. A conditional refusal refuses
+                // the flows it covers, so it is walked past like an
+                // undecidable one, and a refusal below it still answers for
+                // every flow.
+                if rule.action == cfc_core::Action::Allow {
+                    return None;
+                }
+                maybe_closed = true;
+                continue;
+            }
             // A refusal passed above could override an Allow found here.
-            return (!rule.scope.constrains_destination())
-                .then_some(rule.action)
-                .filter(|a| *a != cfc_core::Action::Allow || !maybe_closed);
+            return Some(rule.action).filter(|a| *a != cfc_core::Action::Allow || !maybe_closed);
         }
         None
     }
@@ -1056,6 +1071,33 @@ mod tests {
         let engine = engine_with(vec![
             allow_443,
             exe_rule("deny-curl", "/usr/bin/curl", Action::Deny),
+        ]);
+        assert_eq!(engine.process_wide_action(&proc("/usr/bin/curl")), None);
+    }
+
+    #[test]
+    fn a_conditional_refusal_above_a_program_deny_keeps_the_kernel_refusal() {
+        // Found by the armed VM smoke test: a generic `reject udp 9999`
+        // outranks `deny --exe pydenied` and switched its kernel refusal off,
+        // though every flow of that program is refused either way.
+        let mut reject_udp = Rule::new("reject-udp-9999", Action::Reject, RuleScope::any());
+        reject_udp.scope.dst_port = Some(9999);
+        reject_udp.scope.protocol = Some(cfc_core::Protocol::Udp);
+        let engine = engine_with(vec![
+            reject_udp.clone(),
+            exe_rule("deny-curl", "/usr/bin/curl", Action::Deny),
+        ]);
+        assert_eq!(
+            engine.process_wide_action(&proc("/usr/bin/curl")),
+            Some(Action::Deny)
+        );
+        assert!(engine.denies_process_wide(&proc("/usr/bin/curl")));
+
+        // Above an Allow it still answers nothing: the Allow opens the flows
+        // the refusal does not cover.
+        let engine = engine_with(vec![
+            reject_udp,
+            exe_rule("allow-curl", "/usr/bin/curl", Action::Allow),
         ]);
         assert_eq!(engine.process_wide_action(&proc("/usr/bin/curl")), None);
     }
