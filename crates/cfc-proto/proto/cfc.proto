@@ -10,14 +10,29 @@ package cfc.v1;
 // is open to any peer that can connect. Changes (SubmitVerdict, UpsertRule,
 // DeleteRule, ApplyRules, SetPaused) are accepted from root and from the
 // installed Colony Firewall app and tray only; every other peer gets
-// PERMISSION_DENIED with the reason. ApplyRules and SetPaused from the app or
-// tray also need a polkit authorization, which may keep the call waiting on
-// a password dialog for up to 120 s.
+// PERMISSION_DENIED with the reason. From the app or tray, ApplyRules,
+// SetPaused, and an enabled Allow rule that names no program (written by
+// UpsertRule or by a SubmitVerdict persist_scope) also need a polkit
+// authorization, which may keep the call waiting on a password dialog for
+// up to 120 s.
+//
+// Limits: a non-root uid may hold 32 connections, 16 subscriptions (the two
+// streams together) and 2 ListEvents calls in flight; all non-root uids
+// together 256 connections, 256 subscriptions and 32 ListEvents calls. Past
+// a limit a subscription or ListEvents call gets RESOURCE_EXHAUSTED and an
+// extra connection is closed. Root and the daemon's own uid take no share.
+// The per-uid share protects other users from one uid only: a user who
+// controls several uids can use up the totals. Every connection carries at
+// most 32 concurrent streams and is closed if it sends no HTTP/2 preface
+// within 10 s.
 
 service Firewall {
   // The UI subscribes once and receives a streaming feed of new connections
   // that need a verdict from the user. Any peer may subscribe; only one that
   // may answer (root, the official app or tray) counts as a connected UI.
+  // A peer sees prompts about its own uid's processes; root sees all. An
+  // answering subscriber first receives every prompt still pending, with its
+  // original deadline, and again any it missed after falling behind.
   rpc StreamPrompts(SubscribeRequest) returns (stream PromptEvent);
 
   // The UI returns a verdict for a specific prompt id.
@@ -32,6 +47,9 @@ service Firewall {
   rpc ApplyRules(ApplyRulesRequest) returns (ApplyRulesResponse);
 
   // Live observed connections (for the live view, no verdict requested).
+  // Root sees every flow in full. Any other peer sees its own uid's flows in
+  // full; for other flows the process is "<unknown>" with pid 0 and only the
+  // owner uid, and dst_host and rule_id are empty.
   rpc StreamConnections(SubscribeRequest) returns (stream ConnectionEvent);
 
   // Daemon status / stats.
@@ -46,7 +64,10 @@ service Firewall {
   // or tray need polkit action org.projectcolony.firewall.pause.
   rpc SetPaused(SetPausedRequest) returns (SetPausedResponse);
 
-  // Persisted verdict/audit log, newest first. Read-only.
+  // Persisted verdict/audit log, newest first. Read-only. Other uids' rows
+  // reach a non-root peer as in StreamConnections (exe "<unknown>", pid 0,
+  // no dst_host, no rule_id), and its exe_contains filter only searches its
+  // own rows.
   rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
 }
 
@@ -95,8 +116,8 @@ message VerdictResponse {
   string persist_error = 4;
   // Something true about the rule that WAS stored, worth a line of screen:
   // today, that it was bound to the binary's hash (and a replaced file will
-  // prompt again), or that a promised binding could not be made and the rule
-  // follows the path. Never a failure - `persist_error` owns those.
+  // prompt again). Never a failure - `persist_error` owns those, including a
+  // promised hash binding that could not be made: then no rule is stored.
   string persist_note = 5;
 }
 

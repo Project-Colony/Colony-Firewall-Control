@@ -57,6 +57,8 @@ pub struct EventFilter {
     pub action: Option<String>,
     /// Keep events with `ts_unix_ms >= since_ts_unix_ms`.
     pub since_ts_unix_ms: Option<i64>,
+    /// Keep events of processes owned by this uid.
+    pub uid: Option<u32>,
 }
 
 /// Drops an unsupported legacy protocol only from restrictive rules.
@@ -536,6 +538,7 @@ impl RuleStore {
              WHERE (?1 IS NULL OR instr(exe, ?1) > 0) \
                AND (?2 IS NULL OR action = ?2) \
                AND (?3 IS NULL OR ts_unix_ms >= ?3) \
+               AND (?6 IS NULL OR uid = ?6) \
              ORDER BY ts_unix_ms DESC, id DESC \
              LIMIT ?4 OFFSET ?5",
         )?;
@@ -546,6 +549,7 @@ impl RuleStore {
                 filter.since_ts_unix_ms,
                 limit,
                 offset,
+                filter.uid,
             ],
             |row| {
                 Ok(EventRow {
@@ -1341,11 +1345,19 @@ mod tests {
                     exe_contains: Some("curl".into()),
                     action: Some("Deny".into()),
                     since_ts_unix_ms: Some(2000),
+                    uid: Some(1000),
                 },
             )
             .unwrap();
         assert_eq!(combo.len(), 1);
         assert_eq!(combo[0].ts_unix_ms, 3000);
+
+        // Filter by owner uid.
+        let others = EventFilter {
+            uid: Some(1001),
+            ..Default::default()
+        };
+        assert!(store.query_events(10, 0, others).unwrap().is_empty());
     }
 
     #[test]

@@ -17,8 +17,8 @@
 //! # Socket access control in tests
 //!
 //! The tests run unprivileged, so the socket in the temp dir can be neither
-//! `root:colony-firewall` nor mode 0660: `secure_socket` leaves it 0600 and
-//! reports `group_gated = false`. Fixtures therefore set `require_group =
+//! `root:colony-firewall` nor mode 0660: `secure_socket` leaves it 0600, so
+//! the kernel gates nothing by group. Fixtures therefore set `require_group =
 //! false` (exactly what `scripts/smoke-test.sh` does) so mutating RPCs are
 //! reachable. [`require_group_refuses_non_root_mutation`] covers the
 //! opposite, production-shaped case.
@@ -117,7 +117,7 @@ impl TestDaemonBuilder {
                 socket_path: socket.clone(),
                 ipc: IpcConfig {
                     // A group that cannot exist: `secure_socket` then never
-                    // chowns, so `group_gated` is false whether or not these
+                    // chowns, so the socket is ungated whether or not these
                     // tests happen to run as root. That keeps the
                     // authorization assertions deterministic.
                     group: format!("cfc-absent-{}", uuid::Uuid::new_v4()),
@@ -389,6 +389,8 @@ fn connection(dst_port: u16) -> Connection {
 fn process() -> Process {
     let mut p = Process::unknown(4242);
     p.exe = PathBuf::from("/usr/bin/curl");
+    // A host process: the resolver confirmed its path names its image.
+    p.exe_confirmed = true;
     p.uid = Some(1000);
     p
 }
@@ -519,6 +521,38 @@ async fn prompt_round_trip_answers_the_worker_and_persists_the_rule() {
     // Persisted, not just held in the engine: a reopened store sees it too.
     let reopened = RuleStore::open(&d.db).expect("reopening the store");
     assert_eq!(reopened.snapshot().expect("snapshot").rules.len(), 1);
+}
+
+/// The tray holds a prompt and the user opens the GUI from its bubble: the
+/// GUI subscribes after the broadcast and must still be shown the prompt,
+/// and be allowed to answer it.
+#[tokio::test]
+async fn a_ui_that_subscribes_late_is_shown_the_pending_prompt() {
+    let d = TestDaemon::build().await;
+    let mut tray = d.client().await;
+    let mut tray_prompts = tray
+        .stream_prompts("tray".into())
+        .await
+        .expect("subscribing to prompts");
+    d.push_prompt(43).await;
+    let held = next_message(&mut tray_prompts).await;
+
+    let mut gui = d.client().await;
+    let mut gui_prompts = gui
+        .stream_prompts("gui".into())
+        .await
+        .expect("subscribing to prompts");
+    let shown = next_message(&mut gui_prompts).await;
+    assert_eq!(shown.prompt_id, "43");
+    assert_eq!(shown.deadline_unix_ms, held.deadline_unix_ms);
+
+    assert!(
+        gui.submit_verdict("43", pb::Action::Deny, pb::Duration::Once, None)
+            .await
+            .expect("submitting the verdict")
+            .accepted
+    );
+    assert_eq!(d.next_verdict().await.verdict.action, Action::Deny);
 }
 
 #[tokio::test]
@@ -691,8 +725,8 @@ async fn prompt_timeout_falls_back_and_makes_a_late_answer_a_no_op() {
 /// a prompt about a process this uid owns *is* delivered
 /// ([`prompt_round_trip_answers_the_worker_and_persists_the_rule`], whose
 /// prompt is owned by `self_uid()`), a prompt owned by a *different* uid is
-/// not ([`prompt_for_another_uid_is_not_delivered`]), and an unattributed
-/// one reaches everyone ([`unattributed_prompt_is_delivered_to_any_session`]).
+/// not ([`prompt_for_another_uid_is_not_delivered`]), and one with no socket
+/// owner reaches root only ([`unowned_prompt_is_delivered_to_root_only`]).
 /// The uid-vs-uid predicate itself is covered by the `should_deliver` unit
 /// tests in `src/prompts.rs`.
 #[tokio::test]
@@ -784,12 +818,20 @@ async fn prompt_for_another_uid_is_not_delivered() {
     d.assert_no_verdict();
 }
 
-/// Unattributed traffic (the process exited before /proc could be read) has
-/// no owner to match, so every session is offered it. Deliberate: the
-/// alternative is that nobody is ever asked about it.
+/// A flow with no socket owner comes from an in-kernel client (NFS, the
+/// WireGuard underlay): system traffic. Only root is offered it; an ordinary
+/// session never learns the prompt, and it takes `no_ui_action` at once.
 #[tokio::test]
-async fn unattributed_prompt_is_delivered_to_any_session() {
-    let d = TestDaemon::build().await;
+async fn unowned_prompt_is_delivered_to_root_only() {
+    let d = TestDaemon::builder()
+        .policy(DefaultPolicy {
+            no_ui_action: Action::Allow,
+            timeout_action: Action::Deny,
+            inbound_action: cfc_core::Action::Deny,
+            prompt_timeout_secs: 30,
+        })
+        .build()
+        .await;
     let mut client = d.client().await;
     let mut prompts = client
         .stream_prompts("test".into())
@@ -800,23 +842,46 @@ async fn unattributed_prompt_is_delivered_to_any_session() {
     orphan.uid = None;
     d.push_prompt_for(78, orphan).await;
 
-    let event = next_message(&mut prompts).await;
-    assert_eq!(event.prompt_id, "78");
-    assert_eq!(
-        event.process.expect("process").uid,
-        None,
-        "the wire must keep 'unknown owner' distinct from uid 0"
-    );
+    if running_as_root() {
+        let event = next_message(&mut prompts).await;
+        assert_eq!(event.prompt_id, "78");
+        assert_eq!(
+            event.process.expect("process").uid,
+            None,
+            "the wire must keep 'unknown owner' distinct from uid 0"
+        );
+        assert!(
+            client
+                .submit_verdict("78", pb::Action::Deny, pb::Duration::Once, None)
+                .await
+                .expect("submitting the verdict")
+                .accepted
+        );
+        assert_eq!(d.next_verdict().await.verdict.action, Action::Deny);
+        return;
+    }
 
-    // Delivered, therefore answerable.
-    assert!(
-        client
-            .submit_verdict("78", pb::Action::Deny, pb::Duration::Once, None)
-            .await
-            .expect("submitting the verdict")
-            .accepted
+    let verdict = d.next_verdict().await;
+    assert_eq!(verdict.prompt_id, 78);
+    assert_eq!(
+        verdict.verdict.action,
+        Action::Allow,
+        "no session may see it, so no_ui_action applies at once"
     );
-    assert_eq!(d.next_verdict().await.verdict.action, Action::Deny);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), prompts.message())
+            .await
+            .is_err(),
+        "a kernel socket's prompt must not reach an ordinary session"
+    );
+    let status = status_of(
+        client
+            .submit_verdict("78", pb::Action::Allow, pb::Duration::Once, None)
+            .await
+            .expect_err("never delivered, so not answerable"),
+    );
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    d.assert_no_verdict();
 }
 
 // ---------------------------------------------------------------------------
@@ -1480,7 +1545,7 @@ fn spawn_user_writable_copy() -> Option<(tempfile::TempDir, std::path::PathBuf, 
     let dir = tempfile::tempdir().expect("tempdir");
     let tool = dir.path().join("tool");
     std::fs::copy(sealed_src, &tool).expect("copying sleep");
-    if cfc_core::exe_path::is_root_sealed(&tool).unwrap_or(false) {
+    if cfc_core::exe_path::is_root_sealed_image(&tool).unwrap_or(false) {
         return None;
     }
     let child = std::process::Command::new(&tool)
@@ -1604,6 +1669,7 @@ async fn a_deny_on_a_user_writable_binary_stays_path_keyed() {
         pid: child.id(),
         exe: std::fs::canonicalize(&tool).expect("canonical tool path"),
         exe_confirmed: true,
+        uid: Some(self_uid()),
         ..Process::unknown(child.id())
     };
     d.push_prompt_for(62, process.clone()).await;

@@ -19,8 +19,11 @@
 //!    upgraded binary counts and the old, deleted image does not);
 //! 6. it holds the client end of *this* connection itself, on a descriptor
 //!    above stderr (the prologue closed every inherited one);
-//! 7. every executable file mapping comes from a sealed path, which refuses
-//!    an `LD_PRELOAD` or `LD_AUDIT` library loaded from the user's files;
+//! 7. every executable file mapping comes from a sealed path on a host mount
+//!    no user made (not `nosuid` in init's mount table), and from the device
+//!    of that mount, which refuses an `LD_PRELOAD` or `LD_AUDIT` library
+//!    loaded from the user's files, from a disk image or FUSE tree the user
+//!    mounted, or from such a mount since detached;
 //! 8. its start time still matches (the "after" read), so none of the above
 //!    was read from a process that replaced it under the same pid.
 //!
@@ -41,8 +44,10 @@
 //! not judged, GPU drivers JIT into them), code a tracer wrote into the
 //! image before the prologue ran and then detached (Yama's default
 //! `ptrace_scope = 1` lets a program trace its own child from `exec`; see
-//! [`ptrace_scope_warning`]), and synthetic input to the GUI. See
-//! docs/guide/hardening.md.
+//! [`ptrace_scope_warning`]), synthetic input to the GUI, and a library
+//! deleted from a directory of the same filesystem that a private mount
+//! namespace showed at a sealed path (a deleted mapping is judged by its
+//! directory and device only). See docs/guide/hardening.md.
 
 use crate::ipc::PeerId;
 use std::collections::HashMap;
@@ -134,9 +139,12 @@ fn inspect(pid: u32, uid: u32, sock_ino: u64, allowlist: &[PathBuf]) -> Result<P
     }
     let matched = image_matches(&proc, allowlist)?;
     holds_connection(&proc, sock_ino)?;
+    let mounts = std::fs::read_to_string(cfc_core::exe_path::HOST_MOUNTINFO)
+        .map_err(|e| format!("the host's mount table is unreadable ({e})"))?;
     maps_are_sealed(
         &std::fs::read_to_string(proc.join("maps"))
             .map_err(|e| format!("the caller's memory map is unreadable ({e})"))?,
+        &mounts,
     )?;
     Ok(matched)
 }
@@ -219,13 +227,25 @@ fn image_matches(proc: &Path, allowlist: &[PathBuf]) -> Result<PathBuf, String> 
 /// a regular file (directories for the ancestors) owned by root and not
 /// writable by group or other. No sticky-directory exception: the files the
 /// daemon trusts here live in root-owned directories nobody else can write.
+/// A file on a mount the host shows `nosuid` is refused whatever its owner:
+/// every mount a user can make has the flag (see
+/// [`cfc_core::exe_path::Mount::nosuid`]).
 pub fn sealed_identity(path: &Path) -> Option<(u64, u64)> {
+    let mounts = std::fs::read_to_string(cfc_core::exe_path::HOST_MOUNTINFO).ok()?;
+    sealed_identity_on(path, &mounts)
+}
+
+/// [`sealed_identity`] against the host mount table `mounts`.
+fn sealed_identity_on(path: &Path, mounts: &str) -> Option<(u64, u64)> {
     use cfc_core::exe_path::file_is_sealed;
     if !path.is_absolute() {
         return None;
     }
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || !file_is_sealed(meta.uid(), meta.mode()) {
+    if !meta.is_file()
+        || !file_is_sealed(meta.uid(), meta.mode())
+        || cfc_core::exe_path::mount_holding(mounts, path)?.nosuid
+    {
         return None;
     }
     for dir in path.ancestors().skip(1) {
@@ -237,12 +257,13 @@ pub fn sealed_identity(path: &Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
-fn sealed_dir(path: &Path) -> bool {
+fn sealed_dir(path: &Path, mounts: &str) -> bool {
     use cfc_core::exe_path::file_is_sealed;
-    path.ancestors().all(|dir| {
-        std::fs::symlink_metadata(dir)
-            .is_ok_and(|m| m.is_dir() && file_is_sealed(m.uid(), m.mode()))
-    })
+    cfc_core::exe_path::mount_holding(mounts, path).is_some_and(|mount| !mount.nosuid)
+        && path.ancestors().all(|dir| {
+            std::fs::symlink_metadata(dir)
+                .is_ok_and(|m| m.is_dir() && file_is_sealed(m.uid(), m.mode()))
+        })
 }
 
 /// The process holds the client end of the daemon's connection `sock_ino`
@@ -271,19 +292,22 @@ fn holds_connection(proc: &Path, sock_ino: u64) -> Result<(), String> {
 
 /// Every executable file mapping comes from a sealed file.
 ///
-/// A live path must be sealed and be the mapped inode. The device is not
-/// compared: on btrfs `stat` reports the subvolume's device while the maps
-/// line carries the superblock's, so they differ for every file. A deleted
-/// path (a library an upgrade replaced while the app ran) must have a sealed
-/// parent directory other than `/`: only root can have created a file there.
-/// `/` is excluded because memfd and SysV shared memory show up as
-/// `/memfd:…` and `/SYSV…` "(deleted)". Anonymous mappings are not judged:
-/// GPU drivers JIT into them.
-fn maps_are_sealed(maps: &str) -> Result<(), String> {
-    let mut seen: HashMap<&str, bool> = HashMap::new();
+/// The path in a maps line is the kernel's rendering, and for a file on a
+/// mount since detached, or on a mount private to the caller's namespace, it
+/// names a host path that is not the mapped file. So the line's device must
+/// be the one of the host mount (`mounts`, init's table) that path lands on;
+/// that table reports the superblock's device, as maps does, btrfs
+/// subvolumes included. A live path must then be sealed and be the mapped
+/// inode. A deleted path (a library an upgrade replaced while the app ran)
+/// must have a sealed parent directory other than `/`. `/` is excluded
+/// because memfd and SysV shared memory show up as `/memfd:…` and `/SYSV…`
+/// "(deleted)". Anonymous mappings are not judged: GPU drivers JIT into
+/// them.
+fn maps_are_sealed(maps: &str, mounts: &str) -> Result<(), String> {
+    let mut seen: HashMap<(&str, &str, &str), bool> = HashMap::new();
     for line in maps.lines() {
         let mut fields = line.splitn(6, ' ');
-        let (Some(_), Some(perms), Some(_), Some(_), Some(inode)) = (
+        let (Some(_), Some(perms), Some(_), Some(dev), Some(inode)) = (
             fields.next(),
             fields.next(),
             fields.next(),
@@ -296,14 +320,30 @@ fn maps_are_sealed(maps: &str) -> Result<(), String> {
         if !perms.contains('x') || !path.starts_with('/') {
             continue;
         }
-        let ok = *seen.entry(path).or_insert_with(|| {
+        // Keyed by the whole identity: the same rendered path can stand for
+        // a host file and for a file of a detached mount.
+        let ok = *seen.entry((dev, inode, path)).or_insert_with(|| {
+            let on_its_mount = |at: &Path| {
+                maps_dev(dev).is_some_and(|dev| {
+                    cfc_core::exe_path::mount_holding(mounts, at)
+                        // shortcut: an overlay maps its layer's device, so
+                        // an overlay root (live ISO, composefs) skips the
+                        // device test; compare with the layers' devices if
+                        // the detached-mount route matters there.
+                        .is_some_and(|mount| mount.overlay || mount.dev == dev)
+                })
+            };
             match path.strip_suffix(crate::process_resolve::DELETED_SUFFIX) {
-                Some(gone) => Path::new(gone)
-                    .parent()
-                    .is_some_and(|dir| dir != Path::new("/") && sealed_dir(dir)),
-                None => inode.parse::<u64>().is_ok_and(|inode| {
-                    sealed_identity(Path::new(path)).is_some_and(|(_, ino)| ino == inode)
+                Some(gone) => Path::new(gone).parent().is_some_and(|dir| {
+                    dir != Path::new("/") && sealed_dir(dir, mounts) && on_its_mount(dir)
                 }),
+                None => {
+                    on_its_mount(Path::new(path))
+                        && inode.parse::<u64>().is_ok_and(|inode| {
+                            sealed_identity_on(Path::new(path), mounts)
+                                .is_some_and(|(_, ino)| ino == inode)
+                        })
+                }
             }
         });
         if !ok {
@@ -311,6 +351,15 @@ fn maps_are_sealed(maps: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The device of a maps line, printed as hexadecimal `major:minor`.
+fn maps_dev(field: &str) -> Option<(u32, u32)> {
+    let (major, minor) = field.split_once(':')?;
+    Some((
+        u32::from_str_radix(major, 16).ok()?,
+        u32::from_str_radix(minor, 16).ok()?,
+    ))
 }
 
 #[cfg(test)]
@@ -322,6 +371,13 @@ mod tests {
     fn sealed(path: &str) -> bool {
         sealed_identity(Path::new(path)).is_some()
     }
+
+    fn host() -> String {
+        std::fs::read_to_string(cfc_core::exe_path::HOST_MOUNTINFO).unwrap()
+    }
+
+    /// One root mount on device 0:30 (`00:1e` in maps), not nosuid.
+    const ROOT: &str = "1 0 0:30 / / rw,relatime shared:1 - btrfs /dev/sda2 rw\n";
 
     struct Reaped(Child);
     impl Drop for Reaped {
@@ -365,12 +421,75 @@ mod tests {
         assert!(!sealed("relative/path"));
         assert!(!sealed("/tmp"), "a directory is not an image");
         // /tmp is sticky and world-writable: root-owned, still not sealed.
-        assert!(!sealed_dir(Path::new("/tmp")));
+        assert!(!sealed_dir(Path::new("/tmp"), &host()));
         if sealed("/usr/bin/env") {
-            assert!(sealed_dir(Path::new("/usr/bin")));
+            assert!(sealed_dir(Path::new("/usr/bin"), &host()));
         } else {
             eprintln!("skipped: /usr/bin/env is not root-sealed here");
         }
+    }
+
+    #[test]
+    fn a_root_owned_file_on_a_nosuid_mount_is_not_sealed() {
+        // Root-owned 0444 under root-owned 0555 /proc: ownership alone passes.
+        // procfs is nosuid, like a disk image a user mounts through udisks.
+        assert!(!sealed("/proc/version"));
+        let mounts = host();
+        assert!(!sealed_dir(Path::new("/proc/sys"), &mounts));
+        let proc_dev = cfc_core::exe_path::mount_holding(&mounts, Path::new("/proc"))
+            .unwrap()
+            .dev;
+        let line = format!(
+            "7f00-7f01 r-xp 00000000 {:02x}:{:02x} 99 /proc/sys/libgone.so (deleted)\n",
+            proc_dev.0, proc_dev.1
+        );
+        assert!(maps_are_sealed(&line, &mounts).is_err());
+    }
+
+    #[test]
+    fn the_host_mount_table_decides_nosuid() {
+        // Inside the unit every mount reads nosuid; the host's table is the
+        // one judged, so /usr/bin stays sealed there.
+        if !sealed("/usr/bin/sleep") {
+            eprintln!("skipped: /usr/bin/sleep is not root-sealed here");
+            return;
+        }
+        let sleep = Path::new("/usr/bin/sleep");
+        assert!(sealed_identity_on(sleep, ROOT).is_some());
+        assert!(sealed_dir(Path::new("/usr/bin"), ROOT));
+        let unit_view = ROOT.replace("rw,relatime", "ro,nosuid,relatime");
+        assert!(sealed_identity_on(sleep, &unit_view).is_none());
+        assert!(!sealed_dir(Path::new("/usr/bin"), &unit_view));
+    }
+
+    #[test]
+    fn a_mapping_from_another_device_than_its_host_mount_is_refused() {
+        // A detached FUSE tree or a private tmpfs renders as a host path
+        // (/usr/lib/...) but carries its own device.
+        let sleep = Path::new("/usr/bin/sleep");
+        let Some((_, ino)) = sealed_identity_on(sleep, ROOT) else {
+            eprintln!("skipped: /usr/bin/sleep is not root-sealed here");
+            return;
+        };
+        let live = |dev: &str| format!("7f00-7f01 r-xp 00000000 {dev} {ino} /usr/bin/sleep\n");
+        assert_eq!(maps_are_sealed(&live("00:1e"), ROOT), Ok(()));
+        assert!(maps_are_sealed(&live("00:3d"), ROOT).is_err());
+        assert!(maps_are_sealed(&live("garbage"), ROOT).is_err());
+        // The same rendered path, once from the host file and once from
+        // another device: the second is judged on its own.
+        let both = format!("{}{}", live("00:1e"), live("00:3d"));
+        assert!(maps_are_sealed(&both, ROOT).is_err());
+
+        if sealed_dir(Path::new("/usr/lib"), ROOT) {
+            let gone = |dev: &str| {
+                format!("7f00-7f01 r-xp 00000000 {dev} 99 /usr/lib/libgone.so.1 (deleted)\n")
+            };
+            assert_eq!(maps_are_sealed(&gone("00:1e"), ROOT), Ok(()));
+            assert!(maps_are_sealed(&gone("00:3d"), ROOT).is_err());
+        }
+        // An overlay root maps its layer's device: not compared there.
+        let overlay = "1 0 0:40 / / rw - overlay overlay rw\n";
+        assert_eq!(maps_are_sealed(&live("00:1e"), overlay), Ok(()));
     }
 
     #[test]
@@ -553,30 +672,31 @@ mod tests {
             return;
         }
         let child = spawn(Path::new("/usr/bin/sleep"));
+        let mounts = host();
         let maps = std::fs::read_to_string(format!("/proc/{}/maps", child.0.id())).unwrap();
-        assert_eq!(maps_are_sealed(&maps), Ok(()));
+        assert_eq!(maps_are_sealed(&maps, &mounts), Ok(()));
 
         let own = std::env::current_exe().unwrap();
         if sealed(own.to_str().unwrap()) {
             eprintln!("skipped: the test binary itself is root-sealed");
         } else {
             let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-            let error = maps_are_sealed(&maps).unwrap_err();
+            let error = maps_are_sealed(&maps, &mounts).unwrap_err();
             assert!(error.starts_with("the caller loaded /"), "{error}");
         }
 
         // Synthetic lines: memfd and SysV mappings are refused, an anonymous
         // one is not judged, a library an upgrade replaced is accepted.
-        let line = |path: &str| format!("7f00-7f01 r-xp 00000000 00:1c 99 {path}\n");
-        assert!(maps_are_sealed(&line("/memfd:payload (deleted)")).is_err());
-        assert!(maps_are_sealed(&line("/SYSV00000000 (deleted)")).is_err());
-        assert!(maps_are_sealed("7f00-7f01 r-xp 00000000 00:00 0 \n").is_ok());
-        if sealed_dir(Path::new("/usr/lib")) {
-            assert!(maps_are_sealed(&line("/usr/lib/libgone.so.1 (deleted)")).is_ok());
+        let line = |path: &str| format!("7f00-7f01 r-xp 00000000 00:1e 99 {path}\n");
+        assert!(maps_are_sealed(&line("/memfd:payload (deleted)"), ROOT).is_err());
+        assert!(maps_are_sealed(&line("/SYSV00000000 (deleted)"), ROOT).is_err());
+        assert!(maps_are_sealed("7f00-7f01 r-xp 00000000 00:00 0 \n", ROOT).is_ok());
+        if sealed_dir(Path::new("/usr/lib"), ROOT) {
+            assert!(maps_are_sealed(&line("/usr/lib/libgone.so.1 (deleted)"), ROOT).is_ok());
         }
-        assert!(maps_are_sealed(&line("/home/u/libgone.so.1 (deleted)")).is_err());
+        assert!(maps_are_sealed(&line("/home/u/libgone.so.1 (deleted)"), ROOT).is_err());
         assert!(
-            maps_are_sealed("7f00-7f01 r--p 00000000 00:1c 99 /home/u/x.so\n").is_ok(),
+            maps_are_sealed("7f00-7f01 r--p 00000000 00:1e 99 /home/u/x.so\n", ROOT).is_ok(),
             "not executable"
         );
     }

@@ -6,9 +6,7 @@
 //! manufactured `Allow`. Callers map the `String` error to
 //! `Status::invalid_argument`.
 
-use cfc_core::{
-    Action, Connection, Direction, Process, Protocol, Provenance, Rule, RuleScope, Verdict,
-};
+use cfc_core::{Action, Connection, Direction, Process, Protocol, Provenance, Rule, RuleScope};
 use cfc_proto::v1 as pb;
 use std::str::FromStr;
 
@@ -95,20 +93,6 @@ pub fn provenance_to_pb(p: Provenance) -> pb::Provenance {
     }
 }
 
-/// Unlike `action_from_pb` this does not fail closed, because there is
-/// nothing to fail closed *to*: provenance is advisory metadata, never a
-/// verdict input. An unset field (an older client) and an integer from a
-/// newer schema both mean the same thing operationally - "this build cannot
-/// say" - which is exactly [`Provenance::Unknown`].
-pub fn provenance_from_pb(p: i32) -> Provenance {
-    match pb::Provenance::try_from(p).unwrap_or(pb::Provenance::Unspecified) {
-        pb::Provenance::Unpackaged => Provenance::Unpackaged,
-        pb::Provenance::Verified => Provenance::Verified,
-        pb::Provenance::Modified => Provenance::Modified,
-        pb::Provenance::Unspecified => Provenance::Unknown,
-    }
-}
-
 pub fn direction_to_pb(d: Direction) -> pb::Direction {
     match d {
         Direction::Outbound => pb::Direction::Outbound,
@@ -154,18 +138,6 @@ pub fn duration_from_pb(d: i32) -> Result<cfc_core::Duration, String> {
     }
 }
 
-/// `Once` is a one-shot answer to a single prompt, applied by the router as
-/// the packet's verdict. A persisted `Once` rule is meaningless: rule lookup
-/// treats it as never-expiring and storage purges it at the next start, so
-/// it silently becomes either "forever" or "gone". Reject it at the API
-/// boundary instead of persisting a lie.
-pub fn reject_unpersistable_duration(d: cfc_core::Duration) -> Result<(), String> {
-    if d == cfc_core::Duration::Once {
-        return Err("Once rules cannot be persisted".to_string());
-    }
-    Ok(())
-}
-
 pub fn connection_to_pb(c: &Connection) -> pb::ConnectionInfo {
     pb::ConnectionInfo {
         id: c.id.to_string(),
@@ -202,6 +174,39 @@ pub fn process_to_pb(p: &Process) -> pb::ProcessInfo {
         package: p.package.clone().unwrap_or_default(),
         provenance: provenance_to_pb(p.provenance) as i32,
     }
+}
+
+/// What a non-root peer is shown of a flow that belongs to another uid.
+///
+/// The kernel shows every local user each socket's addresses and owner uid
+/// (`/proc/net/tcp`), and hides another user's executable, working
+/// directory and descriptors (`ptrace_may_access`), and their command line
+/// under `hidepid`. The feed and the log keep to the same line: addresses,
+/// ports, verdict and owner uid stay; the process becomes
+/// [`cfc_core::UNKNOWN_EXE`] with no pid, and the DNS name goes. So does the
+/// rule id: `ListRules` is open to every peer, and a rule that names a
+/// program or a host would give both back.
+pub fn redact_connection_event(event: &mut pb::ConnectionEvent) {
+    event.rule_id.clear();
+    if let Some(process) = event.process.as_mut() {
+        *process = pb::ProcessInfo {
+            uid: process.uid,
+            exe: cfc_core::UNKNOWN_EXE.to_string(),
+            ..Default::default()
+        };
+    }
+    if let Some(connection) = event.connection.as_mut() {
+        connection.dst_host.clear();
+        connection.dst_host_verified = false;
+    }
+}
+
+/// [`redact_connection_event`] for a row of the event log.
+pub fn redact_event(event: &mut pb::Event) {
+    event.rule_id.clear();
+    event.exe = cfc_core::UNKNOWN_EXE.to_string();
+    event.pid = 0;
+    event.dst_host.clear();
 }
 
 pub fn scope_to_pb(s: &RuleScope) -> pb::RuleScope {
@@ -252,44 +257,30 @@ pub fn scope_to_pb(s: &RuleScope) -> pb::RuleScope {
 /// The remaining fields are total by construction: a string is a string, and
 /// the `has_*` flags carry presence explicitly.
 pub fn scope_from_pb(s: &pb::RuleScope) -> Result<RuleScope, String> {
-    let dst_net = match empty_to_none(&s.dst_net) {
-        Some(n) => {
-            Some(ipnet::IpNet::from_str(&n).map_err(|e| format!("bad dst_net `{n:.64}`: {e}"))?)
-        }
-        None => None,
+    let net = |text: &str, field: &str| {
+        empty_to_none(text)
+            .map(|n| ipnet::IpNet::from_str(&n).map_err(|e| format!("bad {field} `{n:.64}`: {e}")))
+            .transpose()
+    };
+    let port = |has: bool, value: u32, field: &str| {
+        has.then(|| {
+            u16::try_from(value)
+                .map_err(|_| format!("{field} {value} is out of range; a port is 0-65535"))
+        })
+        .transpose()
     };
     let protocol = match s.has_protocol {
         true => Some(protocol_from_pb(s.protocol)?),
         false => None,
     };
-    let dst_port =
-        match s.has_dst_port {
-            true => Some(u16::try_from(s.dst_port).map_err(|_| {
-                format!("dst_port {} is out of range; a port is 0-65535", s.dst_port)
-            })?),
-            false => None,
-        };
     let direction = match s.has_direction {
         true => Some(direction_from_pb(s.direction)?),
         false => None,
     };
-    let src_net = match empty_to_none(&s.src_net) {
-        Some(n) => {
-            Some(ipnet::IpNet::from_str(&n).map_err(|e| format!("bad src_net `{n:.64}`: {e}"))?)
-        }
-        None => None,
-    };
-    let src_port =
-        match s.has_src_port {
-            true => Some(u16::try_from(s.src_port).map_err(|_| {
-                format!("src_port {} is out of range; a port is 0-65535", s.src_port)
-            })?),
-            false => None,
-        };
     let scope = RuleScope {
         direction,
-        src_net,
-        src_port,
+        src_net: net(&s.src_net, "src_net")?,
+        src_port: port(s.has_src_port, s.src_port, "src_port")?,
         exe_path: empty_to_none(&s.exe_path).map(Into::into),
         // Canonicalised at the wire, not merely stored: digests are matched by
         // exact string equality against the daemon's lowercase hex, so an
@@ -301,8 +292,8 @@ pub fn scope_from_pb(s: &pb::RuleScope) -> Result<RuleScope, String> {
         parent_exe: empty_to_none(&s.parent_exe).map(Into::into),
         uid: s.has_uid.then_some(s.uid),
         dst_host: empty_to_none(&s.dst_host),
-        dst_net,
-        dst_port,
+        dst_net: net(&s.dst_net, "dst_net")?,
+        dst_port: port(s.has_dst_port, s.dst_port, "dst_port")?,
         protocol,
     };
     scope.reject_hostname_policy()?;
@@ -352,6 +343,27 @@ pub fn reject_unscoped(scope: &RuleScope) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses an enabled Allow whose scope narrows nothing: a `/0` network,
+/// perhaps with a direction, and no other predicate.
+///
+/// `--direction in --src-net 0.0.0.0/0` passes [`reject_unscoped`] and
+/// admits every inbound IPv4 flow to every local port; an IPv6 twin covers
+/// the rest. `reject_unscoped` keeps accepting `/0` because it also runs on
+/// stored rules at load, and those must keep loading. A new one is refused
+/// here, at the wire. Deny and Reject stay accepted: refusing a whole address
+/// family opens nothing.
+fn reject_allow_that_narrows_nothing(rule: &Rule) -> Result<(), String> {
+    if rule.enabled && rule.action == Action::Allow && rule.scope.specificity() == 0 {
+        return Err(
+            "an Allow scoped only by a /0 network admits a whole address family to or \
+             from every program and port; add a narrower network, a port, a protocol, \
+             a uid or a program"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub fn rule_from_pb(r: &pb::RuleInfo) -> Result<Rule, String> {
     let id = if r.id.is_empty() {
         uuid::Uuid::new_v4()
@@ -375,7 +387,7 @@ pub fn rule_from_pb(r: &pb::RuleInfo) -> Result<Rule, String> {
     let created_at = chrono::DateTime::from_timestamp_millis(r.created_at_unix_ms)
         .filter(|_| r.created_at_unix_ms != 0)
         .map_or(now, |at| at.min(now));
-    Ok(Rule {
+    let rule = Rule {
         id,
         name: r.name.clone(),
         enabled: r.enabled,
@@ -389,16 +401,24 @@ pub fn rule_from_pb(r: &pb::RuleInfo) -> Result<Rule, String> {
             if r.duration_seconds != 0 {
                 return Err("duration_seconds requires timed duration".into());
             }
-            duration_from_pb(r.duration)?
+            // `Once` is a one-shot answer to a single prompt, applied by the
+            // router as the packet's verdict. A stored `Once` rule is
+            // meaningless: lookup treats it as never-expiring and storage
+            // purges it at the next start, so it silently becomes either
+            // "forever" or "gone". Every caller of this function stores.
+            match duration_from_pb(r.duration)? {
+                cfc_core::Duration::Once => {
+                    return Err("Once rules cannot be persisted".to_string())
+                }
+                duration => duration,
+            }
         },
         scope,
         created_at,
         hit_count: r.hit_count,
-    })
-}
-
-pub fn verdict_to_pb_action(v: &Verdict) -> pb::Action {
-    action_to_pb(v.action)
+    };
+    reject_allow_that_narrows_nothing(&rule)?;
+    Ok(rule)
 }
 
 /// Flattens a decided flow into the row shape persisted by
@@ -470,11 +490,7 @@ fn action_db_from_str(s: &str) -> Option<Action> {
 }
 
 fn empty_to_none(s: &str) -> Option<String> {
-    if s.is_empty() {
-        None
-    } else {
-        Some(s.to_string())
-    }
+    (!s.is_empty()).then(|| s.to_owned())
 }
 
 #[cfg(test)]
@@ -513,13 +529,20 @@ mod tests {
 
     #[test]
     fn once_duration_is_not_persistable() {
-        assert!(reject_unpersistable_duration(Duration::Once).is_err());
+        let scope = RuleScope {
+            dst_port: Some(443),
+            ..RuleScope::any()
+        };
         for d in [
+            Duration::Once,
             Duration::UntilRestart,
             Duration::Always,
             Duration::Seconds(60),
         ] {
-            assert!(reject_unpersistable_duration(d).is_ok());
+            let mut rule = Rule::new("x", Action::Deny, scope.clone());
+            rule.duration = d;
+            let result = rule_from_pb(&rule_to_pb(&rule));
+            assert_eq!(result.is_err(), d == Duration::Once, "{d:?}: {result:?}");
         }
     }
 
@@ -606,6 +629,37 @@ mod tests {
     }
 
     #[test]
+    fn a_new_allow_scoped_only_by_slash_zero_is_refused() {
+        let wire = |action: Action, enabled: bool, scope: RuleScope| {
+            let mut rule = Rule::new("broad", action, scope);
+            rule.enabled = enabled;
+            rule_to_pb(&rule)
+        };
+        let anyone_in = RuleScope {
+            direction: Some(Direction::Inbound),
+            src_net: Some("0.0.0.0/0".parse().unwrap()),
+            ..RuleScope::any()
+        };
+        let e = rule_from_pb(&wire(Action::Allow, true, anyone_in.clone())).unwrap_err();
+        assert!(e.contains("/0"), "{e}");
+        let everywhere = RuleScope {
+            dst_net: Some("::/0".parse().unwrap()),
+            ..RuleScope::any()
+        };
+        assert!(rule_from_pb(&wire(Action::Allow, true, everywhere)).is_err());
+
+        // A refusal opens nothing, a disabled rule admits nothing, and one
+        // more predicate makes it a rule about something.
+        assert!(rule_from_pb(&wire(Action::Deny, true, anyone_in.clone())).is_ok());
+        assert!(rule_from_pb(&wire(Action::Allow, false, anyone_in.clone())).is_ok());
+        let ssh = RuleScope {
+            dst_port: Some(22),
+            ..anyone_in
+        };
+        assert!(rule_from_pb(&wire(Action::Allow, true, ssh)).is_ok());
+    }
+
+    #[test]
     fn an_out_of_range_port_is_refused_rather_than_wrapped() {
         // `as u16` wrapped: a scope asking for 65979 became a rule scoped to
         // 443. The wire type is uint32 and the scope holds a u16, so the
@@ -644,24 +698,18 @@ mod tests {
     }
 
     #[test]
-    fn provenance_roundtrip() {
-        for p in [
+    fn each_provenance_has_its_own_wire_value() {
+        let wire: std::collections::HashSet<i32> = [
             Provenance::Unknown,
             Provenance::Unpackaged,
             Provenance::Verified,
             Provenance::Modified,
-        ] {
-            assert_eq!(provenance_from_pb(provenance_to_pb(p) as i32), p);
-        }
-    }
-
-    #[test]
-    fn provenance_unknown_absorbs_unset_and_version_skew() {
-        // Advisory metadata, so an unrecognized value degrades to "cannot
-        // say" instead of erroring a whole prompt off the wire.
-        assert_eq!(provenance_from_pb(0), Provenance::Unknown);
-        assert_eq!(provenance_from_pb(99), Provenance::Unknown);
-        assert_eq!(provenance_from_pb(-1), Provenance::Unknown);
+        ]
+        .into_iter()
+        .map(|p| provenance_to_pb(p) as i32)
+        .collect();
+        assert_eq!(wire.len(), 4);
+        assert!(wire.contains(&(cfc_proto::v1::Provenance::Unspecified as i32)));
     }
 
     #[test]
@@ -679,7 +727,6 @@ mod tests {
         let pb = process_to_pb(&p);
         assert_eq!(pb.package, "curl 8.21.0-1");
         assert_eq!(pb.provenance, cfc_proto::v1::Provenance::Modified as i32);
-        assert_eq!(provenance_from_pb(pb.provenance), Provenance::Modified);
 
         // "Owned but unverifiable" (dpkg): a package name alongside
         // UNSPECIFIED must survive the wire as exactly that pair.

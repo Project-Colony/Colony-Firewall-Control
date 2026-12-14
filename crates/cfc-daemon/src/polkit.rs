@@ -8,10 +8,12 @@
 //! password dialog. The shipped policy
 //! (`packaging/linux/org.projectcolony.firewall.policy`) asks every time for pause and
 //! resume (`auth_admin`: any same-user program can click the tray's menu
-//! over D-Bus, so a kept authorization would let it pause unseen) and keeps
-//! an import or allow-every-program authorization a few minutes
-//! (`auth_admin_keep`). Root never gets here, and neither do prompt answers
-//! or edits of rules that name a program or deny.
+//! over D-Bus, so a kept authorization would let it pause unseen) and for
+//! an Allow for every program (`auth_admin`: synthetic input into the app
+//! could save another one during a kept authorization). It keeps an import
+//! authorization a few minutes (`auth_admin_keep`); the app and tray never
+//! import. Root never gets here, and neither do prompt answers or edits of
+//! rules that name a program or deny.
 //!
 //! One fresh system-bus connection per call: these calls are rare, and a
 //! connection kept open would be one more thing to babysit across D-Bus
@@ -172,10 +174,10 @@ mod tests {
     }
 
     #[test]
-    fn pause_asks_every_time_and_an_import_is_kept() {
+    fn pause_and_every_program_allows_ask_every_time_and_an_import_is_kept() {
         assert_eq!(shipped_defaults(PAUSE), ["auth_admin"; 3]);
         assert_eq!(shipped_defaults(IMPORT_RULES), ["auth_admin_keep"; 3]);
-        assert_eq!(shipped_defaults(GENERIC_ALLOW), ["auth_admin_keep"; 3]);
+        assert_eq!(shipped_defaults(GENERIC_ALLOW), ["auth_admin"; 3]);
     }
 
     #[test]
