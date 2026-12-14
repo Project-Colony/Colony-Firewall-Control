@@ -49,7 +49,8 @@ const DEADLINE_TICK_MS: u64 = 400;
 
 /// How long a prompt's verdict controls stay disabled after the card
 /// appears, how long the keyboard target stays disarmed after it changes,
-/// after the window takes focus and after any other key press, and how long
+/// after the window takes focus and after any key press other than a
+/// shortcut, Esc or a modifier alone, and how long
 /// Pause stays disabled after a reconnect. A click or key press already on
 /// its way when the layout changed (the window was raised, a card arrived,
 /// the card above expired, Pause replaced Reconnect) must not land on a

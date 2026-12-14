@@ -621,6 +621,29 @@ impl App {
         if kp.repeat {
             return Task::none();
         }
+        // A modifier pressed alone types nothing, and Shift pressed again is
+        // how most people start the second Shift+A.
+        if matches!(
+            kp.key,
+            keyboard::Key::Named(
+                Named::Shift
+                    | Named::Control
+                    | Named::Alt
+                    | Named::AltGraph
+                    | Named::Super
+                    | Named::Meta
+                    | Named::Hyper
+                    | Named::CapsLock
+                    | Named::NumLock
+                    | Named::ScrollLock
+                    | Named::Fn
+                    | Named::FnLock
+                    | Named::Symbol
+                    | Named::SymbolLock
+            )
+        ) {
+            return Task::none();
+        }
         // Only the very next key press can confirm a Shift verdict key.
         let confirming = self.pending_always.take();
 
@@ -655,6 +678,7 @@ impl App {
                 // out of habit, and Alt and Super chords belong to the
                 // desktop; none of them may answer a prompt.
                 if kp.modifiers.control() || kp.modifiers.alt() || kp.modifiers.logo() {
+                    self.hold_keys();
                     return Task::none();
                 }
                 let shift = kp.modifiers.shift();
@@ -688,19 +712,19 @@ impl App {
                     }
                 }
             }
-            keyboard::Key::Named(Named::Space) => {
+            // Space, Enter, Backspace, Tab, arrows: typing too.
+            _ => {
                 self.hold_keys();
                 Task::none()
             }
-            _ => Task::none(),
         }
     }
 
     /// Holds the verdict keys off for [`PROMPT_ARM_MS`] from now: the window
-    /// just took focus, or a key that is not a shortcut says the user is
-    /// typing, most likely for the window they thought had focus. A focus
-    /// steal by the first prompt otherwise turned the next "a" of a sentence
-    /// into an answer.
+    /// just took focus, or a key that is not a shortcut, Esc or a modifier
+    /// says the user is typing, most likely for the window they thought had
+    /// focus. A focus steal by the first prompt otherwise turned the next "a"
+    /// of a sentence into an answer.
     fn hold_keys(&mut self) {
         let until = self.now_ms.saturating_add(PROMPT_ARM_MS);
         if let Some((_, armed_at)) = &mut self.key_target {

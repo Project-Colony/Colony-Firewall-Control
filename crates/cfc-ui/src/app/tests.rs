@@ -337,6 +337,14 @@ fn key(c: &str, modifiers: keyboard::Modifiers) -> KeyPress {
     }
 }
 
+fn named(key: keyboard::key::Named, modifiers: keyboard::Modifiers) -> KeyPress {
+    KeyPress {
+        key: keyboard::Key::Named(key),
+        modifiers,
+        repeat: false,
+    }
+}
+
 /// An app with one armed prompt card as the keyboard target.
 fn app_with_armed_card() -> App {
     let (mut app, _) = App::new(Startup::default());
@@ -353,6 +361,15 @@ fn an_always_key_needs_a_second_press_on_the_same_card() {
     let shift = keyboard::Modifiers::SHIFT;
     let mut app = app_with_armed_card();
     assert_eq!(app.handle_key(key("A", shift)).units(), 0, "asks first");
+    assert_eq!(app.handle_key(key("A", shift)).units(), 1);
+    assert!(app.prompts[0].submitting);
+
+    // Shift released and pressed again: the window sees that Shift
+    // press before the second A.
+    let mut app = app_with_armed_card();
+    let _ = app.handle_key(key("A", shift));
+    let shift_down = named(keyboard::key::Named::Shift, shift);
+    assert_eq!(app.handle_key(shift_down).units(), 0);
     assert_eq!(app.handle_key(key("A", shift)).units(), 1);
     assert!(app.prompts[0].submitting);
 
@@ -395,13 +412,22 @@ fn verdict_keys_wait_after_focus_and_while_the_user_types() {
     app.now_ms += PROMPT_ARM_MS;
     assert_eq!(app.handle_key(key("a", once)).units(), 1);
 
+    // Editing keys and chords are typing as well.
+    for typed in [
+        named(keyboard::key::Named::Backspace, once),
+        named(keyboard::key::Named::Enter, once),
+        named(keyboard::key::Named::ArrowLeft, once),
+        key("c", keyboard::Modifiers::CTRL),
+    ] {
+        let mut app = app_with_armed_card();
+        assert_eq!(app.handle_key(typed.clone()).units(), 0);
+        assert_eq!(app.handle_key(key("a", once)).units(), 0, "{typed:?}");
+        assert!(!app.prompts[0].submitting);
+    }
+
     // "the cat sat": every other key holds the verdict keys off.
     let mut app = app_with_armed_card();
-    let space = KeyPress {
-        key: keyboard::Key::Named(keyboard::key::Named::Space),
-        modifiers: once,
-        repeat: false,
-    };
+    let space = named(keyboard::key::Named::Space, once);
     assert_eq!(app.handle_key(key("t", once)).units(), 0);
     assert_eq!(app.handle_key(space).units(), 0);
     assert_eq!(app.handle_key(key("c", once)).units(), 0);
