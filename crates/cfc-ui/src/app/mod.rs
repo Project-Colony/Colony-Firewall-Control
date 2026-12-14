@@ -160,6 +160,18 @@ impl PromptCard {
     }
 }
 
+/// What the daemon said about a verdict.
+#[derive(Debug, Clone)]
+pub struct VerdictDone {
+    pub prompt_id: String,
+    /// The verdict reached a prompt that was still waiting.
+    pub accepted: bool,
+    /// The verdict asked for a standing rule, so the rule list may have
+    /// changed. A one-off answer never stores one.
+    pub wanted_rule: bool,
+    pub note: Option<String>,
+}
+
 /// A verdict that did not do what the user asked.
 #[derive(Debug, Clone)]
 pub struct VerdictFailure {
@@ -262,7 +274,7 @@ pub enum Message {
         scope: Option<proto::RuleScope>,
         duration: proto::Duration,
     },
-    VerdictSubmitted(Result<(String, bool, Option<String>), VerdictFailure>),
+    VerdictSubmitted(Result<VerdictDone, VerdictFailure>),
     OpenEditor,
     EditExistingRule(String),
     CloseEditor,
@@ -300,7 +312,7 @@ pub enum Message {
     EditorProtocol(Option<proto::Protocol>),
     SaveRule,
     RuleSaved(Result<String, String>),
-    PromptRuleSaved(Result<(String, bool, Option<String>), VerdictFailure>),
+    PromptRuleSaved(Result<VerdictDone, VerdictFailure>),
     /// Sent by the app name in the sidebar and by the page's Close button.
     TogglePreferences,
     PreferencesCategory(usize),
@@ -985,7 +997,7 @@ async fn submit_verdict(
     scope: Option<proto::RuleScope>,
     duration: proto::Duration,
     require_confirmed_rule: bool,
-) -> Result<(String, bool, Option<String>), VerdictFailure> {
+) -> Result<VerdictDone, VerdictFailure> {
     let wanted_rule = scope.is_some();
     let fail = |applied: bool, message: String| VerdictFailure {
         prompt_id: prompt_id.clone(),
@@ -1018,5 +1030,10 @@ async fn submit_verdict(
     if outcome.accepted && require_confirmed_rule && outcome.rule_persisted != Some(true) {
         return Err(fail(true, t("error_rule_unconfirmed").into()));
     }
-    Ok((prompt_id, outcome.accepted, outcome.persist_note))
+    Ok(VerdictDone {
+        prompt_id,
+        accepted: outcome.accepted,
+        wanted_rule,
+        note: outcome.persist_note,
+    })
 }

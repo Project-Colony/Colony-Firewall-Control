@@ -202,6 +202,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("rules_search", "Search by name / exe / host"),
     ("rules_count", "{count} rules"),
     ("rules_count_filtered", "{shown}/{count} rules"),
+    (
+        "rules_truncated",
+        "Showing the first {shown} of {count} matching rules. Search to find the others.",
+    ),
     ("rules_empty_title", "No rules yet"),
     (
         "rules_empty_body",

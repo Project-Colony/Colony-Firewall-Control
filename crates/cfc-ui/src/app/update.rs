@@ -230,24 +230,27 @@ impl App {
                     Message::VerdictSubmitted,
                 )
             }
-            Message::VerdictSubmitted(Ok((prompt_id, true, note))) => {
+            Message::VerdictSubmitted(Ok(done)) if done.accepted => {
                 self.read_only = None;
-                self.settle_card(&prompt_id, true);
+                self.settle_card(&done.prompt_id, true);
                 // The daemon telling the user something true about the rule
                 // it stored - today, that a user-writable binary was
                 // hash-bound and a swapped file will prompt again. Shown in
                 // the log line the verdict already earns; silence would
                 // leave "always" quietly meaning less than it reads.
-                if let Some(note) = note {
+                if let Some(note) = done.note {
                     self.log.info(note, self.now_ms);
+                }
+                if !done.wanted_rule {
+                    return Task::none();
                 }
                 // A verdict may have persisted a rule; refresh so the Rules
                 // tab shows it now rather than after some unrelated action.
                 let socket = self.socket_path.clone();
                 Task::perform(fetch_rules(socket), Message::RulesLoaded)
             }
-            Message::VerdictSubmitted(Ok((prompt_id, false, _))) => {
-                self.settle_card(&prompt_id, true);
+            Message::VerdictSubmitted(Ok(done)) => {
+                self.settle_card(&done.prompt_id, true);
                 // The daemon had already answered this prompt itself. The
                 // old code swallowed this, so the user believed they had
                 // allowed something the timeout had actually decided.
@@ -518,15 +521,15 @@ impl App {
                     }
                 }
             }
-            Message::PromptRuleSaved(Ok((id, true, note))) => {
+            Message::PromptRuleSaved(Ok(done)) if done.accepted => {
                 self.editor = None;
-                self.update(Message::VerdictSubmitted(Ok((id, true, note))))
+                self.update(Message::VerdictSubmitted(Ok(done)))
             }
-            Message::PromptRuleSaved(Ok((id, false, _))) => {
+            Message::PromptRuleSaved(Ok(done)) => {
                 // The daemon had already answered the prompt, so it applied
                 // nothing and stored nothing. Keep what the user built as a
                 // plain new rule instead of closing the editor on it.
-                let task = self.update(Message::VerdictSubmitted(Ok((id, false, None))));
+                let task = self.update(Message::VerdictSubmitted(Ok(done)));
                 self.detach_orphaned_editor();
                 if let Some(ed) = &mut self.editor {
                     ed.saving = false;

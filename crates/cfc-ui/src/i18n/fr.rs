@@ -228,6 +228,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("rules_search", "Rechercher par nom / exécutable / hôte"),
     ("rules_count", "{count} règles"),
     ("rules_count_filtered", "{shown}/{count} règles"),
+    (
+        "rules_truncated",
+        "Affichage des {shown} premières règles sur {count} correspondantes. Utilisez la \
+         recherche pour trouver les autres.",
+    ),
     ("rules_empty_title", "Aucune règle pour l'instant"),
     (
         "rules_empty_body",

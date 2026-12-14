@@ -240,10 +240,10 @@ fn a_customization_the_daemon_was_too_late_for_stays_open_as_a_new_rule() {
     let _ = app.update(Message::CustomizePromptRule(event.prompt_id.clone()));
     assert_eq!(app.update(Message::SaveRule).units(), 1);
 
-    let _ = app.update(Message::PromptRuleSaved(Ok((
-        event.prompt_id.clone(),
+    let _ = app.update(Message::PromptRuleSaved(Ok(done(
+        &event.prompt_id,
         false,
-        None,
+        true,
     ))));
     assert!(app.prompts.is_empty(), "the daemon answered the prompt");
     let ed = app
@@ -256,6 +256,29 @@ fn a_customization_the_daemon_was_too_late_for_stays_open_as_a_new_rule() {
         .as_deref()
         .is_some_and(|v| v.contains("no rule was stored")));
     assert_eq!(app.update(Message::SaveRule).units(), 1, "Save stores it");
+}
+
+fn done(prompt_id: &str, accepted: bool, wanted_rule: bool) -> VerdictDone {
+    VerdictDone {
+        prompt_id: prompt_id.into(),
+        accepted,
+        wanted_rule,
+        note: None,
+    }
+}
+
+#[test]
+fn only_a_verdict_that_asked_for_a_rule_refreshes_the_rule_list() {
+    let (mut app, _) = App::new(Startup::default());
+    app.prompts
+        .push(PromptCard::new(prompt("once", "/usr/bin/curl"), 0));
+    app.prompts
+        .push(PromptCard::new(prompt("always", "/usr/bin/curl"), 0));
+    let once = app.update(Message::VerdictSubmitted(Ok(done("once", true, false))));
+    assert_eq!(once.units(), 0, "Allow once stores no rule");
+    let always = app.update(Message::VerdictSubmitted(Ok(done("always", true, true))));
+    assert_eq!(always.units(), 1, "ListRules");
+    assert!(app.prompts.is_empty());
 }
 
 #[test]
@@ -467,7 +490,7 @@ fn a_card_that_moves_up_is_disarmed_again() {
         scope: None,
         duration: proto::Duration::Always,
     });
-    let _ = app.update(Message::VerdictSubmitted(Ok(("top".into(), true, None))));
+    let _ = app.update(Message::VerdictSubmitted(Ok(done("top", true, false))));
     // The second click of a double-click lands on the card that took
     // the answered one's place.
     assert_eq!(app.prompts[0].event.prompt_id, "below");

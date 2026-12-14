@@ -66,10 +66,13 @@ pub fn compare_rules(a: &proto::RuleInfo, b: &proto::RuleInfo, sort: RuleSort) -
     let primary = match sort.key {
         SortKey::Hits => a.hit_count.cmp(&b.hit_count),
         SortKey::Created => a.created_at_unix_ms.cmp(&b.created_at_unix_ms),
+        // Byte by byte: the list is sorted on every frame, and lowercased
+        // copies cost two allocations per comparison.
         SortKey::Name => a
             .name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase()),
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase())),
     };
     if sort.desc {
         primary.reverse()
@@ -102,26 +105,42 @@ pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
         .into()
 }
 
+/// Case-insensitive (ASCII) substring match on name, program and
+/// destination, without allocating: it runs on every rule, every frame.
 pub fn rule_matches_filter(r: &proto::RuleInfo, needle: &str) -> bool {
-    let n = needle.trim().to_ascii_lowercase();
-    if n.is_empty() {
-        return true;
-    }
-    if r.name.to_ascii_lowercase().contains(&n) {
-        return true;
-    }
-    if let Some(s) = r.scope.as_ref() {
-        if s.exe_path.to_ascii_lowercase().contains(&n) {
-            return true;
-        }
-        if s.dst_host.to_ascii_lowercase().contains(&n) {
-            return true;
-        }
-        if s.dst_net.to_ascii_lowercase().contains(&n) {
-            return true;
-        }
-    }
-    false
+    let n = needle.trim().as_bytes();
+    let has = |hay: &str| {
+        hay.as_bytes()
+            .windows(n.len())
+            .any(|w| w.eq_ignore_ascii_case(n))
+    };
+    n.is_empty()
+        || has(&r.name)
+        || r.scope
+            .as_ref()
+            .is_some_and(|s| has(&s.exe_path) || has(&s.dst_host) || has(&s.dst_net))
+}
+
+/// Most rule rows built per frame. iced rebuilds and lays out the view
+/// after every message, live events included, so an imported ruleset of
+/// thousands made the whole window lag. The search box reaches the rest.
+pub const MAX_RULE_ROWS: usize = 200;
+
+/// The rules matching `filter` in `sort` order, cut to [`MAX_RULE_ROWS`],
+/// and how many matched in all.
+pub fn visible_rules<'a>(
+    rules: &'a [proto::RuleInfo],
+    filter: &str,
+    sort: RuleSort,
+) -> (Vec<&'a proto::RuleInfo>, usize) {
+    let mut matching: Vec<&proto::RuleInfo> = rules
+        .iter()
+        .filter(|r| rule_matches_filter(r, filter))
+        .collect();
+    matching.sort_by(|a, b| compare_rules(a, b, sort));
+    let total = matching.len();
+    matching.truncate(MAX_RULE_ROWS);
+    (matching, total)
 }
 
 fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
@@ -134,11 +153,7 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
         ..
     } = args;
 
-    let mut filtered: Vec<&proto::RuleInfo> = rules
-        .iter()
-        .filter(|r| rule_matches_filter(r, filter))
-        .collect();
-    filtered.sort_by(|a, b| compare_rules(a, b, sort));
+    let (filtered, matching) = visible_rules(rules, filter, sort);
 
     let toolbar = row![
         button(ui_text(t("rules_add")).size(sz(12)))
@@ -158,7 +173,7 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
             t_fmt(
                 "rules_count_filtered",
                 &[
-                    ("shown", &filtered.len().to_string()),
+                    ("shown", &matching.to_string()),
                     ("count", &rules.len().to_string()),
                 ],
             )
@@ -224,10 +239,23 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
     .padding([0, 6])
     .align_y(iced::Alignment::Center);
 
-    let rows: Vec<Element<'_, Message>> = filtered
+    let mut rows: Vec<Element<'_, Message>> = filtered
         .iter()
         .map(|r| rule_row(r, pending_delete, now_ms))
         .collect();
+    if matching > filtered.len() {
+        rows.push(
+            ui_text(t_fmt(
+                "rules_truncated",
+                &[
+                    ("shown", &filtered.len().to_string()),
+                    ("count", &matching.to_string()),
+                ],
+            ))
+            .size(sz(11))
+            .into(),
+        );
+    }
 
     column![
         toolbar,
@@ -772,5 +800,30 @@ mod tests {
         assert!(rule_matches_filter(&r, "/usr/bin"));
         assert!(rule_matches_filter(&r, "example.com"));
         assert!(!rule_matches_filter(&r, "firefox"));
+        assert!(rule_matches_filter(&r, " Let Curl "));
+        assert!(
+            !rule_matches_filter(&r, &"x".repeat(200)),
+            "longer than any field"
+        );
+    }
+
+    #[test]
+    fn a_large_ruleset_builds_a_bounded_number_of_rows() {
+        let rules: Vec<proto::RuleInfo> = (0..MAX_RULE_ROWS as u64 + 50)
+            .map(|i| rule(&format!("{i:04}"), &format!("rule {i}"), i, 0))
+            .collect();
+        let (shown, matching) = visible_rules(&rules, "", HITS_DESC);
+        assert_eq!(matching, rules.len());
+        assert_eq!(shown.len(), MAX_RULE_ROWS);
+        assert_eq!(
+            shown[0].hit_count,
+            MAX_RULE_ROWS as u64 + 49,
+            "busiest first"
+        );
+
+        let (shown, matching) = visible_rules(&rules, "rule 24", HITS_DESC);
+        // "rule 24" and "rule 240" .. "rule 249".
+        assert_eq!(matching, 11);
+        assert_eq!(shown.len(), 11);
     }
 }
