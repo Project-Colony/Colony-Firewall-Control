@@ -14,7 +14,8 @@ use crate::theme;
 
 /// What a menu click or a resolved notification asks the main loop to do.
 /// Menu callbacks run on the tray service task and notification waits on
-/// blocking tasks; neither may touch the client, so they only send.
+/// tasks or threads of their own; neither may touch the client, so they
+/// only send.
 #[derive(Debug, Clone)]
 pub enum Cmd {
     Pause(u32),

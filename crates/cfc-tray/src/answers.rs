@@ -1,5 +1,5 @@
-//! Answers to the tray's prompt notifications, taken only from the
-//! notification server.
+//! The tray's bubbles, shown through the notification server and answered
+//! only by it.
 //!
 //! `ActionInvoked` is a signal, and any program on the session bus may emit
 //! one with any notification id, broadcast or sent straight to the tray.
@@ -10,20 +10,43 @@
 //! that sender's signals only, and every message's sender is checked again,
 //! since a signal addressed to the tray reaches it whatever it subscribed to.
 //!
+//! The bubble itself is sent to that unique name from the connection that
+//! subscribed. dunst and GNOME Shell send `ActionInvoked` and
+//! `NotificationClosed` only to the client that called `Notify`, so a bubble
+//! shown from any other connection never hears back.
+//!
 //! The server itself is still trusted: a same-user program that replaces it
 //! answers for the user (see docs/guide/hardening.md).
 
 use crate::model::KEY_CLOSED;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use tokio_stream::StreamExt as _;
 use zbus::message::Type;
 use zbus::names::{OwnedUniqueName, UniqueName};
 use zbus::{Message, MessageStream};
+use zbus::{Structure, Variant};
 
 const SERVER: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 
+/// One bubble, as `Notify` takes it. [`Answers::show`] adds the tray's app
+/// name, icon and image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bubble {
+    /// The server id of the bubble this one replaces, 0 for a new one.
+    pub replaces_id: u32,
+    pub summary: String,
+    pub body: String,
+    /// `(key, label)` pairs, in button order.
+    pub actions: Vec<(&'static str, &'static str)>,
+    /// The spec's `expire_timeout`, in milliseconds.
+    pub timeout_ms: i32,
+}
+
 /// Signals of the notification server that owned its name at subscription.
 pub struct Answers {
+    conn: zbus::Connection,
     owner: OwnedUniqueName,
     stream: MessageStream,
 }
@@ -43,7 +66,43 @@ impl Answers {
             .interface(SERVER)
             .build()?;
         let stream = MessageStream::for_match_rule(rule, conn, None).await?;
-        Ok(Self { owner, stream })
+        Ok(Self {
+            conn: conn.clone(),
+            owner,
+            stream,
+        })
+    }
+
+    /// Shows `bubble` and returns the server's id for it. Sent to the server
+    /// this subscription listens to, from the connection it listens on (see
+    /// the module docs).
+    pub async fn show(&self, bubble: &Bubble) -> zbus::Result<u32> {
+        let actions: Vec<&str> = bubble
+            .actions
+            .iter()
+            .flat_map(|&(key, label)| [key, label])
+            .collect();
+        let hints = HashMap::from([("image-data", image_data())]);
+        self.conn
+            .call_method(
+                Some(self.owner.as_ref()),
+                PATH,
+                Some(SERVER),
+                "Notify",
+                &(
+                    crate::notify::APP_NAME,
+                    bubble.replaces_id,
+                    crate::notify::NOTIFY_ICON,
+                    &bubble.summary,
+                    &bubble.body,
+                    actions,
+                    hints,
+                    bubble.timeout_ms,
+                ),
+            )
+            .await?
+            .body()
+            .deserialize()
     }
 
     /// The action key picked on notification `id`, or [`KEY_CLOSED`] once
@@ -56,6 +115,23 @@ impl Answers {
         }
         None
     }
+}
+
+/// The embedded shield as the `image-data` hint: width, height, rowstride,
+/// alpha, bits per sample, channels, then the RGBA bytes. "image-data" is
+/// the key since version 1.2 of the notification spec.
+fn image_data() -> Variant<'static> {
+    static RGBA: OnceLock<(i32, i32, Vec<u8>)> = OnceLock::new();
+    let (width, height, rgba) = RGBA.get_or_init(crate::icon::notification_rgba);
+    Variant::from(Structure::from((
+        *width,
+        *height,
+        width * 4,
+        true,
+        8i32,
+        4i32,
+        rgba.clone(),
+    )))
 }
 
 /// What `message` says about notification `id`, if it comes from `owner`.
@@ -82,8 +158,10 @@ mod tests {
     use super::*;
     use std::io::BufRead as _;
     use std::process::{Child, Command, Stdio};
+    use tokio::sync::mpsc;
     use zbus::connection::Builder;
     use zbus::names::BusName;
+    use zbus::OwnedVariant;
 
     /// A private session bus, killed on drop.
     struct Bus {
@@ -142,6 +220,157 @@ mod tests {
         from.emit_signal(to, PATH, SERVER, member, body)
             .await
             .unwrap();
+    }
+
+    /// The body of a `Notify` call.
+    type NotifyArgs = (
+        String,
+        u32,
+        String,
+        String,
+        String,
+        Vec<String>,
+        HashMap<String, OwnedVariant>,
+        i32,
+    );
+
+    /// A notification server that numbers bubbles from 1 and reports every
+    /// method call it gets. Like dunst, it sends `ActionInvoked` and
+    /// `NotificationClosed` only to the client that called `Notify` for that
+    /// bubble. `click` is the key it sends right after showing a bubble.
+    async fn fake_server(
+        bus: &Bus,
+        click: Option<&'static str>,
+    ) -> (zbus::Connection, mpsc::UnboundedReceiver<Message>) {
+        let server = Builder::address(bus.address.as_str())
+            .name(SERVER)
+            .build()
+            .await
+            .unwrap();
+        let (calls_tx, calls) = mpsc::unbounded_channel();
+        let mut stream = MessageStream::from(&server);
+        let conn = server.clone();
+        tokio::spawn(async move {
+            let mut callers: HashMap<u32, BusName<'static>> = HashMap::new();
+            let mut last = 0;
+            while let Some(Ok(call)) = stream.next().await {
+                let header = call.header();
+                if header.message_type() != Type::MethodCall {
+                    continue;
+                }
+                match header.member().map(|m| m.as_str()) {
+                    Some("Notify") => {
+                        let args: NotifyArgs = call.body().deserialize().unwrap();
+                        let id = if args.1 != 0 {
+                            args.1
+                        } else {
+                            last += 1;
+                            last
+                        };
+                        let caller = BusName::from(header.sender().unwrap().to_owned());
+                        callers.insert(id, caller.clone());
+                        conn.reply(&header, &(id,)).await.unwrap();
+                        if let Some(key) = click {
+                            conn.emit_signal(
+                                Some(caller),
+                                PATH,
+                                SERVER,
+                                "ActionInvoked",
+                                &(id, key),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    Some("CloseNotification") => {
+                        let id: u32 = call.body().deserialize().unwrap();
+                        conn.reply(&header, &()).await.unwrap();
+                        let to = callers.get(&id).cloned();
+                        conn.emit_signal(to, PATH, SERVER, "NotificationClosed", &(id, 3u32))
+                            .await
+                            .unwrap();
+                    }
+                    Some("GetCapabilities") => conn
+                        .reply(&header, &(vec!["actions", "body"],))
+                        .await
+                        .unwrap(),
+                    _ => {}
+                }
+                let _ = calls_tx.send(call);
+            }
+        });
+        (server, calls)
+    }
+
+    fn prompt_bubble() -> Bubble {
+        Bubble {
+            replaces_id: 0,
+            summary: "curl wants to connect".into(),
+            body: "example.com:443 (tcp)".into(),
+            actions: vec![("allow-once", "Allow once"), ("default", "Details")],
+            timeout_ms: 30_000,
+        }
+    }
+
+    /// dunst sends the click only to the connection that called `Notify`.
+    /// The tray used to show the bubble from a throwaway connection and
+    /// listen on another one, so no button on any bubble did anything.
+    #[tokio::test]
+    async fn the_click_reaches_the_connection_that_showed_the_bubble() {
+        let Some(bus) = private_bus() else {
+            eprintln!("skipped: dbus-daemon is not available");
+            return;
+        };
+        let (server, mut calls) = fake_server(&bus, Some("deny")).await;
+        let tray = connect(&bus).await;
+        let elsewhere = connect(&bus).await;
+        let mut answers = Answers::subscribe(&tray).await.unwrap();
+        let mut overheard = Answers::subscribe(&elsewhere).await.unwrap();
+
+        let id = answers.show(&prompt_bubble()).await.unwrap();
+        assert_eq!(answers.next_for(id).await.as_deref(), Some("deny"));
+
+        // A listener on any other connection gets nothing until a broadcast.
+        server
+            .emit_signal(
+                None::<BusName<'_>>,
+                PATH,
+                SERVER,
+                "NotificationClosed",
+                &(id, 2u32),
+            )
+            .await
+            .unwrap();
+        assert_eq!(overheard.next_for(id).await.as_deref(), Some(KEY_CLOSED));
+
+        // The call itself: sent from the listening connection, with the
+        // tray's name and icon, the buttons in order and the shield image.
+        let call = calls.recv().await.unwrap();
+        assert_eq!(
+            call.header().sender(),
+            tray.unique_name().map(|n| n.inner())
+        );
+        let (app, replaces, icon, summary, _, actions, hints, timeout): NotifyArgs =
+            call.body().deserialize().unwrap();
+        assert_eq!(
+            (app.as_str(), replaces, icon.as_str()),
+            (crate::notify::APP_NAME, 0, crate::notify::NOTIFY_ICON)
+        );
+        assert_eq!(summary, "curl wants to connect");
+        assert_eq!(actions, ["allow-once", "Allow once", "default", "Details"]);
+        assert_eq!(timeout, 30_000);
+        let image = Structure::try_from(hints["image-data"].try_clone().unwrap()).unwrap();
+        let (width, height, rowstride, alpha, bits, channels, data): (
+            i32,
+            i32,
+            i32,
+            bool,
+            i32,
+            i32,
+            Vec<u8>,
+        ) = image.try_into().unwrap();
+        assert_eq!((rowstride, alpha, bits, channels), (width * 4, true, 8, 4));
+        assert_eq!(data.len(), (width * height * 4) as usize);
     }
 
     #[tokio::test]

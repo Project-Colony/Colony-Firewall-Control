@@ -23,7 +23,7 @@ pub const SLOT_GRACE_MS: i64 = 2_000;
 /// Floor for a prompt notification's expire timeout. A deadline that is
 /// already past still gets a brief, visible bubble rather than a 0ms
 /// ("never expire") or negative ("server default") timeout.
-pub const MIN_PROMPT_TIMEOUT_MS: u32 = 1_000;
+pub const MIN_PROMPT_TIMEOUT_MS: i32 = 1_000;
 
 /// Notification action keys. `default` is the freedesktop key invoked by
 /// clicking the notification body itself.
@@ -268,9 +268,10 @@ pub struct PromptNotification {
     /// [`body_markup`].
     pub body: String,
     /// Remaining time until the prompt's deadline, clamped to at least
-    /// [`MIN_PROMPT_TIMEOUT_MS`]. When it expires unanswered the daemon
+    /// [`MIN_PROMPT_TIMEOUT_MS`] and at most `i32::MAX`, the type of the
+    /// spec's `expire_timeout`. When it expires unanswered the daemon
     /// applies its timeout_action; the tray does nothing.
-    pub timeout_ms: u32,
+    pub timeout_ms: i32,
     /// Whether the persistent choices are offered. False when the prompt's
     /// executable cannot scope a rule - see
     /// [`cfc_client::convert::exe_is_rule_scopable`]. The case that bit: an
@@ -345,7 +346,7 @@ pub fn prompt_notification(ev: &proto::PromptEvent, now_unix_ms: i64) -> PromptN
         body.push_str(t("notify_undecided"));
     }
     let remaining = ev.deadline_unix_ms.saturating_sub(now_unix_ms);
-    let timeout_ms = remaining.clamp(i64::from(MIN_PROMPT_TIMEOUT_MS), i64::from(u32::MAX)) as u32;
+    let timeout_ms = remaining.clamp(i64::from(MIN_PROMPT_TIMEOUT_MS), i64::from(i32::MAX)) as i32;
     PromptNotification {
         summary,
         body: body_markup(&body),
@@ -1021,9 +1022,10 @@ mod tests {
             let n = prompt_notification(&prompt_event("/x", "h", "", deadline), now);
             assert_eq!(n.timeout_ms, MIN_PROMPT_TIMEOUT_MS, "deadline {deadline}");
         }
-        // And an absurdly far deadline still fits the u32 the server takes.
+        // And an absurdly far deadline still fits the i32 the server takes,
+        // instead of wrapping to a negative "server default".
         let n = prompt_notification(&prompt_event("/x", "h", "", i64::MAX), now);
-        assert_eq!(n.timeout_ms, u32::MAX);
+        assert_eq!(n.timeout_ms, i32::MAX);
     }
 
     // --- choice -> verdict mapping ------------------------------------------

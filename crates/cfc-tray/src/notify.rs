@@ -16,14 +16,14 @@ use crate::{answers, icon, theme};
 
 /// Notification app name. Without it the server derives one from the
 /// binary ("Colony-firewall-tray"), which reads like a process listing.
-const APP_NAME: &str = "Colony Firewall";
+pub(crate) const APP_NAME: &str = "Colony Firewall";
 
 /// Themed icon name, used as the app icon. The embedded raster from
 /// [`notification_image`] is attached as well: the theme name only
 /// resolves once the package has installed the SVG and the desktop's
 /// icon cache has picked it up, and a firewall prompt showing a generic
 /// bell is a prompt the user does not recognise.
-const NOTIFY_ICON: &str = theme::ICON_NAME;
+pub(crate) const NOTIFY_ICON: &str = theme::ICON_NAME;
 
 /// The embedded shield, built once and reused by every bubble.
 fn notification_image() -> Option<notify_rust::Image> {
@@ -150,6 +150,9 @@ enum OverflowBubble {
 /// Live actionable-notification bookkeeping, owned by the main loop.
 pub struct PromptNotifier {
     tx: mpsc::UnboundedSender<Cmd>,
+    /// The session-bus connection every prompt bubble is shown, answered
+    /// and closed through (see [`answers`]).
+    bus: zbus::Connection,
     /// Prompts with an actionable notification currently on screen.
     pub active: HashMap<String, model::Slot>,
     /// Prompts folded into the overflow bubble since it appeared.
@@ -158,9 +161,10 @@ pub struct PromptNotifier {
 }
 
 impl PromptNotifier {
-    pub fn new(tx: mpsc::UnboundedSender<Cmd>) -> Self {
+    pub fn new(tx: mpsc::UnboundedSender<Cmd>, bus: zbus::Connection) -> Self {
         Self {
             tx,
+            bus,
             active: HashMap::new(),
             overflow_count: 0,
             bubble: OverflowBubble::Down,
@@ -196,24 +200,27 @@ impl PromptNotifier {
             .map(|p| p.exe.clone())
             .unwrap_or_default();
         let tx = self.tx.clone();
-        let mut notification = notify_rust::Notification::new();
-        brand(&mut notification)
-            .summary(&n.summary)
-            .body(&n.body)
-            .timeout(notify_rust::Timeout::Milliseconds(n.timeout_ms))
-            // Verdicts first and short: these are what the user came
-            // for, and long labels wrap the button row onto a second
-            // line. "Details" is the freedesktop `default` action, so
-            // clicking the bubble body opens the GUI too.
-            .action(model::KEY_ALLOW_ONCE, t("action_allow_once"));
+        let bus = self.bus.clone();
+        // Verdicts first and short: these are what the user came for, and
+        // long labels wrap the button row onto a second line. "Details" is
+        // the freedesktop `default` action, so clicking the bubble body
+        // opens the GUI too.
+        let mut actions = vec![(model::KEY_ALLOW_ONCE, t("action_allow_once"))];
         if n.offer_block {
-            notification.action(model::KEY_ALLOW, t("action_allow_always"));
+            actions.push((model::KEY_ALLOW, t("action_allow_always")));
         }
-        notification.action(model::KEY_DENY, t("action_deny"));
+        actions.push((model::KEY_DENY, t("action_deny")));
         if n.offer_block {
-            notification.action(model::KEY_BLOCK, t("action_block"));
+            actions.push((model::KEY_BLOCK, t("action_block")));
         }
-        notification.action(model::KEY_DEFAULT, t("action_details"));
+        actions.push((model::KEY_DEFAULT, t("action_details")));
+        let bubble = answers::Bubble {
+            replaces_id: 0,
+            summary: n.summary,
+            body: n.body,
+            actions,
+            timeout_ms: n.timeout_ms,
+        };
         // Waited for past the prompt's deadline: by then the slot is
         // reclaimed and the bubble closed, so this only ends a wait whose
         // server vanished without saying so.
@@ -221,7 +228,7 @@ impl PromptNotifier {
             u64::try_from(ev.deadline_unix_ms.saturating_sub(now_unix_ms())).unwrap_or(0),
         ) + ANSWER_GRACE;
         tokio::spawn(async move {
-            let key = match await_answer(notification, &prompt_id, &tx, wait).await {
+            let key = match await_answer(&bus, &bubble, &prompt_id, &tx, wait).await {
                 Ok(key) => key,
                 Err(e) => {
                     // The daemon's timeout_action covers the prompt itself.
@@ -309,7 +316,10 @@ impl PromptNotifier {
     /// Frees the slots of prompts past their deadline and closes their
     /// bubbles (see [`model::reclaim_expired`]).
     pub fn reclaim_expired(&mut self) {
-        close_notifications(model::reclaim_expired(&mut self.active, now_unix_ms()));
+        close_notifications(
+            &self.bus,
+            model::reclaim_expired(&mut self.active, now_unix_ms()),
+        );
     }
 
     /// The bubble for `prompt_id` is on screen as `id`. If its slot was
@@ -317,7 +327,7 @@ impl PromptNotifier {
     pub fn on_prompt_shown(&mut self, prompt_id: &str, id: u32) {
         match self.active.get_mut(prompt_id) {
             Some(slot) => slot.server_id = Some(id),
-            None => close_notifications(vec![id]),
+            None => close_notifications(&self.bus, vec![id]),
         }
     }
 }
@@ -325,26 +335,20 @@ impl PromptNotifier {
 /// How long past a prompt's deadline its bubble's answer is waited for.
 const ANSWER_GRACE: Duration = Duration::from_secs(10);
 
-/// Shows `notification` and returns the key the user picked, as told by the
+/// Shows `bubble` and returns the key the user picked, as told by the
 /// notification server only (see [`answers`]); [`model::KEY_CLOSED`] when it
 /// closed or `wait` ran out.
 async fn await_answer(
-    notification: notify_rust::Notification,
+    bus: &zbus::Connection,
+    bubble: &answers::Bubble,
     prompt_id: &str,
     tx: &mpsc::UnboundedSender<Cmd>,
     wait: Duration,
 ) -> anyhow::Result<String> {
-    let conn = zbus::Connection::session().await?;
-    let mut answers = answers::Answers::subscribe(&conn).await?;
-    // show() blocks on D-Bus through zbus's own runtime, which must not be
-    // entered from this one: a plain thread does it.
-    let (shown_tx, shown) = tokio::sync::oneshot::channel();
-    on_notification_thread(move || {
-        let _ = shown_tx.send(notification.show().map(|handle| handle.id()));
-    });
-    let id = shown
+    let mut answers = answers::Answers::subscribe(bus).await?;
+    let id = answers
+        .show(bubble)
         .await
-        .context("no thread to show the notification")?
         .context("showing the notification")?;
     let _ = tx.send(Cmd::PromptShown {
         prompt_id: prompt_id.to_string(),
@@ -359,16 +363,15 @@ async fn await_answer(
 
 /// Closes notification bubbles by server id, off the main loop.
 ///
-/// The bubble's handle is consumed by the thread waiting on it, so this is
-/// the D-Bus `CloseNotification` call made directly. The server then emits
-/// `NotificationClosed`, which ends that wait.
-fn close_notifications(ids: Vec<u32>) {
+/// The server then emits `NotificationClosed`, which ends the task waiting
+/// on that bubble.
+fn close_notifications(bus: &zbus::Connection, ids: Vec<u32>) {
     if ids.is_empty() {
         return;
     }
+    let conn = bus.clone();
     tokio::spawn(async move {
         let close = async {
-            let conn = zbus::Connection::session().await?;
             for id in ids {
                 conn.call_method(
                     Some("org.freedesktop.Notifications"),
@@ -415,9 +418,8 @@ fn overflow_notification(body: &str) -> notify_rust::Notification {
 /// to the prompt feed - subscribing while unable to answer would make the
 /// daemon hold every prompt for the full timeout instead of applying its
 /// no-subscriber fast path.
-pub async fn probe_actions_supported() -> bool {
+pub async fn probe_actions_supported(conn: &zbus::Connection) -> bool {
     let probe = async {
-        let conn = zbus::Connection::session().await?;
         let caps: Vec<String> = conn
             .call_method(
                 Some("org.freedesktop.Notifications"),
@@ -456,7 +458,7 @@ pub async fn probe_actions_supported() -> bool {
 /// `SPEC_VERSION` is a `lazy_static` whose initialiser makes a **blocking**
 /// D-Bus call (`get_server_information`). It is dereferenced whenever a
 /// notification carrying image data is built - which is every bubble this tray
-/// shows, because [`brand`] attaches the embedded shield. Under the `zbus`
+/// shows through notify-rust, because [`brand`] attaches the embedded shield. Under the `zbus`
 /// backend that blocking call constructs a tokio runtime, and constructing one
 /// anywhere a runtime is already entered panics with *"Cannot start a runtime
 /// from within a runtime"*.

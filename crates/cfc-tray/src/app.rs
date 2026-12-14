@@ -337,13 +337,18 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
              GNOME needs the AppIndicator extension for SNI trays)",
     )?;
 
+    // Prompt bubbles are shown, answered and closed over this connection.
+    let bus = zbus::Connection::session()
+        .await
+        .context("connecting to the session bus for notifications")?;
+
     // One capability probe decides the notification strategy for the
     // whole run: per-prompt actionable bubbles when the server advertises
     // "actions", else the generic NotifyGate-driven count notification.
     // With prompt notifications off in Preferences, neither: the tray only
     // shows its icon and menu.
     let notify_prompts = prefs.prompt_notifications;
-    let actions_supported = notify_prompts && probe_actions_supported().await;
+    let actions_supported = notify_prompts && probe_actions_supported(&bus).await;
     info!(
         notify_prompts,
         actions_supported, "notification strategy chosen"
@@ -364,7 +369,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
 
     let mut client: Option<Client> = None;
     let mut gate = NotifyGate::default();
-    let mut notifier = PromptNotifier::new(handle_tx);
+    let mut notifier = PromptNotifier::new(handle_tx, bus);
     let mut was_reachable: Option<bool> = None;
     let generic = notify_prompts && !actions_supported;
     // Set once the tray has said its binary was replaced under it.
