@@ -498,12 +498,6 @@ pub(super) fn load_and_attach(
             // on, and report what will actually happen.
             exec_off = 0;
             loader.override_global("EXEC_FILENAME_DATA_LOC", &exec_off, false);
-            warn!(
-                offset = off,
-                "sched_process_exec puts `filename` past the {}-byte bound \
-                 the program enforces; exec events will carry no filename",
-                cfc_ebpf_proto::TRACEPOINT_FIELD_OFFSET_MAX
-            );
             report.notes.push(format!(
                 "sched_process_exec filename offset {off} is past the \
                  program's {}-byte bound; exec events will carry no path, \
@@ -522,11 +516,6 @@ pub(super) fn load_and_attach(
             if off != 8 {
                 // On every kernel seen so far this is 8. A different value is
                 // the single most interesting thing this parser can report.
-                warn!(
-                    offset = off,
-                    "sched_process_exec puts `filename` somewhere new; \
-                     patched it in"
-                );
                 report.notes.push(format!(
                     "sched_process_exec filename offset is {off}, not the usual 8"
                 ));
@@ -539,11 +528,6 @@ pub(super) fn load_and_attach(
             // silent failure this change exists to remove.
             exec_off = 0;
             loader.override_global("EXEC_FILENAME_DATA_LOC", &exec_off, false);
-            warn!(
-                "this kernel's sched_process_exec record is not one we can read \
-                 (__rel_loc, or an unexpected field width); exec events will \
-                 carry no filename"
-            );
             report.notes.push(
                 "sched_process_exec filename field is in a form this build cannot \
                  read; exec events will carry no path, and attribution falls back \

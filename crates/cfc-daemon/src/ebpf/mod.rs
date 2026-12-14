@@ -125,16 +125,6 @@ pub(crate) mod sock_pids {
 use crate::config::{EbpfConfig, EbpfMode};
 use crate::dns::DnsCache;
 
-/// Severity for the per-shortfall notes. Separate from `tracing::Level` so it
-/// can be asserted in a test without a subscriber.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoteLevel {
-    Debug,
-    Info,
-    Warn,
-    Error,
-}
-
 /// Where the BPF object is expected to live.
 ///
 /// The release tarball's `install.sh` installs it here (generated from
@@ -320,33 +310,6 @@ impl Enforcement {
             Self::Process | Self::Pinned | Self::Inherited | Self::Unsteered
         )
     }
-
-    /// True when that stays true after this process dies.
-    pub fn survives_daemon(self) -> bool {
-        matches!(self, Self::Pinned | Self::Inherited | Self::Unsteered)
-    }
-
-    fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Unavailable,
-            2 => Self::Process,
-            3 => Self::Pinned,
-            4 => Self::Inherited,
-            5 => Self::Unsteered,
-            _ => Self::Off,
-        }
-    }
-
-    fn as_u8(self) -> u8 {
-        match self {
-            Self::Off => 0,
-            Self::Unavailable => 1,
-            Self::Process => 2,
-            Self::Pinned => 3,
-            Self::Inherited => 4,
-            Self::Unsteered => 5,
-        }
-    }
 }
 
 /// The enforcement level this daemon actually reached, readable at any time.
@@ -359,33 +322,28 @@ impl Enforcement {
 /// remounts /sys read-only, an SELinux denial on `prog_load`, a kernel without
 /// BTF), so it can go away on a machine whose own code never changed.
 ///
-/// A plain atomic rather than a channel: it is written once at startup and read
-/// by whoever asks, and it must stay readable even if everything else is wedged.
-/// Sentinel for "startup has not answered yet".
+/// Written once at startup and read by whoever asks, without a lock that
+/// anything else could hold.
 ///
-/// Not the same as `Off`, and the difference is load-bearing. The IPC server
-/// binds and starts answering before `ebpf::start` has run, so for the first
-/// moments of a daemon's life the honest answer is "ask again". Reporting
-/// `Off` there would be a lie in the dangerous direction on the inherited
-/// path, where a previous daemon's pinned programs are refusing `connect()`
-/// machine-wide at that very instant.
-const LEVEL_UNKNOWN: u8 = u8::MAX;
+/// Unset is not the same as `Off`, and the difference is load-bearing. The IPC
+/// server binds and starts answering before `ebpf::start` has run, so for the
+/// first moments of a daemon's life the honest answer is "ask again".
+/// Reporting `Off` there would be a lie in the dangerous direction on the
+/// inherited path, where a previous daemon's pinned programs are refusing
+/// `connect()` machine-wide at that very instant.
+static ENFORCEMENT_LEVEL: std::sync::OnceLock<Enforcement> = std::sync::OnceLock::new();
 
-static ENFORCEMENT_LEVEL: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(LEVEL_UNKNOWN);
-
-/// Records what [`start`] achieved. Called once, at the end of startup.
+/// Records what [`start`] achieved. Called once, at the end of startup; a
+/// second call changes nothing.
 pub fn set_enforcement_level(level: Enforcement) {
-    ENFORCEMENT_LEVEL.store(level.as_u8(), std::sync::atomic::Ordering::Relaxed);
+    let _ = ENFORCEMENT_LEVEL.set(level);
 }
 
 /// What the in-kernel layer is doing right now, for `cfc status` and anything
-/// else that should not have to read the journal to find out.
+/// else that should not have to read the journal to find out. `None` until
+/// startup has answered.
 pub fn enforcement_level() -> Option<Enforcement> {
-    match ENFORCEMENT_LEVEL.load(std::sync::atomic::Ordering::Relaxed) {
-        LEVEL_UNKNOWN => None,
-        v => Some(Enforcement::from_u8(v)),
-    }
+    ENFORCEMENT_LEVEL.get().copied()
 }
 
 /// What actually came up. Reported once at startup and otherwise inert.
@@ -465,11 +423,6 @@ impl Report {
         }
     }
 
-    /// True when at least one program is attached.
-    pub fn any_active(&self) -> bool {
-        self.exec_tracking || self.exit_tracking || self.dns_capture
-    }
-
     /// How much of the ring-0 layer is live.
     ///
     /// Derived, never stored: a field would be one more thing to keep in step
@@ -515,17 +468,18 @@ impl Report {
     /// 5.8-5.10 where BPF map memory is charged to an unraised RLIMIT_MEMLOCK.
     /// Reading it as "someone edited the unit" would be wrong far more often
     /// than right.
-    fn note_level(&self) -> NoteLevel {
+    fn note_level(&self) -> tracing::Level {
+        use tracing::Level;
         use Degrade::*;
         match self.mode {
-            EbpfMode::Off => NoteLevel::Debug,
-            EbpfMode::On => NoteLevel::Error,
+            EbpfMode::Off => Level::DEBUG,
+            EbpfMode::On => Level::ERROR,
             EbpfMode::Auto => match self.degrade {
-                Some(Rejected) => NoteLevel::Warn,
-                Some(_) => NoteLevel::Info,
+                Some(Rejected) => Level::WARN,
+                Some(_) => Level::INFO,
                 // No classified reason, but not everything came up.
-                None if self.ring0() == Ring0::Partial => NoteLevel::Warn,
-                None => NoteLevel::Info,
+                None if self.ring0() == Ring0::Partial => Level::WARN,
+                None => Level::INFO,
             },
         }
     }
@@ -539,11 +493,12 @@ impl Report {
     pub fn log(&self) {
         let level = self.note_level();
         for note in &self.notes {
+            // The macros want a constant level, hence the match.
             match level {
-                NoteLevel::Error => tracing::error!("eBPF: {note}"),
-                NoteLevel::Warn => tracing::warn!("eBPF: {note}"),
-                NoteLevel::Info => tracing::info!("eBPF: {note}"),
-                NoteLevel::Debug => tracing::debug!("eBPF: {note}"),
+                tracing::Level::ERROR => tracing::error!("eBPF: {note}"),
+                tracing::Level::WARN => tracing::warn!("eBPF: {note}"),
+                tracing::Level::INFO => tracing::info!("eBPF: {note}"),
+                _ => tracing::debug!("eBPF: {note}"),
             }
         }
         for (program, insns) in &self.verified_insns {
@@ -569,6 +524,8 @@ impl Report {
             exit_tracking = self.exit_tracking,
             dns_capture = self.dns_capture,
             ppid_from_btf = self.ppid_offsets,
+            // `Suppressed` means exec events carry no path; see `ExecOffset`.
+            exec_offset = ?self.exec_offset,
             "attribution sources: sock_diag + /proc{}; hostnames: PTR + FCrDNS{}",
             if self.exec_tracking {
                 " + eBPF exec events"
@@ -800,7 +757,6 @@ mod tests {
             None,
             true,
         );
-        assert!(!rt.report.any_active());
         assert_eq!(rt.report.mode, EbpfMode::Off);
         assert_eq!(rt.report.ring0(), Ring0::Off);
         assert_eq!(rt.report.compiled_in, cfg!(feature = "ebpf"));
@@ -833,8 +789,11 @@ mod tests {
         let table = proc_table::KernelProcTable::new();
         let rt = start(&cfg, DnsCache::new(), table.clone(), None, true);
         assert_eq!(rt.report.mode, EbpfMode::On);
-        assert!(!rt.report.any_active(), "nothing can have attached");
-        assert_eq!(rt.report.ring0(), Ring0::Unavailable);
+        assert_eq!(
+            rt.report.ring0(),
+            Ring0::Unavailable,
+            "nothing can have attached"
+        );
         // The classification differs by build, and both answers are the honest
         // one for their build: with the loader compiled in we went looking and
         // found nothing; compiled out we never looked, and saying "the object
@@ -931,7 +890,7 @@ mod tests {
         ] {
             assert_eq!(
                 with(EbpfMode::On, Some(d)).note_level(),
-                NoteLevel::Error,
+                tracing::Level::ERROR,
                 "{d:?} under an explicit `enabled = true` must be an error"
             );
         }
@@ -940,7 +899,7 @@ mod tests {
         // about a default teaches people to ignore its warnings.
         assert_eq!(
             with(EbpfMode::Off, Some(Degrade::ObjectMissing)).note_level(),
-            NoteLevel::Debug
+            tracing::Level::DEBUG
         );
 
         // Auto: ordinary facts about the machine are info, not warnings.
@@ -952,7 +911,7 @@ mod tests {
         ] {
             assert_eq!(
                 with(EbpfMode::Auto, Some(d)).note_level(),
-                NoteLevel::Info,
+                tracing::Level::INFO,
                 "{d:?} under auto is a property of the host, not a problem"
             );
         }
@@ -963,7 +922,7 @@ mod tests {
         // would be wrong far more often than right.
         assert_eq!(
             with(EbpfMode::Auto, Some(Degrade::NotPermitted)).note_level(),
-            NoteLevel::Info,
+            tracing::Level::INFO,
             "EPERM under auto is normal in a container, not a misconfiguration"
         );
 
@@ -971,7 +930,7 @@ mod tests {
         // worth a warning.
         assert_eq!(
             with(EbpfMode::Auto, Some(Degrade::Rejected)).note_level(),
-            NoteLevel::Warn,
+            tracing::Level::WARN,
             "a rejected program is a bug in this project meeting a real kernel"
         );
 
@@ -985,7 +944,7 @@ mod tests {
             ..Report::default()
         };
         assert_eq!(partial.ring0(), Ring0::Partial);
-        assert_eq!(partial.note_level(), NoteLevel::Warn);
+        assert_eq!(partial.note_level(), tracing::Level::WARN);
     }
 
     /// The path is written down in five places and they must agree.
@@ -1072,61 +1031,6 @@ mod tests {
         // The startup line is the only place the operator learns which
         // sources are in play, so assert it stays truthful about the
         // default build rather than trusting the format string.
-        let r = Report::default();
-        assert!(!r.any_active());
-        r.log();
-    }
-}
-
-#[cfg(test)]
-mod enforcement_level_tests {
-    use super::*;
-
-    /// The level travels through an atomic as a byte. A variant that lost its
-    /// number would report the wrong thing to `cfc status`, and reporting the
-    /// wrong enforcement level is worse than reporting none: it would say the
-    /// protection survives the daemon when it does not.
-    #[test]
-    fn every_level_round_trips_through_the_atomic() {
-        for level in [
-            Enforcement::Off,
-            Enforcement::Unavailable,
-            Enforcement::Process,
-            Enforcement::Pinned,
-            Enforcement::Inherited,
-        ] {
-            set_enforcement_level(level);
-            assert_eq!(
-                enforcement_level(),
-                Some(level),
-                "{} did not survive",
-                level.as_str()
-            );
-        }
-        set_enforcement_level(Enforcement::Off);
-    }
-
-    /// Before startup answers, the level must be *absent*, not `Off`.
-    ///
-    /// On the inherited path a previous daemon's pinned programs are refusing
-    /// `connect()` machine-wide during this window, so reporting "no in-kernel
-    /// enforcement" would be false in the direction that matters.
-    #[test]
-    fn unknown_is_distinguishable_from_a_real_off() {
-        assert_ne!(LEVEL_UNKNOWN, Enforcement::Off.as_u8());
-        assert_eq!(
-            Enforcement::from_u8(Enforcement::Pinned.as_u8()),
-            Enforcement::Pinned
-        );
-    }
-
-    /// Only these two mean "still refusing after this process is gone".
-    #[test]
-    fn the_surviving_levels_are_the_pinned_ones() {
-        assert!(Enforcement::Pinned.survives_daemon());
-        assert!(Enforcement::Inherited.survives_daemon());
-        assert!(!Enforcement::Process.survives_daemon());
-        assert!(!Enforcement::Unavailable.survives_daemon());
-        assert!(!Enforcement::Off.survives_daemon());
+        Report::default().log();
     }
 }
