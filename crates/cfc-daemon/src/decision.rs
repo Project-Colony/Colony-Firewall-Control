@@ -393,15 +393,33 @@ impl Engine {
     ///
     /// A rule id the daemon does not know is left untouched: it is a new
     /// rule, and `convert::rule_from_pb` stamps its creation time.
+    ///
+    /// One exception for `created_at`: it is also where a `Seconds(n)` rule's
+    /// window starts. An edit that makes a rule timed, or changes its `n`,
+    /// starts the window now. Keeping the stored date made `always` turned
+    /// into "one more day" on a rule three months old expire on the spot,
+    /// and the flush task then deleted its row. The client's own date is not
+    /// used either: a read-modify-write client echoes the stored one.
     pub fn preserve_server_owned(&self, rule: &mut Rule) {
         let rules = self.inner.rules.read();
         if let Some(existing) = rules.rules.iter().find(|r| r.id == rule.id) {
             rule.hit_count = existing.hit_count;
-            rule.created_at = existing.created_at;
+            let new_window = matches!(rule.duration, cfc_core::Duration::Seconds(_))
+                && rule.duration != existing.duration;
+            rule.created_at = if new_window {
+                chrono::Utc::now()
+            } else {
+                existing.created_at
+            };
         }
     }
 
     /// Publish an already committed batch with one policy transition.
+    ///
+    /// Each rule must already have passed [`Self::preserve_server_owned`]
+    /// (or come from this engine), so its `created_at` is the stored one.
+    /// Only `hit_count` is restored here: a rule read back through
+    /// `snapshot()` carries unflushed deltas that are still pending.
     pub fn replace_rules(&self, rules: Vec<Rule>) {
         let mut replacement = RuleSet { rules };
         replacement.sort_deterministic();
@@ -411,7 +429,6 @@ impl Engine {
             for rule in &mut replacement.rules {
                 if let Some(old) = existing.get(&rule.id) {
                     rule.hit_count = old.hit_count;
-                    rule.created_at = old.created_at;
                 }
             }
             self.inner
@@ -1330,6 +1347,48 @@ mod tests {
         assert_eq!(deltas.get(&id).copied().unwrap_or(0), 2);
         assert_eq!(engine.snapshot().rules[0].hit_count, 2);
         assert!(!engine.snapshot().rules[0].enabled);
+    }
+
+    #[test]
+    fn a_rule_that_becomes_timed_gets_its_full_window() {
+        // `deny --exe foo`, created three months ago, re-imported as "one
+        // more day". The client echoes the old created_at, as every
+        // read-modify-write client does.
+        let mut old = exe_rule("deny-foo", "/usr/bin/foo", Action::Deny);
+        old.created_at = chrono::Utc::now() - chrono::Duration::days(90);
+        let engine = engine_with(vec![old.clone()]);
+        let mut timed = old.clone();
+        timed.duration = cfc_core::Duration::Seconds(86_400);
+
+        // The ApplyRules path: preserve, then publish the batch.
+        engine.preserve_server_owned(&mut timed);
+        engine.replace_rules(vec![timed.clone()]);
+        let now = chrono::Utc::now().timestamp_millis();
+        let stored = engine.snapshot().rules[0].clone();
+        assert_eq!(
+            stored.created_at, timed.created_at,
+            "memory matches what was stored"
+        );
+        assert!(now - stored.created_at.timestamp_millis() < 60_000);
+        assert!(!stored.is_expired(now));
+        assert!(matches!(
+            engine.peek(&conn(443), &proc("/usr/bin/foo")),
+            Decision::Resolved(v) if v.action == Action::Deny
+        ));
+
+        // A new lifetime on a timed rule also starts now.
+        let mut shorter = stored.clone();
+        shorter.created_at = old.created_at;
+        shorter.duration = cfc_core::Duration::Seconds(3_600);
+        engine.preserve_server_owned(&mut shorter);
+        assert!(!shorter.is_expired(chrono::Utc::now().timestamp_millis()));
+
+        // An edit that keeps the lifetime does not extend it.
+        let mut echoed = stored.clone();
+        echoed.enabled = false;
+        echoed.created_at = chrono::Utc::now();
+        engine.preserve_server_owned(&mut echoed);
+        assert_eq!(echoed.created_at, stored.created_at);
     }
 
     #[test]
