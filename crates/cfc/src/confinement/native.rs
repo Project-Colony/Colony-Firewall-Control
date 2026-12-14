@@ -77,7 +77,7 @@ fn program_set(direct: &[u32], effective: &[u32]) -> Result<()> {
     Ok(())
 }
 
-pub(super) use platform::verify;
+pub(super) use platform::{verify, Watch};
 
 mod platform {
     use super::*;
@@ -511,6 +511,10 @@ mod platform {
         let service = properties(&object, SERVICE)?;
         service_properties(&service, user, unit)?;
         cgroup_properties(&service, allowed, true)?;
+        ancestors()
+    }
+
+    fn ancestors() -> Result<()> {
         // systemd folds all ancestor allow prefixes into the service's own native map.
         for (ancestor, path, slice) in [
             ("system.slice", "/system.slice", "-.slice"),
@@ -551,6 +555,10 @@ mod platform {
                 && after.split_whitespace().next() == Some("cgroup2"),
             "expected a complete cgroup v2 mount"
         );
+        open_cgroup(unit)
+    }
+
+    fn open_cgroup(unit: &str) -> Result<File> {
         let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -1069,10 +1077,7 @@ mod platform {
             version >= 262,
             "application confinement requires systemd 262 or newer"
         );
-        let allowed: BTreeSet<_> = allow
-            .iter()
-            .map(|ip| (*ip, if ip.is_ipv4() { 32 } else { 128 }))
-            .collect();
+        let allowed = host_prefixes(allow);
         ensure!(allowed.len() == allow.len(), "duplicate application peer");
         let cgroup = cgroup(unit)?;
         attest_properties(unit, user, &allowed)?;
@@ -1085,6 +1090,73 @@ mod platform {
         );
         // Native DynamicUser creates its primary group with the same numerical ID.
         Ok((uid, uid))
+    }
+
+    fn host_prefixes(allow: &[IpAddr]) -> BTreeSet<(IpAddr, u32)> {
+        allow
+            .iter()
+            .map(|ip| (*ip, if ip.is_ipv4() { 32 } else { 128 }))
+            .collect()
+    }
+
+    /// Launcher polls between two full re-attestations of unchanged programs.
+    const REATTEST_EVERY: u32 = 30;
+
+    /// Re-attests a running tree from the launcher. The gate attests once,
+    /// before the application starts, but systemd recompiles and re-attaches
+    /// a running unit's programs on daemon-reload and daemon-reexec, and a
+    /// slice allowance added later is folded into the unit's map then.
+    #[derive(Default)]
+    pub(in crate::confinement) struct Watch {
+        attested: Option<Vec<Vec<u32>>>,
+        polls: u32,
+    }
+
+    impl Watch {
+        /// Reads the attached program ids, a few syscalls, and re-runs the
+        /// cgroup policy and filter checks when they changed or every
+        /// [`REATTEST_EVERY`] calls.
+        pub(in crate::confinement) fn check(&mut self, unit: &str, allow: &[IpAddr]) -> Result<()> {
+            let cgroup = open_cgroup(unit)?;
+            let mut ids = Vec::with_capacity(4);
+            for direction in [0, 1] {
+                ids.push(query(&cgroup, direction, false)?);
+                ids.push(query(&cgroup, direction, true)?);
+            }
+            self.polls += 1;
+            if !due(self.attested.as_deref(), &ids, self.polls) {
+                return Ok(());
+            }
+            let service = properties(&get_unit(unit)?, SERVICE)?;
+            cgroup_properties(&service, &host_prefixes(allow), true)?;
+            ancestors()?;
+            filters(&cgroup, allow)?;
+            self.attested = Some(ids);
+            self.polls = 0;
+            Ok(())
+        }
+    }
+
+    fn due(attested: Option<&[Vec<u32>]>, ids: &[Vec<u32>], polls: u32) -> bool {
+        attested != Some(ids) || polls >= REATTEST_EVERY
+    }
+
+    #[cfg(test)]
+    mod watch_tests {
+        use super::*;
+
+        #[test]
+        fn reattests_first_on_change_and_periodically() {
+            let ids = vec![vec![7, 9], vec![7, 9, 10], vec![8, 11], vec![8, 11]];
+            assert!(due(None, &ids, 1));
+            assert!(!due(Some(&ids), &ids, 1));
+            assert!(!due(Some(&ids), &ids, REATTEST_EVERY - 1));
+            assert!(due(Some(&ids), &ids, REATTEST_EVERY));
+            // systemd re-attached the egress pair with new program ids.
+            let mut moved = ids.clone();
+            moved[2] = vec![12, 13];
+            assert!(due(Some(&ids), &moved, 1));
+        }
     }
 }
 

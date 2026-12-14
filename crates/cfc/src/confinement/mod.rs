@@ -442,13 +442,23 @@ pub(super) async fn run(command: ApplicationsCmd, format: OutputFormat) -> Resul
             }
             let outcome = async {
                 let mut strikes = 0;
+                #[cfg(target_arch = "x86_64")]
+                let mut watch = native::Watch::default();
                 let completed = loop {
                     if !directory(&manifest.id).exists() {
                         break false;
                     }
                     let check =
                         manager(&["show", "--value", "--property=ActiveState", &application])
-                            .and_then(|state| ended(&state));
+                            .and_then(|state| {
+                                // Filters that drift from the attested policy
+                                // fail checks until the tree is stopped.
+                                #[cfg(target_arch = "x86_64")]
+                                if state == "active" {
+                                    watch.check(&application, &manifest.allow)?;
+                                }
+                                ended(&state)
+                            });
                     if check.is_err() && !directory(&manifest.id).exists() {
                         break false;
                     }
