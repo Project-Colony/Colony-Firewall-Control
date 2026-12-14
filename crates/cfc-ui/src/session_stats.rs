@@ -51,7 +51,12 @@ impl SessionStats {
         record_bounded(&mut self.apps, app, ev.verdict);
 
         if let Some(c) = ev.connection.as_ref() {
-            let dest = format::dest_key(&c.dst_host, &c.dst_ip);
+            let mut dest = format::dest_key(&c.dst_host, &c.dst_ip);
+            // A name seen only in a DNS answer can be planted.
+            if !c.dst_host.is_empty() && !c.dst_host_verified {
+                dest.push(' ');
+                dest.push_str(t("prompt_note_unverified_name"));
+            }
             record_bounded(&mut self.dests, dest, ev.verdict);
         }
     }
@@ -138,7 +143,7 @@ mod tests {
                 dst_ip: ip.into(),
                 dst_port: 443,
                 dst_host: host.into(),
-                dst_host_verified: false,
+                dst_host_verified: true,
             }),
             process: Some(proto::ProcessInfo {
                 pid: 1,
@@ -250,6 +255,14 @@ mod tests {
         let keys: Vec<&str> = dests.iter().map(|(k, _)| *k).collect();
         assert!(keys.contains(&"example.com"));
         assert!(keys.contains(&"5.6.7.8"));
+
+        let mut unverified = ev("/bin/x", "github.com", "6.6.6.6", proto::Action::Allow);
+        unverified.connection.as_mut().unwrap().dst_host_verified = false;
+        s.record(&unverified);
+        let dests = s.top_dests(10);
+        assert!(dests
+            .iter()
+            .any(|(k, _)| *k == "github.com (unverified name)"));
     }
 
     #[test]

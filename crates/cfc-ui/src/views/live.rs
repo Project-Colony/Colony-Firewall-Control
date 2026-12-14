@@ -229,9 +229,7 @@ fn live_row(ev: &proto::ConnectionEvent) -> Element<'_, Message> {
     let process_label = proc
         .map(|p| format!("{} ({})", convert::process_display(p), p.pid))
         .unwrap_or_else(|| t("unknown").into());
-    let dest = conn
-        .map(|c| format::dest_display(&c.dst_host, &c.dst_ip, c.dst_port))
-        .unwrap_or_else(|| "?".into());
+    let dest = conn.map(dest_label).unwrap_or_else(|| "?".into());
 
     let action = proto::Action::try_from(ev.verdict).unwrap_or(proto::Action::Unspecified);
     let denied = matches!(action, proto::Action::Deny | proto::Action::Reject);
@@ -248,11 +246,7 @@ fn live_row(ev: &proto::ConnectionEvent) -> Element<'_, Message> {
     let copy: Element<'_, Message> = match conn {
         Some(c) => button(ui_text("⧉").size(sz(10)))
             .padding([0, 4])
-            .on_press(Message::CopyText(format::dest_display(
-                &c.dst_host,
-                &c.dst_ip,
-                c.dst_port,
-            )))
+            .on_press(Message::CopyText(dest_label(c)))
             .style(theme::subtle_icon)
             .into(),
         None => Space::new().into(),
@@ -300,9 +294,39 @@ fn live_row(ev: &proto::ConnectionEvent) -> Element<'_, Message> {
     }
 }
 
+/// The destination as the feed shows it. A name the daemon only saw in a DNS
+/// answer, which any host replying from port 53 can plant, is marked, as the
+/// prompt marks it.
+fn dest_label(c: &proto::ConnectionInfo) -> String {
+    let dest = format::dest_display(&c.dst_host, &c.dst_ip, c.dst_port);
+    if c.dst_host.is_empty() || c.dst_host_verified {
+        dest
+    } else {
+        format!("{dest} {}", t("prompt_note_unverified_name"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unverified_name_is_marked() {
+        let mut e = ev(
+            "/usr/bin/curl",
+            "github.com",
+            "6.6.6.6",
+            443,
+            proto::Action::Allow,
+        );
+        let c = e.connection.as_mut().unwrap();
+        assert_eq!(dest_label(c), "github.com (6.6.6.6:443) (unverified name)");
+        c.dst_host_verified = true;
+        assert_eq!(dest_label(c), "github.com (6.6.6.6:443)");
+        c.dst_host = String::new();
+        c.dst_host_verified = false;
+        assert_eq!(dest_label(c), "6.6.6.6:443");
+    }
 
     fn ev(
         exe: &str,
