@@ -232,9 +232,12 @@ pub fn short_sha(sha: &str) -> Option<String> {
 /// Whether the daemon raised `ev` before `started_unix_ms`. It sets a
 /// prompt's deadline to the moment it raised it plus `prompt_timeout_secs`.
 ///
-/// shortcut: assumes `prompt_timeout_secs` did not change since the command
-/// started; a reload that shortens it makes the first prompts after it look
-/// older than they are. Upgrade by sending the raise time in `PromptEvent`.
+/// shortcut: assumes `prompt_timeout_secs` did not change since the oldest
+/// pending prompt was raised. A reload after the command started that
+/// shortens it makes the first prompts after it look older than they are,
+/// so they are left alone. A reload before the command started that shortens
+/// it while older prompts were still pending makes those look newer, so they
+/// are answered. Upgrade by sending the raise time in `PromptEvent`.
 fn raised_before(ev: &proto::PromptEvent, started_unix_ms: i64, timeout_ms: i64) -> bool {
     ev.deadline_unix_ms - timeout_ms < started_unix_ms
 }
