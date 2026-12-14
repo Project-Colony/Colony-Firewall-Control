@@ -87,7 +87,8 @@ message PromptEvent {
   // when the executable lives somewhere a non-root user could rewrite, and
   // the UI must say so before the user answers. Denies are never bound: a
   // hash-bound deny is one file swap away from not applying, while the
-  // path-bound one covers whatever bytes sit there next.
+  // path-bound one covers whatever bytes sit there next. Nor is an allow
+  // that names no program, such as one for an endpoint IP.
   bool binds_to_hash = 5;
   // Set when a rule may apply but the process identity (exe, uid or digest)
   // is incomplete, so the rule could not be decided: the UI shows the

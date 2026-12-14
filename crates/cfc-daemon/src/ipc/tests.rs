@@ -576,10 +576,25 @@ async fn pending_prompt(svc: &FirewallService) -> crate::prompts::PromptSubscrip
 /// Prompt 5 about uid 1000's process, held for the returned answering
 /// subscription, which no stream has shown yet.
 async fn queued_prompt(svc: &FirewallService) -> crate::prompts::PromptSubscription {
+    queue(svc, prompt_request(5, Some(1000))).await
+}
+
+/// Like [`pending_prompt`], about a program at an unconfirmed path, so a
+/// persisted Allow for it must be bound to the image's digest.
+async fn hash_bound_prompt(svc: &FirewallService) -> crate::prompts::PromptSubscription {
+    let mut req = prompt_request(5, Some(1000));
+    req.process.exe = "/home/u/.local/bin/tool".into();
+    req.process.sha256 = Some("ab".repeat(32));
+    let ui = queue(svc, req).await;
+    svc.audience.record(5, 1000);
+    ui
+}
+
+async fn queue(svc: &FirewallService, req: PromptRequest) -> crate::prompts::PromptSubscription {
     let ui = svc.router.subscribe(1000, true);
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(crate::prompts::run_router_task(rx, svc.router.clone()));
-    tx.send(prompt_request(5, Some(1000))).await.unwrap();
+    tx.send(req).await.unwrap();
     while svc.stats.prompts_pending() == 0 {
         tokio::task::yield_now().await;
     }
@@ -826,6 +841,81 @@ async fn a_prompt_answer_customized_to_every_program_needs_polkit() {
     assert!(reply.persisted_rule_id.is_empty());
     assert!(
         reply.persist_error.contains(crate::polkit::GENERIC_ALLOW),
+        "{}",
+        reply.persist_error
+    );
+    assert_eq!(svc.engine.rule_count(), 0);
+}
+
+/// "Allow always" from prompt 5 with `scope`.
+fn persist(peer: PeerId, scope: cfc_proto::v1::RuleScope) -> Request<VerdictRequest> {
+    let mut req = answer(peer);
+    req.get_mut().duration = cfc_proto::v1::Duration::Always as i32;
+    req.get_mut().persist_scope = Some(scope);
+    req
+}
+
+// A prompt about a program at an unconfirmed path binds a persisted Allow
+// to the prompted image. An Allow for port 443 that names no program is not
+// about the image. It was refused as "its executable path changed", from the
+// app only after a polkit dialog; it needs what UpsertRule needs.
+#[tokio::test]
+async fn an_allow_naming_no_program_is_not_bound_to_the_prompted_image() {
+    let every_program = allow_pb(None, true).scope.unwrap();
+    let app = peer(1000, GROUP_GID, OFFICIAL_PID);
+    for (who, polkit) in [
+        (app, polkit_allows as PolkitCheck),
+        (peer(0, 0, 1), polkit_must_not_be_asked),
+    ] {
+        let svc = service_with(true, polkit);
+        let _ui = hash_bound_prompt(&svc).await;
+        let reply = svc
+            .submit_verdict(persist(who, every_program.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(reply.accepted);
+        assert!(reply.persist_error.is_empty(), "{}", reply.persist_error);
+        assert!(reply.persist_note.is_empty(), "{}", reply.persist_note);
+        let rules = svc.engine.snapshot().rules;
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].scope.exe_sha256, None, "nothing to bind");
+    }
+
+    // Refused by polkit, it is still not stored.
+    let svc = service_with(true, polkit_denies);
+    let _ui = hash_bound_prompt(&svc).await;
+    let reply = svc
+        .submit_verdict(persist(app, every_program))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        reply.persist_error.contains(crate::polkit::GENERIC_ALLOW),
+        "{}",
+        reply.persist_error
+    );
+    assert_eq!(svc.engine.rule_count(), 0);
+}
+
+// The binding is checked before polkit, so an Allow it refuses never costs
+// the user a password dialog first.
+#[tokio::test]
+async fn a_refused_binding_never_asks_polkit() {
+    let svc = service_with(true, polkit_must_not_be_asked);
+    let _ui = hash_bound_prompt(&svc).await;
+    let other = cfc_proto::v1::RuleScope {
+        exe_path: "/home/u/.local/bin/other".into(),
+        ..Default::default()
+    };
+    let reply = svc
+        .submit_verdict(persist(peer(1000, GROUP_GID, OFFICIAL_PID), other))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reply.accepted);
+    assert!(
+        reply.persist_error.contains("must name the prompted image"),
         "{}",
         reply.persist_error
     );
