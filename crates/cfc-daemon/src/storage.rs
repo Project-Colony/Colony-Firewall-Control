@@ -86,6 +86,36 @@ fn heal_legacy_protocol(rule: &mut Rule) -> bool {
     false
 }
 
+/// Corrects, in memory, stored predicates a current client could not have
+/// written, where the correction keeps what the rule meant or only widens a
+/// refusal. Returns what changed, for the log.
+///
+/// * The legacy `other` protocol, see [`heal_legacy_protocol`].
+/// * A digest in upper case or padded with spaces. 0.2.x stored digests
+///   verbatim, and the matcher compares exact lowercase hex, so such a
+///   `deny --sha256` listed, ranked first and never fired.
+/// * `parent_exe` on a Deny or Reject. The matcher has never evaluated it,
+///   so the rule refused its program whatever the parent was. Quarantining
+///   it instead let that program through.
+fn heal_stored_rule(rule: &mut Rule) -> Vec<&'static str> {
+    let mut healed = Vec::new();
+    if heal_legacy_protocol(rule) {
+        healed.push("dropped the unsupported `other` protocol");
+    }
+    if let Some(stored) = &rule.scope.exe_sha256 {
+        if let Ok(canonical) = cfc_core::rule::canonical_exe_sha256(stored) {
+            if canonical != *stored {
+                rule.scope.exe_sha256 = Some(canonical);
+                healed.push("rewrote exe_sha256 as lowercase hex");
+            }
+        }
+    }
+    if rule.action != cfc_core::Action::Allow && rule.scope.parent_exe.take().is_some() {
+        healed.push("dropped parent_exe, which is never evaluated");
+    }
+    healed
+}
+
 /// Why a stored rule must not be applied, or `None` when it may be.
 ///
 /// The API validation gates, except legacy hostname rules: those remain
@@ -109,24 +139,47 @@ fn heal_legacy_protocol(rule: &mut Rule) -> bool {
 /// shapes cannot even be edited away: every client edit is a
 /// read-modify-write that sends the refused scope straight back to a daemon
 /// that now rejects it.
+///
+/// Quarantining a Deny or Reject removes a refusal, so for those the gates
+/// keep only the shapes that refuse nothing when loaded: an executable path
+/// or digest no process can have, and a program scope on inbound flows,
+/// which are never attributed. An inbound destination scope is evaluated
+/// as written, so a refusal carrying one loads. An unscoped rule stays
+/// quarantined whatever its action: loaded, an unscoped refusal blocks
+/// every connection, and the kernel layer would hold that for every
+/// process. Run [`heal_stored_rule`] first.
 fn quarantine_reason(rule: &Rule) -> Option<String> {
     // A legacy hostname never authorizes a flow. Retain its complete scope
     // and original priority as uncertainty instead of removing its guard.
     if rule.scope.dst_host.is_some() {
         return None;
     }
-    if rule.action == cfc_core::Action::Allow
-        && matches!(rule.scope.protocol, Some(cfc_core::Protocol::Other(_)))
-    {
+    let allow = rule.action == cfc_core::Action::Allow;
+    if allow && matches!(rule.scope.protocol, Some(cfc_core::Protocol::Other(_))) {
         return Some(
             "legacy Allow has an unsupported protocol; rewriting it requires explicit review"
                 .into(),
         );
     }
+    // What is left after healing cannot be any digest the daemon computes.
+    if let Some(Err(reason)) = rule
+        .scope
+        .exe_sha256
+        .as_deref()
+        .map(cfc_core::rule::canonical_exe_sha256)
+    {
+        return Some(reason);
+    }
     crate::convert::reject_unscoped(&rule.scope)
         .and_then(|()| rule.scope.reject_unmatchable_exe())
         .and_then(|()| rule.scope.reject_unmatchable_parent())
-        .and_then(|()| rule.scope.reject_inbound_destination_scope())
+        .and_then(|()| {
+            if allow {
+                rule.scope.reject_inbound_destination_scope()
+            } else {
+                Ok(())
+            }
+        })
         .and_then(|()| rule.scope.reject_unattributable_inbound_scope())
         .err()
 }
@@ -259,7 +312,18 @@ impl RuleStore {
                     // operator meant, and dropping the inert predicate can
                     // itself leave the scope empty - which the gate below
                     // must then see.
-                    if rule.scope.dst_host.is_none() && heal_legacy_protocol(&mut rule) {
+                    let healed = if rule.scope.dst_host.is_none() {
+                        heal_stored_rule(&mut rule)
+                    } else {
+                        Vec::new()
+                    };
+                    if !healed.is_empty() {
+                        tracing::warn!(
+                            rule_id = %id,
+                            rule_name = %rule.name,
+                            changes = ?healed,
+                            "stored rule corrected in memory at load"
+                        );
                         healed_ids.push(id.clone());
                     }
                     if let Some(reason) = quarantine_reason(&rule) {
@@ -319,9 +383,9 @@ impl RuleStore {
             tracing::warn!(
                 count = healed_ids.len(),
                 ids = ?healed_ids,
-                "{} rule(s) carried an unusable `other` protocol predicate left by \
-                 an older build; it has been dropped in memory. Re-save them to \
-                 clear it on disk.",
+                "{} rule(s) written by an older build were corrected in memory; \
+                 see the warnings above. Re-save them to write the correction \
+                 to disk.",
                 healed_ids.len()
             );
         }
@@ -894,6 +958,108 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM rules", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 2, "quarantine must preserve the row on disk");
+    }
+
+    #[test]
+    fn a_stored_parent_exe_deny_keeps_refusing_its_program() {
+        // Under every matcher this refused nc whatever launched it.
+        // Quarantining it let nc through the generic Allow below.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let store = RuleStore::open(&path).unwrap();
+        let mut deny_scope = RuleScope::any();
+        deny_scope.exe_path = Some("/usr/bin/nc".into());
+        deny_scope.parent_exe = Some("/usr/bin/bash".into());
+        let deny = Rule::new("deny-nc-from-bash", Action::Deny, deny_scope.clone());
+        store.upsert(&deny).unwrap();
+        let mut https = RuleScope::any();
+        https.dst_port = Some(443);
+        store
+            .upsert(&Rule::new("https", Action::Allow, https))
+            .unwrap();
+        // The same shape as an Allow would open more than it says.
+        store
+            .upsert(&Rule::new("allow-nc-from-bash", Action::Allow, deny_scope))
+            .unwrap();
+
+        let reopened = RuleStore::open(&path).unwrap();
+        let mut set = reopened.snapshot().unwrap();
+        assert_eq!(reopened.skipped_rules(), 1, "only the Allow is quarantined");
+        let loaded = set.rules.iter().find(|r| r.id == deny.id).unwrap();
+        assert_eq!(loaded.scope.parent_exe, None);
+        assert_eq!(loaded.scope.exe_path, Some("/usr/bin/nc".into()));
+
+        set.sort_deterministic();
+        let nc = cfc_core::Process {
+            exe: "/usr/bin/nc".into(),
+            exe_confirmed: true,
+            uid: Some(1000),
+            ..cfc_core::Process::unknown(7)
+        };
+        let conn = cfc_core::Connection::new(
+            cfc_core::Protocol::Tcp,
+            cfc_core::Direction::Outbound,
+            "192.168.1.10".parse().unwrap(),
+            40000,
+            "203.0.113.9".parse().unwrap(),
+            443,
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        assert_eq!(
+            set.lookup(&conn, &nc, now).rule().map(|r| r.id),
+            Some(deny.id)
+        );
+    }
+
+    #[test]
+    fn a_restrictive_inbound_destination_scope_loads_as_written() {
+        // The matcher evaluates dst_net inbound (one of this host's
+        // addresses), so the refusal does what it did before the gate.
+        let mut scope = RuleScope::any();
+        scope.direction = Some(cfc_core::Direction::Inbound);
+        scope.dst_net = Some("192.168.1.5/32".parse().unwrap());
+        scope.dst_port = Some(22);
+        for action in [Action::Deny, Action::Reject] {
+            assert_eq!(
+                super::quarantine_reason(&Rule::new("in", action, scope.clone())),
+                None
+            );
+        }
+        assert!(super::quarantine_reason(&Rule::new("in", Action::Allow, scope)).is_some());
+    }
+
+    #[test]
+    fn stored_digests_are_canonicalised_or_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let store = RuleStore::open(&path).unwrap();
+        let digest = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        let with_digest = |name: &str, action: Action, stored: &str| {
+            let mut scope = RuleScope::any();
+            scope.exe_sha256 = Some(stored.to_string());
+            Rule::new(name, action, scope)
+        };
+        // As 0.2.x stored a digest copied from a tool that prints upper case.
+        let upper = with_digest(
+            "blocklist",
+            Action::Deny,
+            &format!(" {} ", digest.to_uppercase()),
+        );
+        store.upsert(&upper).unwrap();
+        // No process has a digest like these.
+        store
+            .upsert(&with_digest("short", Action::Deny, "9f86"))
+            .unwrap();
+        store
+            .upsert(&with_digest("not-hex", Action::Allow, &"zz".repeat(32)))
+            .unwrap();
+
+        let reopened = RuleStore::open(&path).unwrap();
+        let set = reopened.snapshot().unwrap();
+        assert_eq!(reopened.skipped_rules(), 2);
+        assert_eq!(set.rules.len(), 1);
+        assert_eq!(set.rules[0].id, upper.id);
+        assert_eq!(set.rules[0].scope.exe_sha256.as_deref(), Some(digest));
     }
 
     #[test]
