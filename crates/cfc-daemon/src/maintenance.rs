@@ -91,11 +91,11 @@ async fn rule_maintenance(engine: decision::Engine, store: storage::RuleStore) {
 fn maintain_rules(engine: &decision::Engine, store: &storage::RuleStore, flush_hits: bool) {
     let _mutation = engine.lock_mutations();
     if flush_hits {
+        // Called with no new hits too: it retries what a failed flush still
+        // owes, and returns at once when there is nothing.
         let deltas = engine.drain_hits();
-        if !deltas.is_empty() {
-            if let Err(e) = store.merge_hit_counts(&deltas) {
-                tracing::warn!("hit-count flush failed: {e}");
-            }
+        if let Err(e) = store.merge_hit_counts(&deltas) {
+            tracing::warn!("hit-count flush failed: {e}");
         }
     }
     // Only scan when there is something to find. `purge_expired` reads every

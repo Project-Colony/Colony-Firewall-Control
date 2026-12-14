@@ -11,9 +11,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Default policy shared between the decision engine, the prompt router
-/// and the SIGHUP reload path in `main`. std `RwLock` (not parking_lot):
-/// reads are cheap and uncontended, writes happen only on config reload,
-/// and no new dependency is pulled into the hot path.
+/// and the SIGHUP reload path in `main`. Reads are cheap and uncontended;
+/// writes happen only on config reload.
 pub type SharedPolicy = Arc<std::sync::RwLock<DefaultPolicy>>;
 
 #[derive(Clone)]
@@ -115,20 +114,17 @@ impl Engine {
     /// refusing on its own, which overstates the denial and, worse, keeps doing
     /// it after the daemon is gone.
     ///
-    /// Called from the flush task, which already knows whether anything has
-    /// expired. Reuses the ordinary change path, so the recompute is the same
-    /// one a rule edit triggers - and its "nothing moved" check means a tick
-    /// with no real change still costs no syscalls.
+    /// Called from the flush task once it has seen a deadline pass. Reuses
+    /// the ordinary change path, so the recompute is the same one a rule
+    /// edit triggers.
     ///
     /// The expired rules are also *removed* from the in-memory set here, not
     /// only from sqlite (`purge_expired` handles the rows). Before this
     /// dropped them, the flush task's own is-anything-expired check kept
-    /// finding the same dead rule in the snapshot forever - so one lapsed
-    /// `deny --for 60s` bought a resync (a bpf(2) call per tracked process
-    /// plus a /proc walk of every orphan pid) and a full-table sqlite scan
-    /// every thirty seconds until the daemon restarted. The "still costs no
-    /// syscalls" sentence above was false for the whole time the corpse
-    /// stayed loaded.
+    /// finding the same dead rule forever - so one lapsed `deny --for 60s`
+    /// bought a resync (a bpf(2) call per tracked process plus a /proc walk
+    /// of every orphan pid) and a full-table sqlite scan every thirty
+    /// seconds until the daemon restarted.
     pub fn notify_rules_expired(&self) {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         self.inner
@@ -241,8 +237,14 @@ impl Engine {
     ///   match and it matches everything below it would have.
     ///
     /// A rule the caller cannot evaluate - see
-    /// [`RuleScope::undecidable_for`] - also ends the walk with `None`, for
-    /// the same reason: it might have been the one that mattered.
+    /// [`RuleScope::undecidable_for`] - is handled the way `lookup` handles
+    /// it. An undecidable Allow ends the walk with `None`: it might have
+    /// been the one that mattered. An undecidable Deny or Reject is walked
+    /// past and remembered; a refusal found below it answers, since either
+    /// way the process is refused, and anything else gives `None`. Every
+    /// kernel writer evaluates without a digest, so returning `None` on an
+    /// exe-less `deny --sha256` (a hash blocklist entry) switched off
+    /// in-kernel enforcement of every program Deny ranked below it.
     ///
     /// An Allow that names no program is walked past, because `lookup` lets a
     /// program Deny or Reject below it win anyway. The first other rule that
@@ -256,6 +258,7 @@ impl Engine {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let rules = self.inner.rules.read();
         let mut saw_generic_allow = false;
+        let mut maybe_closed = false;
         for rule in rules
             .rules
             .iter()
@@ -278,7 +281,11 @@ impl Engine {
                 continue;
             }
             if rule.scope.undecidable_for(proc) || rule.is_unconfirmed_path_allow(proc) {
-                return None;
+                if rule.action == cfc_core::Action::Allow {
+                    return None;
+                }
+                maybe_closed = true;
+                continue;
             }
             if !rule.scope.matches_process(proc) {
                 continue;
@@ -290,7 +297,10 @@ impl Engine {
             if saw_generic_allow && !is_program_refusal(rule) {
                 return None;
             }
-            return (!rule.scope.constrains_destination()).then_some(rule.action);
+            // A refusal passed above could override an Allow found here.
+            return (!rule.scope.constrains_destination())
+                .then_some(rule.action)
+                .filter(|a| *a != cfc_core::Action::Allow || !maybe_closed);
         }
         None
     }
@@ -337,8 +347,8 @@ impl Engine {
     ///
     /// Returns owned paths and evaluates nothing under the lock: the caller
     /// re-enters through `process_wide_action`, which takes its own read lock,
-    /// and nesting reads on a `std::sync::RwLock` can deadlock against a
-    /// waiting writer.
+    /// and nesting reads on the rules lock can deadlock against a waiting
+    /// writer.
     pub fn compilable_exe_paths(&self) -> Option<std::collections::BTreeSet<std::path::PathBuf>> {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let rules = self.inner.rules.read();
@@ -418,15 +428,33 @@ impl Engine {
     ///
     /// A rule id the daemon does not know is left untouched: it is a new
     /// rule, and `convert::rule_from_pb` stamps its creation time.
+    ///
+    /// One exception for `created_at`: it is also where a `Seconds(n)` rule's
+    /// window starts. An edit that makes a rule timed, or changes its `n`,
+    /// starts the window now. Keeping the stored date made `always` turned
+    /// into "one more day" on a rule three months old expire on the spot,
+    /// and the flush task then deleted its row. The client's own date is not
+    /// used either: a read-modify-write client echoes the stored one.
     pub fn preserve_server_owned(&self, rule: &mut Rule) {
         let rules = self.inner.rules.read();
         if let Some(existing) = rules.rules.iter().find(|r| r.id == rule.id) {
             rule.hit_count = existing.hit_count;
-            rule.created_at = existing.created_at;
+            let new_window = matches!(rule.duration, cfc_core::Duration::Seconds(_))
+                && rule.duration != existing.duration;
+            rule.created_at = if new_window {
+                chrono::Utc::now()
+            } else {
+                existing.created_at
+            };
         }
     }
 
     /// Publish an already committed batch with one policy transition.
+    ///
+    /// Each rule must already have passed [`Self::preserve_server_owned`]
+    /// (or come from this engine), so its `created_at` is the stored one.
+    /// Only `hit_count` is restored here: a rule read back through
+    /// `snapshot()` carries unflushed deltas that are still pending.
     pub fn replace_rules(&self, rules: Vec<Rule>) {
         let mut replacement = RuleSet { rules };
         replacement.sort_deterministic();
@@ -436,7 +464,6 @@ impl Engine {
             for rule in &mut replacement.rules {
                 if let Some(old) = existing.get(&rule.id) {
                     rule.hit_count = old.hit_count;
-                    rule.created_at = old.created_at;
                 }
             }
             self.inner
@@ -655,6 +682,46 @@ mod tests {
             engine.peek(&conn(443), &p),
             Decision::NeedsPrompt { undecided: Some(id), .. } if id == blocklist.id
         ));
+    }
+
+    #[test]
+    fn an_older_digest_blocklist_does_not_switch_off_kernel_program_denies() {
+        // The blocklist entry was imported first, so it ranks ahead of
+        // `deny --exe slack` at equal specificity. The kernel writers never
+        // have a digest, so it is undecidable for every process.
+        let slack = "/usr/lib/slack/slack";
+        let mut digest = RuleScope::any();
+        digest.exe_sha256 = Some("bb".repeat(32));
+        let blocklist = Rule::new("blocklist".to_string(), Action::Deny, digest);
+        let mut deny_slack = exe_rule("deny-slack", slack, Action::Deny);
+        deny_slack.created_at = blocklist.created_at + chrono::Duration::seconds(1);
+        let p = proc(slack);
+        let engine = engine_with(vec![blocklist.clone(), deny_slack.clone()]);
+        assert_eq!(engine.inner.rules.read().rules[0].id, blocklist.id);
+        assert!(engine.denies_process_wide(&p));
+        // The packet path agrees.
+        assert!(matches!(
+            engine.peek(&conn(443), &p),
+            Decision::Resolved(v) if v.source == VerdictSource::Rule(deny_slack.id)
+        ));
+
+        // The same holds under a generic Allow ranked above both.
+        let engine = engine_with(vec![
+            blocklist.clone(),
+            allow_tcp_port_rule(443),
+            deny_slack.clone(),
+        ]);
+        assert!(engine.denies_process_wide(&p));
+
+        // A program Allow below the undecided refusal does not answer: if
+        // the digest matched, the process is refused.
+        let mut allow_slack = exe_rule("allow-slack", slack, Action::Allow);
+        allow_slack.created_at = deny_slack.created_at;
+        let engine = engine_with(vec![blocklist.clone(), allow_slack]);
+        assert_eq!(engine.process_wide_action(&p), None);
+
+        // Nothing below it: no answer.
+        assert_eq!(engine_with(vec![blocklist]).process_wide_action(&p), None);
     }
 
     #[test]
@@ -1355,6 +1422,48 @@ mod tests {
         assert_eq!(deltas.get(&id).copied().unwrap_or(0), 2);
         assert_eq!(engine.snapshot().rules[0].hit_count, 2);
         assert!(!engine.snapshot().rules[0].enabled);
+    }
+
+    #[test]
+    fn a_rule_that_becomes_timed_gets_its_full_window() {
+        // `deny --exe foo`, created three months ago, re-imported as "one
+        // more day". The client echoes the old created_at, as every
+        // read-modify-write client does.
+        let mut old = exe_rule("deny-foo", "/usr/bin/foo", Action::Deny);
+        old.created_at = chrono::Utc::now() - chrono::Duration::days(90);
+        let engine = engine_with(vec![old.clone()]);
+        let mut timed = old.clone();
+        timed.duration = cfc_core::Duration::Seconds(86_400);
+
+        // The ApplyRules path: preserve, then publish the batch.
+        engine.preserve_server_owned(&mut timed);
+        engine.replace_rules(vec![timed.clone()]);
+        let now = chrono::Utc::now().timestamp_millis();
+        let stored = engine.snapshot().rules[0].clone();
+        assert_eq!(
+            stored.created_at, timed.created_at,
+            "memory matches what was stored"
+        );
+        assert!(now - stored.created_at.timestamp_millis() < 60_000);
+        assert!(!stored.is_expired(now));
+        assert!(matches!(
+            engine.peek(&conn(443), &proc("/usr/bin/foo")),
+            Decision::Resolved(v) if v.action == Action::Deny
+        ));
+
+        // A new lifetime on a timed rule also starts now.
+        let mut shorter = stored.clone();
+        shorter.created_at = old.created_at;
+        shorter.duration = cfc_core::Duration::Seconds(3_600);
+        engine.preserve_server_owned(&mut shorter);
+        assert!(!shorter.is_expired(chrono::Utc::now().timestamp_millis()));
+
+        // An edit that keeps the lifetime does not extend it.
+        let mut echoed = stored.clone();
+        echoed.enabled = false;
+        echoed.created_at = chrono::Utc::now();
+        engine.preserve_server_owned(&mut echoed);
+        assert_eq!(echoed.created_at, stored.created_at);
     }
 
     #[test]

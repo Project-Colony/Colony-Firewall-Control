@@ -327,7 +327,7 @@ message Event {
   // Absent when the flow could not be attributed to a process.
   optional uint32 uid = 10;
   Action action = 11;
-  // Verdict provenance: "rule" | "user" | "default" | "timeout".
+  // Verdict provenance: "rule" | "user" | "default".
   string source = 12;
   // The rule that answered when `source` is "rule". With any other source, a
   // non-empty id names the rule that could not be decided because the

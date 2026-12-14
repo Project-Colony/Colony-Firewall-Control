@@ -124,7 +124,7 @@ async fn main() -> anyhow::Result<()> {
             IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
             port,
         )
-        .with_host(host);
+        .with_host_verified(host, false);
 
         tracing::info!(prompt_id, exe, host, "emitting demo prompt");
         if prompt_tx

@@ -46,7 +46,6 @@ pub fn verdict_source_db_str(s: &cfc_core::VerdictSource) -> &'static str {
         cfc_core::VerdictSource::Rule(_) => "rule",
         cfc_core::VerdictSource::UserPrompt => "user",
         cfc_core::VerdictSource::DefaultPolicy => "default",
-        cfc_core::VerdictSource::Timeout => "timeout",
     }
 }
 
@@ -959,7 +958,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
             53,
         );
-        let unconfirmed = conn.clone().with_host("planted.example");
+        let unconfirmed = conn.clone().with_host_verified("planted.example", false);
         let conn = conn.with_host_verified("one.one.one.one", true);
         let mut proc = cfc_core::Process::unknown(4242);
         proc.exe = PathBuf::from("/usr/bin/dig");
@@ -1037,10 +1036,6 @@ mod tests {
         for verdict in [
             cfc_core::Verdict::from_policy(Action::Deny),
             cfc_core::Verdict::default_allow(),
-            cfc_core::Verdict {
-                action: Action::Deny,
-                source: cfc_core::VerdictSource::Timeout,
-            },
             cfc_core::Verdict {
                 action: Action::Allow,
                 source: cfc_core::VerdictSource::UserPrompt,

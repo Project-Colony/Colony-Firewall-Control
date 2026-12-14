@@ -298,10 +298,8 @@ async fn run() -> anyhow::Result<()> {
 
     let _ = sd_notify::notify(&["STOPPING=1"]);
     let deltas = engine.drain_hits();
-    if !deltas.is_empty() {
-        if let Err(e) = store.merge_hit_counts(&deltas) {
-            tracing::warn!("final hit-count flush failed: {e}");
-        }
+    if let Err(e) = store.merge_hit_counts(&deltas) {
+        tracing::warn!("final hit-count flush failed: {e}");
     }
     // Best-effort removal of the control socket so no stale file lingers
     // (ipc::spawn also unlinks before bind, so a crash that leaves one
