@@ -320,6 +320,10 @@ fn stop(id: &str) -> Result<()> {
     }
     cleanup_files(id)?;
     manager(&["daemon-reload"])?;
+    // A failed unit stays listed as `not-found failed` once its file is gone,
+    // and every launch has a fresh id. Its journal survives this. An inactive
+    // unit is already unloaded, so "not loaded" is the expected error.
+    let _ = manager(&["reset-failed", &unit(id)]);
     Ok(())
 }
 
