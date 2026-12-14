@@ -48,11 +48,11 @@ pub fn spawn_hit_flush(
             // The whole tick: a rule write between the drain and the merge
             // would count the drained hits twice (see `lock_mutations`).
             let _mutation = engine.lock_mutations();
+            // Called with no new hits too: it retries what a failed flush
+            // still owes, and returns at once when there is nothing.
             let deltas = engine.drain_hits();
-            if !deltas.is_empty() {
-                if let Err(e) = store.merge_hit_counts(&deltas) {
-                    tracing::warn!("hit-count flush failed: {e}");
-                }
+            if let Err(e) = store.merge_hit_counts(&deltas) {
+                tracing::warn!("hit-count flush failed: {e}");
             }
             // Only scan when there is something to find. `purge_expired`
             // reads every row and JSON-deserializes it; the in-memory rule

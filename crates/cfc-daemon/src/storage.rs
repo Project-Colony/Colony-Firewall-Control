@@ -1269,6 +1269,31 @@ mod tests {
     }
 
     #[test]
+    fn a_read_error_is_not_taken_for_a_deleted_rule() {
+        let store = RuleStore::open_in_memory().unwrap();
+        let rule = sample_rule("counted");
+        store.upsert(&rule).unwrap();
+        let set_data = |data: &dyn rusqlite::ToSql| {
+            store
+                .conn
+                .lock()
+                .execute(
+                    "UPDATE rules SET data = ?2 WHERE id = ?1",
+                    rusqlite::params![rule.id.to_string(), data],
+                )
+                .unwrap();
+        };
+        // The row exists, but the SELECT step fails: a blob is not text.
+        set_data(&vec![0u8]);
+        assert!(store
+            .merge_hit_counts(&[(rule.id, 4)].into_iter().collect())
+            .is_err());
+        set_data(&serde_json::to_string(&rule).unwrap());
+        store.merge_hit_counts(&Default::default()).unwrap();
+        assert_eq!(store.snapshot().unwrap().rules[0].hit_count, 4);
+    }
+
+    #[test]
     fn stored_digests_are_canonicalised_or_quarantined() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rules.db");
