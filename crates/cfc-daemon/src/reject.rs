@@ -798,10 +798,9 @@ fn held_addresses() -> HeldAddresses {
     }
     let mut held = Vec::new();
     let mut node = head;
-    while !node.is_null() {
-        // SAFETY: `node` is an element of the list getifaddrs returned, which
-        // lives until freeifaddrs below.
-        let ifa = unsafe { &*node };
+    // SAFETY: `node` is null or an element of the list getifaddrs returned,
+    // which lives until freeifaddrs below.
+    while let Some(ifa) = unsafe { node.as_ref() } {
         if !ifa.ifa_addr.is_null() {
             // SAFETY: a non-null ifa_addr points at a sockaddr whose family
             // field names the sockaddr_* behind it; read_unaligned does not

@@ -1446,7 +1446,7 @@ fn unowned_prompts_admit_only_root() {
     for uid in [1000, 1001] {
         assert!(
             !a.allows(7, uid),
-            "uid {uid} was shown a kernel socket's prompt"
+            "a non-root session was shown a kernel socket's prompt"
         );
     }
 }
