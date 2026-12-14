@@ -248,6 +248,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("editor_cancel", "Annuler"),
     ("editor_save", "Enregistrer"),
     ("editor_name", "Nom"),
+    (
+        "editor_name_from_daemon",
+        "Nom (donné par le démon ; renommez la règle plus tard depuis la liste)",
+    ),
     ("editor_action", "Action"),
     ("editor_duration", "Durée"),
     ("editor_protocol", "Protocole"),

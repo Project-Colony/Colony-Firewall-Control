@@ -219,6 +219,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("editor_cancel", "Cancel"),
     ("editor_save", "Save"),
     ("editor_name", "Name"),
+    (
+        "editor_name_from_daemon",
+        "Name (set by the daemon; rename it later from the list)",
+    ),
     ("editor_action", "Action"),
     ("editor_duration", "Duration"),
     ("editor_protocol", "Protocol"),

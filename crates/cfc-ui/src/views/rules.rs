@@ -348,7 +348,21 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
     .padding(6)
     .align_y(iced::Alignment::Center);
 
-    let name_field = labeled_input(t("editor_name"), &ed.name, Message::EditorName, "ui-added");
+    // A rule stored with a prompt's answer is named by the daemon: the
+    // verdict carries no name, and a typed one would be dropped. Shown, not
+    // editable, until the editor stops answering the prompt.
+    let name_field = match &ed.prompt_id {
+        Some(id) => column![
+            ui_text(t("editor_name_from_daemon")).size(sz(11)),
+            text_input(&format!("user prompt {id}"), "")
+                .font(colony_ui::ui_font())
+                .padding(6)
+                .size(sz(13)),
+        ]
+        .spacing(3)
+        .into(),
+        None => labeled_input(t("editor_name"), &ed.name, Message::EditorName, "ui-added"),
+    };
 
     let action_pick = pick_list(
         [
