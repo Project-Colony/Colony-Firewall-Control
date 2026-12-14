@@ -21,6 +21,8 @@ policy_module(colony_firewall, 0.4.0)
 #     resolve struct offsets without CO-RE;
 #   * walks other processes' /proc entries to attribute a socket to a program,
 #     and opens /proc/<pid>/exe to hash the image that program runs;
+#   * reads the manifest of each confined application tree, under
+#     /run/colony-firewall-apps, to know which peers the tree may reach;
 #   * runs rpm(8) once per package-database generation, for provenance;
 #   * runs nft(8) once at start, to flush a legacy Fast Allow set, and once a
 #     minute, to ask whether the filtering table is loaded;
@@ -359,6 +361,10 @@ allow colony_firewalld_t var_run_t:dir { getattr search open read write add_name
 type_transition colony_firewalld_t var_run_t:dir colony_firewall_runtime_t;
 type_transition colony_firewalld_t var_run_t:file colony_firewall_runtime_t;
 type_transition colony_firewalld_t var_run_t:sock_file colony_firewall_runtime_t;
+# /run/colony-firewall-apps/<id>/manifest.json. `cfc applications run` writes
+# it from an admin shell, so it is var_run_t. The packet path reads it to
+# judge a confined tree's flows; denied, every flow of that tree is refused.
+allow colony_firewalld_t var_run_t:file { getattr open read };
 
 ########################################
 #

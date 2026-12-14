@@ -99,13 +99,13 @@ jobs:
         # with every interface expanded. Loading and AVC behavior stay
         # untested, as the header says. The types are the ones
         # bootstrap-defaults names (chronyd, NetworkManager), plus /opt, home
-        # and /tmp images.
+        # and /tmp images, and var_run_t for the confined-tree manifests.
         run: |
           set -eux
           dnf -y install setools-console selinux-policy-targeted
           semodule -n -s targeted -i packaging/selinux/colony_firewall.pp
           policy="$(ls /etc/selinux/targeted/policy/policy.* | sort -V | tail -n1)"
-          for target in bin_t chronyd_exec_t NetworkManager_exec_t usr_t user_home_t home_bin_t user_tmp_t tmp_t data_home_t cache_home_t gconf_home_t; do
+          for target in bin_t chronyd_exec_t NetworkManager_exec_t usr_t user_home_t home_bin_t user_tmp_t tmp_t data_home_t cache_home_t gconf_home_t var_run_t; do
             for perm in open read; do
               if ! sesearch -A -s colony_firewalld_t -t "$target" -c file -p "$perm" "$policy" | grep -q allow; then
                 echo "::error file=packaging/selinux/colony_firewall.te::colony_firewalld_t lacks file:$perm on $target"
