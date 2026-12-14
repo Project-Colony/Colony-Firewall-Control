@@ -5,9 +5,9 @@ use iced::{keyboard, Task};
 use tracing::info;
 
 use super::{
-    asks_for_admin, delete_rule, fetch_rules, fetch_status, now_ms, prompt_attention, prompt_label,
-    raise_window, set_paused, submit_verdict, upsert_rule, App, Attention, DaemonState, KeyPress,
-    Message, PromptCard, Tab, CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS, RULES_REFRESH_EVERY_TICKS,
+    asks_for_admin, delete_rule, fetch_rules, fetch_status, now_ms, prompt_label, raise_window,
+    set_paused, should_raise, submit_verdict, upsert_rule, App, DaemonState, KeyPress, Message,
+    PromptCard, Tab, CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS, RULES_REFRESH_EVERY_TICKS,
     STATUS_FAILURES_BEFORE_DEAD,
 };
 use crate::editor::{build_rule_from_editor, scope_covers_prompt, toggled_rule, RuleEditor};
@@ -172,20 +172,16 @@ impl App {
                 // A prompt is a held-open connection with a deadline on it;
                 // a card the user only sees if they happen to be looking at
                 // the right tab is not an ask, it is a countdown they lose.
-                let attention = if self.config.raise_on_prompt {
-                    prompt_attention(self.prompts.len(), self.editor.is_some())
-                } else {
-                    Attention::None
-                };
+                let raise = self.config.raise_on_prompt
+                    && should_raise(self.prompts.len(), self.editor.is_some());
                 self.prompts.push(PromptCard::new(ev, self.now_ms));
                 self.sync_key_target();
-                match attention {
-                    Attention::None => Task::none(),
-                    Attention::TabAndRaise => {
-                        self.tab = Tab::Prompts;
-                        self.prefs_open = false;
-                        raise_window()
-                    }
+                if raise {
+                    self.tab = Tab::Prompts;
+                    self.prefs_open = false;
+                    raise_window()
+                } else {
+                    Task::none()
                 }
             }
             Message::PromptStreamEnded(e) => {

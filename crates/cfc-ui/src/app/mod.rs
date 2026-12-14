@@ -182,17 +182,9 @@ pub struct VerdictFailure {
     pub message: String,
 }
 
-/// How loudly a newly arrived prompt announces itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Attention {
-    /// Leave the window and the tab alone; the sidebar badge counts it.
-    None,
-    /// Show the Prompts tab and pull the window in front of whatever the
-    /// user is looking at.
-    TabAndRaise,
-}
-
-/// Decides what the arrival of a prompt does to the window.
+/// Whether a newly arrived prompt shows the Prompts tab and pulls the
+/// window in front of whatever the user is looking at. Otherwise the window
+/// and the tab are left alone, and the sidebar badge counts it.
 ///
 /// `pending_before` is the queue length *before* this prompt was pushed, so
 /// only the 0 -> 1 transition switches the tab and raises. A burst of ten
@@ -206,12 +198,8 @@ pub enum Attention {
 /// An open rule editor suppresses all of it. Focus-stealing is disruptive
 /// at the best of times, and yanking the tab out from under someone
 /// half-way through a form loses what they had typed.
-pub fn prompt_attention(pending_before: usize, editor_open: bool) -> Attention {
-    if editor_open || pending_before > 0 {
-        Attention::None
-    } else {
-        Attention::TabAndRaise
-    }
+pub fn should_raise(pending_before: usize, editor_open: bool) -> bool {
+    !editor_open && pending_before == 0
 }
 
 /// Brings the window forward so a prompt cannot be missed.

@@ -313,20 +313,20 @@ fn a_verdict_that_was_not_applied_leaves_the_prompt_answerable() {
 #[test]
 fn a_first_prompt_raises_the_window_and_a_burst_does_not() {
     // 0 -> 1 is the interruption worth stealing focus for.
-    assert_eq!(prompt_attention(0, false), Attention::TabAndRaise);
+    assert!(should_raise(0, false));
     // 1 -> 2, 2 -> 3: the user already knows about the queue, and a tab
     // switch under their cursor would turn a click into a verdict.
-    assert_eq!(prompt_attention(1, false), Attention::None);
-    assert_eq!(prompt_attention(9, false), Attention::None);
+    assert!(!should_raise(1, false));
+    assert!(!should_raise(9, false));
     // Drained and refilled: a genuinely new interruption.
-    assert_eq!(prompt_attention(0, false), Attention::TabAndRaise);
+    assert!(should_raise(0, false));
 }
 
 #[test]
 fn an_open_rule_editor_suppresses_the_raise_and_the_tab_switch() {
     // Yanking the tab out from under a half-filled form loses it.
-    assert_eq!(prompt_attention(0, true), Attention::None);
-    assert_eq!(prompt_attention(3, true), Attention::None);
+    assert!(!should_raise(0, true));
+    assert!(!should_raise(3, true));
 }
 
 fn key(c: &str, modifiers: keyboard::Modifiers) -> KeyPress {
