@@ -3,7 +3,7 @@ use iced::widget::{button, column, container, pick_list, row, scrollable, text_i
 use iced::{Element, Length};
 use std::cmp::Ordering;
 
-use crate::app::{Message, DELETE_CONFIRM_MS};
+use crate::app::{Message, CONFIRM_MS};
 use crate::editor::{hidden_scope_is_set, hidden_scope_summary, RuleEditor};
 use crate::format;
 use crate::i18n::{t, t_fmt};
@@ -268,9 +268,9 @@ fn rule_row<'a>(
     };
 
     // Two-step delete: the first click arms this row, a second click
-    // within DELETE_CONFIRM_MS actually removes the rule.
+    // within CONFIRM_MS actually removes the rule.
     let armed = pending_delete
-        .is_some_and(|(id, at)| *id == r.id && now_ms.saturating_sub(*at) <= DELETE_CONFIRM_MS);
+        .is_some_and(|(id, at)| *id == r.id && now_ms.saturating_sub(*at) <= CONFIRM_MS);
     let delete_label = t(if armed {
         "rules_confirm_delete"
     } else {

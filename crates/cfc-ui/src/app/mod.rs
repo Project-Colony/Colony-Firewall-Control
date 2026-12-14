@@ -23,6 +23,7 @@ use crate::session_stats::SessionStats;
 use crate::status_log::StatusLog;
 use crate::theme::{sz, ui_text, ui_text_bold};
 use crate::views::live::VerdictFilter;
+use crate::views::prompts::PromptAction;
 use crate::views::rules::RuleSort;
 use crate::{format, streams, theme, views};
 
@@ -37,8 +38,10 @@ const STATUS_FAILURES_BEFORE_DEAD: u32 = 2;
 /// without hammering the daemon (5 x 2s = every 10s).
 const RULES_REFRESH_EVERY_TICKS: u32 = 5;
 
-/// How long the Delete button stays armed waiting for the confirm click.
-pub const DELETE_CONFIRM_MS: i64 = 3_000;
+/// How long a two-step action stays armed waiting for its confirmation: the
+/// Delete button for its second click, a Shift verdict key for its second
+/// press.
+pub const CONFIRM_MS: i64 = 3_000;
 
 /// Cadence of the countdown tick while prompts are pending. Fast enough for
 /// a smooth bar, slow enough to stay off the CPU when nothing is pending.
@@ -46,10 +49,12 @@ const DEADLINE_TICK_MS: u64 = 400;
 
 /// How long a prompt's verdict controls stay disabled after the card
 /// appears, how long the keyboard target stays disarmed after it changes,
-/// and how long Pause stays disabled after a reconnect. A click or key press
-/// already on its way when the layout changed (the window was raised, a card
-/// arrived, the card above expired, Pause replaced Reconnect) must not land
-/// on a control the user never saw.
+/// after the window takes focus and after any other key press, and how long
+/// Pause stays disabled after a reconnect. A click or key press already on
+/// its way when the layout changed (the window was raised, a card arrived,
+/// the card above expired, Pause replaced Reconnect) must not land on a
+/// control the user never saw, and neither may typing meant for the window
+/// that had focus.
 const PROMPT_ARM_MS: i64 = 1_000;
 
 /// What `main` settles before the window opens.
@@ -84,6 +89,9 @@ pub struct App {
     /// The card the A/D keys answer and when they may: `(prompt_id,
     /// armed_at_ms)`. See [`App::sync_key_target`].
     pub key_target: Option<(String, i64)>,
+    /// A Shift verdict key pressed once, waiting for its second press:
+    /// `(prompt_id, choice, pressed_at_ms)`. Any other key cancels it.
+    pub pending_always: Option<(String, PromptAction, i64)>,
     pub status: Option<proto::StatusResponse>,
     pub log: StatusLog,
     pub editor: Option<RuleEditor>,
@@ -277,6 +285,8 @@ pub enum Message {
     DismissLogEntry(usize),
     DismissAllLog,
     Key(KeyPress),
+    /// The window took keyboard focus.
+    WindowFocused,
     TogglePaused,
     /// `(paused, resume_at_unix_ms)` as reported by the daemon.
     PausedSet(Result<(bool, i64), String>),
@@ -309,6 +319,8 @@ pub enum Message {
 pub struct KeyPress {
     pub key: keyboard::Key,
     pub modifiers: keyboard::Modifiers,
+    /// Produced by auto-repeat of a held key.
+    pub repeat: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +367,7 @@ impl App {
             live: VecDeque::with_capacity(LIVE_CAP),
             prompts: Vec::new(),
             key_target: None,
+            pending_always: None,
             status: None,
             log: StatusLog::default(),
             editor: None,
@@ -435,7 +448,7 @@ impl App {
         self.log.prune(self.now_ms);
 
         if let Some((_, armed_at)) = &self.pending_delete {
-            if self.now_ms.saturating_sub(*armed_at) > DELETE_CONFIRM_MS {
+            if self.now_ms.saturating_sub(*armed_at) > CONFIRM_MS {
                 self.pending_delete = None;
             }
         }
@@ -838,12 +851,25 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = vec![keyboard::listen().filter_map(|event| match event {
-            keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                Some(Message::Key(KeyPress { key, modifiers }))
-            }
-            _ => None,
-        })];
+        let mut subs = vec![
+            keyboard::listen().filter_map(|event| match event {
+                keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    repeat,
+                    ..
+                } => Some(Message::Key(KeyPress {
+                    key,
+                    modifiers,
+                    repeat,
+                })),
+                _ => None,
+            }),
+            iced::event::listen_with(|event, _status, _window| match event {
+                iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
+                _ => None,
+            }),
+        ];
 
         if self.connected() {
             subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Message::StatusTick));

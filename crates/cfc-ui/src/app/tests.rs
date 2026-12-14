@@ -310,7 +310,87 @@ fn key(c: &str, modifiers: keyboard::Modifiers) -> KeyPress {
     KeyPress {
         key: keyboard::Key::Character(c.into()),
         modifiers,
+        repeat: false,
     }
+}
+
+/// An app with one armed prompt card as the keyboard target.
+fn app_with_armed_card() -> App {
+    let (mut app, _) = App::new(Startup::default());
+    app.now_ms = 1_000_000;
+    app.prompts
+        .push(PromptCard::new(prompt("top", "/usr/bin/curl"), 0));
+    app.sync_key_target();
+    app.now_ms += PROMPT_ARM_MS;
+    app
+}
+
+#[test]
+fn an_always_key_needs_a_second_press_on_the_same_card() {
+    let shift = keyboard::Modifiers::SHIFT;
+    let mut app = app_with_armed_card();
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0, "asks first");
+    assert_eq!(app.handle_key(key("A", shift)).units(), 1);
+    assert!(app.prompts[0].submitting);
+
+    // A held key repeats; the repeats are not the second press.
+    let mut app = app_with_armed_card();
+    let _ = app.handle_key(key("D", shift));
+    let held = KeyPress {
+        repeat: true,
+        ..key("D", shift)
+    };
+    for _ in 0..5 {
+        assert_eq!(app.handle_key(held.clone()).units(), 0);
+    }
+    assert!(!app.prompts[0].submitting);
+    assert_eq!(app.handle_key(key("D", shift)).units(), 1);
+
+    // Another key in between, or a slow second press, starts over.
+    let mut app = app_with_armed_card();
+    let _ = app.handle_key(key("A", shift));
+    let _ = app.handle_key(key("D", shift));
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0);
+    app.now_ms += CONFIRM_MS + 1;
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0);
+    assert!(!app.prompts[0].submitting);
+
+    // A one-off answer is a single press.
+    let mut app = app_with_armed_card();
+    let once = keyboard::Modifiers::empty();
+    assert_eq!(app.handle_key(key("a", once)).units(), 1);
+}
+
+#[test]
+fn verdict_keys_wait_after_focus_and_while_the_user_types() {
+    let once = keyboard::Modifiers::empty();
+    // A first prompt raises the window and takes focus from wherever
+    // the user was typing.
+    let mut app = app_with_armed_card();
+    let _ = app.update(Message::WindowFocused);
+    assert_eq!(app.handle_key(key("a", once)).units(), 0);
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(app.handle_key(key("a", once)).units(), 1);
+
+    // "the cat sat": every other key holds the verdict keys off.
+    let mut app = app_with_armed_card();
+    let space = KeyPress {
+        key: keyboard::Key::Named(keyboard::key::Named::Space),
+        modifiers: once,
+        repeat: false,
+    };
+    assert_eq!(app.handle_key(key("t", once)).units(), 0);
+    assert_eq!(app.handle_key(space).units(), 0);
+    assert_eq!(app.handle_key(key("c", once)).units(), 0);
+    assert_eq!(app.handle_key(key("a", once)).units(), 0);
+    // "aaaa" held off by the "c" is still typing, however long it runs.
+    app.now_ms += PROMPT_ARM_MS / 2;
+    assert_eq!(app.handle_key(key("a", once)).units(), 0);
+    app.now_ms += PROMPT_ARM_MS / 2;
+    assert_eq!(app.handle_key(key("a", once)).units(), 0);
+    assert!(!app.prompts[0].submitting);
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(app.handle_key(key("a", once)).units(), 1);
 }
 
 fn prompt(id: &str, exe: &str) -> proto::PromptEvent {
@@ -353,7 +433,10 @@ fn verdict_keys_answer_the_armed_top_card_only() {
     app.tab = Tab::Rules;
     assert_eq!(app.handle_key(key("a", shift)).units(), 0);
     app.tab = Tab::Prompts;
+    // That press was typing as far as the keys know: it held them off.
+    app.now_ms += PROMPT_ARM_MS;
 
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0, "asks first");
     assert_eq!(app.handle_key(key("A", shift)).units(), 1);
     assert!(app.prompts[0].submitting, "the top card is answered");
     assert!(!app.prompts[1].submitting, "not the newest");
@@ -475,6 +558,7 @@ fn preferences_cover_the_tabs_and_close_the_way_they_opened() {
     let _ = app.handle_key(KeyPress {
         key: keyboard::Key::Named(keyboard::key::Named::Escape),
         modifiers: keyboard::Modifiers::empty(),
+        repeat: false,
     });
     assert!(!app.prefs_open);
     let _ = app.update(Message::TogglePreferences);

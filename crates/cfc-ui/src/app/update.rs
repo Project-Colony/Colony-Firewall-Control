@@ -7,7 +7,7 @@ use tracing::info;
 use super::{
     asks_for_admin, delete_rule, fetch_rules, fetch_status, now_ms, prompt_attention, prompt_label,
     raise_window, set_paused, submit_verdict, upsert_rule, App, Attention, DaemonState, KeyPress,
-    Message, PromptCard, Tab, DELETE_CONFIRM_MS, LIVE_CAP, RULES_REFRESH_EVERY_TICKS,
+    Message, PromptCard, Tab, CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS, RULES_REFRESH_EVERY_TICKS,
     STATUS_FAILURES_BEFORE_DEAD,
 };
 use crate::editor::{build_rule_from_editor, scope_covers_prompt, toggled_rule, RuleEditor};
@@ -59,9 +59,9 @@ impl App {
             }
             Message::DeleteRule(id) => {
                 // Two-step: the first click arms, the second (within
-                // DELETE_CONFIRM_MS) actually deletes.
+                // CONFIRM_MS) actually deletes.
                 let armed = self.pending_delete.as_ref().is_some_and(|(pending, at)| {
-                    *pending == id && self.now_ms.saturating_sub(*at) <= DELETE_CONFIRM_MS
+                    *pending == id && self.now_ms.saturating_sub(*at) <= CONFIRM_MS
                 });
                 if !armed {
                     self.pending_delete = Some((id, self.now_ms));
@@ -344,6 +344,14 @@ impl App {
                 self.now_ms = now_ms();
                 self.handle_key(kp)
             }
+            Message::WindowFocused => {
+                // Focus may have been taken from a window the user was
+                // typing in (a first prompt raises this one).
+                self.now_ms = now_ms();
+                self.pending_always = None;
+                self.hold_keys();
+                Task::none()
+            }
             Message::TogglePaused => {
                 let current = self.status.as_ref().map(|s| s.paused).unwrap_or(false);
                 if self.pause_pending || (!current && !self.pause_armed()) {
@@ -610,6 +618,13 @@ impl App {
     pub(super) fn handle_key(&mut self, kp: KeyPress) -> Task<Message> {
         use keyboard::key::Named;
 
+        // A held key repeats; only a fresh press is an answer.
+        if kp.repeat {
+            return Task::none();
+        }
+        // Only the very next key press can confirm a Shift verdict key.
+        let confirming = self.pending_always.take();
+
         // Preferences cover the tabs, the prompt cards included: only Esc
         // applies, and it closes them.
         if self.prefs_open {
@@ -648,24 +663,49 @@ impl App {
                 match c.to_lowercase().as_str() {
                     // The verdict keys only work where the card they answer
                     // is on screen.
-                    "a" if on_prompts => self.answer_key_target(if shift {
-                        PromptAction::AllowProgram
-                    } else {
-                        PromptAction::AllowOnce
-                    }),
-                    "d" if on_prompts => self.answer_key_target(if shift {
-                        PromptAction::BlockProgram
-                    } else {
-                        PromptAction::BlockOnce
-                    }),
+                    "a" if on_prompts => self.answer_key_target(
+                        if shift {
+                            PromptAction::AllowProgram
+                        } else {
+                            PromptAction::AllowOnce
+                        },
+                        confirming,
+                    ),
+                    "d" if on_prompts => self.answer_key_target(
+                        if shift {
+                            PromptAction::BlockProgram
+                        } else {
+                            PromptAction::BlockOnce
+                        },
+                        confirming,
+                    ),
                     "1" => self.update(Message::TabSelected(Tab::Prompts)),
                     "2" => self.update(Message::TabSelected(Tab::Rules)),
                     "3" => self.update(Message::TabSelected(Tab::Live)),
                     "4" => self.update(Message::TabSelected(Tab::Stats)),
-                    _ => Task::none(),
+                    _ => {
+                        self.hold_keys();
+                        Task::none()
+                    }
                 }
             }
+            keyboard::Key::Named(Named::Space) => {
+                self.hold_keys();
+                Task::none()
+            }
             _ => Task::none(),
+        }
+    }
+
+    /// Holds the verdict keys off for [`PROMPT_ARM_MS`] from now: the window
+    /// just took focus, or a key that is not a shortcut says the user is
+    /// typing, most likely for the window they thought had focus. A focus
+    /// steal by the first prompt otherwise turned the next "a" of a sentence
+    /// into an answer.
+    fn hold_keys(&mut self) {
+        let until = self.now_ms.saturating_add(PROMPT_ARM_MS);
+        if let Some((_, armed_at)) = &mut self.key_target {
+            *armed_at = (*armed_at).max(until);
         }
     }
 
@@ -682,13 +722,23 @@ impl App {
     /// answer of the same action rather than doing nothing: the user
     /// pressed Shift+D to stop a connection, and stopping it is the part
     /// that matters.
-    fn answer_key_target(&mut self, choice: PromptAction) -> Task<Message> {
+    ///
+    /// A verdict that stores a standing rule needs its key pressed twice in
+    /// a row on the same card, `confirming` being the first press. One stray
+    /// Shift+A must not write "always allow" for a program nobody read.
+    fn answer_key_target(
+        &mut self,
+        choice: PromptAction,
+        confirming: Option<(String, PromptAction, i64)>,
+    ) -> Task<Message> {
         self.sync_key_target();
         if !self
             .key_target
             .as_ref()
             .is_some_and(|(_, armed_at)| self.now_ms >= *armed_at)
         {
+            // A press that answered nothing is typing too.
+            self.hold_keys();
             return Task::none();
         }
         let Some(card) = self.key_target_card() else {
@@ -705,6 +755,31 @@ impl App {
             return Task::none();
         };
         let prompt_id = ev.prompt_id.clone();
+        if verdict.scope.is_some() {
+            let confirmed = confirming.is_some_and(|(id, first, at)| {
+                id == prompt_id && first == choice && self.now_ms.saturating_sub(at) <= CONFIRM_MS
+            });
+            if !confirmed {
+                let key = if choice == PromptAction::AllowProgram {
+                    "log_confirm_allow_program"
+                } else {
+                    "log_confirm_block_program"
+                };
+                let line = t_fmt(
+                    key,
+                    &[(
+                        "consequence",
+                        &views::prompts::action_consequence(
+                            choice,
+                            &views::prompts::program_label(ev),
+                        ),
+                    )],
+                );
+                self.pending_always = Some((prompt_id, choice, self.now_ms));
+                self.log.info(line, self.now_ms);
+                return Task::none();
+            }
+        }
         self.update(Message::SubmitVerdict {
             prompt_id,
             action: verdict.action,

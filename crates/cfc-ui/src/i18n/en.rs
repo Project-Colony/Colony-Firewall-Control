@@ -12,8 +12,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("hint_keys_title", "Keys answer the top prompt:"),
     ("hint_allow_once", "A  allow once"),
     ("hint_block_once", "D  block for now"),
-    ("hint_allow_program", "Shift+A  always allow program"),
-    ("hint_block_program", "Shift+D  always block program"),
+    ("hint_allow_program", "Shift+A twice  always allow program"),
+    ("hint_block_program", "Shift+D twice  always block program"),
     // Header and status log
     ("title_prompts", "Pending prompts"),
     ("title_live", "Live connections"),
@@ -57,6 +57,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "log_waiting_for_admin",
         "Waiting for administrator authorization...",
+    ),
+    (
+        "log_confirm_allow_program",
+        "press Shift+A again to confirm: {consequence}",
+    ),
+    (
+        "log_confirm_block_program",
+        "press Shift+D again to confirm: {consequence}",
     ),
     ("log_enforcement_paused", "enforcement paused - {resume}"),
     ("log_enforcement_resumed", "enforcement resumed"),
@@ -118,8 +126,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "prompts_empty_keys",
-        "Keyboard, on the top prompt: A allow once / D block for now; Shift+A always allow \
-         this program, Shift+D always block it.",
+        "Keyboard, on the top prompt: A allow once / D block for now; Shift+A twice always \
+         allows this program, Shift+D twice always blocks it.",
     ),
     ("prompt_row_program", "Program"),
     ("prompt_row_path", "Path"),

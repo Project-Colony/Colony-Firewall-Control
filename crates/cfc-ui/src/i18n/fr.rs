@@ -12,8 +12,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("hint_keys_title", "Touches pour la demande du haut :"),
     ("hint_allow_once", "A  autoriser une fois"),
     ("hint_block_once", "D  bloquer pour l'instant"),
-    ("hint_allow_program", "Maj+A  toujours autoriser"),
-    ("hint_block_program", "Maj+D  toujours bloquer"),
+    ("hint_allow_program", "Maj+A deux fois  toujours autoriser"),
+    ("hint_block_program", "Maj+D deux fois  toujours bloquer"),
     // Header and status log
     ("title_prompts", "Demandes en attente"),
     ("title_live", "Connexions en direct"),
@@ -61,6 +61,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "log_waiting_for_admin",
         "En attente de l'autorisation de l'administrateur...",
+    ),
+    (
+        "log_confirm_allow_program",
+        "appuyez à nouveau sur Maj+A pour confirmer : {consequence}",
+    ),
+    (
+        "log_confirm_block_program",
+        "appuyez à nouveau sur Maj+D pour confirmer : {consequence}",
     ),
     ("log_enforcement_paused", "filtrage en pause : {resume}"),
     ("log_enforcement_resumed", "filtrage repris"),
@@ -133,7 +141,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "prompts_empty_keys",
         "Clavier, sur la demande du haut : A autoriser une fois / D bloquer pour l'instant ; \
-         Maj+A toujours autoriser ce programme, Maj+D toujours le bloquer.",
+         Maj+A deux fois pour toujours autoriser ce programme, Maj+D deux fois pour toujours le \
+         bloquer.",
     ),
     ("prompt_row_program", "Programme"),
     ("prompt_row_path", "Chemin"),
