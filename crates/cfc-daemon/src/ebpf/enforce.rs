@@ -184,6 +184,9 @@ pub(super) struct VerdictSink {
     /// read and writes afterwards, so two overlapping runs could finish in the
     /// wrong order and leave the older rule set's answers in the kernel.
     resync: Arc<Mutex<()>>,
+    /// Whether the exec program may precommit denials. Cleared for good by
+    /// [`Self::stop_precommit`]; read and written under `exe_rules_on`'s lock.
+    precommit: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl VerdictSink {
@@ -224,6 +227,7 @@ impl VerdictSink {
             exe_rules_on,
             last_compiled: Arc::new(Mutex::new(None)),
             resync: Arc::new(Mutex::new(())),
+            precommit: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         })
     }
 
@@ -476,8 +480,10 @@ impl VerdictSink {
 
         // The gate the exec program reads before hashing anything.
         if let Some(on) = self.exe_rules_on.as_ref() {
-            let value: u32 = u32::from(written > 0);
-            if let Err(e) = on.lock().set(0, value, 0) {
+            let mut on = on.lock();
+            let allowed = self.precommit.load(std::sync::atomic::Ordering::Relaxed);
+            let value: u32 = u32::from(written > 0 && allowed);
+            if let Err(e) = on.set(0, value, 0) {
                 warn!("could not update the in-kernel exe-rule gate: {e}");
             }
         }
@@ -486,6 +492,26 @@ impl VerdictSink {
             executables = exes.len(),
             "compiled process-wide rules into the kernel"
         );
+    }
+
+    /// Stops the exec program from precommitting denials, for good.
+    ///
+    /// For a host where nothing would evict them on exit: the exit program is
+    /// not attached, or it cannot tell a process's death from a thread's and
+    /// the exit consumer that confirms it is not running. A denial the exec
+    /// program wrote there stays on the pid after the process dies, and a
+    /// later process given that pid inherits it. With the gate shut the exec
+    /// program still clears a pid's entry on exec.
+    pub(super) fn stop_precommit(&self) {
+        let Some(on) = self.exe_rules_on.as_ref() else {
+            return;
+        };
+        let mut on = on.lock();
+        self.precommit
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = on.set(0, 0u32, 0) {
+            warn!("could not close the in-kernel exe-rule gate: {e}");
+        }
     }
 
     /// Evicts a dead pid.

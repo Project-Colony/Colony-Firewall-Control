@@ -861,6 +861,7 @@ pub(super) fn load_and_attach(
         }
     }
 
+    let mut exit_consumer = false;
     if report.exec_tracking && report.exit_tracking {
         let t = table.clone();
         let sink_exit = sink.clone();
@@ -885,6 +886,7 @@ pub(super) fn load_and_attach(
             Ok(task) => {
                 tasks.push(task);
                 tasks.push(spawn_exit_recheck(pending, table.clone(), sink.clone()));
+                exit_consumer = true;
             }
             Err(e) => {
                 // Same reasoning as above: no eviction stream, no kernel
@@ -896,6 +898,21 @@ pub(super) fn load_and_attach(
                 report.exit_tracking = false;
             }
         }
+    }
+
+    // The exec program precommits denials from `EXE_RULES` on its own, and
+    // only an exit path removes them: the exit consumer, or the exit program
+    // alone where it reads `group_dead`. Without either, every short-lived
+    // denied process would leave its denial on a pid for the next owner.
+    let exits_evicted = exit_consumer || (report.exit_tracking && report.exit_precise);
+    if let (Some(sink), false) = (&sink, exits_evicted) {
+        sink.stop_precommit();
+        report.notes.push(
+            "process exits are not tracked, so the exec program no longer \
+             precommits denials; running processes still get them from the \
+             daemon"
+                .to_string(),
+        );
     }
 
     // Denials refused in the kernel never reach NFQUEUE, so this consumer is
