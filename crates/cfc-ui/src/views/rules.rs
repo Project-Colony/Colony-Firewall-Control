@@ -3,23 +3,27 @@ use iced::widget::{button, column, container, pick_list, row, scrollable, text_i
 use iced::{Element, Length};
 use std::cmp::Ordering;
 
-use crate::app::{Message, DELETE_CONFIRM_MS};
+use crate::app::{Message, CONFIRM_MS};
 use crate::editor::{hidden_scope_is_set, hidden_scope_summary, RuleEditor};
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::theme::{self, sz, ui_text};
 
 /// Which column the list is ordered by, and in which direction.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum RuleSort {
-    /// Busiest rules first - the useful default when auditing.
-    #[default]
-    HitsDesc,
-    HitsAsc,
-    CreatedDesc,
-    CreatedAsc,
-    NameAsc,
-    NameDesc,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleSort {
+    pub key: SortKey,
+    pub desc: bool,
+}
+
+/// Busiest rules first - the useful default when auditing.
+impl Default for RuleSort {
+    fn default() -> Self {
+        Self {
+            key: SortKey::Hits,
+            desc: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,34 +34,28 @@ pub enum SortKey {
 }
 
 impl RuleSort {
-    pub fn key(self) -> SortKey {
-        match self {
-            RuleSort::HitsDesc | RuleSort::HitsAsc => SortKey::Hits,
-            RuleSort::CreatedDesc | RuleSort::CreatedAsc => SortKey::Created,
-            RuleSort::NameAsc | RuleSort::NameDesc => SortKey::Name,
-        }
-    }
-
     /// Result of clicking `key`'s header: same column flips direction, a
-    /// new column starts at its most useful direction.
+    /// new column starts at its most useful direction (names A to Z, the
+    /// rest largest first).
     pub fn toggled(self, key: SortKey) -> RuleSort {
-        match (key, self) {
-            (SortKey::Hits, RuleSort::HitsDesc) => RuleSort::HitsAsc,
-            (SortKey::Hits, _) => RuleSort::HitsDesc,
-            (SortKey::Created, RuleSort::CreatedDesc) => RuleSort::CreatedAsc,
-            (SortKey::Created, _) => RuleSort::CreatedDesc,
-            (SortKey::Name, RuleSort::NameAsc) => RuleSort::NameDesc,
-            (SortKey::Name, _) => RuleSort::NameAsc,
+        if self.key == key {
+            Self {
+                desc: !self.desc,
+                ..self
+            }
+        } else {
+            Self {
+                key,
+                desc: key != SortKey::Name,
+            }
         }
     }
 
     fn arrow(self, key: SortKey) -> &'static str {
-        if self.key() != key {
-            return "";
-        }
-        match self {
-            RuleSort::HitsDesc | RuleSort::CreatedDesc | RuleSort::NameDesc => " ▼",
-            RuleSort::HitsAsc | RuleSort::CreatedAsc | RuleSort::NameAsc => " ▲",
+        match (self.key == key, self.desc) {
+            (false, _) => "",
+            (true, true) => " ▼",
+            (true, false) => " ▲",
         }
     }
 }
@@ -65,21 +63,23 @@ impl RuleSort {
 /// Total order over rules. Ties always break on id so the table never
 /// reshuffles between refreshes.
 pub fn compare_rules(a: &proto::RuleInfo, b: &proto::RuleInfo, sort: RuleSort) -> Ordering {
-    let primary = match sort {
-        RuleSort::HitsDesc => b.hit_count.cmp(&a.hit_count),
-        RuleSort::HitsAsc => a.hit_count.cmp(&b.hit_count),
-        RuleSort::CreatedDesc => b.created_at_unix_ms.cmp(&a.created_at_unix_ms),
-        RuleSort::CreatedAsc => a.created_at_unix_ms.cmp(&b.created_at_unix_ms),
-        RuleSort::NameAsc => a
+    let primary = match sort.key {
+        SortKey::Hits => a.hit_count.cmp(&b.hit_count),
+        SortKey::Created => a.created_at_unix_ms.cmp(&b.created_at_unix_ms),
+        // Byte by byte: the list is sorted on every frame, and lowercased
+        // copies cost two allocations per comparison.
+        SortKey::Name => a
             .name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase()),
-        RuleSort::NameDesc => b
-            .name
-            .to_ascii_lowercase()
-            .cmp(&a.name.to_ascii_lowercase()),
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase())),
     };
-    primary.then_with(|| a.id.cmp(&b.id))
+    if sort.desc {
+        primary.reverse()
+    } else {
+        primary
+    }
+    .then_with(|| a.id.cmp(&b.id))
 }
 
 pub struct ListArgs<'a> {
@@ -105,26 +105,42 @@ pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
         .into()
 }
 
+/// Case-insensitive (ASCII) substring match on name, program and
+/// destination, without allocating: it runs on every rule, every frame.
 pub fn rule_matches_filter(r: &proto::RuleInfo, needle: &str) -> bool {
-    let n = needle.trim().to_ascii_lowercase();
-    if n.is_empty() {
-        return true;
-    }
-    if r.name.to_ascii_lowercase().contains(&n) {
-        return true;
-    }
-    if let Some(s) = r.scope.as_ref() {
-        if s.exe_path.to_ascii_lowercase().contains(&n) {
-            return true;
-        }
-        if s.dst_host.to_ascii_lowercase().contains(&n) {
-            return true;
-        }
-        if s.dst_net.to_ascii_lowercase().contains(&n) {
-            return true;
-        }
-    }
-    false
+    let n = needle.trim().as_bytes();
+    let has = |hay: &str| {
+        hay.as_bytes()
+            .windows(n.len())
+            .any(|w| w.eq_ignore_ascii_case(n))
+    };
+    n.is_empty()
+        || has(&r.name)
+        || r.scope
+            .as_ref()
+            .is_some_and(|s| has(&s.exe_path) || has(&s.dst_host) || has(&s.dst_net))
+}
+
+/// Most rule rows built per frame. iced rebuilds and lays out the view
+/// after every message, live events included, so an imported ruleset of
+/// thousands made the whole window lag. The search box reaches the rest.
+pub const MAX_RULE_ROWS: usize = 200;
+
+/// The rules matching `filter` in `sort` order, cut to [`MAX_RULE_ROWS`],
+/// and how many matched in all.
+pub fn visible_rules<'a>(
+    rules: &'a [proto::RuleInfo],
+    filter: &str,
+    sort: RuleSort,
+) -> (Vec<&'a proto::RuleInfo>, usize) {
+    let mut matching: Vec<&proto::RuleInfo> = rules
+        .iter()
+        .filter(|r| rule_matches_filter(r, filter))
+        .collect();
+    matching.sort_by(|a, b| compare_rules(a, b, sort));
+    let total = matching.len();
+    matching.truncate(MAX_RULE_ROWS);
+    (matching, total)
 }
 
 fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
@@ -137,11 +153,7 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
         ..
     } = args;
 
-    let mut filtered: Vec<&proto::RuleInfo> = rules
-        .iter()
-        .filter(|r| rule_matches_filter(r, filter))
-        .collect();
-    filtered.sort_by(|a, b| compare_rules(a, b, sort));
+    let (filtered, matching) = visible_rules(rules, filter, sort);
 
     let toolbar = row![
         button(ui_text(t("rules_add")).size(sz(12)))
@@ -161,7 +173,7 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
             t_fmt(
                 "rules_count_filtered",
                 &[
-                    ("shown", &filtered.len().to_string()),
+                    ("shown", &matching.to_string()),
                     ("count", &rules.len().to_string()),
                 ],
             )
@@ -227,10 +239,23 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
     .padding([0, 6])
     .align_y(iced::Alignment::Center);
 
-    let rows: Vec<Element<'_, Message>> = filtered
+    let mut rows: Vec<Element<'_, Message>> = filtered
         .iter()
         .map(|r| rule_row(r, pending_delete, now_ms))
         .collect();
+    if matching > filtered.len() {
+        rows.push(
+            ui_text(t_fmt(
+                "rules_truncated",
+                &[
+                    ("shown", &filtered.len().to_string()),
+                    ("count", &matching.to_string()),
+                ],
+            ))
+            .size(sz(11))
+            .into(),
+        );
+    }
 
     column![
         toolbar,
@@ -268,9 +293,9 @@ fn rule_row<'a>(
     };
 
     // Two-step delete: the first click arms this row, a second click
-    // within DELETE_CONFIRM_MS actually removes the rule.
+    // within CONFIRM_MS actually removes the rule.
     let armed = pending_delete
-        .is_some_and(|(id, at)| *id == r.id && now_ms.saturating_sub(*at) <= DELETE_CONFIRM_MS);
+        .is_some_and(|(id, at)| *id == r.id && now_ms.saturating_sub(*at) <= CONFIRM_MS);
     let delete_label = t(if armed {
         "rules_confirm_delete"
     } else {
@@ -339,51 +364,60 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
             .padding([4, 10])
             .on_press(Message::CloseEditor)
             .style(iced::widget::button::secondary),
-        button(ui_text(t("editor_save")).size(sz(12)))
-            .padding([4, 12])
-            .on_press(Message::SaveRule)
-            .style(iced::widget::button::primary),
+        button(
+            ui_text(t(if ed.saving.is_some() {
+                "editor_saving"
+            } else {
+                "editor_save"
+            }))
+            .size(sz(12))
+        )
+        .padding([4, 12])
+        .on_press_maybe(ed.saving.is_none().then_some(Message::SaveRule))
+        .style(iced::widget::button::primary),
     ]
     .spacing(8)
     .padding(6)
     .align_y(iced::Alignment::Center);
 
-    let name_field = labeled_input(t("editor_name"), &ed.name, Message::EditorName, "ui-added");
+    // A rule stored with a prompt's answer is named by the daemon: the
+    // verdict carries no name, and a typed one would be dropped. Shown, not
+    // editable, until the editor stops answering the prompt.
+    let name_field = match &ed.prompt_id {
+        Some(id) => column![
+            ui_text(t("editor_name_from_daemon")).size(sz(11)),
+            text_input(&format!("user prompt {id}"), "")
+                .font(colony_ui::ui_font())
+                .padding(6)
+                .size(sz(13)),
+        ]
+        .spacing(3)
+        .into(),
+        None => labeled_input(t("editor_name"), &ed.name, Message::EditorName, "ui-added"),
+    };
 
-    let action_pick = pick_list(
-        [
-            ActionOption::Allow,
-            ActionOption::Deny,
-            ActionOption::Reject,
-        ],
-        Some(ActionOption::from(ed.action)),
-        |a| Message::EditorAction(a.into()),
-    )
+    let action_pick = pick_list(ACTIONS, selected(&ACTIONS, ed.action), |c| {
+        Message::EditorAction(c.0)
+    })
+    .placeholder(t("editor_not_listed"))
     .font(colony_ui::ui_font())
     .text_size(sz(13));
     // Once is intentionally absent: the daemon rejects a persisted Once
     // rule, so offering it here would only produce an error.
-    let duration_pick = pick_list(
-        if ed.duration == proto::Duration::Seconds {
-            vec![DurationOption::Seconds, DurationOption::UntilRestart]
-        } else {
-            vec![DurationOption::UntilRestart, DurationOption::Always]
-        },
-        Some(DurationOption::from(ed.duration)),
-        |d| Message::EditorDuration(d.into()),
-    )
-    .font(colony_ui::ui_font())
-    .text_size(sz(13));
-    let protocol_pick = pick_list(
-        [
-            ProtoOption::Any,
-            ProtoOption::Tcp,
-            ProtoOption::Udp,
-            ProtoOption::Icmp,
-        ],
-        Some(ProtoOption::from(ed.protocol)),
-        |p| Message::EditorProtocol(p.into()),
-    )
+    let durations = if ed.duration == proto::Duration::Seconds {
+        vec![TIMED, UNTIL_RESTART]
+    } else {
+        vec![UNTIL_RESTART, ALWAYS]
+    };
+    let duration_now = selected(&durations, ed.duration);
+    let duration_pick = pick_list(durations, duration_now, |c| Message::EditorDuration(c.0))
+        .placeholder(t("editor_not_listed"))
+        .font(colony_ui::ui_font())
+        .text_size(sz(13));
+    let protocol_pick = pick_list(PROTOCOLS, selected(&PROTOCOLS, ed.protocol), |c| {
+        Message::EditorProtocol(c.0)
+    })
+    .placeholder(t("editor_not_listed"))
     .font(colony_ui::ui_font())
     .text_size(sz(13));
 
@@ -394,6 +428,13 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
     ]
     .spacing(12);
 
+    // Save on a customized prompt also answers the waiting connection; say
+    // so, since the title reads like a plain new rule.
+    let answers_prompt: Element<'_, Message> = if ed.prompt_id.is_some() {
+        ui_text(t("editor_answers_prompt")).size(sz(11)).into()
+    } else {
+        Space::new().into()
+    };
     let scope_intro = ui_text(t("editor_scope_intro")).size(sz(11));
     let exe_field = labeled_input(
         t("editor_exe"),
@@ -407,7 +448,11 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
             .into()
     } else {
         column![
-            ui_text(t_fmt("editor_legacy_hostname", &[("host", &ed.dst_host)])).size(sz(11)),
+            ui_text(t_fmt(
+                "editor_legacy_hostname",
+                &[("host", &convert::display_safe(&ed.dst_host))]
+            ))
+            .size(sz(11)),
             button(ui_text(t("editor_remove_hostname")).size(sz(12)))
                 .on_press(Message::EditorDstHost(String::new())),
         ]
@@ -439,11 +484,15 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
     // This rule restricts more than the fields above can show. Saving keeps
     // those predicates, but the user should know they are there rather than
     // read the visible fields as the whole rule.
-    let carried: Element<'_, Message> = if hidden_scope_is_set(&ed.carried_scope) {
+    let kept = proto::RuleScope {
+        exe_sha256: ed.saved_digest(&ed.exe),
+        ..ed.carried_scope.clone()
+    };
+    let carried: Element<'_, Message> = if hidden_scope_is_set(&kept) {
         container(
             ui_text(t_fmt(
                 "editor_carried",
-                &[("scope", &hidden_scope_summary(&ed.carried_scope))],
+                &[("scope", &hidden_scope_summary(&kept))],
             ))
             .size(sz(11)),
         )
@@ -458,6 +507,7 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
     container(scrollable(
         column![
             title,
+            answers_prompt,
             name_field,
             policy_row,
             scope_intro,
@@ -502,131 +552,77 @@ fn labeled<'a>(field: Element<'a, Message>, label: &'a str, width: f32) -> Eleme
     .into()
 }
 
-/// Wraps Option<proto::Protocol> so iced's pick_list can show "Any".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProtoOption {
-    Any,
-    Tcp,
-    Udp,
-    Icmp,
-}
+/// A pick-list entry: a proto value and the i18n key of its label. The
+/// proto enums live in another crate, so they cannot implement `Display`
+/// here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Choice<T>(T, &'static str);
 
-impl From<Option<proto::Protocol>> for ProtoOption {
-    fn from(v: Option<proto::Protocol>) -> Self {
-        match v {
-            None => ProtoOption::Any,
-            Some(proto::Protocol::Tcp) => ProtoOption::Tcp,
-            Some(proto::Protocol::Udp) => ProtoOption::Udp,
-            Some(proto::Protocol::Icmp) => ProtoOption::Icmp,
-            _ => ProtoOption::Any,
-        }
-    }
-}
-
-impl From<ProtoOption> for Option<proto::Protocol> {
-    fn from(v: ProtoOption) -> Self {
-        match v {
-            ProtoOption::Any => None,
-            ProtoOption::Tcp => Some(proto::Protocol::Tcp),
-            ProtoOption::Udp => Some(proto::Protocol::Udp),
-            ProtoOption::Icmp => Some(proto::Protocol::Icmp),
-        }
-    }
-}
-
-impl std::fmt::Display for ProtoOption {
+impl<T> std::fmt::Display for Choice<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            ProtoOption::Any => t("protocol_any"),
-            ProtoOption::Tcp => "TCP",
-            ProtoOption::Udp => "UDP",
-            ProtoOption::Icmp => "ICMP",
-        })
+        f.write_str(t(self.1))
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActionOption {
-    Allow,
-    Deny,
-    Reject,
-}
+const ACTIONS: [Choice<proto::Action>; 3] = [
+    Choice(proto::Action::Allow, "option_allow"),
+    Choice(proto::Action::Deny, "option_deny"),
+    Choice(proto::Action::Reject, "option_reject"),
+];
+const PROTOCOLS: [Choice<Option<proto::Protocol>>; 4] = [
+    Choice(None, "protocol_any"),
+    Choice(Some(proto::Protocol::Tcp), "protocol_tcp"),
+    Choice(Some(proto::Protocol::Udp), "protocol_udp"),
+    Choice(Some(proto::Protocol::Icmp), "protocol_icmp"),
+];
+const TIMED: Choice<proto::Duration> = Choice(proto::Duration::Seconds, "option_timed");
+const UNTIL_RESTART: Choice<proto::Duration> =
+    Choice(proto::Duration::UntilRestart, "option_until_restart");
+const ALWAYS: Choice<proto::Duration> = Choice(proto::Duration::Always, "option_always");
 
-impl From<proto::Action> for ActionOption {
-    fn from(v: proto::Action) -> Self {
-        match v {
-            proto::Action::Deny => ActionOption::Deny,
-            proto::Action::Reject => ActionOption::Reject,
-            _ => ActionOption::Allow,
-        }
-    }
-}
-
-impl From<ActionOption> for proto::Action {
-    fn from(v: ActionOption) -> Self {
-        match v {
-            ActionOption::Allow => proto::Action::Allow,
-            ActionOption::Deny => proto::Action::Deny,
-            ActionOption::Reject => proto::Action::Reject,
-        }
-    }
-}
-
-impl std::fmt::Display for ActionOption {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            ActionOption::Allow => t("option_allow"),
-            ActionOption::Deny => t("option_deny"),
-            ActionOption::Reject => t("option_reject"),
-        })
-    }
-}
-
-/// Shared with the prompt cards, which offer the same three choices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DurationOption {
-    Seconds,
-    Once,
-    UntilRestart,
-    Always,
-}
-
-impl From<proto::Duration> for DurationOption {
-    fn from(v: proto::Duration) -> Self {
-        match v {
-            proto::Duration::Seconds => DurationOption::Seconds,
-            proto::Duration::Once => DurationOption::Once,
-            proto::Duration::UntilRestart => DurationOption::UntilRestart,
-            _ => DurationOption::Always,
-        }
-    }
-}
-
-impl From<DurationOption> for proto::Duration {
-    fn from(v: DurationOption) -> Self {
-        match v {
-            DurationOption::Seconds => proto::Duration::Seconds,
-            DurationOption::Once => proto::Duration::Once,
-            DurationOption::UntilRestart => proto::Duration::UntilRestart,
-            DurationOption::Always => proto::Duration::Always,
-        }
-    }
-}
-
-impl std::fmt::Display for DurationOption {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            DurationOption::Seconds => t("option_timed"),
-            DurationOption::Once => t("option_once"),
-            DurationOption::UntilRestart => t("option_until_restart"),
-            DurationOption::Always => t("option_always"),
-        })
-    }
+/// The entry for `value`, or none: a value the list does not offer (a
+/// stored `other` protocol, an unset action) must not be shown under another
+/// entry's label. The picker shows "(not listed)" for it, and Save sends it
+/// back unchanged.
+fn selected<T: Copy + PartialEq>(choices: &[Choice<T>], value: T) -> Option<Choice<T>> {
+    choices.iter().copied().find(|c| c.0 == value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_the_list_does_not_offer_is_not_shown_as_another() {
+        assert_eq!(
+            selected(&PROTOCOLS, Some(proto::Protocol::Other)),
+            None,
+            "Save sends Other back; the picker must not say Any"
+        );
+        assert_eq!(
+            selected(&PROTOCOLS, None).map(|c| c.to_string()),
+            Some("Any".to_string())
+        );
+        assert_eq!(selected(&ACTIONS, proto::Action::Unspecified), None);
+        assert_eq!(
+            selected(&ACTIONS, proto::Action::Reject).map(|c| c.to_string()),
+            Some("Reject".to_string())
+        );
+        assert_eq!(
+            selected(&[UNTIL_RESTART, ALWAYS], proto::Duration::Seconds),
+            None
+        );
+    }
+
+    const fn by(key: SortKey, desc: bool) -> RuleSort {
+        RuleSort { key, desc }
+    }
+    const HITS_DESC: RuleSort = by(SortKey::Hits, true);
+    const HITS_ASC: RuleSort = by(SortKey::Hits, false);
+    const CREATED_DESC: RuleSort = by(SortKey::Created, true);
+    const CREATED_ASC: RuleSort = by(SortKey::Created, false);
+    const NAME_ASC: RuleSort = by(SortKey::Name, false);
+    const NAME_DESC: RuleSort = by(SortKey::Name, true);
 
     fn rule(id: &str, name: &str, hits: u64, created: i64) -> proto::RuleInfo {
         proto::RuleInfo {
@@ -672,10 +668,10 @@ mod tests {
             rule("b", "bravo", 50, 50),
             rule("c", "charlie", 0, 300),
         ];
-        assert_eq!(sorted(&rules, RuleSort::HitsDesc), ["b", "a", "c"]);
-        assert_eq!(sorted(&rules, RuleSort::HitsAsc), ["c", "a", "b"]);
-        assert_eq!(sorted(&rules, RuleSort::CreatedDesc), ["c", "a", "b"]);
-        assert_eq!(sorted(&rules, RuleSort::CreatedAsc), ["b", "a", "c"]);
+        assert_eq!(sorted(&rules, HITS_DESC), ["b", "a", "c"]);
+        assert_eq!(sorted(&rules, HITS_ASC), ["c", "a", "b"]);
+        assert_eq!(sorted(&rules, CREATED_DESC), ["c", "a", "b"]);
+        assert_eq!(sorted(&rules, CREATED_ASC), ["b", "a", "c"]);
     }
 
     #[test]
@@ -685,41 +681,38 @@ mod tests {
             rule("2", "apple", 0, 0),
             rule("3", "Mango", 0, 0),
         ];
-        assert_eq!(sorted(&rules, RuleSort::NameAsc), ["2", "3", "1"]);
-        assert_eq!(sorted(&rules, RuleSort::NameDesc), ["1", "3", "2"]);
+        assert_eq!(sorted(&rules, NAME_ASC), ["2", "3", "1"]);
+        assert_eq!(sorted(&rules, NAME_DESC), ["1", "3", "2"]);
     }
 
     #[test]
     fn ties_break_on_id_so_the_table_is_stable() {
         let rules = vec![rule("z", "same", 7, 1), rule("a", "same", 7, 1)];
-        assert_eq!(sorted(&rules, RuleSort::HitsDesc), ["a", "z"]);
-        assert_eq!(sorted(&rules, RuleSort::CreatedDesc), ["a", "z"]);
+        assert_eq!(sorted(&rules, HITS_DESC), ["a", "z"]);
+        assert_eq!(sorted(&rules, CREATED_DESC), ["a", "z"]);
     }
 
     #[test]
     fn clicking_a_header_flips_only_its_own_column() {
-        assert_eq!(RuleSort::HitsDesc.toggled(SortKey::Hits), RuleSort::HitsAsc);
-        assert_eq!(RuleSort::HitsAsc.toggled(SortKey::Hits), RuleSort::HitsDesc);
+        assert_eq!(HITS_DESC.toggled(SortKey::Hits), HITS_ASC);
+        assert_eq!(HITS_ASC.toggled(SortKey::Hits), HITS_DESC);
         // Switching columns starts at the most useful direction.
-        assert_eq!(
-            RuleSort::HitsAsc.toggled(SortKey::Created),
-            RuleSort::CreatedDesc
-        );
-        assert_eq!(RuleSort::HitsDesc.toggled(SortKey::Name), RuleSort::NameAsc);
-        assert_eq!(RuleSort::NameAsc.toggled(SortKey::Name), RuleSort::NameDesc);
+        assert_eq!(HITS_ASC.toggled(SortKey::Created), CREATED_DESC);
+        assert_eq!(HITS_DESC.toggled(SortKey::Name), NAME_ASC);
+        assert_eq!(NAME_ASC.toggled(SortKey::Name), NAME_DESC);
     }
 
     #[test]
     fn default_sort_is_busiest_first() {
-        assert_eq!(RuleSort::default(), RuleSort::HitsDesc);
-        assert_eq!(RuleSort::default().key(), SortKey::Hits);
+        assert_eq!(RuleSort::default(), HITS_DESC);
+        assert_eq!(RuleSort::default().key, SortKey::Hits);
     }
 
     #[test]
     fn arrow_only_marks_the_active_column() {
-        assert_eq!(RuleSort::HitsDesc.arrow(SortKey::Hits), " ▼");
-        assert_eq!(RuleSort::HitsAsc.arrow(SortKey::Hits), " ▲");
-        assert_eq!(RuleSort::HitsDesc.arrow(SortKey::Name), "");
+        assert_eq!(HITS_DESC.arrow(SortKey::Hits), " ▼");
+        assert_eq!(HITS_ASC.arrow(SortKey::Hits), " ▲");
+        assert_eq!(HITS_DESC.arrow(SortKey::Name), "");
     }
 
     #[test]
@@ -731,5 +724,30 @@ mod tests {
         assert!(rule_matches_filter(&r, "/usr/bin"));
         assert!(rule_matches_filter(&r, "example.com"));
         assert!(!rule_matches_filter(&r, "firefox"));
+        assert!(rule_matches_filter(&r, " Let Curl "));
+        assert!(
+            !rule_matches_filter(&r, &"x".repeat(200)),
+            "longer than any field"
+        );
+    }
+
+    #[test]
+    fn a_large_ruleset_builds_a_bounded_number_of_rows() {
+        let rules: Vec<proto::RuleInfo> = (0..MAX_RULE_ROWS as u64 + 50)
+            .map(|i| rule(&format!("{i:04}"), &format!("rule {i}"), i, 0))
+            .collect();
+        let (shown, matching) = visible_rules(&rules, "", HITS_DESC);
+        assert_eq!(matching, rules.len());
+        assert_eq!(shown.len(), MAX_RULE_ROWS);
+        assert_eq!(
+            shown[0].hit_count,
+            MAX_RULE_ROWS as u64 + 49,
+            "busiest first"
+        );
+
+        let (shown, matching) = visible_rules(&rules, "rule 24", HITS_DESC);
+        // "rule 24" and "rule 240" .. "rule 249".
+        assert_eq!(matching, 11);
+        assert_eq!(shown.len(), 11);
     }
 }

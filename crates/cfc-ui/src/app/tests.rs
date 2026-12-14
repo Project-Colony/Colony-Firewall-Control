@@ -1,6 +1,6 @@
 use super::*;
 use crate::editor::build_rule_from_editor;
-use crate::editor::tests::prompt_event;
+use crate::editor::tests::{editor_with_scope, prompt_event};
 use crate::status_log;
 
 #[test]
@@ -74,6 +74,59 @@ fn live_seeded_rule_is_sent_or_reported() {
     }
 }
 
+/// A new rule has no id, so every save that reaches the daemon stores
+/// another copy: a second click during the password dialog left a
+/// duplicate Allow behind the one the user later deleted.
+#[test]
+fn a_new_rule_is_sent_once_while_its_save_is_in_flight() {
+    let (mut app, _) = App::new(Startup::default());
+    app.editor = Some(editor_with_scope());
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+    let save = app.editor.as_ref().unwrap().saving.expect("in flight");
+    assert_eq!(app.update(Message::SaveRule).units(), 0, "in flight");
+
+    // A rule toggled in the list meanwhile reports on its own.
+    let _ = app.update(Message::RuleToggled(Err("dialog dismissed".into())));
+    assert_eq!(app.update(Message::SaveRule).units(), 0, "still in flight");
+    let _ = app.update(Message::RuleToggled(Ok("rule saved".into())));
+    assert!(app.editor.is_some(), "a toggle does not close the editor");
+
+    let _ = app.update(Message::RuleSaved(save, Err("dialog dismissed".into())));
+    assert!(app.editor.as_ref().unwrap().saving.is_none());
+    assert_eq!(app.update(Message::SaveRule).units(), 1, "can be retried");
+}
+
+/// The user closed the editor during the password dialog and opened
+/// another: the first save's result belongs to neither.
+#[test]
+fn a_save_result_reaches_only_the_editor_that_sent_it() {
+    let (mut app, _) = App::new(Startup::default());
+    app.editor = Some(editor_with_scope());
+    let _ = app.update(Message::SaveRule);
+    let first = app.editor.as_ref().unwrap().saving.unwrap();
+    let _ = app.update(Message::CloseEditor);
+    app.editor = Some(editor_with_scope());
+    let _ = app.update(Message::SaveRule);
+
+    let _ = app.update(Message::RuleSaved(first, Err("dismissed".into())));
+    let open = app.editor.as_ref().unwrap();
+    assert!(open.saving.is_some(), "its own save is still in flight");
+    assert!(open.validation.is_none());
+    let _ = app.update(Message::RuleSaved(first, Ok("rule saved".into())));
+    assert!(app.editor.is_some(), "not closed by another save");
+}
+
+#[test]
+fn only_an_allow_for_every_program_waits_on_the_administrator() {
+    let mut ed = editor_with_scope();
+    assert!(!asks_for_admin(&build_rule_from_editor(&ed).unwrap()));
+    ed.exe.clear();
+    ed.dst_port = "443".into();
+    assert!(asks_for_admin(&build_rule_from_editor(&ed).unwrap()));
+    ed.action = proto::Action::Deny;
+    assert!(!asks_for_admin(&build_rule_from_editor(&ed).unwrap()));
+}
+
 #[test]
 fn a_failed_connection_logs_the_actionable_reason_once() {
     let detail = "permission denied on /run/colony-firewall/cfc.sock - add your user to \
@@ -106,13 +159,18 @@ fn a_read_only_refusal_stays_on_screen_until_a_change_goes_through() {
          the installed Colony Firewall app and tray, or from root (sudo cfc ...).",
         cfc_client::READ_ONLY_DENIAL
     );
-    let _ = app.update(Message::RuleSaved(Err(refusal.clone())));
+    let _ = app.update(Message::RuleSaved(0, Err(refusal.clone())));
     let shown = app.read_only.clone().expect("the refusal is kept");
     assert!(shown.contains("is not an installed"), "{shown}");
     assert!(
         shown.ends_with("(sudo cfc ...)."),
         "the advice is cut: {shown}"
     );
+
+    // A refused enable/disable toggle says the same.
+    app.read_only = None;
+    let _ = app.update(Message::RuleToggled(Err(refusal.clone())));
+    assert!(app.read_only.is_some());
 
     // An upgraded app learns it from the prompt stream instead.
     app.read_only = None;
@@ -167,6 +225,113 @@ fn an_expired_prompt_keeps_its_customization_as_a_new_rule() {
     assert_eq!(app.update(Message::SaveRule).units(), 1);
 }
 
+/// "curl may reach the LAN only" must not let the prompted connection to
+/// the internet out.
+#[test]
+fn a_narrowed_customization_leaves_the_flow_it_excludes_to_its_card() {
+    let (mut app, _) = App::new(Startup::default());
+    let event = prompt_event();
+    app.prompts.push(PromptCard::new(event.clone(), 0));
+    let _ = app.update(Message::CustomizePromptRule(event.prompt_id.clone()));
+    let _ = app.update(Message::EditorDstNet("10.0.0.0/8".into()));
+
+    assert_eq!(app.update(Message::SaveRule).units(), 0, "no verdict sent");
+    assert!(!app.prompts[0].submitting, "the card waits for its answer");
+    let ed = app.editor.as_ref().unwrap();
+    assert!(ed.prompt_id.is_none(), "the editor is a plain new rule now");
+    assert!(
+        ed.validation
+            .as_deref()
+            .is_some_and(|v| v.contains("does not cover")),
+        "{:?}",
+        ed.validation
+    );
+
+    // A second Save stores the rule and still leaves the flow alone.
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+    assert!(!app.prompts[0].submitting);
+}
+
+#[test]
+fn a_save_that_sends_nothing_does_not_say_it_waits_for_an_administrator() {
+    let waiting = |app: &App| {
+        app.log
+            .iter()
+            .any(|e| e.display().contains("administrator authorization"))
+    };
+    let (mut app, _) = App::new(Startup::default());
+    let event = prompt_event();
+    app.prompts.push(PromptCard::new(event.clone(), 0));
+    let _ = app.update(Message::CustomizePromptRule(event.prompt_id.clone()));
+    let _ = app.update(Message::EditorExe(String::new()));
+    let _ = app.update(Message::EditorDstNet("10.0.0.0/8".into()));
+    assert_eq!(app.update(Message::SaveRule).units(), 0);
+    assert!(!waiting(&app));
+    // The second Save sends the Allow for every program.
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+    assert!(waiting(&app));
+}
+
+#[test]
+fn a_customization_that_covers_the_flow_answers_it() {
+    let (mut app, _) = App::new(Startup::default());
+    let event = prompt_event();
+    app.prompts.push(PromptCard::new(event.clone(), 0));
+    let _ = app.update(Message::CustomizePromptRule(event.prompt_id.clone()));
+    let _ = app.update(Message::EditorDstNet("93.184.216.0/24".into()));
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+    assert!(app.prompts[0].submitting, "the verdict answers the card");
+}
+
+#[test]
+fn a_customization_the_daemon_was_too_late_for_stays_open_as_a_new_rule() {
+    let (mut app, _) = App::new(Startup::default());
+    let event = prompt_event();
+    app.prompts.push(PromptCard::new(event.clone(), 0));
+    let _ = app.update(Message::CustomizePromptRule(event.prompt_id.clone()));
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+
+    let save = app.editor.as_ref().unwrap().saving.unwrap();
+    let _ = app.update(Message::PromptRuleSaved(
+        save,
+        Ok(done(&event.prompt_id, false, true)),
+    ));
+    assert!(app.prompts.is_empty(), "the daemon answered the prompt");
+    let ed = app
+        .editor
+        .as_ref()
+        .expect("the rule the user built is kept");
+    assert!(ed.prompt_id.is_none());
+    assert!(ed
+        .validation
+        .as_deref()
+        .is_some_and(|v| v.contains("no rule was stored")));
+    assert_eq!(app.update(Message::SaveRule).units(), 1, "Save stores it");
+}
+
+fn done(prompt_id: &str, accepted: bool, wanted_rule: bool) -> VerdictDone {
+    VerdictDone {
+        prompt_id: prompt_id.into(),
+        accepted,
+        wanted_rule,
+        note: None,
+    }
+}
+
+#[test]
+fn only_a_verdict_that_asked_for_a_rule_refreshes_the_rule_list() {
+    let (mut app, _) = App::new(Startup::default());
+    app.prompts
+        .push(PromptCard::new(prompt("once", "/usr/bin/curl"), 0));
+    app.prompts
+        .push(PromptCard::new(prompt("always", "/usr/bin/curl"), 0));
+    let once = app.update(Message::VerdictSubmitted(Ok(done("once", true, false))));
+    assert_eq!(once.units(), 0, "Allow once stores no rule");
+    let always = app.update(Message::VerdictSubmitted(Ok(done("always", true, true))));
+    assert_eq!(always.units(), 1, "ListRules");
+    assert!(app.prompts.is_empty());
+}
+
 #[test]
 fn a_verdict_that_was_not_applied_leaves_the_prompt_answerable() {
     let (mut app, _) = App::new(Startup::default());
@@ -197,29 +362,173 @@ fn a_verdict_that_was_not_applied_leaves_the_prompt_answerable() {
 }
 
 #[test]
+fn a_replayed_prompt_keeps_its_one_card() {
+    let (mut app, _) = App::new(Startup::default());
+    let _ = app.update(Message::PromptEvent(prompt("p", "/usr/bin/curl")));
+    let _ = app.update(Message::PromptEvent(prompt("p", "/usr/bin/curl")));
+    assert_eq!(app.prompts.len(), 1);
+}
+
+#[test]
 fn a_first_prompt_raises_the_window_and_a_burst_does_not() {
     // 0 -> 1 is the interruption worth stealing focus for.
-    assert_eq!(prompt_attention(0, false), Attention::TabAndRaise);
+    assert!(should_raise(0, false));
     // 1 -> 2, 2 -> 3: the user already knows about the queue, and a tab
     // switch under their cursor would turn a click into a verdict.
-    assert_eq!(prompt_attention(1, false), Attention::None);
-    assert_eq!(prompt_attention(9, false), Attention::None);
+    assert!(!should_raise(1, false));
+    assert!(!should_raise(9, false));
     // Drained and refilled: a genuinely new interruption.
-    assert_eq!(prompt_attention(0, false), Attention::TabAndRaise);
+    assert!(should_raise(0, false));
 }
 
 #[test]
 fn an_open_rule_editor_suppresses_the_raise_and_the_tab_switch() {
     // Yanking the tab out from under a half-filled form loses it.
-    assert_eq!(prompt_attention(0, true), Attention::None);
-    assert_eq!(prompt_attention(3, true), Attention::None);
+    assert!(!should_raise(0, true));
+    assert!(!should_raise(3, true));
 }
 
 fn key(c: &str, modifiers: keyboard::Modifiers) -> KeyPress {
     KeyPress {
         key: keyboard::Key::Character(c.into()),
         modifiers,
+        repeat: false,
     }
+}
+
+fn named(key: keyboard::key::Named, modifiers: keyboard::Modifiers) -> KeyPress {
+    KeyPress {
+        key: keyboard::Key::Named(key),
+        modifiers,
+        repeat: false,
+    }
+}
+
+/// An app with one armed prompt card as the keyboard target.
+fn app_with_armed_card() -> App {
+    let (mut app, _) = App::new(Startup::default());
+    app.now_ms = 1_000_000;
+    app.prompts
+        .push(PromptCard::new(prompt("top", "/usr/bin/curl"), 0));
+    app.sync_key_target();
+    app.now_ms += PROMPT_ARM_MS;
+    app
+}
+
+#[test]
+fn an_always_key_needs_a_second_press_on_the_same_card() {
+    let shift = keyboard::Modifiers::SHIFT;
+    let mut app = app_with_armed_card();
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0, "asks first");
+    assert_eq!(app.handle_key(key("A", shift)).units(), 1);
+    assert!(app.prompts[0].submitting);
+
+    // Shift released and pressed again: the window sees that Shift
+    // press before the second A.
+    let mut app = app_with_armed_card();
+    let _ = app.handle_key(key("A", shift));
+    let shift_down = named(keyboard::key::Named::Shift, shift);
+    assert_eq!(app.handle_key(shift_down).units(), 0);
+    assert_eq!(app.handle_key(key("A", shift)).units(), 1);
+    assert!(app.prompts[0].submitting);
+
+    // A held key repeats; the repeats are not the second press.
+    let mut app = app_with_armed_card();
+    let _ = app.handle_key(key("D", shift));
+    let held = KeyPress {
+        repeat: true,
+        ..key("D", shift)
+    };
+    for _ in 0..5 {
+        assert_eq!(app.handle_key(held.clone()).units(), 0);
+    }
+    assert!(!app.prompts[0].submitting);
+    assert_eq!(app.handle_key(key("D", shift)).units(), 1);
+
+    // Another key in between, or a slow second press, starts over.
+    let mut app = app_with_armed_card();
+    let _ = app.handle_key(key("A", shift));
+    let _ = app.handle_key(key("D", shift));
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0);
+    app.now_ms += CONFIRM_MS + 1;
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0);
+    assert!(!app.prompts[0].submitting);
+
+    // A one-off answer is a single press.
+    let mut app = app_with_armed_card();
+    let once = keyboard::Modifiers::empty();
+    assert_eq!(app.handle_key(key("a", once)).units(), 1);
+}
+
+/// "AA" typed for another window after a pause must not write an
+/// always rule for a prompt that raised this one.
+#[test]
+fn always_keys_need_a_card_that_arrived_while_the_window_had_focus() {
+    let shift = keyboard::Modifiers::SHIFT;
+    let mut app = app_with_armed_card();
+    let _ = app.update(Message::WindowFocused);
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0);
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0);
+    assert!(!app.prompts[0].submitting);
+    assert!(app.pending_always.is_none());
+    // A one-off answer still works from the keys.
+    assert_eq!(
+        app.handle_key(key("a", keyboard::Modifiers::empty()))
+            .units(),
+        1
+    );
+
+    // A card that arrives once the window has focus takes both.
+    let mut app = app_with_armed_card();
+    let _ = app.update(Message::WindowFocused);
+    app.prompts.clear();
+    let _ = app.update(Message::PromptEvent(prompt("next", "/usr/bin/curl")));
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0, "asks first");
+    assert_eq!(app.handle_key(key("A", shift)).units(), 1);
+    assert!(app.prompts[0].submitting);
+}
+
+#[test]
+fn verdict_keys_wait_after_focus_and_while_the_user_types() {
+    let once = keyboard::Modifiers::empty();
+    // A first prompt raises the window and takes focus from wherever
+    // the user was typing.
+    let mut app = app_with_armed_card();
+    let _ = app.update(Message::WindowFocused);
+    assert_eq!(app.handle_key(key("a", once)).units(), 0);
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(app.handle_key(key("a", once)).units(), 1);
+
+    // Editing keys and chords are typing as well.
+    for typed in [
+        named(keyboard::key::Named::Backspace, once),
+        named(keyboard::key::Named::Enter, once),
+        named(keyboard::key::Named::ArrowLeft, once),
+        key("c", keyboard::Modifiers::CTRL),
+    ] {
+        let mut app = app_with_armed_card();
+        assert_eq!(app.handle_key(typed.clone()).units(), 0);
+        assert_eq!(app.handle_key(key("a", once)).units(), 0, "{typed:?}");
+        assert!(!app.prompts[0].submitting);
+    }
+
+    // "the cat sat": every other key holds the verdict keys off.
+    let mut app = app_with_armed_card();
+    let space = named(keyboard::key::Named::Space, once);
+    assert_eq!(app.handle_key(key("t", once)).units(), 0);
+    assert_eq!(app.handle_key(space).units(), 0);
+    assert_eq!(app.handle_key(key("c", once)).units(), 0);
+    assert_eq!(app.handle_key(key("a", once)).units(), 0);
+    // "aaaa" held off by the "c" is still typing, however long it runs.
+    app.now_ms += PROMPT_ARM_MS / 2;
+    assert_eq!(app.handle_key(key("a", once)).units(), 0);
+    app.now_ms += PROMPT_ARM_MS / 2;
+    assert_eq!(app.handle_key(key("a", once)).units(), 0);
+    assert!(!app.prompts[0].submitting);
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(app.handle_key(key("a", once)).units(), 1);
 }
 
 fn prompt(id: &str, exe: &str) -> proto::PromptEvent {
@@ -262,7 +571,10 @@ fn verdict_keys_answer_the_armed_top_card_only() {
     app.tab = Tab::Rules;
     assert_eq!(app.handle_key(key("a", shift)).units(), 0);
     app.tab = Tab::Prompts;
+    // That press was typing as far as the keys know: it held them off.
+    app.now_ms += PROMPT_ARM_MS;
 
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0, "asks first");
     assert_eq!(app.handle_key(key("A", shift)).units(), 1);
     assert!(app.prompts[0].submitting, "the top card is answered");
     assert!(!app.prompts[1].submitting, "not the newest");
@@ -293,7 +605,7 @@ fn a_card_that_moves_up_is_disarmed_again() {
         scope: None,
         duration: proto::Duration::Always,
     });
-    let _ = app.update(Message::VerdictSubmitted(Ok(("top".into(), true, None))));
+    let _ = app.update(Message::VerdictSubmitted(Ok(done("top", true, false))));
     // The second click of a double-click lands on the card that took
     // the answered one's place.
     assert_eq!(app.prompts[0].event.prompt_id, "below");
@@ -384,6 +696,7 @@ fn preferences_cover_the_tabs_and_close_the_way_they_opened() {
     let _ = app.handle_key(KeyPress {
         key: keyboard::Key::Named(keyboard::key::Named::Escape),
         modifiers: keyboard::Modifiers::empty(),
+        repeat: false,
     });
     assert!(!app.prefs_open);
     let _ = app.update(Message::TogglePreferences);

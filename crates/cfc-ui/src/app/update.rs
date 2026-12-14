@@ -5,11 +5,12 @@ use iced::{keyboard, Task};
 use tracing::info;
 
 use super::{
-    delete_rule, fetch_rules, fetch_status, now_ms, prompt_attention, raise_window, set_paused,
-    submit_verdict, upsert_rule, App, Attention, DaemonState, KeyPress, Message, PromptCard, Tab,
-    DELETE_CONFIRM_MS, LIVE_CAP, RULES_REFRESH_EVERY_TICKS, STATUS_FAILURES_BEFORE_DEAD,
+    asks_for_admin, delete_rule, fetch_rules, fetch_status, now_ms, prompt_label, raise_window,
+    set_paused, should_raise, submit_verdict, upsert_rule, App, DaemonState, KeyPress, Message,
+    PromptCard, Tab, CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS, RULES_REFRESH_EVERY_TICKS,
+    STATUS_FAILURES_BEFORE_DEAD,
 };
-use crate::editor::{build_rule_from_editor, toggled_rule, RuleEditor};
+use crate::editor::{build_rule_from_editor, scope_covers_prompt, toggled_rule, RuleEditor};
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::views::{self, prompts::PromptAction};
@@ -58,9 +59,9 @@ impl App {
             }
             Message::DeleteRule(id) => {
                 // Two-step: the first click arms, the second (within
-                // DELETE_CONFIRM_MS) actually deletes.
+                // CONFIRM_MS) actually deletes.
                 let armed = self.pending_delete.as_ref().is_some_and(|(pending, at)| {
-                    *pending == id && self.now_ms.saturating_sub(*at) <= DELETE_CONFIRM_MS
+                    *pending == id && self.now_ms.saturating_sub(*at) <= CONFIRM_MS
                 });
                 if !armed {
                     self.pending_delete = Some((id, self.now_ms));
@@ -165,26 +166,33 @@ impl App {
                 // notifications now - two bubbles per prompt would train
                 // users to ignore them. The GUI shows its card either way.
                 self.stream_trouble = false;
+                // A new stream replays every prompt still pending, and a
+                // reconnect after a failed status poll keeps the old cards.
+                if self
+                    .prompts
+                    .iter()
+                    .any(|card| card.event.prompt_id == ev.prompt_id)
+                {
+                    return Task::none();
+                }
                 // The arming deadline is measured from now, not from the
                 // last tick, which can be two seconds old.
                 self.now_ms = now_ms();
                 // A prompt is a held-open connection with a deadline on it;
                 // a card the user only sees if they happen to be looking at
                 // the right tab is not an ask, it is a countdown they lose.
-                let attention = if self.config.raise_on_prompt {
-                    prompt_attention(self.prompts.len(), self.editor.is_some())
-                } else {
-                    Attention::None
-                };
-                self.prompts.push(PromptCard::new(ev, self.now_ms));
+                let raise = self.config.raise_on_prompt
+                    && should_raise(self.prompts.len(), self.editor.is_some());
+                let mut card = PromptCard::new(ev, self.now_ms);
+                card.focus_count = self.focus_count;
+                self.prompts.push(card);
                 self.sync_key_target();
-                match attention {
-                    Attention::None => Task::none(),
-                    Attention::TabAndRaise => {
-                        self.tab = Tab::Prompts;
-                        self.prefs_open = false;
-                        raise_window()
-                    }
+                if raise {
+                    self.tab = Tab::Prompts;
+                    self.prefs_open = false;
+                    raise_window()
+                } else {
+                    Task::none()
                 }
             }
             Message::PromptStreamEnded(e) => {
@@ -229,24 +237,27 @@ impl App {
                     Message::VerdictSubmitted,
                 )
             }
-            Message::VerdictSubmitted(Ok((prompt_id, true, note))) => {
+            Message::VerdictSubmitted(Ok(done)) if done.accepted => {
                 self.read_only = None;
-                self.settle_card(&prompt_id, true);
+                self.settle_card(&done.prompt_id, true);
                 // The daemon telling the user something true about the rule
                 // it stored - today, that a user-writable binary was
                 // hash-bound and a swapped file will prompt again. Shown in
                 // the log line the verdict already earns; silence would
                 // leave "always" quietly meaning less than it reads.
-                if let Some(note) = note {
+                if let Some(note) = done.note {
                     self.log.info(note, self.now_ms);
+                }
+                if !done.wanted_rule {
+                    return Task::none();
                 }
                 // A verdict may have persisted a rule; refresh so the Rules
                 // tab shows it now rather than after some unrelated action.
                 let socket = self.socket_path.clone();
                 Task::perform(fetch_rules(socket), Message::RulesLoaded)
             }
-            Message::VerdictSubmitted(Ok((prompt_id, false, _))) => {
-                self.settle_card(&prompt_id, true);
+            Message::VerdictSubmitted(Ok(done)) => {
+                self.settle_card(&done.prompt_id, true);
                 // The daemon had already answered this prompt itself. The
                 // old code swallowed this, so the user believed they had
                 // allowed something the timeout had actually decided.
@@ -285,10 +296,10 @@ impl App {
                 };
                 let updated = toggled_rule(rule);
                 // Optimistic: the row flips now, the next RulesLoaded (or
-                // the RuleSaved error path) re-reads the daemon's truth.
+                // the RuleToggled result) re-reads the daemon's truth.
                 rule.enabled = updated.enabled;
                 let socket = self.socket_path.clone();
-                Task::perform(upsert_rule(socket, updated), Message::RuleSaved)
+                Task::perform(upsert_rule(socket, updated), Message::RuleToggled)
             }
             Message::RulesFilterChanged(s) => {
                 self.rules_filter = s;
@@ -342,6 +353,15 @@ impl App {
             Message::Key(kp) => {
                 self.now_ms = now_ms();
                 self.handle_key(kp)
+            }
+            Message::WindowFocused => {
+                // Focus may have been taken from a window the user was
+                // typing in (a first prompt raises this one).
+                self.now_ms = now_ms();
+                self.focus_count = self.focus_count.wrapping_add(1);
+                self.pending_always = None;
+                self.hold_keys();
+                Task::none()
             }
             Message::TogglePaused => {
                 let current = self.status.as_ref().map(|s| s.paused).unwrap_or(false);
@@ -444,9 +464,16 @@ impl App {
                 let Some(editor) = &mut self.editor else {
                     return Task::none();
                 };
+                if editor.saving.is_some() {
+                    return Task::none();
+                }
+                self.saves_sent = self.saves_sent.wrapping_add(1);
+                let save = self.saves_sent;
                 match build_rule_from_editor(editor) {
                     Ok(rule) => {
                         editor.validation = None;
+                        // Said only once a request is on its way.
+                        let admin_line = asks_for_admin(&rule).then(|| t("log_waiting_for_admin"));
                         let socket = self.socket_path.clone();
                         if let Some(prompt_id) = editor.prompt_id.clone() {
                             let action = editor.action;
@@ -462,14 +489,42 @@ impl App {
                             else {
                                 return Task::none();
                             };
+                            // Save answers the waiting flow with the editor's
+                            // action, which is only what the user asked for
+                            // when the rule covers that flow. An Allow
+                            // narrowed to the LAN must not let the prompted
+                            // connection to the internet out.
+                            if !scope
+                                .as_ref()
+                                .is_some_and(|s| scope_covers_prompt(s, &card.event))
+                            {
+                                editor.prompt_id = None;
+                                let line = t_fmt(
+                                    "editor_rule_misses_prompt",
+                                    &[("prompt", &prompt_label(&card.event))],
+                                );
+                                editor.validation = Some(line.clone());
+                                self.log.warn(line, self.now_ms);
+                                return Task::none();
+                            }
+                            editor.saving = Some(save);
                             card.submitting = true;
                             self.sync_key_target();
+                            if let Some(line) = admin_line {
+                                self.log.info(line, self.now_ms);
+                            }
                             Task::perform(
                                 submit_verdict(socket, prompt_id, action, scope, duration, true),
-                                Message::PromptRuleSaved,
+                                move |result| Message::PromptRuleSaved(save, result),
                             )
                         } else {
-                            Task::perform(upsert_rule(socket, rule), Message::RuleSaved)
+                            editor.saving = Some(save);
+                            if let Some(line) = admin_line {
+                                self.log.info(line, self.now_ms);
+                            }
+                            Task::perform(upsert_rule(socket, rule), move |result| {
+                                Message::RuleSaved(save, result)
+                            })
                         }
                     }
                     Err(e) => {
@@ -483,28 +538,40 @@ impl App {
                     }
                 }
             }
-            Message::PromptRuleSaved(Ok((id, true, note))) => {
-                self.editor = None;
-                self.update(Message::VerdictSubmitted(Ok((id, true, note))))
+            Message::PromptRuleSaved(save, Ok(done)) if done.accepted => {
+                if self.saving_editor(save).is_some() {
+                    self.editor = None;
+                }
+                self.update(Message::VerdictSubmitted(Ok(done)))
             }
-            Message::PromptRuleSaved(Ok((id, false, _))) => {
-                self.editor = None;
-                self.update(Message::VerdictSubmitted(Ok((id, false, None))))
+            Message::PromptRuleSaved(save, Ok(done)) => {
+                // The daemon had already answered the prompt, so it applied
+                // nothing and stored nothing. Keep what the user built as a
+                // plain new rule instead of closing the editor on it.
+                let task = self.update(Message::VerdictSubmitted(Ok(done)));
+                self.detach_orphaned_editor();
+                if let Some(ed) = self.saving_editor(save) {
+                    ed.saving = None;
+                    ed.validation = Some(t("editor_prompt_expired_in_flight").into());
+                }
+                task
             }
-            Message::PromptRuleSaved(Err(failure)) => {
+            Message::PromptRuleSaved(save, Err(failure)) => {
                 // The editor stays open with the error. If the answer was
                 // applied the card is gone, and the editor then turns into a
                 // plain new rule the user can save again.
                 self.settle_card(&failure.prompt_id, failure.applied);
                 self.detach_orphaned_editor();
-                self.update(Message::RuleSaved(Err(failure.message)))
+                self.update(Message::RuleSaved(save, Err(failure.message)))
             }
-            Message::RuleSaved(Ok(line)) => {
+            Message::RuleSaved(save, Ok(line)) => {
                 self.read_only = None;
                 // Say what was stored: closing the editor in silence read
                 // as accepted whatever scope the rule ended up with.
                 self.log.info(line, self.now_ms);
-                self.editor = None;
+                if self.saving_editor(save).is_some() {
+                    self.editor = None;
+                }
                 let socket = self.socket_path.clone();
                 Task::perform(fetch_rules(socket), Message::RulesLoaded)
             }
@@ -553,19 +620,43 @@ impl App {
                 self.theme_toast = false;
                 Task::none()
             }
-            Message::RuleSaved(Err(e)) => {
+            Message::RuleSaved(save, Err(e)) => {
                 self.note_denial(&e);
-                if let Some(ed) = &mut self.editor {
+                if let Some(ed) = self.saving_editor(save) {
+                    ed.saving = None;
                     ed.validation = Some(e.clone());
                 }
                 self.log
                     .error(t_fmt("log_save_rule_failed", &[("error", &e)]), self.now_ms);
-                // The optimistic enable/disable toggle may now disagree
-                // with the daemon; re-read the truth.
+                Task::none()
+            }
+            Message::RuleToggled(result) => {
+                match result {
+                    Ok(line) => {
+                        self.read_only = None;
+                        self.log.info(line, self.now_ms);
+                    }
+                    Err(e) => {
+                        self.note_denial(&e);
+                        self.log.error(
+                            t_fmt("log_toggle_rule_failed", &[("error", &e)]),
+                            self.now_ms,
+                        );
+                    }
+                }
+                // The optimistic flip may disagree with the daemon; re-read
+                // the truth either way.
                 let socket = self.socket_path.clone();
                 Task::perform(fetch_rules(socket), Message::RulesLoaded)
             }
         }
+    }
+
+    /// The open editor, if it is the one that sent save number `save`. A
+    /// result for an editor the user has closed or replaced since must not
+    /// close, unblock or annotate the one open now.
+    fn saving_editor(&mut self, save: u64) -> Option<&mut RuleEditor> {
+        self.editor.as_mut().filter(|ed| ed.saving == Some(save))
     }
 
     /// Keyboard shortcuts. The subscription only delivers key presses no
@@ -573,6 +664,36 @@ impl App {
     /// typing.
     pub(super) fn handle_key(&mut self, kp: KeyPress) -> Task<Message> {
         use keyboard::key::Named;
+
+        // A held key repeats; only a fresh press is an answer.
+        if kp.repeat {
+            return Task::none();
+        }
+        // A modifier pressed alone types nothing, and Shift pressed again is
+        // how most people start the second Shift+A.
+        if matches!(
+            kp.key,
+            keyboard::Key::Named(
+                Named::Shift
+                    | Named::Control
+                    | Named::Alt
+                    | Named::AltGraph
+                    | Named::Super
+                    | Named::Meta
+                    | Named::Hyper
+                    | Named::CapsLock
+                    | Named::NumLock
+                    | Named::ScrollLock
+                    | Named::Fn
+                    | Named::FnLock
+                    | Named::Symbol
+                    | Named::SymbolLock
+            )
+        ) {
+            return Task::none();
+        }
+        // Only the very next key press can confirm a Shift verdict key.
+        let confirming = self.pending_always.take();
 
         // Preferences cover the tabs, the prompt cards included: only Esc
         // applies, and it closes them.
@@ -605,6 +726,7 @@ impl App {
                 // out of habit, and Alt and Super chords belong to the
                 // desktop; none of them may answer a prompt.
                 if kp.modifiers.control() || kp.modifiers.alt() || kp.modifiers.logo() {
+                    self.hold_keys();
                     return Task::none();
                 }
                 let shift = kp.modifiers.shift();
@@ -612,24 +734,49 @@ impl App {
                 match c.to_lowercase().as_str() {
                     // The verdict keys only work where the card they answer
                     // is on screen.
-                    "a" if on_prompts => self.answer_key_target(if shift {
-                        PromptAction::AllowProgram
-                    } else {
-                        PromptAction::AllowOnce
-                    }),
-                    "d" if on_prompts => self.answer_key_target(if shift {
-                        PromptAction::BlockProgram
-                    } else {
-                        PromptAction::BlockOnce
-                    }),
+                    "a" if on_prompts => self.answer_key_target(
+                        if shift {
+                            PromptAction::AllowProgram
+                        } else {
+                            PromptAction::AllowOnce
+                        },
+                        confirming,
+                    ),
+                    "d" if on_prompts => self.answer_key_target(
+                        if shift {
+                            PromptAction::BlockProgram
+                        } else {
+                            PromptAction::BlockOnce
+                        },
+                        confirming,
+                    ),
                     "1" => self.update(Message::TabSelected(Tab::Prompts)),
                     "2" => self.update(Message::TabSelected(Tab::Rules)),
                     "3" => self.update(Message::TabSelected(Tab::Live)),
                     "4" => self.update(Message::TabSelected(Tab::Stats)),
-                    _ => Task::none(),
+                    _ => {
+                        self.hold_keys();
+                        Task::none()
+                    }
                 }
             }
-            _ => Task::none(),
+            // Space, Enter, Backspace, Tab, arrows: typing too.
+            _ => {
+                self.hold_keys();
+                Task::none()
+            }
+        }
+    }
+
+    /// Holds the verdict keys off for [`PROMPT_ARM_MS`] from now: the window
+    /// just took focus, or a key that is not a shortcut, Esc or a modifier
+    /// says the user is typing, most likely for the window they thought had
+    /// focus. A focus steal by the first prompt otherwise turned the next "a"
+    /// of a sentence into an answer.
+    fn hold_keys(&mut self) {
+        let until = self.now_ms.saturating_add(PROMPT_ARM_MS);
+        if let Some((_, armed_at)) = &mut self.key_target {
+            *armed_at = (*armed_at).max(until);
         }
     }
 
@@ -646,19 +793,32 @@ impl App {
     /// answer of the same action rather than doing nothing: the user
     /// pressed Shift+D to stop a connection, and stopping it is the part
     /// that matters.
-    fn answer_key_target(&mut self, choice: PromptAction) -> Task<Message> {
+    ///
+    /// A verdict that stores a standing rule needs its key pressed twice in
+    /// a row on the same card, `confirming` being the first press, and a
+    /// card that arrived while the window had focus (see
+    /// [`PromptCard::focus_count`]). One stray Shift+A must not write
+    /// "always allow" for a program nobody read.
+    fn answer_key_target(
+        &mut self,
+        choice: PromptAction,
+        confirming: Option<(String, PromptAction, i64)>,
+    ) -> Task<Message> {
         self.sync_key_target();
         if !self
             .key_target
             .as_ref()
             .is_some_and(|(_, armed_at)| self.now_ms >= *armed_at)
         {
+            // A press that answered nothing is typing too.
+            self.hold_keys();
             return Task::none();
         }
         let Some(card) = self.key_target_card() else {
             return Task::none();
         };
         let ev = &card.event;
+        let focused_on_arrival = card.focus_count == self.focus_count;
         let fallback = match choice {
             PromptAction::AllowProgram | PromptAction::AllowOnce => PromptAction::AllowOnce,
             PromptAction::BlockProgram | PromptAction::BlockOnce => PromptAction::BlockOnce,
@@ -669,6 +829,45 @@ impl App {
             return Task::none();
         };
         let prompt_id = ev.prompt_id.clone();
+        if verdict.scope.is_some() {
+            if !focused_on_arrival {
+                let line = t_fmt(
+                    "log_always_needs_button",
+                    &[(
+                        "consequence",
+                        &views::prompts::action_consequence(
+                            choice,
+                            &views::prompts::program_label(ev),
+                        ),
+                    )],
+                );
+                self.log.info(line, self.now_ms);
+                return Task::none();
+            }
+            let confirmed = confirming.is_some_and(|(id, first, at)| {
+                id == prompt_id && first == choice && self.now_ms.saturating_sub(at) <= CONFIRM_MS
+            });
+            if !confirmed {
+                let key = if choice == PromptAction::AllowProgram {
+                    "log_confirm_allow_program"
+                } else {
+                    "log_confirm_block_program"
+                };
+                let line = t_fmt(
+                    key,
+                    &[(
+                        "consequence",
+                        &views::prompts::action_consequence(
+                            choice,
+                            &views::prompts::program_label(ev),
+                        ),
+                    )],
+                );
+                self.pending_always = Some((prompt_id, choice, self.now_ms));
+                self.log.info(line, self.now_ms);
+                return Task::none();
+            }
+        }
         self.update(Message::SubmitVerdict {
             prompt_id,
             action: verdict.action,

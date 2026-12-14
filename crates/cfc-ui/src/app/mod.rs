@@ -23,6 +23,7 @@ use crate::session_stats::SessionStats;
 use crate::status_log::StatusLog;
 use crate::theme::{sz, ui_text, ui_text_bold};
 use crate::views::live::VerdictFilter;
+use crate::views::prompts::PromptAction;
 use crate::views::rules::RuleSort;
 use crate::{format, streams, theme, views};
 
@@ -36,8 +37,10 @@ const STATUS_FAILURES_BEFORE_DEAD: u32 = 2;
 /// without hammering the daemon (5 x 2s = every 10s).
 const RULES_REFRESH_EVERY_TICKS: u32 = 5;
 
-/// How long the Delete button stays armed waiting for the confirm click.
-pub const DELETE_CONFIRM_MS: i64 = 3_000;
+/// How long a two-step action stays armed waiting for its confirmation: the
+/// Delete button for its second click, a Shift verdict key for its second
+/// press.
+pub const CONFIRM_MS: i64 = 3_000;
 
 /// Cadence of the countdown tick while prompts are pending. Fast enough for
 /// a smooth bar, slow enough to stay off the CPU when nothing is pending.
@@ -45,10 +48,13 @@ const DEADLINE_TICK_MS: u64 = 400;
 
 /// How long a prompt's verdict controls stay disabled after the card
 /// appears, how long the keyboard target stays disarmed after it changes,
-/// and how long Pause stays disabled after a reconnect. A click or key press
-/// already on its way when the layout changed (the window was raised, a card
-/// arrived, the card above expired, Pause replaced Reconnect) must not land
-/// on a control the user never saw.
+/// after the window takes focus and after any key press other than a
+/// shortcut, Esc or a modifier alone, and how long
+/// Pause stays disabled after a reconnect. A click or key press already on
+/// its way when the layout changed (the window was raised, a card arrived,
+/// the card above expired, Pause replaced Reconnect) must not land on a
+/// control the user never saw, and neither may typing meant for the window
+/// that had focus.
 const PROMPT_ARM_MS: i64 = 1_000;
 
 /// What `main` settles before the window opens.
@@ -83,11 +89,20 @@ pub struct App {
     /// The card the A/D keys answer and when they may: `(prompt_id,
     /// armed_at_ms)`. See [`App::sync_key_target`].
     pub key_target: Option<(String, i64)>,
+    /// A Shift verdict key pressed once, waiting for its second press:
+    /// `(prompt_id, choice, pressed_at_ms)`. Any other key cancels it.
+    pub pending_always: Option<(String, PromptAction, i64)>,
+    /// How many times the window has taken keyboard focus. A card records
+    /// it on arrival; see [`PromptCard::focus_count`].
+    pub focus_count: u32,
     pub status: Option<proto::StatusResponse>,
     pub log: StatusLog,
     pub editor: Option<RuleEditor>,
     pub rules_filter: String,
     pub rules_sort: RuleSort,
+    /// Number of the last editor save sent, so a result reaches only the
+    /// editor that sent it.
+    pub saves_sent: u64,
     /// Rule id whose Delete button is armed, plus when it was armed.
     pub pending_delete: Option<(String, i64)>,
     pub live_filter: String,
@@ -134,6 +149,11 @@ pub struct PromptCard {
     /// the daemon confirms, so a verdict that never arrived can be given
     /// again instead of leaving the flow to the timeout default.
     pub submitting: bool,
+    /// [`App::focus_count`] when the card arrived. The Shift verdict keys
+    /// answer it only while the count is unchanged: a card that took focus
+    /// for itself, or that the user came back to, may be answered by keys
+    /// typed for another window, and "AA" or "DD" is ordinary typing.
+    pub focus_count: u32,
 }
 
 impl PromptCard {
@@ -142,6 +162,7 @@ impl PromptCard {
             event,
             armed_at_ms: now_ms.saturating_add(PROMPT_ARM_MS),
             submitting: false,
+            focus_count: 0,
         }
     }
 
@@ -149,6 +170,18 @@ impl PromptCard {
     pub fn armed(&self, now_ms: i64) -> bool {
         !self.submitting && now_ms >= self.armed_at_ms
     }
+}
+
+/// What the daemon said about a verdict.
+#[derive(Debug, Clone)]
+pub struct VerdictDone {
+    pub prompt_id: String,
+    /// The verdict reached a prompt that was still waiting.
+    pub accepted: bool,
+    /// The verdict asked for a standing rule, so the rule list may have
+    /// changed. A one-off answer never stores one.
+    pub wanted_rule: bool,
+    pub note: Option<String>,
 }
 
 /// A verdict that did not do what the user asked.
@@ -161,17 +194,9 @@ pub struct VerdictFailure {
     pub message: String,
 }
 
-/// How loudly a newly arrived prompt announces itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Attention {
-    /// Leave the window and the tab alone; the sidebar badge counts it.
-    None,
-    /// Show the Prompts tab and pull the window in front of whatever the
-    /// user is looking at.
-    TabAndRaise,
-}
-
-/// Decides what the arrival of a prompt does to the window.
+/// Whether a newly arrived prompt shows the Prompts tab and pulls the
+/// window in front of whatever the user is looking at. Otherwise the window
+/// and the tab are left alone, and the sidebar badge counts it.
 ///
 /// `pending_before` is the queue length *before* this prompt was pushed, so
 /// only the 0 -> 1 transition switches the tab and raises. A burst of ten
@@ -185,12 +210,8 @@ pub enum Attention {
 /// An open rule editor suppresses all of it. Focus-stealing is disruptive
 /// at the best of times, and yanking the tab out from under someone
 /// half-way through a form loses what they had typed.
-pub fn prompt_attention(pending_before: usize, editor_open: bool) -> Attention {
-    if editor_open || pending_before > 0 {
-        Attention::None
-    } else {
-        Attention::TabAndRaise
-    }
+pub fn should_raise(pending_before: usize, editor_open: bool) -> bool {
+    !editor_open && pending_before == 0
 }
 
 /// Brings the window forward so a prompt cannot be missed.
@@ -253,7 +274,7 @@ pub enum Message {
         scope: Option<proto::RuleScope>,
         duration: proto::Duration,
     },
-    VerdictSubmitted(Result<(String, bool, Option<String>), VerdictFailure>),
+    VerdictSubmitted(Result<VerdictDone, VerdictFailure>),
     OpenEditor,
     EditExistingRule(String),
     CloseEditor,
@@ -276,6 +297,8 @@ pub enum Message {
     DismissLogEntry(usize),
     DismissAllLog,
     Key(KeyPress),
+    /// The window took keyboard focus.
+    WindowFocused,
     TogglePaused,
     /// `(paused, resume_at_unix_ms)` as reported by the daemon.
     PausedSet(Result<(bool, i64), String>),
@@ -288,8 +311,11 @@ pub enum Message {
     EditorDstPort(String),
     EditorProtocol(Option<proto::Protocol>),
     SaveRule,
-    RuleSaved(Result<String, String>),
-    PromptRuleSaved(Result<(String, bool, Option<String>), VerdictFailure>),
+    /// The result of editor save number `.0` (see [`RuleEditor::saving`]).
+    RuleSaved(u64, Result<String, String>),
+    PromptRuleSaved(u64, Result<VerdictDone, VerdictFailure>),
+    /// The result of an enable/disable toggle in the rule list.
+    RuleToggled(Result<String, String>),
     /// Sent by the app name in the sidebar and by the page's Close button.
     TogglePreferences,
     PreferencesCategory(usize),
@@ -308,6 +334,8 @@ pub enum Message {
 pub struct KeyPress {
     pub key: keyboard::Key,
     pub modifiers: keyboard::Modifiers,
+    /// Produced by auto-repeat of a held key.
+    pub repeat: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -343,11 +371,14 @@ impl App {
             live: VecDeque::with_capacity(LIVE_CAP),
             prompts: Vec::new(),
             key_target: None,
+            pending_always: None,
+            focus_count: 0,
             status: None,
             log: StatusLog::default(),
             editor: None,
             rules_filter: String::new(),
             rules_sort: RuleSort::default(),
+            saves_sent: 0,
             pending_delete: None,
             live_filter: String::new(),
             live_verdict: VerdictFilter::All,
@@ -423,7 +454,7 @@ impl App {
         self.log.prune(self.now_ms);
 
         if let Some((_, armed_at)) = &self.pending_delete {
-            if self.now_ms.saturating_sub(*armed_at) > DELETE_CONFIRM_MS {
+            if self.now_ms.saturating_sub(*armed_at) > CONFIRM_MS {
                 self.pending_delete = None;
             }
         }
@@ -826,12 +857,25 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = vec![keyboard::listen().filter_map(|event| match event {
-            keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                Some(Message::Key(KeyPress { key, modifiers }))
-            }
-            _ => None,
-        })];
+        let mut subs = vec![
+            keyboard::listen().filter_map(|event| match event {
+                keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    repeat,
+                    ..
+                } => Some(Message::Key(KeyPress {
+                    key,
+                    modifiers,
+                    repeat,
+                })),
+                _ => None,
+            }),
+            iced::event::listen_with(|event, _status, _window| match event {
+                iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
+                _ => None,
+            }),
+        ];
 
         if self.connected() {
             subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Message::StatusTick));
@@ -929,6 +973,17 @@ async fn upsert_rule(path: PathBuf, rule: proto::RuleInfo) -> Result<String, Str
     Ok(line)
 }
 
+/// An enabled Allow that names no program, which the daemon stores only
+/// after polkit has asked for an administrator.
+fn asks_for_admin(rule: &proto::RuleInfo) -> bool {
+    rule.enabled
+        && rule.action == proto::Action::Allow as i32
+        && rule
+            .scope
+            .as_ref()
+            .is_none_or(|s| s.exe_path.is_empty() && s.exe_sha256.is_empty())
+}
+
 async fn submit_verdict(
     path: PathBuf,
     prompt_id: String,
@@ -936,7 +991,7 @@ async fn submit_verdict(
     scope: Option<proto::RuleScope>,
     duration: proto::Duration,
     require_confirmed_rule: bool,
-) -> Result<(String, bool, Option<String>), VerdictFailure> {
+) -> Result<VerdictDone, VerdictFailure> {
     let wanted_rule = scope.is_some();
     let fail = |applied: bool, message: String| VerdictFailure {
         prompt_id: prompt_id.clone(),
@@ -969,5 +1024,10 @@ async fn submit_verdict(
     if outcome.accepted && require_confirmed_rule && outcome.rule_persisted != Some(true) {
         return Err(fail(true, t("error_rule_unconfirmed").into()));
     }
-    Ok((prompt_id, outcome.accepted, outcome.persist_note))
+    Ok(VerdictDone {
+        prompt_id,
+        accepted: outcome.accepted,
+        wanted_rule,
+        note: outcome.persist_note,
+    })
 }
