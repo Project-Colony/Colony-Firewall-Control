@@ -43,6 +43,8 @@ struct FakeDaemon {
     /// tested. Without this the fake daemon has no failure mode at all and the
     /// central atomicity claim goes unexercised.
     upsert_fails_for: Arc<Mutex<Vec<String>>>,
+    /// Rule ids whose delete should fail.
+    delete_fails_for: Vec<String>,
     /// Set when a prompt subscriber goes away.
     unsubscribed: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -248,6 +250,9 @@ impl Firewall for FakeDaemon {
         req: Request<pb::DeleteRuleRequest>,
     ) -> Result<Response<pb::DeleteRuleResponse>, Status> {
         let id = req.into_inner().id;
+        if self.delete_fails_for.contains(&id) {
+            return Err(Status::internal("storage: disk full"));
+        }
         self.calls.lock().unwrap().push(Call::Delete(id));
         Ok(Response::new(pb::DeleteRuleResponse { deleted: true }))
     }
@@ -1188,6 +1193,93 @@ async fn removing_a_bundle_keeps_its_rule_edited_into_a_deny() {
     assert!(calls.lock().unwrap().is_empty());
     server.abort();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn bundle_rule_id(bundle: &str, name: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("colony-firewall-bundle\0{bundle}\0{name}"));
+    uuid::Uuid::from_bytes(digest[..16].try_into().unwrap()).to_string()
+}
+
+/// Runs `cfc <args>` against `fake` and returns the output and the mutations.
+async fn run_against(
+    tag: &str,
+    fake: FakeDaemon,
+    args: &'static [&'static str],
+) -> (std::process::Output, Vec<Call>) {
+    let socket = socket_path(tag);
+    let calls = fake.calls.clone();
+    let server = serve(socket.clone(), fake).await;
+    let socket_arg = socket.to_string_lossy().into_owned();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut argv = vec!["--socket", &socket_arg];
+        argv.extend_from_slice(args);
+        run_cli(&argv, Duration::from_secs(10))
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+    let calls = calls.lock().unwrap().clone();
+    (out, calls)
+}
+
+// `bundle add` upserted one rule per RPC, so a refusal halfway left the
+// first entries installed and printed no summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_bundle_entry_installs_none_of_the_others() {
+    let args = &["rules", "bundle", "add", "inbound"];
+    let fake = FakeDaemon {
+        upsert_fails_for: Arc::new(Mutex::new(vec!["inbound-mdns-10".into()])),
+        ..Default::default()
+    };
+    let (out, calls) = run_against("bundle-refused", fake, args).await;
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no rules were changed"), "{err}");
+    assert!(err.contains("inbound-mdns-10"), "{err}");
+    assert!(calls.is_empty(), "{calls:?}");
+
+    let (out, calls) = run_against("bundle-added", FakeDaemon::default(), args).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(calls.contains(&Call::Upsert(bundle_rule_id("inbound", "inbound-ssh-lan"))));
+    assert!(
+        calls.iter().all(|c| matches!(c, Call::Upsert(_))),
+        "{calls:?}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("added: inbound-ssh-lan"), "{stdout}");
+}
+
+// Removal has no batch RPC; a failure must still say what already went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_bundle_removal_reports_what_was_removed() {
+    let ssh = bundle_rule_id("inbound", "inbound-ssh-lan");
+    let mdns = bundle_rule_id("inbound", "inbound-mdns-lan");
+    let fake = FakeDaemon {
+        existing: Arc::new(Mutex::new(vec![
+            stub_rule(&ssh, "inbound-ssh-lan"),
+            stub_rule(&mdns, "inbound-mdns-lan"),
+        ])),
+        delete_fails_for: vec![mdns],
+        ..Default::default()
+    };
+    let (out, calls) = run_against(
+        "bundle-remove-fails",
+        fake,
+        &["--json", "rules", "bundle", "remove", "inbound"],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(calls, vec![Call::Delete(ssh)]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON summary");
+    assert_eq!(v["removed"], 1);
+    assert_eq!(v["rules"], serde_json::json!(["inbound-ssh-lan"]));
+    assert!(v["error"].as_str().unwrap().contains("disk full"), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
