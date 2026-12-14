@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 use tracing::debug;
 
-/// The family and table the snippet declares, and the legacy set inside it.
+/// The family and table the snippet declares, and the legacy set that older
+/// snippets declared inside it.
 const FAMILY: &str = "inet";
 const TABLE: &str = "colony_firewall";
 const SET: &str = "fast_allow";
@@ -79,9 +80,9 @@ pub(super) fn table_loaded() -> anyhow::Result<bool> {
 /// there is accepted by the ruleset.
 ///
 /// A missing table or a missing set is success: there is nothing in either
-/// that could accept a mark. At boot `colony-firewall-nft.service` is ordered
-/// before the daemon, so the table is normally loaded and this empties the set
-/// it still declares.
+/// that could accept a mark. The shipped snippet no longer declares the set,
+/// and loading it deletes the older table first, so the set is found only in
+/// a table an older snippet loaded and nothing has reloaded since.
 pub(super) fn flush() -> anyhow::Result<()> {
     match run(Op::FlushSet) {
         Ok(()) => {

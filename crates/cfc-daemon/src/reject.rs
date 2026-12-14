@@ -1075,7 +1075,6 @@ mod tests {
             .lines()
             .map(str::trim)
             .filter(|l| !l.starts_with('#') && l.contains("mark"))
-            .filter(|l| !matches!(*l, "set fast_allow {" | "type mark"))
             .collect();
         assert_eq!(marked.len(), 6, "{marked:#?}");
         let from_loopback = marked.iter().filter(|l| l.starts_with(&outbound)).count();
