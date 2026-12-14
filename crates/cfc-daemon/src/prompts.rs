@@ -47,22 +47,21 @@ use tracing::{debug, trace, warn};
 ///    another logged-in user's UI is not handed the event at all, so it
 ///    never learns the prompt id, and `SubmitVerdict`'s audience check
 ///    refuses it even if the id were guessed.
-/// 3. **Unattributed traffic goes to everyone.** `process_uid == None`
-///    means /proc attribution failed (the process exited before it could be
-///    read). Deliberate trade-off: nobody can *claim* such a flow, so
-///    restricting it would mean no session ever gets asked and every
-///    unattributed connection would silently fall to `timeout_action` /
-///    `no_ui_action` - a fail-open-shaped regression in the exact case
-///    where a human should look. Prompting everyone is the lesser evil,
-///    and it is only reachable for flows the daemon could not attribute.
+/// 3. **Unowned traffic is the system's.** `process_uid == None` on an
+///    outbound packet means the kernel reported no socket owner (NFQA_UID):
+///    the socket has no file, so it is an in-kernel client (the WireGuard,
+///    VXLAN or L2TP underlay, SUNRPC/NFS, CIFS, Ceph). A user socket keeps
+///    its uid even when the process exits before /proc is read. Kernel
+///    traffic belongs to no session, so like a root daemon's it is offered
+///    to root only.
 ///
-/// Note the consequence of (2) with no (1): on a host where the only UI
-/// runs as an ordinary user, prompts for *root-owned* processes (system
-/// daemons) are not delivered to it. They resolve by policy instead - see
-/// the fast path in [`PromptRouter::enqueue`]. Run a root subscriber (the
-/// CLI) if you want to be asked about system daemons.
+/// Note the consequence of (2) and (3) with no (1): on a host where the only
+/// UI runs as an ordinary user, prompts for *root-owned* processes (system
+/// daemons) and for kernel sockets are not delivered to it. They resolve by
+/// policy instead - see the fast path in [`PromptRouter::enqueue`]. Run a
+/// root subscriber (the CLI) if you want to be asked about them.
 pub fn should_deliver(process_uid: Option<u32>, subscriber_uid: u32) -> bool {
-    subscriber_uid == 0 || process_uid.is_none_or(|owner| owner == subscriber_uid)
+    subscriber_uid == 0 || process_uid == Some(subscriber_uid)
 }
 
 #[derive(Clone)]
@@ -449,8 +448,8 @@ mod tests {
         Arc::new(std::sync::RwLock::new(dp))
     }
 
-    /// A prompt about an *unattributed* process (uid `None`), which every
-    /// subscriber may see.
+    /// A prompt about an *unattributed* process (uid `None`), which only a
+    /// root subscriber may see.
     fn req(prompt_id: u64) -> PromptRequest {
         PromptRequest {
             prompt_id,
@@ -507,12 +506,30 @@ mod tests {
     }
 
     #[test]
-    fn unattributed_traffic_is_offered_to_everyone() {
-        // Deliberate: nobody owns it, so restricting it would mean nobody
-        // is ever asked about it.
+    fn kernel_socket_traffic_is_offered_to_root_only() {
+        // No socket owner means an in-kernel client: system traffic, which
+        // no ordinary session may answer for the whole host.
         assert!(should_deliver(None, 0));
-        assert!(should_deliver(None, 1000));
-        assert!(should_deliver(None, 65534));
+        assert!(!should_deliver(None, 1000));
+        assert!(!should_deliver(None, 65534));
+    }
+
+    #[tokio::test]
+    async fn an_unowned_prompt_with_only_a_user_ui_takes_no_ui_action() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stats = Stats::new();
+        let router = PromptRouter::new(shared(dp(3600)), stats.clone(), tx);
+        let _user_ui = router.subscribe(1000, true);
+        router.enqueue(req(12), PromptBinding::default());
+        let pv = rx.try_recv().expect("no_ui_action applies at once");
+        assert_eq!(pv.prompt_id, 12);
+        assert_eq!(pv.verdict.source, VerdictSource::DefaultPolicy);
+        assert_eq!(stats.prompts_pending(), 0);
+
+        let mut root_ui = router.subscribe(0, true);
+        router.enqueue(req(13), PromptBinding::default());
+        assert!(rx.try_recv().is_err(), "root's UI owes an answer");
+        assert_eq!(root_ui.recv().await.unwrap().prompt_id, "13");
     }
 
     #[tokio::test]
@@ -649,11 +666,11 @@ mod tests {
         router.enqueue(
             PromptRequest {
                 undecided: Some(rule),
-                ..req(3)
+                ..req_owned_by(3, 1000)
             },
             PromptBinding::default(),
         );
-        router.enqueue(req(4), PromptBinding::default());
+        router.enqueue(req_owned_by(4, 1000), PromptBinding::default());
         assert_eq!(ui.recv().await.unwrap().undecided_rule_id, rule.to_string());
         assert_eq!(ui.recv().await.unwrap().undecided_rule_id, "");
     }
@@ -682,7 +699,7 @@ mod tests {
         let router = PromptRouter::new(shared(dp(3600)), stats.clone(), tx);
         let mut sub = router.subscribe(1000, true);
 
-        router.enqueue(req(1), PromptBinding::default());
+        router.enqueue(req_owned_by(1, 1000), PromptBinding::default());
         let event = sub.recv().await.unwrap();
         assert_eq!(event.prompt_id, "1");
         assert_eq!(stats.prompts_pending(), 1);
@@ -730,7 +747,7 @@ mod tests {
         let router = PromptRouter::new(shared(dp(1)), stats.clone(), tx);
         let _sub = router.subscribe(1000, true); // keep a UI "connected"
 
-        router.enqueue(req(9), PromptBinding::default());
+        router.enqueue(req_owned_by(9, 1000), PromptBinding::default());
         assert_eq!(stats.prompts_pending(), 1);
 
         // Paused time auto-advances past the sweeper's deadline.

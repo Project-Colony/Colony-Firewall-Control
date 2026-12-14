@@ -903,13 +903,17 @@ fn only_the_owning_session_enters_a_prompts_audience() {
 }
 
 #[test]
-fn unattributed_prompts_admit_every_session() {
+fn unowned_prompts_admit_only_root() {
     let a = PromptAudience::default();
     for uid in [0, 1000, 1001] {
         deliver_to(&a, 7, None, uid);
     }
-    for uid in [0, 1000, 1001] {
-        assert!(a.allows(7, uid), "uid {uid} was shown an unowned prompt");
+    assert!(a.allows(7, 0));
+    for uid in [1000, 1001] {
+        assert!(
+            !a.allows(7, uid),
+            "uid {uid} was shown a kernel socket's prompt"
+        );
     }
 }
 

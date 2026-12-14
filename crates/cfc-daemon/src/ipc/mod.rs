@@ -52,8 +52,8 @@
 //! 1. **Delivery is uid-scoped.** Each subscriber stream drops events it is
 //!    not entitled to see ([`should_deliver`]): a prompt goes to the
 //!    session that owns the process it is about, plus root (which sees
-//!    everything), plus - when the process could not be attributed at all -
-//!    everyone. So another user's UI never even learns the prompt id.
+//!    everything). A flow with no socket owner (an in-kernel client) goes to
+//!    root only. So another user's UI never even learns the prompt id.
 //! 2. **Answers are checked against who was told.** A stream records
 //!    `prompt_id -> peer uid` as it hands an event to its client
 //!    ([`PromptAudience`]) - only for a stream that may answer; `SubmitVerdict`
@@ -803,8 +803,8 @@ impl Firewall for FirewallService {
                         // process, so this peer never learns the id and
                         // never enters the prompt's audience. A prompt
                         // with no process info at all (the router always
-                        // fills it in, so: never) counts as unattributed
-                        // rather than being dropped on the floor.
+                        // fills it in, so: never) counts as unowned and
+                        // reaches root only.
                         let owner_uid = event.process.as_ref().and_then(|p| p.uid);
                         if !should_deliver(owner_uid, uid) {
                             if tx.is_closed() {

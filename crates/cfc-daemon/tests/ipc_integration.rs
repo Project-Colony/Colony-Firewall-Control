@@ -693,8 +693,8 @@ async fn prompt_timeout_falls_back_and_makes_a_late_answer_a_no_op() {
 /// a prompt about a process this uid owns *is* delivered
 /// ([`prompt_round_trip_answers_the_worker_and_persists_the_rule`], whose
 /// prompt is owned by `self_uid()`), a prompt owned by a *different* uid is
-/// not ([`prompt_for_another_uid_is_not_delivered`]), and an unattributed
-/// one reaches everyone ([`unattributed_prompt_is_delivered_to_any_session`]).
+/// not ([`prompt_for_another_uid_is_not_delivered`]), and one with no socket
+/// owner reaches root only ([`unowned_prompt_is_delivered_to_root_only`]).
 /// The uid-vs-uid predicate itself is covered by the `should_deliver` unit
 /// tests in `src/prompts.rs`.
 #[tokio::test]
@@ -786,12 +786,20 @@ async fn prompt_for_another_uid_is_not_delivered() {
     d.assert_no_verdict();
 }
 
-/// Unattributed traffic (the process exited before /proc could be read) has
-/// no owner to match, so every session is offered it. Deliberate: the
-/// alternative is that nobody is ever asked about it.
+/// A flow with no socket owner comes from an in-kernel client (NFS, the
+/// WireGuard underlay): system traffic. Only root is offered it; an ordinary
+/// session never learns the prompt, and it takes `no_ui_action` at once.
 #[tokio::test]
-async fn unattributed_prompt_is_delivered_to_any_session() {
-    let d = TestDaemon::build().await;
+async fn unowned_prompt_is_delivered_to_root_only() {
+    let d = TestDaemon::builder()
+        .policy(DefaultPolicy {
+            no_ui_action: Action::Allow,
+            timeout_action: Action::Deny,
+            inbound_action: cfc_core::Action::Deny,
+            prompt_timeout_secs: 30,
+        })
+        .build()
+        .await;
     let mut client = d.client().await;
     let mut prompts = client
         .stream_prompts("test".into())
@@ -802,23 +810,46 @@ async fn unattributed_prompt_is_delivered_to_any_session() {
     orphan.uid = None;
     d.push_prompt_for(78, orphan).await;
 
-    let event = next_message(&mut prompts).await;
-    assert_eq!(event.prompt_id, "78");
-    assert_eq!(
-        event.process.expect("process").uid,
-        None,
-        "the wire must keep 'unknown owner' distinct from uid 0"
-    );
+    if running_as_root() {
+        let event = next_message(&mut prompts).await;
+        assert_eq!(event.prompt_id, "78");
+        assert_eq!(
+            event.process.expect("process").uid,
+            None,
+            "the wire must keep 'unknown owner' distinct from uid 0"
+        );
+        assert!(
+            client
+                .submit_verdict("78", pb::Action::Deny, pb::Duration::Once, None)
+                .await
+                .expect("submitting the verdict")
+                .accepted
+        );
+        assert_eq!(d.next_verdict().await.verdict.action, Action::Deny);
+        return;
+    }
 
-    // Delivered, therefore answerable.
-    assert!(
-        client
-            .submit_verdict("78", pb::Action::Deny, pb::Duration::Once, None)
-            .await
-            .expect("submitting the verdict")
-            .accepted
+    let verdict = d.next_verdict().await;
+    assert_eq!(verdict.prompt_id, 78);
+    assert_eq!(
+        verdict.verdict.action,
+        Action::Allow,
+        "no session may see it, so no_ui_action applies at once"
     );
-    assert_eq!(d.next_verdict().await.verdict.action, Action::Deny);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), prompts.message())
+            .await
+            .is_err(),
+        "a kernel socket's prompt must not reach an ordinary session"
+    );
+    let status = status_of(
+        client
+            .submit_verdict("78", pb::Action::Allow, pb::Duration::Once, None)
+            .await
+            .expect_err("never delivered, so not answerable"),
+    );
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    d.assert_no_verdict();
 }
 
 // ---------------------------------------------------------------------------
@@ -1606,6 +1637,7 @@ async fn a_deny_on_a_user_writable_binary_stays_path_keyed() {
         pid: child.id(),
         exe: std::fs::canonicalize(&tool).expect("canonical tool path"),
         exe_confirmed: true,
+        uid: Some(self_uid()),
         ..Process::unknown(child.id())
     };
     d.push_prompt_for(62, process.clone()).await;
