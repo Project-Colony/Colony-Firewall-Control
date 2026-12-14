@@ -259,8 +259,12 @@ const EVENT_PRUNE_INTERVAL_SECS: u64 = 60;
 /// Emit a warning every N dropped events rather than once per drop.
 const EVENT_DROP_LOG_EVERY: u64 = 1000;
 
-/// Bound on remembered prompt audiences. Prompts resolve within seconds, so
-/// this only ever holds live entries plus a little slack.
+/// Bound on remembered prompt audiences. An answer drops its prompt's entry;
+/// a prompt that timed out or took `no_ui_action` keeps it until this FIFO
+/// cap evicts it. That is on purpose: the owner's late click on an expired
+/// card then reads as "too late" (`accepted = false`), while a session that
+/// was never told the id still gets PERMISSION_DENIED and so cannot tell a
+/// pending id from a resolved one.
 const AUDIENCE_CAP: usize = 4096;
 
 /// Open control connections one non-root uid may hold, and all non-root uids
@@ -2023,7 +2027,11 @@ pub async fn spawn(
         crate::prompts::run_router_task(prompt_rx, router_for_pump).await;
     });
 
-    // Establish restrictive creation permissions before the listening inode exists.
+    // Establish restrictive creation permissions before the listening inode
+    // exists. The umask is process-wide and stays: whatever the daemon
+    // creates later without an explicit mode is private to root too.
+    // SAFETY: umask(2) takes a plain mode value, cannot fail and touches no
+    // memory of ours.
     unsafe {
         libc::umask(0o077);
     }
