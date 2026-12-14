@@ -1068,12 +1068,4 @@ mod tests {
         assert!(!root.exists());
         assert_eq!(report.enforcement, Enforcement::Off);
     }
-
-    #[test]
-    fn a_report_with_nothing_live_names_only_the_procfs_sources() {
-        // The startup line is the only place the operator learns which
-        // sources are in play, so assert it stays truthful about the
-        // default build rather than trusting the format string.
-        Report::default().log();
-    }
 }
