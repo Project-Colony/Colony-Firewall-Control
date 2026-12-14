@@ -257,13 +257,36 @@ pub fn file_is_sealed(uid: u32, mode: u32) -> bool {
     uid == 0 && mode & 0o022 == 0
 }
 
+/// Whether `path` lives on a filesystem mounted `nosuid`.
+///
+/// Every mount a non-root user can make carries the flag: udisks, fstab
+/// `user` entries and fusermount all add it. On such a filesystem the owner
+/// and mode bits are whatever the user wrote into the image (`debugfs` sets
+/// uid 0 on a file in the user's own disk image), so they prove nothing
+/// about who wrote the bytes. Follows symlinks, like `statvfs(3)`.
+pub fn on_nosuid_mount(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: an all-zero statvfs is valid out-param storage.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is NUL-terminated and outlives the call; `stats` is
+    // writable for its full size.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(stats.f_flag & libc::ST_NOSUID != 0)
+}
+
 /// Whether nothing short of root can replace the bytes behind `path`.
 ///
 /// True only when the file *and every ancestor directory* pass the sealed
 /// tests above: a root-owned file under a directory someone else can rename
 /// is not a sealed file. Callers must supply an absolute resolved path.
 /// Symlinks do not qualify: following a replacement link could judge a
-/// different image while granting trust to the original pathname.
+/// different image while granting trust to the original pathname. A file on
+/// a `nosuid` mount does not qualify either (see [`on_nosuid_mount`]): a user
+/// can mount a disk image whose files claim to be root's.
 ///
 /// Two callers, two consequences:
 /// * the daemon binds a prompt-created **allow** to the binary's hash when
@@ -281,7 +304,7 @@ pub fn is_root_sealed(path: &std::path::Path) -> std::io::Result<bool> {
         return Ok(false);
     }
     let meta = std::fs::symlink_metadata(path)?;
-    if !meta.is_file() || !file_is_sealed(meta.uid(), meta.mode()) {
+    if !meta.is_file() || !file_is_sealed(meta.uid(), meta.mode()) || on_nosuid_mount(path)? {
         return Ok(false);
     }
     for dir in path.ancestors().skip(1) {
@@ -579,6 +602,20 @@ mod seal_tests {
     #[test]
     fn a_missing_path_is_an_error_not_a_verdict() {
         assert!(is_root_sealed(std::path::Path::new("/nonexistent/cfc-x")).is_err());
+    }
+
+    #[test]
+    fn a_root_owned_file_on_a_nosuid_mount_is_not_sealed() {
+        // /proc/version is a root-owned 0444 regular file under root-owned
+        // 0555 /proc, so ownership alone calls it sealed. procfs is mounted
+        // nosuid everywhere, the same flag a user's udisks mount carries.
+        let file = std::path::Path::new("/proc/version");
+        assert!(on_nosuid_mount(file).expect("statvfs /proc/version"));
+        assert!(!is_root_sealed(file).expect("stat succeeds"));
+        let usr = std::path::Path::new("/usr/bin/env");
+        if usr.exists() {
+            assert!(!on_nosuid_mount(usr).unwrap(), "/usr is never nosuid");
+        }
     }
 
     /// From /proc/self/status - no libc dependency for one call.

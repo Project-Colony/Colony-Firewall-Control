@@ -310,7 +310,8 @@ impl IpcConfig {
                 } else if !path.exists() {
                     "does not exist"
                 } else if crate::official::sealed_identity(path).is_none() {
-                    "is not a root-owned file in root-owned directories that only root can write"
+                    "is not a root-owned file in root-owned directories that only root can write, \
+                     on a mount without nosuid"
                 } else {
                     return None;
                 };

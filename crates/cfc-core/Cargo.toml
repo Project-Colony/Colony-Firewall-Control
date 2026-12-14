@@ -13,6 +13,8 @@ serde = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 ipnet = { workspace = true }
+# statvfs, for the nosuid test in exe_path::is_root_sealed.
+libc = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

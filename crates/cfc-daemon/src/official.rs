@@ -20,7 +20,8 @@
 //! 6. it holds the client end of *this* connection itself, on a descriptor
 //!    above stderr (the prologue closed every inherited one);
 //! 7. every executable file mapping comes from a sealed path, which refuses
-//!    an `LD_PRELOAD` or `LD_AUDIT` library loaded from the user's files;
+//!    an `LD_PRELOAD` or `LD_AUDIT` library loaded from the user's files,
+//!    including a disk image the user mounted (such mounts are `nosuid`);
 //! 8. its start time still matches (the "after" read), so none of the above
 //!    was read from a process that replaced it under the same pid.
 //!
@@ -219,13 +220,18 @@ fn image_matches(proc: &Path, allowlist: &[PathBuf]) -> Result<PathBuf, String> 
 /// a regular file (directories for the ancestors) owned by root and not
 /// writable by group or other. No sticky-directory exception: the files the
 /// daemon trusts here live in root-owned directories nobody else can write.
+/// A file on a `nosuid` mount is refused whatever its owner: every mount a
+/// user can make has the flag (see `cfc_core::exe_path::on_nosuid_mount`).
 pub fn sealed_identity(path: &Path) -> Option<(u64, u64)> {
     use cfc_core::exe_path::file_is_sealed;
     if !path.is_absolute() {
         return None;
     }
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || !file_is_sealed(meta.uid(), meta.mode()) {
+    if !meta.is_file()
+        || !file_is_sealed(meta.uid(), meta.mode())
+        || cfc_core::exe_path::on_nosuid_mount(path).unwrap_or(true)
+    {
         return None;
     }
     for dir in path.ancestors().skip(1) {
@@ -239,10 +245,11 @@ pub fn sealed_identity(path: &Path) -> Option<(u64, u64)> {
 
 fn sealed_dir(path: &Path) -> bool {
     use cfc_core::exe_path::file_is_sealed;
-    path.ancestors().all(|dir| {
-        std::fs::symlink_metadata(dir)
-            .is_ok_and(|m| m.is_dir() && file_is_sealed(m.uid(), m.mode()))
-    })
+    !cfc_core::exe_path::on_nosuid_mount(path).unwrap_or(true)
+        && path.ancestors().all(|dir| {
+            std::fs::symlink_metadata(dir)
+                .is_ok_and(|m| m.is_dir() && file_is_sealed(m.uid(), m.mode()))
+        })
 }
 
 /// The process holds the client end of the daemon's connection `sock_ino`
@@ -371,6 +378,16 @@ mod tests {
         } else {
             eprintln!("skipped: /usr/bin/env is not root-sealed here");
         }
+    }
+
+    #[test]
+    fn a_root_owned_file_on_a_nosuid_mount_is_not_sealed() {
+        // Root-owned 0444 under root-owned 0555 /proc: ownership alone passes.
+        // procfs is nosuid, like a disk image a user mounts through udisks.
+        assert!(!sealed("/proc/version"));
+        assert!(!sealed_dir(Path::new("/proc/sys")));
+        let line = "7f00-7f01 r-xp 00000000 00:1c 99 /proc/sys/libgone.so (deleted)\n";
+        assert!(maps_are_sealed(line).is_err());
     }
 
     #[test]
