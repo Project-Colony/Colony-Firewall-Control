@@ -1807,6 +1807,68 @@ mod tests {
     }
 
     #[test]
+    fn udp_attributes_one_process_holding_a_wildcard_and_a_bound_socket() {
+        // Both sockets can send from 127.0.0.1:port. Counting inodes, not
+        // owners, left this flow unattributed, as it did for avahi's
+        // 0.0.0.0:5353 and [::]:5353.
+        use std::net::UdpSocket;
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        fn reuse_bound(ip: Ipv4Addr, port: u16) -> Option<UdpSocket> {
+            // SAFETY: plain socket calls on a descriptor this function owns;
+            // the pointers are to locals that outlive each call.
+            unsafe {
+                let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+                if fd < 0 {
+                    return None;
+                }
+                let fd = OwnedFd::from_raw_fd(fd);
+                let one: libc::c_int = 1;
+                let addr = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: port.to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(ip.octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+                let ok = libc::setsockopt(
+                    raw,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                ) == 0
+                    && libc::bind(
+                        raw,
+                        (&addr as *const libc::sockaddr_in).cast(),
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    ) == 0;
+                ok.then(|| UdpSocket::from(fd))
+            }
+        }
+        let Some(wildcard) = reuse_bound(Ipv4Addr::UNSPECIFIED, 0) else {
+            return;
+        };
+        let port = wildcard.local_addr().unwrap().port();
+        let Some(bound) = reuse_bound(Ipv4Addr::LOCALHOST, port) else {
+            return;
+        };
+        let owner = socket_owner(
+            Protocol::Udp,
+            Direction::Outbound,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)),
+            9,
+            Some(nix::unistd::getuid().as_raw()),
+        )
+        .map(|o| o.pid());
+        drop((wildcard, bound));
+        assert_eq!(owner, Some(std::process::id()));
+    }
+
+    #[test]
     fn udp_needs_a_complete_search_across_both_tables() {
         let dir = tempfile::tempdir().unwrap();
         let table4 = dir.path().join("udp");
