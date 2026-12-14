@@ -442,12 +442,11 @@ async fn overflow_until_answered(
 /// async, and the timeout means a wedged or absent notification server
 /// costs two seconds instead of the whole run.
 ///
-/// On any failure the answer is "no actions": that keeps the tray on the
-/// generic count notification and, crucially, stops it from subscribing
-/// to the prompt feed - subscribing while unable to answer would make the
-/// daemon hold every prompt for the full timeout instead of applying its
-/// no-subscriber fast path.
-pub async fn probe_actions_supported(conn: &zbus::Connection) -> bool {
+/// On any failure the caller stays off the prompt feed until a later probe
+/// answers (see [`model::Notifications`]): subscribing while unable to answer
+/// would make the daemon hold every prompt for the full timeout instead of
+/// applying its no-subscriber fast path.
+pub async fn probe_actions_supported(conn: &zbus::Connection) -> anyhow::Result<bool> {
     let probe = async {
         let caps: Vec<String> = conn
             .call_method(
@@ -463,20 +462,13 @@ pub async fn probe_actions_supported(conn: &zbus::Connection) -> bool {
         Ok::<_, anyhow::Error>(model::actions_supported(&caps))
     };
 
-    match tokio::time::timeout(CAPABILITY_PROBE_TIMEOUT, probe).await {
-        Ok(Ok(supported)) => supported,
-        Ok(Err(e)) => {
-            warn!("querying notification capabilities: {e} - using the generic fallback");
-            false
-        }
-        Err(_) => {
-            warn!(
-                "notification server did not answer GetCapabilities within \
-                 {CAPABILITY_PROBE_TIMEOUT:?} - using the generic fallback"
-            );
-            false
-        }
-    }
+    tokio::time::timeout(CAPABILITY_PROBE_TIMEOUT, probe)
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "no answer to GetCapabilities within {CAPABILITY_PROBE_TIMEOUT:?}"
+            ))
+        })
 }
 
 /// Forces notify-rust's `SPEC_VERSION` while no tokio runtime exists.
@@ -617,6 +609,25 @@ mod tests {
                 None => panic!("no overflow result"),
             }
         }
+    }
+
+    /// At login the tray can start before the notification server. The probe
+    /// must report that as "no answer" (asked again later), not as "no
+    /// actions" (settled for the whole run).
+    #[tokio::test]
+    async fn a_missing_server_is_no_answer_and_a_late_one_is_found() {
+        let Some(bus) = private_bus() else {
+            eprintln!("skipped: dbus-daemon is not available");
+            return;
+        };
+        let tray = connect(&bus).await;
+        let mut notifications = model::Notifications::Unknown;
+        assert!(!notifications.learn(probe_actions_supported(&tray).await.ok()));
+        assert_eq!(notifications, model::Notifications::Unknown);
+
+        let _server = fake_server(&bus, None).await;
+        assert!(notifications.learn(probe_actions_supported(&tray).await.ok()));
+        assert_eq!(notifications, model::Notifications::Actionable);
     }
 
     /// The bubbles of a dropped prompt stream used to stay on screen with

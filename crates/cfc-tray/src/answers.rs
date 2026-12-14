@@ -226,16 +226,33 @@ pub(crate) mod test_support {
         }
     }
 
+    /// The session config, minus its service directories: a call to a name
+    /// nobody owns must fail here, not start the host's own notification
+    /// daemon on the test bus.
+    const CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC
+ "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=@SOCKET@</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
+
     pub(crate) fn private_bus() -> Option<Bus> {
         let dir = tempfile::tempdir().ok()?;
+        let config = dir.path().join("bus.conf");
+        let socket = dir.path().join("bus");
+        std::fs::write(&config, CONFIG.replace("@SOCKET@", socket.to_str()?)).ok()?;
         let mut child = Command::new("dbus-daemon")
-            .arg("--session")
+            .arg(format!("--config-file={}", config.display()))
             .arg("--nofork")
             .arg("--print-address=1")
-            .arg(format!(
-                "--address=unix:path={}",
-                dir.path().join("bus").display()
-            ))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

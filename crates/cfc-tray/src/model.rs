@@ -249,11 +249,39 @@ impl NotifyGate {
 }
 
 /// Whether the notification server can do per-prompt actionable
-/// notifications at all. Decided once at startup from
-/// `org.freedesktop.Notifications.GetCapabilities`; without "actions" the
-/// tray keeps the generic [`NotifyGate`]-driven count notification.
+/// notifications at all, from `org.freedesktop.Notifications.GetCapabilities`;
+/// without "actions" the tray keeps the generic [`NotifyGate`]-driven count
+/// notification.
 pub fn actions_supported(capabilities: &[String]) -> bool {
     capabilities.iter().any(|c| c == "actions")
+}
+
+/// What the tray knows about the notification server's buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notifications {
+    /// No server has answered GetCapabilities yet; the tray asks again.
+    Unknown,
+    /// The server has no "actions": the generic count notification.
+    Generic,
+    /// Per-prompt bubbles with buttons.
+    Actionable,
+}
+
+impl Notifications {
+    /// Takes one probe result, `None` when no server answered. The first
+    /// answer settles it for the run. Returns true when the tray should
+    /// subscribe to prompts now.
+    pub fn learn(&mut self, probe: Option<bool>) -> bool {
+        if *self != Self::Unknown {
+            return false;
+        }
+        *self = match probe {
+            None => Self::Unknown,
+            Some(false) => Self::Generic,
+            Some(true) => Self::Actionable,
+        };
+        *self == Self::Actionable
+    }
 }
 
 /// A pure description of one actionable prompt notification, mapped 1:1
@@ -1207,6 +1235,22 @@ mod tests {
     }
 
     // --- capability fallback -------------------------------------------------
+
+    #[test]
+    fn the_first_server_to_answer_settles_the_strategy() {
+        let mut n = Notifications::Unknown;
+        assert!(!n.learn(None), "no server yet: keep asking");
+        assert_eq!(n, Notifications::Unknown);
+        assert!(n.learn(Some(true)), "a late server with actions");
+        assert_eq!(n, Notifications::Actionable);
+        assert!(!n.learn(Some(true)), "subscribed once only");
+
+        let mut n = Notifications::Unknown;
+        assert!(!n.learn(Some(false)));
+        assert_eq!(n, Notifications::Generic);
+        assert!(!n.learn(Some(true)), "an answer without actions is final");
+        assert_eq!(n, Notifications::Generic);
+    }
 
     #[test]
     fn actionable_mode_requires_the_actions_capability() {

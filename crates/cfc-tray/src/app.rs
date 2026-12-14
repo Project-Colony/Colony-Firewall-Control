@@ -12,7 +12,7 @@ use tokio_stream::{Stream, StreamExt as _};
 use tracing::{debug, info, warn};
 
 use crate::i18n::{t, t_fmt};
-use crate::model::{self, DaemonView, NotifyGate, PromptChoice};
+use crate::model::{self, DaemonView, Notifications, NotifyGate, PromptChoice};
 use crate::notify::{
     notify_brief, notify_pending, probe_actions_supported, with_note, PromptNotifier,
 };
@@ -294,6 +294,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
     // as menu clicks; the main loop is the only place the client lives.
     let handle_tx = tx.clone();
     let pause_tx = tx.clone();
+    let probe_tx = tx.clone();
     // A pause or resume is waiting on the daemon (and maybe on a password
     // dialog); further clicks are ignored until it answers.
     let mut pause_in_flight = false;
@@ -327,36 +328,38 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
         .await
         .context("connecting to the session bus for notifications")?;
 
-    // One capability probe decides the notification strategy for the
-    // whole run: per-prompt actionable bubbles when the server advertises
+    // The first server to answer decides the notification strategy for the
+    // rest of the run: per-prompt actionable bubbles when it advertises
     // "actions", else the generic NotifyGate-driven count notification.
-    // With prompt notifications off in Preferences, neither: the tray only
-    // shows its icon and menu.
+    // Until one answers, the poll ticker asks again: at login the tray can
+    // start before the desktop's notification server, which is often not
+    // D-Bus activatable. With prompt notifications off in Preferences,
+    // neither and no probe: the tray only shows its icon and menu.
     let notify_prompts = prefs.prompt_notifications;
-    let actions_supported = notify_prompts && probe_actions_supported(&bus).await;
+    let mut notifications = Notifications::Unknown;
+    if notify_prompts {
+        let probe = probe_actions_supported(&bus).await;
+        if let Err(e) = &probe {
+            warn!(
+                "querying notification capabilities: {e} - using the generic fallback and asking again"
+            );
+        }
+        notifications.learn(probe.ok());
+    }
     info!(
         notify_prompts,
-        actions_supported, "notification strategy chosen"
+        ?notifications,
+        "notification strategy chosen"
     );
+    let mut probe_in_flight = false;
 
-    // Subscribe to the prompt feed only in actionable mode. Subscribing
-    // makes the daemon hold this uid's prompts for the full
-    // prompt_timeout_secs instead of applying the no-subscriber fast
-    // path - worth it exactly when the tray can answer them, harmful
-    // when it cannot.
-    let mut prompts: Option<Pin<Box<dyn Stream<Item = StreamItem<proto::PromptEvent>> + Send>>> =
-        actions_supported.then(|| {
-            Box::pin(cfc_client::stream_prompts_resilient(
-                socket.clone(),
-                CLIENT_ID.to_string(),
-            )) as _
-        });
+    // Subscribed to only in actionable mode (see `prompt_stream`).
+    let mut prompts = (notifications == Notifications::Actionable).then(|| prompt_stream(&socket));
 
     let mut client: Option<Client> = None;
     let mut gate = NotifyGate::default();
-    let mut notifier = PromptNotifier::new(handle_tx, bus);
+    let mut notifier = PromptNotifier::new(handle_tx, bus.clone());
     let mut was_reachable: Option<bool> = None;
-    let generic = notify_prompts && !actions_supported;
     // Set once the tray has said its binary was replaced under it.
     let mut told_replaced = false;
     let mut ticker = tokio::time::interval(POLL_INTERVAL);
@@ -366,6 +369,18 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
         tokio::select! {
             _ = ticker.tick() => {
                 notifier.reclaim_expired(now_unix_ms());
+                if notify_prompts && notifications == Notifications::Unknown && !probe_in_flight {
+                    probe_in_flight = true;
+                    let (bus, tx) = (bus.clone(), probe_tx.clone());
+                    tokio::spawn(async move {
+                        let probe = probe_actions_supported(&bus).await;
+                        if let Err(e) = &probe {
+                            debug!("querying notification capabilities again: {e}");
+                        }
+                        let _ = tx.send(Cmd::Probed(probe.ok()));
+                    });
+                }
+                let generic = notify_prompts && notifications != Notifications::Actionable;
                 // After an upgrade the daemon refuses this process: say so
                 // instead of failing every answer and pause quietly.
                 if !told_replaced
@@ -419,6 +434,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                     }
                     // Refresh immediately so the menu flips to "Resume
                     // now" without waiting out the poll interval.
+                    let generic = notify_prompts && notifications != Notifications::Actionable;
                     if !refresh(&handle, &mut client, &socket, &mut gate, &mut was_reachable, generic).await {
                         break;
                     }
@@ -438,6 +454,15 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                     // the daemon's timeout_action covers it.
                 }
                 Some(Cmd::PromptShown { prompt_id, serial, id }) => notifier.on_prompt_shown(&prompt_id, serial, id),
+                Some(Cmd::Probed(probe)) => {
+                    probe_in_flight = false;
+                    if notifications.learn(probe) {
+                        info!("notification server with actions appeared; answering prompts from bubbles");
+                        prompts = Some(prompt_stream(&socket));
+                    } else if notifications == Notifications::Generic {
+                        info!("notification server has no actions; keeping the generic notification");
+                    }
+                }
                 // The next over-cap prompt finds the bubble's task gone and
                 // starts a new one; nothing to reset here.
                 Some(Cmd::OverflowResult { key }) => {
@@ -451,12 +476,23 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The prompt feed. Subscribing makes the daemon hold this uid's prompts
+/// for the full prompt_timeout_secs instead of applying the no-subscriber
+/// fast path - worth it exactly when the tray can answer them, harmful when
+/// it cannot.
+fn prompt_stream(socket: &Path) -> PromptStream {
+    Box::pin(cfc_client::stream_prompts_resilient(
+        socket.to_path_buf(),
+        CLIENT_ID.to_string(),
+    ))
+}
+
+type PromptStream = Pin<Box<dyn Stream<Item = StreamItem<proto::PromptEvent>> + Send>>;
+
 /// `next()` on the optional prompt stream; pends forever when there is
 /// none (generic fallback mode), so the select loop needs no special
 /// casing.
-async fn next_prompt(
-    prompts: &mut Option<Pin<Box<dyn Stream<Item = StreamItem<proto::PromptEvent>> + Send>>>,
-) -> Option<StreamItem<proto::PromptEvent>> {
+async fn next_prompt(prompts: &mut Option<PromptStream>) -> Option<StreamItem<proto::PromptEvent>> {
     match prompts {
         Some(s) => s.next().await,
         None => std::future::pending().await,

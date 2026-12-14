@@ -44,6 +44,9 @@ pub enum Cmd {
     },
     /// A pause or resume request finished; `Err` is the reason to show.
     PauseDone(Result<(), String>),
+    /// A capability probe finished: whether the server renders buttons,
+    /// `None` when no server answered.
+    Probed(Option<bool>),
 }
 
 pub struct TrayApp {
