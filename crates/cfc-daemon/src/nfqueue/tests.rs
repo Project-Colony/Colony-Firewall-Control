@@ -729,7 +729,7 @@ fn malformed_packet_applies_default_policy() {
 #[test]
 fn self_dns_bypass_accepts_silently() {
     // Even with a deny rule that would match, the daemon's own traffic
-    // must pass or the reverse resolver deadlocks.
+    // passes without being judged.
     let mut env = TestEnv::new(vec![deny_port_rule(53)], dp_deny());
     env.dns.self_pid = Some(4242);
     let meta = PacketMeta {

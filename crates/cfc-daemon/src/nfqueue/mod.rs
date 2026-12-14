@@ -55,11 +55,12 @@
 //! rather than inferred from the shape of a distribution, which is how this
 //! path has been misread before.
 //!
-//! It remains a far better trade than a minute and a half on every restart,
-//! and the fast path takes the whole round trip away for a process a lasting
-//! rule allows. If `nfq` ever exposes the netlink fd, move the idle wait to
-//! a `poll()` on it: that buys back the added latency *and* keeps the
-//! bounded stop.
+//! It remains a far better trade than a minute and a half on every restart.
+//! Every intercepted flow pays it, including one from a process a lasting
+//! rule allows: Fast Allow, which kept such processes out of the queue, has
+//! been off since 0.7.0 and is gone. If `nfq` ever exposes the netlink fd,
+//! move the idle wait to a `poll()` on it: that buys back the added latency
+//! *and* keeps the bounded stop.
 
 use crate::config::NfqConfig;
 use crate::confinement;
@@ -463,10 +464,6 @@ pub fn spawn(
     events: EventSink,
     dns_cache: DnsCache,
 ) -> anyhow::Result<NfqHandles> {
-    anyhow::ensure!(
-        !cfg.fail_open,
-        "NFQUEUE fail_open bypasses mandatory verdict auditing"
-    );
     // Interface metadata, rather than destination addresses, includes every
     // local host address routed over lo. A missing index cannot grant access.
     // SAFETY: the C string is terminated and valid for this read-only query.
@@ -508,11 +505,10 @@ pub fn spawn(
             "setting NFQUEUE max length failed (older kernel?): {e}"
         );
     }
-    if let Err(e) = queue.set_fail_open(queue_num, cfg.fail_open) {
-        warn!(
-            fail_open = cfg.fail_open,
-            "setting NFQUEUE fail-open failed (older kernel?): {e}"
-        );
+    // Fail-closed, always: config refuses `fail_open = true` at load, and
+    // this asks the kernel for the same thing whatever `cfg` holds.
+    if let Err(e) = queue.set_fail_open(queue_num, false) {
+        warn!("clearing NFQUEUE fail-open failed (older kernel?): {e}");
     }
     // Recorded, not only logged: once the kernel reports socket owners, a
     // packet without one comes from a socket that has no file, and the
@@ -528,7 +524,6 @@ pub fn spawn(
     info!(
         queue_num,
         queue_max_len = cfg.queue_max_len,
-        fail_open = cfg.fail_open,
         "NFQUEUE bound, entering recv loop"
     );
 
@@ -1407,9 +1402,10 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
     };
     let pid_hint = owner.as_ref().map(process_resolve::SocketOwner::pid);
 
-    // Always allow our own traffic. Otherwise the daemon's reverse DNS
-    // resolver would itself be intercepted, deadlocking on a verdict
-    // we can't produce until the resolver returns.
+    // Always allow our own traffic: the daemon's reverse DNS lookups (with
+    // `[dns] reverse_lookups` on) would otherwise be judged like any
+    // program's, and with no rule for them be prompted or refused. The
+    // lookups run off this thread, so nothing here waits for them either way.
     if let Some(pid) = pid_hint {
         if deps.dns.is_self(pid) && meta.uid == Some(0) {
             return PacketOutcome::Silent(NfqVerdict::Accept);

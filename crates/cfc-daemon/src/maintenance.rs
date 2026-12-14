@@ -217,8 +217,8 @@ pub fn spawn_watchdog(last_activity: Arc<AtomicI64>, dry_run: bool) {
 /// - On read/parse errors the running policy is kept: a bad edit must
 ///   never take down or degrade a live firewall.
 /// - Only `profile` / `[default_policy]` hot-reload. `[nfqueue]`
-///   (queue_num, queue_max_len, fail_open), `[storage]` and the IPC
-///   socket path are bound at startup and require a restart to change.
+///   (queue_num, queue_max_len), `[storage]` and the IPC socket path are
+///   bound at startup and require a restart to change.
 pub fn reload_policy(path: &std::path::Path, policy: &decision::SharedPolicy) {
     match config::Config::load_or_default(path) {
         Ok(new_cfg) => {
