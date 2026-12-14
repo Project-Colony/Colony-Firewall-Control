@@ -68,13 +68,14 @@ use crate::config::IpcConfig;
 use crate::convert;
 use crate::decision::{Engine, SharedPolicy};
 use crate::nfqueue::{ObservedConnection, PromptRequest, PromptTx};
-use crate::prompts::{should_deliver, PromptRouter};
+use crate::prompts::{should_deliver, PromptRouter, PromptSubscription};
 use crate::stats::Stats;
 use crate::storage::{EventFilter, EventRow, RuleStore};
 use anyhow::Context;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::ControlFlow;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -493,6 +494,126 @@ impl PromptAudience {
     }
 }
 
+/// How long an answering prompt stream trusts its last official-client
+/// check. The full check reads `/proc` and stats every mapped library, and
+/// a burst of prompts paid it once each; an upgrade is caught at the first
+/// prompt after this interval, and `SubmitVerdict` still checks every
+/// answer in full.
+const PROMPT_RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A prompt stream forgets the ids it has shown once it remembers this
+/// many, keeping the ones still pending.
+const SHOWN_PRUNE_AT: usize = 1024;
+
+/// One client's `StreamPrompts` task.
+///
+/// Besides the live broadcast it shows the client every prompt still
+/// pending when an answering client subscribes (a GUI opened from a tray
+/// bubble) and again after the client fell behind the broadcast, so a
+/// prompt is not lost to the timeout because the UI was late. `shown`
+/// keeps the client from getting the same prompt twice.
+struct PromptStream {
+    peer: PeerId,
+    answering: bool,
+    /// The control check to repeat and when it last passed; `None` for a
+    /// read-only stream.
+    recheck: Option<(Control, Option<std::time::Instant>)>,
+    shown: HashSet<u64>,
+    audience: Arc<PromptAudience>,
+    router: PromptRouter,
+    tx: mpsc::Sender<Result<PromptEvent, Status>>,
+}
+
+impl PromptStream {
+    async fn run(mut self, mut sub: PromptSubscription) {
+        if self.answering && self.replay().await.is_break() {
+            return;
+        }
+        loop {
+            // A client that hung up must leave the census now, not at the
+            // next prompt: that prompt would otherwise wait out the timeout
+            // for a UI that is gone instead of taking `no_ui_action`.
+            let received = tokio::select! {
+                () = self.tx.closed() => break,
+                received = sub.recv() => received,
+            };
+            let flow = match received {
+                Ok(event) => self.offer(event).await,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!(
+                        peer_uid = self.peer.uid,
+                        "prompt stream client lagged by {n} prompts; resending the pending ones"
+                    );
+                    if self.answering {
+                        self.replay().await
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            if flow.is_break() {
+                break;
+            }
+        }
+    }
+
+    /// Offers every prompt still pending, oldest first.
+    async fn replay(&mut self) -> ControlFlow<()> {
+        for event in self.router.pending_events() {
+            self.offer(event).await?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Hands `event` to the client when this peer may see it and has not
+    /// been shown it yet. `Break` ends the stream.
+    async fn offer(&mut self, event: PromptEvent) -> ControlFlow<()> {
+        // Addressing: the feed is shared, this stream is not. Skip prompts
+        // about another session's process, so this peer never learns the id
+        // and never enters the prompt's audience. A prompt with no process
+        // info at all (the router always fills it in, so: never) counts as
+        // unowned and reaches root only.
+        let owner_uid = event.process.as_ref().and_then(|p| p.uid);
+        if !should_deliver(owner_uid, self.peer.uid) {
+            return ControlFlow::Continue(());
+        }
+        // The router's ids are always numeric.
+        let Ok(id) = event.prompt_id.parse::<u64>() else {
+            return ControlFlow::Continue(());
+        };
+        if self.shown.contains(&id) {
+            return ControlFlow::Continue(());
+        }
+        if let Some((control, checked_at)) = &mut self.recheck {
+            if checked_at.is_none_or(|at| at.elapsed() >= PROMPT_RECHECK_EVERY) {
+                if let Err(status) = control.standing(self.peer).await {
+                    // Ending the stream drops this census entry; the client
+                    // resubscribes read-only and is told why.
+                    let _ = self.tx.send(Err(status)).await;
+                    return ControlFlow::Break(());
+                }
+                *checked_at = Some(std::time::Instant::now());
+            }
+        }
+        // Record before handing the event over: this subscriber is about to
+        // learn the prompt id, so it must be entitled to answer it by the
+        // time it can.
+        if self.answering {
+            self.audience.record(id, self.peer.uid);
+        }
+        if self.tx.send(Ok(event)).await.is_err() {
+            return ControlFlow::Break(());
+        }
+        self.shown.insert(id);
+        if self.shown.len() > SHOWN_PRUNE_AT {
+            let router = &self.router;
+            self.shown.retain(|id| router.is_pending(*id));
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Service
 // ---------------------------------------------------------------------------
@@ -787,59 +908,23 @@ impl Firewall for FirewallService {
             }
         };
         let (tx, rx) = mpsc::channel(64);
-        let mut sub = self.router.subscribe(peer.uid, answering);
-        let audience = self.audience.clone();
-        let uid = peer.uid;
-        // Asked again before each prompt: an upgrade replaces the binary
-        // under a running app or tray, whose answers are then refused. Left
-        // counted as a UI, it would hold every prompt for the full timeout.
-        let recheck = answering.then(|| self.control.clone());
-        tokio::spawn(async move {
-            loop {
-                match sub.recv().await {
-                    Ok(event) => {
-                        // Addressing: the feed is shared, this stream is
-                        // not. Skip prompts about another session's
-                        // process, so this peer never learns the id and
-                        // never enters the prompt's audience. A prompt
-                        // with no process info at all (the router always
-                        // fills it in, so: never) counts as unowned and
-                        // reaches root only.
-                        let owner_uid = event.process.as_ref().and_then(|p| p.uid);
-                        if !should_deliver(owner_uid, uid) {
-                            if tx.is_closed() {
-                                break;
-                            }
-                            continue;
-                        }
-                        if let Some(control) = &recheck {
-                            if let Err(status) = control.standing(peer).await {
-                                // Ending the stream drops this census entry;
-                                // the client resubscribes read-only and is
-                                // told why.
-                                let _ = tx.send(Err(status)).await;
-                                break;
-                            }
-                        }
-                        // Record before handing the event over: this
-                        // subscriber is about to learn the prompt id, so it
-                        // must be entitled to answer it by the time it can.
-                        if let Ok(id) = event.prompt_id.parse::<u64>() {
-                            if answering {
-                                audience.record(id, uid);
-                            }
-                        }
-                        if tx.send(Ok(event)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!("prompt stream client lagged by {n} prompts");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
+        // Subscribed before the replay reads the pending set, so a prompt
+        // enqueued in between arrives one way or the other.
+        let sub = self.router.subscribe(peer.uid, answering);
+        let stream = PromptStream {
+            peer,
+            answering,
+            // Asked again before prompts: an upgrade replaces the binary
+            // under a running app or tray, whose answers are then refused.
+            // Left counted as a UI, it would hold every prompt for the full
+            // timeout.
+            recheck: answering.then(|| (self.control.clone(), None)),
+            shown: HashSet::new(),
+            audience: self.audience.clone(),
+            router: self.router.clone(),
+            tx,
+        };
+        tokio::spawn(stream.run(sub));
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             rx,
         )))

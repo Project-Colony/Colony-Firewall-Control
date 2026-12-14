@@ -523,6 +523,38 @@ async fn prompt_round_trip_answers_the_worker_and_persists_the_rule() {
     assert_eq!(reopened.snapshot().expect("snapshot").rules.len(), 1);
 }
 
+/// The tray holds a prompt and the user opens the GUI from its bubble: the
+/// GUI subscribes after the broadcast and must still be shown the prompt,
+/// and be allowed to answer it.
+#[tokio::test]
+async fn a_ui_that_subscribes_late_is_shown_the_pending_prompt() {
+    let d = TestDaemon::build().await;
+    let mut tray = d.client().await;
+    let mut tray_prompts = tray
+        .stream_prompts("tray".into())
+        .await
+        .expect("subscribing to prompts");
+    d.push_prompt(43).await;
+    let held = next_message(&mut tray_prompts).await;
+
+    let mut gui = d.client().await;
+    let mut gui_prompts = gui
+        .stream_prompts("gui".into())
+        .await
+        .expect("subscribing to prompts");
+    let shown = next_message(&mut gui_prompts).await;
+    assert_eq!(shown.prompt_id, "43");
+    assert_eq!(shown.deadline_unix_ms, held.deadline_unix_ms);
+
+    assert!(
+        gui.submit_verdict("43", pb::Action::Deny, pb::Duration::Once, None)
+            .await
+            .expect("submitting the verdict")
+            .accepted
+    );
+    assert_eq!(d.next_verdict().await.verdict.action, Action::Deny);
+}
+
 #[tokio::test]
 async fn prompt_answered_without_a_scope_persists_nothing() {
     let d = TestDaemon::build().await;

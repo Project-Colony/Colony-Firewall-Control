@@ -66,9 +66,16 @@ const OFFICIAL_PID: i32 = 77;
 
 /// An official client whose binary is replaced after its first check.
 const UPGRADED_PID: i32 = 4243;
+/// An official client whose checks are counted in [`COUNTED_CHECKS`].
+const COUNTED_PID: i32 = 4244;
+static COUNTED_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn stub_official(peer: &PeerId, _: &[PathBuf]) -> Result<PathBuf, String> {
     static UPGRADED_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if peer.pid == Some(COUNTED_PID) {
+        COUNTED_CHECKS.fetch_add(1, Ordering::Relaxed);
+        return Ok(PathBuf::from("/usr/bin/colony-firewall"));
+    }
     if peer.pid == Some(UPGRADED_PID) {
         return if UPGRADED_CHECKS.fetch_add(1, Ordering::Relaxed) == 0 {
             Ok(PathBuf::from("/usr/bin/colony-firewall-tray"))
@@ -428,14 +435,30 @@ async fn a_read_only_refusal_says_why_and_what_to_use_instead() {
 /// A pending prompt about uid 1000's process, with an answering UI so it
 /// waits, and uid 1000 in its audience.
 async fn pending_prompt(svc: &FirewallService) -> crate::prompts::PromptSubscription {
-    use std::net::{IpAddr, Ipv4Addr};
+    let ui = queued_prompt(svc).await;
+    svc.audience.record(5, 1000);
+    ui
+}
+
+/// Prompt 5 about uid 1000's process, held for the returned answering
+/// subscription, which no stream has shown yet.
+async fn queued_prompt(svc: &FirewallService) -> crate::prompts::PromptSubscription {
     let ui = svc.router.subscribe(1000, true);
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(crate::prompts::run_router_task(rx, svc.router.clone()));
+    tx.send(prompt_request(5, Some(1000))).await.unwrap();
+    while svc.stats.prompts_pending() == 0 {
+        tokio::task::yield_now().await;
+    }
+    ui
+}
+
+fn prompt_request(prompt_id: u64, uid: Option<u32>) -> PromptRequest {
+    use std::net::{IpAddr, Ipv4Addr};
     let mut process = cfc_core::Process::unknown(4321);
-    process.uid = Some(1000);
-    tx.send(PromptRequest {
-        prompt_id: 5,
+    process.uid = uid;
+    PromptRequest {
+        prompt_id,
         connection: cfc_core::Connection::new(
             cfc_core::Protocol::Tcp,
             cfc_core::Direction::Outbound,
@@ -446,14 +469,141 @@ async fn pending_prompt(svc: &FirewallService) -> crate::prompts::PromptSubscrip
         ),
         process,
         undecided: None,
-    })
-    .await
-    .unwrap();
-    while svc.stats.prompts_pending() == 0 {
+    }
+}
+
+#[tokio::test]
+async fn a_late_answering_subscriber_is_shown_pending_prompts_and_may_answer() {
+    // The tray holds prompt 5; the GUI it opens subscribes afterwards.
+    let svc = service(true);
+    let mut tray = queued_prompt(&svc).await;
+    let original = tray.recv().await.unwrap();
+    let official = peer(1000, GROUP_GID, OFFICIAL_PID);
+    let mut gui = svc
+        .stream_prompts(request(SubscribeRequest::default(), official))
+        .await
+        .unwrap()
+        .into_inner();
+    let shown = tokio::time::timeout(std::time::Duration::from_secs(5), gui.next())
+        .await
+        .expect("the pending prompt is shown at subscribe")
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.prompt_id, "5");
+    assert_eq!(shown.deadline_unix_ms, original.deadline_unix_ms);
+    assert!(
+        svc.submit_verdict(answer(official))
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted,
+        "the replayed prompt put the GUI in its audience"
+    );
+}
+
+#[tokio::test]
+async fn a_read_only_subscriber_is_not_replayed_pending_prompts() {
+    let svc = service(true);
+    let _tray = queued_prompt(&svc).await;
+    let mut watcher = svc
+        .stream_prompts(request(
+            SubscribeRequest::default(),
+            peer(1000, GROUP_GID, 5),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let nothing = tokio::time::timeout(std::time::Duration::from_millis(50), watcher.next());
+    assert!(nothing.await.is_err());
+    assert!(!svc.audience.allows(5, 1000));
+}
+
+#[tokio::test]
+async fn a_lagging_stream_is_resent_the_prompts_it_missed() {
+    let svc = service(true);
+    let official = peer(1000, GROUP_GID, OFFICIAL_PID);
+    let mut stream = svc
+        .stream_prompts(request(SubscribeRequest::default(), official))
+        .await
+        .unwrap()
+        .into_inner();
+    let (tx, rx) = mpsc::channel(16);
+    tokio::spawn(crate::prompts::run_router_task(rx, svc.router.clone()));
+    // More than the stream's queue plus the broadcast ring hold while
+    // nobody reads: the stream task sees Lagged.
+    let total = 700;
+    for id in 1..=total {
+        tx.send(prompt_request(id, Some(1000))).await.unwrap();
+    }
+    while svc.stats.prompts_pending() < total {
         tokio::task::yield_now().await;
     }
-    svc.audience.record(5, 1000);
-    ui
+    let mut seen = HashSet::new();
+    for _ in 0..total {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("every pending prompt arrives")
+            .unwrap()
+            .unwrap();
+        assert!(
+            seen.insert(event.prompt_id.clone()),
+            "{} twice",
+            event.prompt_id
+        );
+    }
+    let extra = tokio::time::timeout(std::time::Duration::from_millis(50), stream.next());
+    assert!(extra.await.is_err(), "no duplicate after the resend");
+}
+
+#[tokio::test]
+async fn a_closed_ui_leaves_the_census_before_the_next_prompt() {
+    let svc = service(true);
+    let stream = svc
+        .stream_prompts(request(
+            SubscribeRequest::default(),
+            peer(1000, GROUP_GID, OFFICIAL_PID),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(svc.router.has_answering_ui(1000));
+    drop(stream);
+    for _ in 0..1000 {
+        if !svc.router.has_answering_ui(1000) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !svc.router.has_answering_ui(1000),
+        "a hung-up client must not hold the next prompt for the timeout"
+    );
+}
+
+#[tokio::test]
+async fn a_burst_of_prompts_pays_one_official_check() {
+    let svc = service(true);
+    let mut stream = svc
+        .stream_prompts(request(
+            SubscribeRequest::default(),
+            peer(1000, GROUP_GID, COUNTED_PID),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let (tx, rx) = mpsc::channel(16);
+    tokio::spawn(crate::prompts::run_router_task(rx, svc.router.clone()));
+    for id in 1..=3 {
+        tx.send(prompt_request(id, Some(1000))).await.unwrap();
+    }
+    for _ in 0..3 {
+        stream.next().await.unwrap().unwrap();
+    }
+    assert_eq!(
+        COUNTED_CHECKS.load(Ordering::Relaxed),
+        2,
+        "one check at subscribe, one before the first prompt"
+    );
 }
 
 fn answer(peer: PeerId) -> Request<VerdictRequest> {

@@ -97,19 +97,30 @@ pub struct PromptBinding {
     pub sha256: Option<String>,
 }
 
+/// Slots in the prompt broadcast: the worker's cap on parked prompts
+/// (`nfqueue::MAX_PARKED_PROMPTS`), so a burst the worker accepts fits.
+const FEED_CAPACITY: usize = 512;
+
+/// A prompt waiting for its answer: what the persist path needs, and the
+/// event as it was broadcast, so a UI that subscribes later (or fell behind
+/// the broadcast) can still be shown it with its original deadline.
+struct Pending {
+    binding: PromptBinding,
+    event: pb::PromptEvent,
+}
+
 struct RouterInner {
     /// Prompts broadcast to the UI and not yet resolved, with what was known
     /// about each at prompt time. Present means "unresolved"; the first
     /// resolution path to remove an id sends the verdict.
-    pending: Mutex<HashMap<u64, PromptBinding>>,
+    pending: Mutex<HashMap<u64, Pending>>,
     broadcast_tx: broadcast::Sender<pb::PromptEvent>,
     /// Census of live *answering* `StreamPrompts` subscribers (root, or the
     /// official app and tray): peer uid -> how many streams that uid has
     /// open. Read-only watchers are not counted. Maintained by [`PromptSubscription`],
-    /// which registers on creation and deregisters on drop, so it tracks
-    /// the broadcast receivers exactly as closely as
-    /// `broadcast_tx.receiver_count()` did - a stream whose client has gone
-    /// away is only noticed when the next send to it fails.
+    /// which registers on creation and deregisters on drop. The stream task
+    /// in the `ipc` module drops its subscription as soon as its client hangs
+    /// up.
     subscribers: Mutex<HashMap<u32, usize>>,
     default_policy: SharedPolicy,
     stats: Stats,
@@ -163,7 +174,7 @@ impl RouterInner {
 
 impl PromptRouter {
     pub fn new(default_policy: SharedPolicy, stats: Stats, verdict_tx: VerdictTx) -> Self {
-        let (broadcast_tx, _) = broadcast::channel(64);
+        let (broadcast_tx, _) = broadcast::channel(FEED_CAPACITY);
         Self {
             inner: Arc::new(RouterInner {
                 pending: Mutex::new(HashMap::new()),
@@ -212,13 +223,27 @@ impl PromptRouter {
     /// which case the verdict is discarded.
     pub fn submit(&self, prompt_id: &str, verdict: Verdict) -> Option<PromptBinding> {
         let id = prompt_id.parse::<u64>().ok()?;
-        let binding = self.inner.pending.lock().remove(&id)?;
+        let pending = self.inner.pending.lock().remove(&id)?;
         self.inner.stats.prompts_dec();
         let _ = self.inner.verdict_tx.send(PromptVerdict {
             prompt_id: id,
             verdict,
         });
-        Some(binding)
+        Some(pending.binding)
+    }
+
+    /// Every prompt still waiting for an answer, oldest first, as it was
+    /// broadcast. A subscriber filters it like the live feed.
+    pub fn pending_events(&self) -> Vec<pb::PromptEvent> {
+        let pending = self.inner.pending.lock();
+        let mut ids: Vec<u64> = pending.keys().copied().collect();
+        ids.sort_unstable();
+        ids.iter().map(|id| pending[id].event.clone()).collect()
+    }
+
+    /// Whether `prompt_id` still waits for an answer.
+    pub fn is_pending(&self, prompt_id: u64) -> bool {
+        self.inner.pending.lock().contains_key(&prompt_id)
     }
 
     fn enqueue(&self, req: PromptRequest, binding: PromptBinding) {
@@ -265,7 +290,13 @@ impl PromptRouter {
             undecided_rule_id: req.undecided.map(|id| id.to_string()).unwrap_or_default(),
         };
 
-        self.inner.pending.lock().insert(prompt_id, binding);
+        self.inner.pending.lock().insert(
+            prompt_id,
+            Pending {
+                binding,
+                event: event.clone(),
+            },
+        );
         self.inner.stats.prompts_inc();
 
         if self.inner.broadcast_tx.send(event).is_err() {
