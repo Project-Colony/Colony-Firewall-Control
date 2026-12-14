@@ -287,12 +287,16 @@ fn resolve_inner(
         crate::provenance::describe(&exe_for_provenance, sha256.as_deref())
     };
 
+    // Confirmed exactly when `finish` checked the path against the image.
+    // Narrowed for other mount namespaces by the identity checks above.
+    let exe_confirmed = exe.as_os_str() != cfc_core::UNKNOWN_EXE;
     Ok(Process {
         pid,
         ppid,
         uid,
         gid,
         exe,
+        exe_confirmed,
         cmdline,
         cwd,
         sha256,

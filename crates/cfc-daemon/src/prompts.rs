@@ -403,6 +403,7 @@ mod tests {
             crate::process_resolve::sha256_file(&exe, cfc_core::rule::SHA256_MAX_LEN).unwrap();
         let process = Process {
             exe: exe.clone(),
+            exe_confirmed: true,
             sha256: Some(original.clone()),
             ..Process::unknown(4242)
         };
@@ -423,6 +424,7 @@ mod tests {
         std::os::unix::fs::symlink(sealed, &exe).unwrap();
         let process = Process {
             exe: exe.clone(),
+            exe_confirmed: true,
             sha256: Some("ab".repeat(32)),
             ..Process::unknown(4242)
         };
@@ -756,6 +758,7 @@ mod tests {
         let proc = Process {
             pid: 4242,
             exe: exe.clone(),
+            exe_confirmed: true,
             sha256: crate::process_resolve::sha256_file(&exe, cfc_core::rule::SHA256_MAX_LEN),
             ..Process::unknown(4242)
         };
@@ -787,6 +790,7 @@ mod tests {
         let proc = Process {
             pid: 4242,
             exe: exe.clone(),
+            exe_confirmed: true,
             ..Process::unknown(4242)
         };
         let binding = compute_binding(&proc);
@@ -806,6 +810,7 @@ mod tests {
         let proc = Process {
             pid: std::process::id(),
             exe: sealed.to_path_buf(),
+            exe_confirmed: true,
             ..Process::unknown(std::process::id())
         };
         let binding = compute_binding(&proc);

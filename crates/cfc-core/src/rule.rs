@@ -545,6 +545,25 @@ impl Rule {
     ///
     /// Only `Duration::Seconds(n)` expires here, at `created_at + n` seconds.
     /// Startup purges `UntilRestart` and `Once` rules separately.
+    /// True when this is an Allow scoped to an executable path alone, and
+    /// `proc` reports that path without it being confirmed to name the
+    /// running image (see [`crate::Process::exe_confirmed`]).
+    ///
+    /// Such a process could be anything: a user can mount their own bytes at
+    /// an absent path in a mount namespace of their own and run them from
+    /// there. A path-only Allow is not evidence about it, so the rule cannot
+    /// be decided and the flow is asked about. A hash-pinned Allow still
+    /// matches, because the digest is of the mapped image. A Deny is applied
+    /// on the path as reported: refusing a lookalike costs nothing.
+    pub fn is_unconfirmed_path_allow(&self, proc: &crate::Process) -> bool {
+        self.action == Action::Allow
+            && self.scope.exe_path.is_some()
+            && self.scope.exe_sha256.is_none()
+            && proc.exe_is_known()
+            && !proc.exe_confirmed
+            && self.scope.matches_process(proc)
+    }
+
     pub fn is_expired(&self, now_unix_ms: i64) -> bool {
         match self.duration {
             Duration::Seconds(n) => {
@@ -663,7 +682,8 @@ impl RuleSet {
             if !rule.scope.matches_known_connection(conn) {
                 continue;
             }
-            let missing_process = rule.scope.undecidable_for(proc);
+            let missing_process =
+                rule.scope.undecidable_for(proc) || rule.is_unconfirmed_path_allow(proc);
             if !missing_process && !rule.scope.matches_process(proc) {
                 continue;
             }
@@ -852,12 +872,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_path_only_allow_needs_a_confirmed_path_and_a_deny_does_not() {
+        let allow = Rule::new(
+            "allow-path",
+            Action::Allow,
+            RuleScope {
+                exe_path: Some("/usr/bin/teams".into()),
+                ..RuleScope::any()
+            },
+        );
+        let pinned = Rule::new(
+            "allow-pinned",
+            Action::Allow,
+            RuleScope {
+                exe_path: Some("/usr/bin/teams".into()),
+                exe_sha256: Some("ab".repeat(32)),
+                ..RuleScope::any()
+            },
+        );
+        let deny = Rule::new(
+            "deny-path",
+            Action::Deny,
+            RuleScope {
+                exe_path: Some("/usr/bin/teams".into()),
+                ..RuleScope::any()
+            },
+        );
+        // A path reported from another mount namespace that names nothing on
+        // the host: anyone can produce it.
+        let lookalike = Process {
+            exe_confirmed: false,
+            sha256: Some("cd".repeat(32)),
+            ..mk_proc("/usr/bin/teams")
+        };
+        let set = RuleSet {
+            rules: vec![allow.clone()],
+        };
+        assert!(allow.is_unconfirmed_path_allow(&lookalike));
+        assert!(matches!(
+            set.lookup(&mk_conn(), &lookalike, now()),
+            Match::Undecidable(r) if r.name == "allow-path"
+        ));
+        assert!(matches!(
+            set.lookup(&mk_conn(), &mk_proc("/usr/bin/teams"), now()),
+            Match::Rule(r) if r.name == "allow-path"
+        ));
+
+        // The digest is of the mapped image, so a pin still decides.
+        let pinned_image = Process {
+            sha256: Some("ab".repeat(32)),
+            ..lookalike.clone()
+        };
+        let set = RuleSet {
+            rules: vec![pinned.clone()],
+        };
+        assert!(!pinned.is_unconfirmed_path_allow(&pinned_image));
+        assert!(matches!(
+            set.lookup(&mk_conn(), &pinned_image, now()),
+            Match::Rule(r) if r.name == "allow-pinned"
+        ));
+
+        // A refusal applies to the reported path as it is.
+        let set = RuleSet { rules: vec![deny] };
+        assert!(matches!(
+            set.lookup(&mk_conn(), &lookalike, now()),
+            Match::Rule(r) if r.name == "deny-path"
+        ));
+    }
+
     fn mk_proc(exe: &str) -> Process {
         Process {
             ppid: Some(1),
             uid: Some(1000),
             gid: Some(1000),
             exe: PathBuf::from(exe),
+            exe_confirmed: true,
             cmdline: vec![exe.to_string()],
             ..Process::unknown(100)
         }
@@ -2183,6 +2273,7 @@ mod content_binding_tests {
     fn hashed(exe: &str, sha: Option<&str>) -> Process {
         Process {
             exe: PathBuf::from(exe),
+            exe_confirmed: true,
             sha256: sha.map(str::to_string),
             ..Process::unknown(1)
         }
@@ -2252,6 +2343,7 @@ mod parent_exe_tests {
         // The trap, demonstrated: it matches a process bash never launched.
         let unrelated = Process {
             exe: PathBuf::from("/usr/bin/curl"),
+            exe_confirmed: true,
             ..Process::unknown(1)
         };
         assert!(

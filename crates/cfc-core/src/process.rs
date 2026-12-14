@@ -47,6 +47,21 @@ pub struct Process {
     /// See `uid`: `None` means unknown, never a fabricated gid.
     pub gid: Option<u32>,
     pub exe: PathBuf,
+    /// Whether `exe` is known to name the running image as the host sees it.
+    ///
+    /// The kernel renders `/proc/<pid>/exe` in the process's own mount
+    /// namespace, so a process in a namespace of its own can report any path,
+    /// including one that names nothing on the host. True when the daemon
+    /// checked that the path names the mapped image, or when the path is
+    /// hidden from the daemon's sandbox but the process shares the host mount
+    /// namespace. False for [`Process::unknown`] and for a path that could not
+    /// be checked.
+    ///
+    /// An Allow scoped to a path alone needs a confirmed path; a Deny does not
+    /// (see `RuleSet::lookup`). `#[serde(default)]` reads older records as
+    /// unconfirmed.
+    #[serde(default)]
+    pub exe_confirmed: bool,
     pub cmdline: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub sha256: Option<String>,
@@ -93,6 +108,7 @@ impl Process {
             uid: None,
             gid: None,
             exe: PathBuf::from(UNKNOWN_EXE),
+            exe_confirmed: false,
             cmdline: Vec::new(),
             cwd: None,
             sha256: None,

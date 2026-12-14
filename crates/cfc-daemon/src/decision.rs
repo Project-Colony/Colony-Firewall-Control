@@ -252,7 +252,7 @@ impl Engine {
             if rule.scope.direction == Some(cfc_core::Direction::Inbound) {
                 continue;
             }
-            if rule.scope.undecidable_for(proc) {
+            if rule.scope.undecidable_for(proc) || rule.is_unconfirmed_path_allow(proc) {
                 return None;
             }
             if !rule.scope.matches_process(proc) {
@@ -542,6 +542,7 @@ mod tests {
             uid: Some(1000),
             gid: Some(1000),
             exe: PathBuf::from(exe),
+            exe_confirmed: true,
             cmdline: vec![exe.to_string()],
             ..Process::unknown(100)
         }
@@ -660,6 +661,7 @@ mod tests {
 
         let no_hash = Process {
             exe: PathBuf::from("/usr/bin/curl"),
+            exe_confirmed: true,
             ..Process::unknown(1)
         };
         assert_eq!(engine.process_wide_action(&no_hash), None);
@@ -686,11 +688,13 @@ mod tests {
 
         let with_uid = Process {
             exe: PathBuf::from("/usr/bin/curl"),
+            exe_confirmed: true,
             uid: Some(1000),
             ..Process::unknown(1)
         };
         let without = Process {
             exe: PathBuf::from("/usr/bin/curl"),
+            exe_confirmed: true,
             ..Process::unknown(1)
         };
         assert_eq!(engine.process_wide_action(&with_uid), Some(Action::Allow));
@@ -711,6 +715,7 @@ mod tests {
         let exe = PathBuf::from("/usr/bin/curl");
         let proc = Process {
             exe: exe.clone(),
+            exe_confirmed: true,
             ..Process::unknown(1)
         };
 
@@ -795,6 +800,7 @@ mod tests {
         // synthetic process it asks about carries an exe and no uid.
         let uidless = Process {
             exe: PathBuf::from("/usr/bin/curl"),
+            exe_confirmed: true,
             ..Process::unknown(0)
         };
         assert_eq!(

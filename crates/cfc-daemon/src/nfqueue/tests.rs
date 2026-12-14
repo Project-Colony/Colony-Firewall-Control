@@ -63,6 +63,7 @@ fn test_process(pid: u32, exe: &str) -> Process {
         uid: Some(1000),
         gid: Some(1000),
         exe: PathBuf::from(exe),
+        exe_confirmed: true,
         cmdline: vec![exe.to_string()],
         sha256: Some("aa".repeat(32)),
         ..Process::unknown(pid)

@@ -533,6 +533,7 @@ impl VerdictSink {
         for exe in &exes {
             let proc = Process {
                 exe: exe.clone(),
+                exe_confirmed: true,
                 ..Process::unknown(0)
             };
             if self.engine.denies_process_wide(&proc) {

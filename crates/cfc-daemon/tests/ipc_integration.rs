@@ -1499,6 +1499,7 @@ async fn a_required_hash_failure_refuses_a_standing_allow() {
     let process = Process {
         pid: 0,
         exe: tool.clone(),
+        exe_confirmed: true,
         uid: Some(self_uid()),
         ..Process::unknown(0)
     };
@@ -1602,6 +1603,7 @@ async fn a_deny_on_a_user_writable_binary_stays_path_keyed() {
     let process = Process {
         pid: child.id(),
         exe: std::fs::canonicalize(&tool).expect("canonical tool path"),
+        exe_confirmed: true,
         ..Process::unknown(child.id())
     };
     d.push_prompt_for(62, process.clone()).await;
