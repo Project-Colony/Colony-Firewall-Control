@@ -490,8 +490,9 @@ impl Report {
     /// without anyone having to guess from the absence of warnings.
     ///
     /// This is deliberately a log line and not a `GetStatus` field: the
-    /// protobuf surface is frozen for this change.
-    pub fn log(&self) {
+    /// protobuf surface is frozen for this change. `reverse_lookups` is
+    /// `[dns] reverse_lookups`: the PTR source is named only when it runs.
+    pub fn log(&self, reverse_lookups: bool) {
         let level = self.note_level();
         for note in &self.notes {
             // The macros want a constant level, hence the match.
@@ -527,16 +528,17 @@ impl Report {
             ppid_from_btf = self.ppid_offsets,
             // `Suppressed` means exec events carry no path; see `ExecOffset`.
             exec_offset = ?self.exec_offset,
-            "attribution sources: sock_diag + /proc{}; hostnames: PTR + FCrDNS{}",
+            "attribution sources: sock_diag + /proc{}; hostnames: {}",
             if self.exec_tracking {
                 " + eBPF exec events"
             } else {
                 ""
             },
-            if self.dns_capture {
-                " + observed DNS answers"
-            } else {
-                ""
+            match (reverse_lookups, self.dns_capture) {
+                (true, true) => "PTR + FCrDNS + observed DNS answers",
+                (true, false) => "PTR + FCrDNS",
+                (false, true) => "observed DNS answers",
+                (false, false) => "none",
             },
         );
     }
@@ -794,7 +796,7 @@ mod tests {
         assert_eq!(rt.report.compiled_in, cfg!(feature = "ebpf"));
         assert_eq!(rt.report.notes.len(), 1);
         // Logging a report must never panic, whatever is in it.
-        rt.report.log();
+        rt.report.log(false);
     }
 
     // `#[tokio::test]`, not `#[test]`: with the `ebpf` feature on by default

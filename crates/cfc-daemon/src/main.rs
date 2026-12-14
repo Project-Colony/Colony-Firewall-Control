@@ -246,7 +246,7 @@ async fn run() -> anyhow::Result<()> {
         Some(engine.clone()),
         args.dry_run,
     );
-    _ebpf.report.log();
+    _ebpf.report.log(cfg.dns.reverse_lookups);
     // Publish it so `cfc status` can say where enforcement lives without anyone
     // having to go and read the journal.
     ebpf::set_enforcement_level(_ebpf.report.enforcement);
