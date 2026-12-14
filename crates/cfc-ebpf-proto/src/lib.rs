@@ -88,6 +88,11 @@ pub const ABI_SYMBOL: &str = "CFC_EBPF_ABI_V5";
 /// the 40 ms walk the map exists to remove; v4 pins would go on running the
 /// fast-allow hooks against maps this daemon no longer pins or disarms. Same
 /// shape, same reason.
+///
+/// Changing a pinned map's type, key or value size, `max_entries` or flags
+/// needs a bump too. aya refuses to reuse a pin whose definition differs, so
+/// without one the load fails while the previous daemon's programs keep
+/// enforcing from maps nothing updates.
 pub const ABI_VERSION: u32 = 5;
 
 // The guard behind ABI_SYMBOL. If any of these fires, an event layout moved:

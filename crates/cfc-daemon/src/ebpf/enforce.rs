@@ -302,7 +302,7 @@ impl VerdictSink {
                 // exited since the re-dating may already be evicted, and a
                 // deny written now would stay on its pid for the next owner.
                 denied += 1;
-                map.insert(p.pid, cfc_ebpf_proto::verdict::DENY, 0)
+                map.insert(&p.pid, &cfc_ebpf_proto::verdict::DENY, 0)
             } else {
                 continue;
             };
@@ -367,7 +367,7 @@ impl VerdictSink {
         // that stays on a dead pid for its next owner. Checked under the lock
         // `on_exit` clears under, so the two cannot interleave.
         let r = if deny && still_owned(pid, judged_at) {
-            map.insert(pid, cfc_ebpf_proto::verdict::DENY, 0)
+            map.insert(&pid, &cfc_ebpf_proto::verdict::DENY, 0)
         } else {
             clear(&mut map, pid)
         };
@@ -478,7 +478,7 @@ impl VerdictSink {
                 .exits_evicted
                 .load(std::sync::atomic::Ordering::Relaxed);
             let value: u32 = u32::from(written > 0 && allowed);
-            if let Err(e) = on.set(0, value, 0) {
+            if let Err(e) = on.set(0, &value, 0) {
                 warn!("could not update the in-kernel exe-rule gate: {e}");
             }
         }
@@ -505,7 +505,7 @@ impl VerdictSink {
         self.exits_evicted
             .store(evicted, std::sync::atomic::Ordering::Relaxed);
         if let (Some(mut on), false) = (gate, evicted) {
-            if let Err(e) = on.set(0, 0u32, 0) {
+            if let Err(e) = on.set(0, &0u32, 0) {
                 warn!("could not close the in-kernel exe-rule gate: {e}");
             }
         }
@@ -1704,7 +1704,7 @@ mod tests {
         // 4. Denied.
         let mut denied = spawn();
         verdicts
-            .insert(denied.id(), cfc_ebpf_proto::verdict::DENY, 0)
+            .insert(&denied.id(), &cfc_ebpf_proto::verdict::DENY, 0)
             .expect("insert the deny");
         let refused = go(&mut denied);
         verdicts.remove(&denied.id()).ok();
@@ -1798,7 +1798,7 @@ mod tests {
             let mut verdicts = BpfHashMap::<_, u32, u32>::try_from(aya::maps::Map::HashMap(data))
                 .expect("VERDICTS is a hash map");
             verdicts
-                .insert(pid, cfc_ebpf_proto::verdict::DENY, 0)
+                .insert(&pid, &cfc_ebpf_proto::verdict::DENY, 0)
                 .expect("write the verdict");
             assert_eq!(
                 verdicts.get(&pid, 0).ok(),

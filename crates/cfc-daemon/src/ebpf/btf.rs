@@ -12,7 +12,7 @@
 //! the running kernel's BTF.
 //!
 //! aya *does* parse BTF (`aya::Btf`, re-exported from `aya-obj`), but as of
-//! aya-obj 0.3 the only public introspection entry point is
+//! aya-obj 0.6 the only public introspection entry point is
 //! `Btf::id_by_type_name_kind`, which returns a type id. Everything needed to
 //! go from that id to a member list - `Btf::types()`, `Btf::type_by_id`, the
 //! `BtfMember` struct and `Struct::members` - is `pub(crate)`. There is no

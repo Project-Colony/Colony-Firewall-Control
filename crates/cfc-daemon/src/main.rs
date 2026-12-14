@@ -102,7 +102,9 @@ async fn run() -> anyhow::Result<()> {
     let filter = if args.debug {
         "debug"
     } else {
-        "info,cfc_daemon=info"
+        // aya warns when a feature probe fails, which without CAP_BPF it
+        // always does; the load error that follows says the same thing once.
+        "info,cfc_daemon=info,aya::kernel_features=error"
     };
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
