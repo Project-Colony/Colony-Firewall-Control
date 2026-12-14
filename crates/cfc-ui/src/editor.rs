@@ -22,6 +22,10 @@ pub struct RuleEditor {
     pub dst_port: String,
     pub protocol: Option<proto::Protocol>,
     pub validation: Option<String>,
+    /// A save is on its way to the daemon, possibly waiting on the
+    /// administrator password dialog. Save stays disabled meanwhile: a new
+    /// rule has no id yet, so a second click stored a second copy.
+    pub saving: bool,
     /// Metadata of the rule being edited, carried through untouched.
     ///
     /// `UpsertRule` overwrites the stored row wholesale, so emitting zeroes
@@ -113,6 +117,7 @@ impl Default for RuleEditor {
             dst_port: String::new(),
             protocol: None,
             validation: None,
+            saving: false,
             created_at_unix_ms: 0,
             hit_count: 0,
             enabled: true,
@@ -163,6 +168,7 @@ impl RuleEditor {
                 .unwrap_or_default(),
             protocol,
             validation: None,
+            saving: false,
             created_at_unix_ms: rule.created_at_unix_ms,
             hit_count: rule.hit_count,
             enabled: rule.enabled,
@@ -484,7 +490,7 @@ pub fn toggled_rule(rule: &proto::RuleInfo) -> proto::RuleInfo {
 pub(crate) mod tests {
     use super::*;
 
-    fn editor_with_scope() -> RuleEditor {
+    pub(crate) fn editor_with_scope() -> RuleEditor {
         RuleEditor {
             exe: "/usr/bin/curl".into(),
             ..RuleEditor::default()

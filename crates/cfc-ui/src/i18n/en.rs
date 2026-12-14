@@ -218,6 +218,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("editor_keys", "Esc cancel · Enter save"),
     ("editor_cancel", "Cancel"),
     ("editor_save", "Save"),
+    ("editor_saving", "Saving..."),
     ("editor_name", "Name"),
     (
         "editor_name_from_daemon",

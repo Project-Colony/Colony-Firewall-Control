@@ -339,10 +339,17 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
             .padding([4, 10])
             .on_press(Message::CloseEditor)
             .style(iced::widget::button::secondary),
-        button(ui_text(t("editor_save")).size(sz(12)))
-            .padding([4, 12])
-            .on_press(Message::SaveRule)
-            .style(iced::widget::button::primary),
+        button(
+            ui_text(t(if ed.saving {
+                "editor_saving"
+            } else {
+                "editor_save"
+            }))
+            .size(sz(12))
+        )
+        .padding([4, 12])
+        .on_press_maybe((!ed.saving).then_some(Message::SaveRule))
+        .style(iced::widget::button::primary),
     ]
     .spacing(8)
     .padding(6)

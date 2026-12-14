@@ -1,6 +1,6 @@
 use super::*;
 use crate::editor::build_rule_from_editor;
-use crate::editor::tests::prompt_event;
+use crate::editor::tests::{editor_with_scope, prompt_event};
 use crate::status_log;
 
 #[test]
@@ -72,6 +72,33 @@ fn live_seeded_rule_is_sent_or_reported() {
             "{exe:?} {dst_ip}: Save neither sent the rule nor said why"
         );
     }
+}
+
+/// A new rule has no id, so every save that reaches the daemon stores
+/// another copy: a second click during the password dialog left a
+/// duplicate Allow behind the one the user later deleted.
+#[test]
+fn a_new_rule_is_sent_once_while_its_save_is_in_flight() {
+    let (mut app, _) = App::new(Startup::default());
+    app.editor = Some(editor_with_scope());
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+    assert!(app.editor.as_ref().unwrap().saving);
+    assert_eq!(app.update(Message::SaveRule).units(), 0, "in flight");
+
+    let _ = app.update(Message::RuleSaved(Err("dialog dismissed".into())));
+    assert!(!app.editor.as_ref().unwrap().saving);
+    assert_eq!(app.update(Message::SaveRule).units(), 1, "can be retried");
+}
+
+#[test]
+fn only_an_allow_for_every_program_waits_on_the_administrator() {
+    let mut ed = editor_with_scope();
+    assert!(!asks_for_admin(&build_rule_from_editor(&ed).unwrap()));
+    ed.exe.clear();
+    ed.dst_port = "443".into();
+    assert!(asks_for_admin(&build_rule_from_editor(&ed).unwrap()));
+    ed.action = proto::Action::Deny;
+    assert!(!asks_for_admin(&build_rule_from_editor(&ed).unwrap()));
 }
 
 #[test]

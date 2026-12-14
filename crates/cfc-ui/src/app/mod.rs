@@ -941,6 +941,17 @@ async fn upsert_rule(path: PathBuf, rule: proto::RuleInfo) -> Result<String, Str
     Ok(line)
 }
 
+/// An enabled Allow that names no program, which the daemon stores only
+/// after polkit has asked for an administrator.
+fn asks_for_admin(rule: &proto::RuleInfo) -> bool {
+    rule.enabled
+        && rule.action == proto::Action::Allow as i32
+        && rule
+            .scope
+            .as_ref()
+            .is_none_or(|s| s.exe_path.is_empty() && s.exe_sha256.is_empty())
+}
+
 async fn submit_verdict(
     path: PathBuf,
     prompt_id: String,

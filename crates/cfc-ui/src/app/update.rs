@@ -5,9 +5,9 @@ use iced::{keyboard, Task};
 use tracing::info;
 
 use super::{
-    delete_rule, fetch_rules, fetch_status, now_ms, prompt_attention, prompt_label, raise_window,
-    set_paused, submit_verdict, upsert_rule, App, Attention, DaemonState, KeyPress, Message,
-    PromptCard, Tab, DELETE_CONFIRM_MS, LIVE_CAP, RULES_REFRESH_EVERY_TICKS,
+    asks_for_admin, delete_rule, fetch_rules, fetch_status, now_ms, prompt_attention, prompt_label,
+    raise_window, set_paused, submit_verdict, upsert_rule, App, Attention, DaemonState, KeyPress,
+    Message, PromptCard, Tab, DELETE_CONFIRM_MS, LIVE_CAP, RULES_REFRESH_EVERY_TICKS,
     STATUS_FAILURES_BEFORE_DEAD,
 };
 use crate::editor::{build_rule_from_editor, scope_covers_prompt, toggled_rule, RuleEditor};
@@ -445,9 +445,15 @@ impl App {
                 let Some(editor) = &mut self.editor else {
                     return Task::none();
                 };
+                if editor.saving {
+                    return Task::none();
+                }
                 match build_rule_from_editor(editor) {
                     Ok(rule) => {
                         editor.validation = None;
+                        if asks_for_admin(&rule) {
+                            self.log.info(t("log_waiting_for_admin"), self.now_ms);
+                        }
                         let socket = self.socket_path.clone();
                         if let Some(prompt_id) = editor.prompt_id.clone() {
                             let action = editor.action;
@@ -481,6 +487,7 @@ impl App {
                                 self.log.warn(line, self.now_ms);
                                 return Task::none();
                             }
+                            editor.saving = true;
                             card.submitting = true;
                             self.sync_key_target();
                             Task::perform(
@@ -488,6 +495,7 @@ impl App {
                                 Message::PromptRuleSaved,
                             )
                         } else {
+                            editor.saving = true;
                             Task::perform(upsert_rule(socket, rule), Message::RuleSaved)
                         }
                     }
@@ -513,6 +521,7 @@ impl App {
                 let task = self.update(Message::VerdictSubmitted(Ok((id, false, None))));
                 self.detach_orphaned_editor();
                 if let Some(ed) = &mut self.editor {
+                    ed.saving = false;
                     ed.validation = Some(t("editor_prompt_expired_in_flight").into());
                 }
                 task
@@ -582,6 +591,7 @@ impl App {
             Message::RuleSaved(Err(e)) => {
                 self.note_denial(&e);
                 if let Some(ed) = &mut self.editor {
+                    ed.saving = false;
                     ed.validation = Some(e.clone());
                 }
                 self.log
