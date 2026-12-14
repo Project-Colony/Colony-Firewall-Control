@@ -771,7 +771,6 @@ dependencies = [
 name = "cfc-client"
 version = "0.9.3"
 dependencies = [
- "anyhow",
  "cfc-core",
  "cfc-proto",
  "dirs 7.0.0",

@@ -3,7 +3,6 @@
 //! Wraps the tonic-generated `FirewallClient` with a Unix-domain-socket
 //! transport. Used by `cfc-ui`, `cfc-tray` and `cfc`.
 
-use anyhow::Context;
 use cfc_proto::v1::firewall_client::FirewallClient;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -204,23 +203,11 @@ impl Client {
         let path = socket_path.as_ref().to_path_buf();
         let connect_path = path.clone();
 
-        // Pre-flight: connect once ourselves so the raw io::ErrorKind is
-        // visible. Inside `connect_with_connector` it is boxed by tonic and
-        // ENOENT / EACCES / ECONNREFUSED become indistinguishable.
-        match UnixStream::connect(&path).await {
-            Ok(stream) => drop(stream),
-            Err(e) => return Err(io_to_client_error(&path, &e)),
-        }
-
-        let endpoint = Endpoint::try_from("http://localhost")
-            .context("building endpoint")
-            .map_err(|e| ClientError::Connect {
-                path: path.clone(),
-                source: e.into(),
-            })?
-            .timeout(timeout);
-
-        let channel = endpoint
+        // The URI is a placeholder: the connector below dials the socket.
+        // Its io::Error comes back boxed inside tonic's transport error, and
+        // transport_to_client_error walks the chain down to it.
+        let channel = Endpoint::from_static("http://localhost")
+            .timeout(timeout)
             .connect_with_connector(service_fn(move |_: Uri| {
                 let p = connect_path.clone();
                 async move {
@@ -717,6 +704,40 @@ mod tests {
             Box::new(Wrapper(std::io::Error::from(ErrorKind::PermissionDenied))),
         );
         assert!(matches!(err, ClientError::PermissionDenied { .. }));
+    }
+
+    /// The connect path itself, not a synthetic wrapper: tonic's connect error
+    /// must still lead the chain walk to the connector's `io::Error`.
+    #[tokio::test]
+    async fn connect_failures_keep_their_io_kind_through_tonic() {
+        let dir = std::env::temp_dir().join(format!("cfc-client-connect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.sock");
+        let err = Client::connect(&missing).await.err().unwrap();
+        assert!(matches!(err, ClientError::SocketMissing { .. }), "{err:?}");
+
+        // A socket file nobody listens on, as a killed daemon leaves it.
+        let stale = dir.join("stale.sock");
+        drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+        let err = Client::connect(&stale).await.err().unwrap();
+        assert!(matches!(err, ClientError::StaleSocket { .. }), "{err:?}");
+
+        // Root ignores the mode bits, so EACCES only shows up for other users.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            let locked = dir.join("locked.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = Client::connect(&locked).await.err().unwrap();
+            assert!(
+                matches!(err, ClientError::PermissionDenied { .. }),
+                "{err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
