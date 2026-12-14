@@ -82,13 +82,13 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("overflow_title", "Several connections are waiting"),
     (
         "overflow_one",
-        "{count} more connection waiting. An open Colony Firewall window can answer it; \
-         otherwise the default applies when it times out.",
+        "{count} more connection waiting. Open Colony Firewall to answer it; otherwise the \
+         default applies when it times out.",
     ),
     (
         "overflow_many",
-        "{count} more connections waiting. An open Colony Firewall window can answer them; \
-         otherwise the default applies when they time out.",
+        "{count} more connections waiting. Open Colony Firewall to answer them; otherwise the \
+         default applies when they time out.",
     ),
     // Follow-ups
     ("confirm_allow_always", "Rule created: allow {name} always"),

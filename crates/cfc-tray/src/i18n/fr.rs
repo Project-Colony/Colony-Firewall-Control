@@ -87,13 +87,13 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("overflow_title", "Plusieurs connexions sont en attente"),
     (
         "overflow_one",
-        "{count} autre connexion en attente. Une fenêtre Colony Firewall ouverte peut y \
-         répondre ; sinon, le choix par défaut s'applique à son expiration.",
+        "{count} autre connexion en attente. Ouvrez Colony Firewall pour y répondre ; sinon, \
+         le choix par défaut s'applique à son expiration.",
     ),
     (
         "overflow_many",
-        "{count} autres connexions en attente. Une fenêtre Colony Firewall ouverte peut y \
-         répondre ; sinon, le choix par défaut s'applique à leur expiration.",
+        "{count} autres connexions en attente. Ouvrez Colony Firewall pour y répondre ; \
+         sinon, le choix par défaut s'applique à leur expiration.",
     ),
     // Follow-ups
     (

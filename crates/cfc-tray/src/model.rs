@@ -638,9 +638,8 @@ pub fn overflow_body(count: u64) -> String {
     } else {
         "overflow_many"
     };
-    // Not "open Colony Firewall to answer": a window opened now does not
-    // receive prompts that are already pending, only one already running
-    // has them.
+    // A window opened now can answer them too: the daemon sends a newly
+    // subscribed app the pending prompts it may answer.
     t_fmt(key, &[("count", &count.to_string())])
 }
 
@@ -1273,6 +1272,8 @@ mod tests {
     fn overflow_body_counts_and_pluralizes() {
         assert!(overflow_body(1).starts_with("1 more connection waiting."));
         assert!(overflow_body(4).starts_with("4 more connections waiting."));
+        // The button opens the app, which now gets the pending prompts.
+        assert!(overflow_body(2).contains("Open Colony Firewall to answer them"));
     }
 
     // --- capability fallback -------------------------------------------------
