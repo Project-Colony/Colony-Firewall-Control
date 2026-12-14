@@ -682,21 +682,12 @@ impl RuleStore {
         filter: EventFilter,
     ) -> anyhow::Result<Vec<EventRow>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, ts_unix_ms, proto, src_ip, src_port, dst_ip, dst_port, dst_host, \
-             exe, pid, uid, action, source, rule_id \
-             FROM events \
-             WHERE (?1 IS NULL OR instr(exe, ?1) > 0) \
-               AND (?2 IS NULL OR action = ?2) \
-               AND (?3 IS NULL OR ts_unix_ms >= ?3) \
-             ORDER BY ts_unix_ms DESC, id DESC \
-             LIMIT ?4 OFFSET ?5",
-        )?;
+        let mut stmt = conn.prepare_cached(&events_query(filter.action.is_some()))?;
         let rows = stmt.query_map(
             rusqlite::params![
                 filter.exe_contains,
                 filter.action,
-                filter.since_ts_unix_ms,
+                filter.since_ts_unix_ms.unwrap_or(i64::MIN),
                 limit,
                 offset,
             ],
@@ -741,6 +732,30 @@ impl RuleStore {
     }
 }
 
+/// The `query_events` statement, with or without an action filter.
+///
+/// The action and time bounds are written so sqlite can seek on an index:
+/// an `?2 IS NULL OR action = ?2` term cannot use one, so the two shapes are
+/// two statements. A substring of `exe` still walks every row the other
+/// bounds leave.
+fn events_query(by_action: bool) -> String {
+    let action = if by_action {
+        "action = ?2"
+    } else {
+        "?2 IS NULL"
+    };
+    format!(
+        "SELECT id, ts_unix_ms, proto, src_ip, src_port, dst_ip, dst_port, dst_host, \
+         exe, pid, uid, action, source, rule_id \
+         FROM events \
+         WHERE (?1 IS NULL OR instr(exe, ?1) > 0) \
+           AND {action} \
+           AND ts_unix_ms >= ?3 \
+         ORDER BY ts_unix_ms DESC, id DESC \
+         LIMIT ?4 OFFSET ?5"
+    )
+}
+
 /// Brings the database up to [`SCHEMA_VERSION`], one version at a time, so
 /// future migrations slot in as new match arms.
 fn migrate(conn: &Connection) -> anyhow::Result<()> {
@@ -757,7 +772,13 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
                 conn.pragma_update(None, "user_version", 1)
                     .context("setting user_version=1")?;
             }
-            SCHEMA_VERSION => return Ok(()),
+            // Re-run on every open: the DDL is idempotent, and an index
+            // added to it later reaches databases created before it without
+            // a version bump that would lock older daemons out.
+            SCHEMA_VERSION => {
+                conn.execute_batch(SCHEMA_V1).context("applying schema v1")?;
+                return Ok(());
+            }
             v => anyhow::bail!(
                 "database schema version {v} is newer than this daemon supports (max {SCHEMA_VERSION})"
             ),
@@ -792,6 +813,8 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_unix_ms);
+
+CREATE INDEX IF NOT EXISTS idx_events_action_ts ON events(action, ts_unix_ms);
 "#;
 
 #[cfg(test)]
@@ -1700,6 +1723,41 @@ mod tests {
             .unwrap();
         assert_eq!(combo.len(), 1);
         assert_eq!(combo[0].ts_unix_ms, 3000);
+    }
+
+    #[test]
+    fn filtered_event_queries_seek_an_index_on_older_databases_too() {
+        // A v1 database from before the action index existed.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        drop(RuleStore::open(&path).unwrap());
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("DROP INDEX idx_events_action_ts")
+            .unwrap();
+        drop(old);
+
+        let store = RuleStore::open(&path).unwrap();
+        let plan = |sql: String| -> String {
+            let conn = store.conn.lock();
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = stmt
+                .query_map(rusqlite::params!["x", "Deny", 0, 10, 0], |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap();
+            rows.map(Result::unwrap).collect::<Vec<_>>().join("; ")
+        };
+        let by_action = plan(super::events_query(true));
+        assert!(
+            by_action.contains("SEARCH events USING INDEX idx_events_action_ts"),
+            "{by_action}"
+        );
+        let by_time = plan(super::events_query(false));
+        assert!(
+            by_time.contains("SEARCH events USING INDEX idx_events_ts"),
+            "{by_time}"
+        );
+        assert!(!by_time.contains("TEMP B-TREE"), "{by_time}");
     }
 
     #[test]
