@@ -9,7 +9,7 @@
 use anyhow::Context;
 use cfc_core::{Duration as RuleDuration, Rule, RuleSet};
 use parking_lot::Mutex;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,6 +24,9 @@ pub struct RuleStore {
     /// Number of rule rows skipped by the most recent `snapshot()` because
     /// their JSON failed to deserialize. Rows are preserved on disk.
     skipped: Arc<AtomicUsize>,
+    /// Hit increments a failed [`RuleStore::merge_hit_counts`] still owes to
+    /// disk. Taken before `conn` when both are held.
+    unmerged_hits: Arc<Mutex<std::collections::HashMap<uuid::Uuid, u64>>>,
 }
 
 /// One row of the `events` table: a persisted verdict/audit record.
@@ -307,6 +310,7 @@ impl RuleStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             skipped: Arc::new(AtomicUsize::new(0)),
+            unmerged_hits: Arc::default(),
         })
     }
 
@@ -459,12 +463,12 @@ impl RuleStore {
             .reject_hostname_policy()
             .map_err(anyhow::Error::msg)?;
         let json = serde_json::to_string(rule)?;
-        let conn = self.conn.lock();
-        conn.execute(
+        self.conn.lock().execute(
             "INSERT INTO rules(id, enabled, data) VALUES(?1, ?2, ?3) \
              ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, data = excluded.data",
             rusqlite::params![rule.id.to_string(), rule.enabled as i64, json],
         )?;
+        self.settle_owed_hits([&rule.id]);
         Ok(())
     }
 
@@ -502,6 +506,8 @@ impl RuleStore {
             )?;
         }
         tx.commit()?;
+        drop(conn);
+        self.settle_owed_hits(rules.iter().map(|rule| &rule.id));
         Ok(removed)
     }
 
@@ -565,11 +571,21 @@ impl RuleStore {
 
     /// Merges per-rule hit increments into the persisted JSON `data` blob.
     /// Skips rules that have been deleted since the increment was recorded.
+    ///
+    /// On error the transaction rolls back and every increment is kept for
+    /// the next call. The engine folded them into its counts when it handed
+    /// them over, so dropping them would leave sqlite behind until restart
+    /// made the loss visible.
     pub fn merge_hit_counts(
         &self,
         increments: &std::collections::HashMap<uuid::Uuid, u64>,
     ) -> anyhow::Result<()> {
-        if increments.is_empty() {
+        let mut owed = self.unmerged_hits.lock();
+        for (id, extra) in increments {
+            let n = owed.entry(*id).or_insert(0);
+            *n = n.saturating_add(*extra);
+        }
+        if owed.is_empty() {
             return Ok(());
         }
         let conn = self.conn.lock();
@@ -577,12 +593,13 @@ impl RuleStore {
         // `prepare_cached`, not `prepare`: this compiled a fresh statement per
         // changed rule, inside the transaction, every 30 s. Same SQL every
         // time, so the cache turns N compilations into one.
-        for (id, extra) in increments {
+        for (id, extra) in owed.iter() {
             let id_str = id.to_string();
             let mut stmt = tx.prepare_cached("SELECT data FROM rules WHERE id = ?1")?;
+            // Only "no such row" means the rule was deleted.
             let row: Option<String> = stmt
                 .query_row(rusqlite::params![&id_str], |row| row.get(0))
-                .ok();
+                .optional()?;
             let Some(json) = row else { continue };
             // Only `hit_count` is touched. A round trip through `Rule` would
             // drop every field a newer build wrote, and with it a predicate.
@@ -608,7 +625,17 @@ impl RuleStore {
                 .execute(rusqlite::params![id_str, new_json])?;
         }
         tx.commit()?;
+        owed.clear();
         Ok(())
+    }
+
+    /// A rule row was just written with the engine's count, which already
+    /// includes any increment still owed to it.
+    fn settle_owed_hits<'a>(&self, ids: impl IntoIterator<Item = &'a uuid::Uuid>) {
+        let mut owed = self.unmerged_hits.lock();
+        for id in ids {
+            owed.remove(id);
+        }
     }
 
     /// Inserts a batch of verdict events in a single transaction.
@@ -1146,6 +1173,47 @@ mod tests {
         let data: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(data["scope"]["dst_port_range"], "8000-8100");
         assert_eq!(data["hit_count"], 3);
+    }
+
+    #[test]
+    fn hit_counts_persist_and_a_failed_merge_is_retried_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let store = RuleStore::open(&path).unwrap();
+        let rule = sample_rule("counted");
+        let gone = sample_rule("deleted");
+        store.upsert(&rule).unwrap();
+        let hits = |n: u64| [(rule.id, n), (gone.id, 1)].into_iter().collect();
+        let stored_count =
+            || RuleStore::open(&path).unwrap().snapshot().unwrap().rules[0].hit_count;
+
+        // A deleted rule is skipped, not an error.
+        store.merge_hit_counts(&hits(2)).unwrap();
+        store.merge_hit_counts(&hits(3)).unwrap();
+        assert_eq!(stored_count(), 5);
+
+        // Another writer holds the database past the busy timeout.
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(store.merge_hit_counts(&hits(4)).is_err());
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(stored_count(), 5, "the failed transaction wrote nothing");
+        // The next flush carries the 4 it still owes, even with no new hits.
+        store.merge_hit_counts(&Default::default()).unwrap();
+        assert_eq!(stored_count(), 9);
+        store.merge_hit_counts(&Default::default()).unwrap();
+        assert_eq!(stored_count(), 9, "and only once");
+
+        // An upsert writes the engine's count, which already includes what
+        // was owed, so the debt is settled rather than added a second time.
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(store.merge_hit_counts(&hits(1)).is_err());
+        writer.execute_batch("ROLLBACK").unwrap();
+        let mut edited = rule.clone();
+        edited.hit_count = 10;
+        store.upsert(&edited).unwrap();
+        store.merge_hit_counts(&Default::default()).unwrap();
+        assert_eq!(stored_count(), 10);
     }
 
     #[test]
