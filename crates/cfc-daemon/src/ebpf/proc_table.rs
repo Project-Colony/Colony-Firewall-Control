@@ -1,8 +1,7 @@
 //! Kernel-sourced process identity, fed by the `sched_process_exec` /
 //! `sched_process_exit` tracepoints.
 //!
-//! This is the userspace mirror of the BPF `PROCS` hash map, kept in sync by
-//! the two ring-buffer consumers in [`crate::ebpf`]. Process resolution
+//! Fed by the two ring-buffer consumers in [`crate::ebpf`]. Process resolution
 //! consults it before reading `/proc/<pid>/{stat,status}`.
 //!
 //! # What it does and does not buy us

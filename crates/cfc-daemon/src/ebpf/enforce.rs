@@ -22,15 +22,20 @@
 //! # Pin layout
 //!
 //! ```text
-//! /sys/fs/bpf/colony-firewall/v2/
+//! /sys/fs/bpf/colony-firewall/v5/
 //!   connect4        pinned link  - IPv4 enforcement
 //!   connect6        pinned link  - IPv6 enforcement
+//!   exec            pinned link  - precommits a deny when no daemon runs
+//!   exit            pinned link  - evicts the verdict of a process that died
 //!   VERDICTS        pinned map   - tgid -> verdict, written by the daemon
+//!   EXE_RULES       pinned map   - exe-path hash -> verdict, for the exec link
+//!   EXE_RULES_ON    pinned map   - whether EXE_RULES is worth hashing for
 //!   ENFORCE_STATS   pinned map   - per-CPU counters
 //!   DENY_EVENTS     pinned map   - one record per refusal, drained by the daemon
+//!   SOCK_PIDS       pinned map   - socket cookie -> tgid, for attribution
 //! ```
 //!
-//! `DENY_EVENTS` is pinned for the same reason as the other two, though the
+//! `DENY_EVENTS` is pinned for the same reason as the maps, though the
 //! first instinct is not to: a ring buffer nobody drains fills up. It does, and
 //! that costs a log line - the refusal already happened when the record could
 //! not be written. Leaving it unpinned costs much more: on the inherited path
@@ -105,22 +110,6 @@ pub(super) const MAP_DENY_EVENTS: &str = "DENY_EVENTS";
 pub(super) const MAP_EXE_RULES: &str = "EXE_RULES";
 pub(super) const MAP_EXE_RULES_ON: &str = "EXE_RULES_ON";
 
-/// The legacy Fast Allow maps. The daemon no longer grants, but the kernel
-/// object still carries them (ABI v4) and the connect programs still read
-/// them, so they stay pinned: [`disarm_legacy_fast_allow`] has to reach the
-/// copies the pinned programs see, not a fresh map nobody reads.
-pub(super) const MAP_FAST_ALLOW: &str = "FAST_ALLOW";
-pub(super) const MAP_FAST_ALLOW_UNTIL: &str = "FAST_ALLOW_UNTIL";
-pub(super) const MAP_FAST_ALLOW_MARK: &str = "FAST_ALLOW_MARK";
-pub(super) const MAP_ALLOW_EVENTS: &str = "ALLOW_EVENTS";
-
-/// Pin names a 0.4-0.6 daemon gave its Fast Allow sendmsg links, and the
-/// directory it left beside the connect pins. Nothing attaches or reads these
-/// any more; [`prepare`] removes them.
-pub(super) const LINK_SENDMSG4: &str = "sendmsg4";
-pub(super) const LINK_SENDMSG6: &str = "sendmsg6";
-const LEGACY_COOKIE_MARKER: &str = "cookie-variants";
-
 /// Pin name for the `sched_process_exit` link.
 ///
 /// Pinned for one reason, and it is not the reason the connect links are.
@@ -135,11 +124,11 @@ const LEGACY_COOKIE_MARKER: &str = "cookie-variants";
 /// protection just decays into noise.
 ///
 /// Deliberately *not* adopted on restart, unlike the connect links. The exit
-/// program touches `PROCS` and `EXIT_EVENTS`, both unpinned and both rebuilt
-/// every start; a program adopted from the previous run would go on clearing
-/// the *old* `PROCS` while the new daemon filled a new one. So startup removes
-/// a stale pin - which detaches the old program - and pins a fresh one. The pin
-/// is there to cover the gap between two daemons, not to be inherited across it.
+/// program publishes to `EXIT_EVENTS`, unpinned and rebuilt every start; a
+/// program adopted from the previous run would go on publishing into a ring
+/// this daemon cannot read. So startup removes a stale pin - which detaches the
+/// old program - and pins a fresh one. The pin is there to cover the gap
+/// between two daemons, not to be inherited across it.
 pub(super) const LINK_EXIT: &str = "exit";
 
 /// Pin name for the `sched_process_exec` link.
@@ -156,7 +145,7 @@ pub(super) const LINK_EXIT: &str = "exit";
 /// pinned `DENY_EVENTS` exists to avoid.
 ///
 /// Replaced on restart rather than inherited, exactly like [`LINK_EXIT`]: the
-/// program also writes `PROCS` and `EXEC_EVENTS`, both rebuilt every start.
+/// program also writes `EXEC_EVENTS`, rebuilt every start.
 pub(super) const LINK_EXEC: &str = "exec";
 
 /// Writes precomputed verdicts into the pinned map.
@@ -795,9 +784,6 @@ fn is_absent(err: &aya::maps::MapError) -> bool {
 }
 
 /// Per-CPU counters, summed. See [`enforce_stat`].
-///
-/// Only the slots the daemon still reports. The kernel also counts the
-/// legacy Fast Allow outcomes, and the slot layout stays as it is.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct EnforceStats {
     /// `connect()` calls refused in-kernel, before a packet existed.
@@ -853,7 +839,6 @@ pub(super) fn prepare() -> anyhow::Result<PathBuf> {
     unpin_other_versions(ns);
     let dir = pin_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    remove_legacy_pins(&dir);
     Ok(dir)
 }
 
@@ -908,89 +893,6 @@ fn unpin_other_versions(namespace: &Path) {
 /// events. That state never healed short of `rm` under bpffs or a reboot.
 pub(super) fn already_attached(dir: &Path) -> bool {
     dir.join("connect4").exists() && dir.join("connect6").exists()
-}
-
-/// Removes what a 0.4-0.6 daemon pinned for Fast Allow and nothing reads any
-/// more: the two sendmsg links and the cookie-variant marker directory.
-///
-/// Removing a link pin drops the kernel's last reference and detaches the
-/// program, so this is also what takes an older daemon's inert sendmsg hooks
-/// off the cgroup, on the inherited path as much as on a fresh attach. Absent
-/// is the ordinary case and says nothing. The legacy *maps* stay pinned: the
-/// connect programs still read them, and [`disarm_legacy_fast_allow`] needs
-/// to reach the pinned copies.
-fn remove_legacy_pins(dir: &Path) {
-    for name in [LINK_SENDMSG4, LINK_SENDMSG6] {
-        let pin = dir.join(name);
-        match std::fs::remove_file(&pin) {
-            Ok(()) => debug!("removed the legacy {name} pin at {}", pin.display()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => warn!(
-                "could not remove the legacy {name} pin at {}: {e}",
-                pin.display()
-            ),
-        }
-    }
-    let marker = dir.join(LEGACY_COOKIE_MARKER);
-    match std::fs::remove_dir(&marker) {
-        Ok(()) => debug!("removed the legacy marker at {}", marker.display()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => warn!(
-            "could not remove the legacy marker at {}: {e}",
-            marker.display()
-        ),
-    }
-}
-
-/// Withdraws whatever Fast Allow state the pinned maps still hold: a zero
-/// deadline, the unarmed mark, and no grants.
-///
-/// The daemon no longer grants, but the kernel object still carries the maps
-/// (ABI v4) and the connect programs still consult them. They are pinned, so
-/// a 0.4-0.6 daemon that died while armed left its mark armed across any
-/// number of restarts. The hooks stop setting it once the deadline passes, but
-/// they go on stripping that value from every socket carrying it, and a random
-/// mark can collide with the fwmark selectors of kube-proxy, Tailscale or
-/// wg-quick. With `UNARMED`
-/// written, `mark_decision` returns at its first array read. Best effort: a
-/// map that is missing or will not take the write is logged and skipped.
-pub(super) fn disarm_legacy_fast_allow(bpf: &mut Ebpf) {
-    if let Some(m) = bpf.map_mut(MAP_FAST_ALLOW_UNTIL) {
-        match aya::maps::Array::<_, u64>::try_from(m) {
-            Ok(mut until) => {
-                if let Err(e) = until.set(0, 0u64, 0) {
-                    warn!("could not zero the legacy {MAP_FAST_ALLOW_UNTIL}: {e}");
-                }
-            }
-            Err(e) => warn!("{MAP_FAST_ALLOW_UNTIL} is not an array: {e}"),
-        }
-    }
-    if let Some(m) = bpf.map_mut(MAP_FAST_ALLOW_MARK) {
-        match aya::maps::Array::<_, u32>::try_from(m) {
-            Ok(mut mark) => {
-                if let Err(e) = mark.set(0, cfc_ebpf_proto::fast_allow::UNARMED, 0) {
-                    warn!("could not unarm the legacy {MAP_FAST_ALLOW_MARK}: {e}");
-                }
-            }
-            Err(e) => warn!("{MAP_FAST_ALLOW_MARK} is not an array: {e}"),
-        }
-    }
-    if let Some(m) = bpf.map_mut(MAP_FAST_ALLOW) {
-        match BpfHashMap::<_, u32, u32>::try_from(m) {
-            Ok(mut grants) => {
-                let pids: Vec<u32> = grants.keys().flatten().collect();
-                for pid in pids {
-                    match grants.remove(&pid) {
-                        Err(e) if !is_absent(&e) => {
-                            warn!(pid, "could not drop a legacy {MAP_FAST_ALLOW} grant: {e}")
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Err(e) => warn!("{MAP_FAST_ALLOW} is not a hash map: {e}"),
-        }
-    }
 }
 
 /// Unpins any lone connect-link leftovers so a fresh attach starts clean.
@@ -1176,31 +1078,10 @@ pub(super) fn sweep(verdicts: &mut BpfHashMap<&mut MapData, u32, u32>) -> usize 
 
 /// Sums the per-CPU counters.
 pub(super) fn stats(map: &PerCpuArray<&MapData, u64>) -> anyhow::Result<EnforceStats> {
-    // A pin from an earlier build of the *same* ABI version can be one slot
-    // short. `ENFORCE_STATS` is pinned, the pin directory is keyed on the ABI
-    // version, and `REPORT_DROPPED` was added inside v4 rather than across a
-    // bump - so a daemon upgraded in place reuses a five-slot pin while this
-    // build asks for six. Reading past the end must answer "this counter did
-    // not exist", not fail the whole read: every other counter is still true,
-    // and losing all of them would take the startup carry-over note and
-    // `cfc status` with it. The kernel side is already safe on its own -
-    // `get_ptr_mut` bounds-checks and `bump` silently does nothing.
     let read = |slot: u32| -> anyhow::Result<u64> {
-        match map.get(&slot, 0) {
-            Ok(v) => Ok(v.iter().sum()),
-            // The pin is one slot short. `map.len()` cannot see that - it
-            // reports the `max_entries` this build's *object* declares, not
-            // the pinned map's, so the two disagree exactly when it matters
-            // and a guard written on it was inert on the only path it existed
-            // for. The kernel answers ENOENT for an index past its own end,
-            // which aya reports as `KeyNotFound`; that is the one place the
-            // real slot count is observable here. An in-range lookup on a
-            // PERCPU_ARRAY can never answer KeyNotFound, so reading it as
-            // "this counter did not exist in the build that made this pin" is
-            // unambiguous.
-            Err(aya::maps::MapError::KeyNotFound) => Ok(0),
-            Err(e) => Err(anyhow::Error::new(e).context(format!("reading {MAP_STATS}[{slot}]"))),
-        }
+        map.get(&slot, 0)
+            .map(|v| v.iter().sum())
+            .map_err(|e| anyhow::Error::new(e).context(format!("reading {MAP_STATS}[{slot}]")))
     };
     Ok(EnforceStats {
         denied: read(enforce_stat::DENIED)?,

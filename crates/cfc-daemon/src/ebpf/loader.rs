@@ -334,34 +334,9 @@ pub(super) fn load_and_attach(
                 // Attribution rather than enforcement, but the same restart
                 // split applies; see the SOCK_PIDS paragraph below.
                 (enforce::MAP_SOCK_PIDS, dir.join(enforce::MAP_SOCK_PIDS)),
-                // The legacy Fast Allow maps. Nothing grants any more, but
-                // the kernel object still reads them, and they must be the
-                // pinned ones or the startup disarm writes a fresh map that
-                // no inherited program sees.
-                (enforce::MAP_FAST_ALLOW, dir.join(enforce::MAP_FAST_ALLOW)),
-                (
-                    enforce::MAP_FAST_ALLOW_UNTIL,
-                    dir.join(enforce::MAP_FAST_ALLOW_UNTIL),
-                ),
-                (
-                    enforce::MAP_FAST_ALLOW_MARK,
-                    dir.join(enforce::MAP_FAST_ALLOW_MARK),
-                ),
-                (
-                    enforce::MAP_ALLOW_EVENTS,
-                    dir.join(enforce::MAP_ALLOW_EVENTS),
-                ),
             ]
         })
         .unwrap_or_default();
-
-    // Read before `load`, which creates any pin that is missing: on the
-    // inherited path "the pin was already there" is the difference between
-    // opening the map the still-attached programs write and creating a fresh
-    // one they cannot see.
-    let sock_pids_was_pinned = pin_dir
-        .as_deref()
-        .is_some_and(|d| d.join(enforce::MAP_SOCK_PIDS).exists());
 
     let mut loader = EbpfLoader::new();
     // Pin the enforcement maps by name, so they are the *same* kernel objects
@@ -397,8 +372,8 @@ pub(super) fn load_and_attach(
     // reused, so a stale entry from a previous run can never be looked up by
     // a new socket - it costs an LRU slot until eviction, not a wrong answer.
     //
-    // `PROCS` and the other three ring buffers stay unpinned. They are rebuilt
-    // from scratch every start, and pinning them really would leak the previous
+    // The other three ring buffers stay unpinned. They are rebuilt from
+    // scratch every start, and pinning them really would leak the previous
     // run's backlog into this one.
     for (name, path) in &pinned_map_paths {
         loader.map_pin_path(name, path.as_path());
@@ -597,15 +572,6 @@ pub(super) fn load_and_attach(
         })
         .map_err(|e| LoadError::new(classify_load(&e), e))?;
 
-    // Fast Allow is gone from the daemon, but the kernel object still carries
-    // its maps (ABI v4) and they are pinned, so a 0.4-0.6 daemon that died
-    // while armed left its mark armed. Past the deadline the connect hooks no
-    // longer set it, but they go on stripping that value from any socket that
-    // carries it, past any restart. Disarm before anything attaches, whatever
-    // else comes up. Only on this path: a daemon that does not load the object
-    // removes the old pins instead (`release_stale_pins`).
-    enforce::disarm_legacy_fast_allow(&mut bpf);
-
     // --- attach, each independently ------------------------------------
 
     let exec_pin = pin_dir.as_deref().map(|d| d.join(enforce::LINK_EXEC));
@@ -697,24 +663,6 @@ pub(super) fn load_and_attach(
                     .push(format!("{} unusable: {e}", enforce::MAP_SOCK_PIDS)),
             }
         }
-        // The one restart the pin cannot rescue: pins made before SOCK_PIDS
-        // joined `pinned_map_paths` hold everything *except* it, so the
-        // inherited programs go on writing the anonymous map they captured at
-        // their own load, which no fd in this process can reach. Detected and
-        // said out loud rather than repaired - replacing the inherited attach
-        // to fix attribution would open an enforcement gap, which is the
-        // wrong trade - and bpffs does not survive a reboot, so the state
-        // heals itself.
-        if inherited && !sock_pids_was_pinned {
-            report.notes.push(
-                "the inherited enforcement predates the SOCK_PIDS pin: its \
-                 cookie->pid writes land in a map this daemon cannot open, so \
-                 attribution falls back to the /proc walk until the pins are \
-                 remade (a reboot, or remove /sys/fs/bpf/colony-firewall and \
-                 restart the daemon)"
-                    .to_string(),
-            );
-        }
     }
 
     // Counters are non-zero at startup only when a previous daemon's pinned
@@ -728,9 +676,6 @@ pub(super) fn load_and_attach(
             .and_then(|m| aya::maps::PerCpuArray::<_, u64>::try_from(m).map_err(Into::into))
             .and_then(|m| enforce::stats(&m))
         {
-            // The counters the daemon still acts on. The kernel keeps
-            // counting the legacy Fast Allow slots too, and the stat layout
-            // stays as it is, but those are only ever zero now.
             Ok(s) if s.denied > 0 || s.unknown > 0 || s.report_dropped > 0 => {
                 report.notes.push(format!(
                     "in-kernel enforcement carried over: {} connect() refused, \
@@ -1078,7 +1023,7 @@ fn attach_tracepoint(
     // closed, and the tracepoint is detached.
     //
     // That would be strictly worse than not pinning at all: nothing would evict
-    // `VERDICTS` or `PROCS` *while the daemon runs*, which is the rot this
+    // `VERDICTS` *while the daemon runs*, which is the rot this
     // whole change exists to prevent, and it would happen on the failure path
     // that was supposed to be harmless.
     //
@@ -1128,9 +1073,9 @@ fn attach_tracepoint(
 /// Removes a stale tracepoint pin, detaching whatever it still holds.
 ///
 /// See [`enforce::LINK_EXIT`]: the pin exists to cover the gap between two
-/// daemons, not to be inherited across it. The program behind it references the
-/// previous run's `PROCS` and `EXIT_EVENTS`, both rebuilt on every start, so
-/// adopting it would leave the new daemon's tables uncleaned.
+/// daemons, not to be inherited across it. The program behind it publishes to
+/// the previous run's `EXEC_EVENTS` or `EXIT_EVENTS`, both rebuilt on every
+/// start, so adopting it would leave the new daemon without events.
 fn drop_stale_link_pin(path: &Path) -> anyhow::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {
@@ -1979,20 +1924,6 @@ mod tests {
             "{} must be pinned alongside the verdict maps",
             sock_pids_pin.display()
         );
-        // The legacy Fast Allow maps stay pinned while the kernel object
-        // carries them (ABI v4): the startup disarm has to reach the maps the
-        // pinned programs read, and an unpinned copy would split them across
-        // a restart (the SOCK_PIDS lesson).
-        for name in [
-            enforce::MAP_FAST_ALLOW,
-            enforce::MAP_FAST_ALLOW_UNTIL,
-            enforce::MAP_FAST_ALLOW_MARK,
-            enforce::MAP_ALLOW_EVENTS,
-        ] {
-            let pin = enforce::pin_dir().join(name);
-            assert!(pin.exists(), "{} must be pinned", pin.display());
-        }
-
         // The exec and exit tracepoint links pinned, not merely attached.
         //
         // Only the pin makes their clears outlive the daemon, and the connect
@@ -2016,30 +1947,8 @@ mod tests {
         );
         drop(attached);
 
-        // The legacy disarm, on the path that needs it: a pinned MARK left
-        // armed by a 0.4-0.6 daemon that died, met by a restart on the
-        // inherited path with no engine. Only a bpffs host can show this.
-        // The fixture is inert while it sits there: a deadline already in
-        // the past (the hooks honour nothing) and a grant for a pid no
-        // process can hold.
-        {
-            let dir = enforce::pin_dir();
-            let mark = MapData::from_pin(dir.join(enforce::MAP_FAST_ALLOW_MARK))
-                .expect("reopen the pinned FAST_ALLOW_MARK");
-            let mut mark = aya::maps::Array::<_, u32>::try_from(aya::maps::Map::Array(mark))
-                .expect("FAST_ALLOW_MARK is an array");
-            mark.set(0, 0x0003_3331, 0).expect("arm the legacy mark");
-            let until = MapData::from_pin(dir.join(enforce::MAP_FAST_ALLOW_UNTIL))
-                .expect("reopen the pinned FAST_ALLOW_UNTIL");
-            let mut until = aya::maps::Array::<_, u64>::try_from(aya::maps::Map::Array(until))
-                .expect("FAST_ALLOW_UNTIL is an array");
-            until.set(0, 1, 0).expect("set a lapsed legacy deadline");
-            let grants = MapData::from_pin(dir.join(enforce::MAP_FAST_ALLOW))
-                .expect("reopen the pinned FAST_ALLOW");
-            let mut grants = BpfHashMap::<_, u32, u32>::try_from(aya::maps::Map::HashMap(grants))
-                .expect("FAST_ALLOW is a hash map");
-            grants.insert(u32::MAX, 1, 0).expect("leave a legacy grant");
-        }
+        // A restart on the inherited path, with no engine: it steers the
+        // pins rather than attaching a second copy.
         let (attached, report) = load_and_attach(
             Path::new(&path),
             DnsCache::new(),
@@ -2054,28 +1963,9 @@ mod tests {
             "{:?}",
             report.notes
         );
-        {
-            let dir = enforce::pin_dir();
-            let mark = MapData::from_pin(dir.join(enforce::MAP_FAST_ALLOW_MARK)).expect("mark");
-            let mark =
-                aya::maps::Array::<_, u32>::try_from(aya::maps::Map::Array(mark)).expect("array");
-            assert_eq!(
-                mark.get(&0, 0).expect("read"),
-                cfc_ebpf_proto::fast_allow::UNARMED,
-                "a restart must disarm a legacy mark left in the pinned map"
-            );
-            let until = MapData::from_pin(dir.join(enforce::MAP_FAST_ALLOW_UNTIL)).expect("until");
-            let until =
-                aya::maps::Array::<_, u64>::try_from(aya::maps::Map::Array(until)).expect("array");
-            assert_eq!(until.get(&0, 0).expect("read"), 0);
-            let grants = MapData::from_pin(dir.join(enforce::MAP_FAST_ALLOW)).expect("grants");
-            let grants =
-                BpfHashMap::<_, u32, u32>::try_from(aya::maps::Map::HashMap(grants)).expect("hash");
-            assert_eq!(grants.keys().count(), 0, "legacy grants must be emptied");
-        }
         println!(
-            "five programs attached; connect and lifecycle links plus the \
-             legacy maps pinned and disarmed, without CAP_SYS_ADMIN"
+            "five programs attached; connect and lifecycle links pinned, and \
+             inherited on restart, without CAP_SYS_ADMIN"
         );
 
         drop(attached);

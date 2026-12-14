@@ -7,16 +7,14 @@
 //!
 //! | section                            | purpose                                   |
 //! |------------------------------------|-------------------------------------------|
-//! | `tracepoint/sched/sched_process_exec` | record every `execve` in `PROCS` + `EXEC_EVENTS` |
-//! | `tracepoint/sched/sched_process_exit` | evict dead pids from `PROCS` + `EXIT_EVENTS`     |
+//! | `tracepoint/sched/sched_process_exec` | publish every `execve` to `EXEC_EVENTS`, precommit a deny from `EXE_RULES` |
+//! | `tracepoint/sched/sched_process_exit` | evict dead pids from `VERDICTS`, publish to `EXIT_EVENTS` |
 //! | `cgroup_skb/ingress`                 | copy DNS response payloads into `DNS_PACKETS`    |
-//! | `cgroup/connect4`, `cgroup/connect6` | refuse `connect()` for already-denied pids, and mark the sockets of fast-allowed ones |
+//! | `cgroup/connect4`, `cgroup/connect6` | refuse `connect()` for already-denied pids       |
 //!
 //! The first three *observe*. The rest **decide**, and are the only part of
 //! CFC that enforces without a userspace round trip: their link is pinned to
-//! bpffs, so every deny they hold survives the daemon being killed. The mark
-//! is the one decision that must NOT survive it, and `FAST_ALLOW_UNTIL` is
-//! how it does not.
+//! bpffs, so every deny they hold survives the daemon being killed.
 //!
 //! All the interesting arithmetic lives in `cfc-ebpf-proto` so it can be
 //! unit-tested on the host; this file is the thin, verifier-shaped shell around
@@ -30,10 +28,9 @@
 #![no_std]
 #![no_main]
 
-use aya_ebpf::bindings::BPF_ANY;
 use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task, bpf_get_current_uid_gid,
-    bpf_ktime_get_boot_ns, bpf_probe_read_kernel, bpf_probe_read_kernel_str_bytes,
+    bpf_probe_read_kernel, bpf_probe_read_kernel_str_bytes,
 };
 use aya_ebpf::macros::{cgroup_skb, cgroup_sock_addr, map, tracepoint};
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf};
@@ -47,24 +44,6 @@ use cfc_ebpf_proto::{ConnectReport, DNS_BUF_LEN, DnsPacket, ExecEvent, ExitEvent
 // Maps
 // ---------------------------------------------------------------------------
 
-/// Live processes, keyed by tgid: inserted on `exec` below, evicted on exit.
-///
-/// **Nothing reads this map.** The daemon answers "who owns this connection"
-/// from its own userspace mirror (`proc_table` in cfc-daemon), fed by the
-/// `EXEC_EVENTS`/`EXIT_EVENTS` rings - an earlier version of this comment said
-/// the daemon reads the map directly, which was never wired up, and sent
-/// anyone debugging attribution with bpftool toward a data path that does not
-/// exist. The map stays anyway, on purpose: inserting here *before* publishing
-/// to the ring is what guarantees a future in-kernel consumer (a whitelist
-/// fast path on the connect hooks) an entry for every pid userspace has heard
-/// of, and that ordering only holds for a map that is actually maintained.
-/// See `docs/internals/architecture.md`, "Consuming the types".
-///
-/// 10240 entries at 292 bytes each is ~3 MiB of (preallocated) kernel memory -
-/// the price of keeping that option open, paid knowingly.
-#[map]
-static PROCS: HashMap<u32, ExecEvent> = HashMap::with_max_entries(10_240, 0);
-
 /// Precomputed per-process verdicts, keyed by tgid, read on the `connect()`
 /// path by `cfc_connect4` / `cfc_connect6`.
 ///
@@ -74,7 +53,7 @@ static PROCS: HashMap<u32, ExecEvent> = HashMap::with_max_entries(10_240, 0);
 /// here and NFQUEUE. Anything conditional is left absent on purpose so the
 /// packet path still decides it.
 ///
-/// Sized to match `PROCS`; an entry here always has one there.
+/// As many entries as the daemon's process table holds.
 #[map]
 static VERDICTS: HashMap<u32, u32> = HashMap::with_max_entries(10_240, 0);
 
@@ -136,49 +115,6 @@ static ENFORCE_STATS: PerCpuArray<u64> =
 /// the refusal already happened when the record is written.
 #[map]
 static DENY_EVENTS: RingBuf = RingBuf::with_byte_size(64 * 1024, 0);
-
-/// Processes the daemon has ruled allowed *process-wide* - no destination, port
-/// or protocol in the rule, and a rule that lasts (`always` / until restart).
-/// Read on the `connect()` path, where a hit marks the socket
-/// so nftables accepts its packets ahead of the queue.
-///
-/// A set, not a verdict map: the deny map next door is consulted first, and an
-/// entry here never overrides it. Cleared on exec and exit **in the kernel**
-/// (`try_exec`, `cfc_sched_process_exit`), because those are the two paths
-/// that must not depend on a daemon being alive - a stale grant on a recycled
-/// or exec'd-into pid is a firewall bypass, not an inconvenience. The daemon
-/// only ever *grants*; every grant is re-earned per execve.
-///
-/// Pinned, like `VERDICTS`, so a restarting daemon steers the map the
-/// still-attached programs read; emptied by the daemon at every start so the
-/// previous daemon's grants never outlive their reasons.
-#[map]
-static FAST_ALLOW: HashMap<u32, u32> = HashMap::with_max_entries(10_240, 0);
-
-/// `CLOCK_BOOTTIME` nanoseconds past which no `FAST_ALLOW` entry is honoured.
-///
-/// This is the whole fail-closed argument for the fast path. The programs are
-/// pinned and keep their maps alive, so nothing about a dead daemon empties
-/// `FAST_ALLOW`; what stops the marks is this deadline, which only a live
-/// daemon refreshes (every `fast_allow::HEARTBEAT_SECS`, to now +
-/// `DEADLINE_SECS`). `BOOTTIME` and not `MONOTONIC`: the deadline must be
-/// sixty wall-clock seconds, not sixty awake seconds across a laptop suspend.
-#[map]
-static FAST_ALLOW_UNTIL: Array<u64> = Array::with_max_entries(1, 0);
-
-/// The mark value the daemon drew at random for this run, or
-/// `fast_allow::UNARMED` (0) when the path is not armed. Read here, never
-/// compiled in: a value in the object would be a value in the package, and a
-/// published mark is a bypass token for any process with `CAP_NET_RAW`.
-#[map]
-static FAST_ALLOW_MARK: Array<u32> = Array::with_max_entries(1, 0);
-
-/// One record per fast-allowed `connect()`, the `ConnectReport`
-/// shape shared with `DENY_EVENTS`. A marked flow never reaches NFQUEUE, so
-/// without this the live feed, the rule hit counts and the "enforcing" heuristic
-/// would all go quiet on exactly the traffic the firewall handles best.
-#[map]
-static ALLOW_EVENTS: RingBuf = RingBuf::with_byte_size(64 * 1024, 0);
 
 /// Stream of `execve` events. 256 KiB = 64 pages, a power-of-two multiple of
 /// the page size as the kernel requires.
@@ -252,7 +188,7 @@ static PKT_SCRATCH: PerCpuArray<[u8; PKT_SCRATCH_LEN]> = PerCpuArray::with_max_e
 /// terms of the constant. The `const` assertions in `cfc-ebpf-proto` are what
 /// make a layout change that forgets to bump it a build error.
 #[unsafe(no_mangle)]
-static CFC_EBPF_ABI_V4: Global<u32> = Global::new(cfc_ebpf_proto::ABI_VERSION);
+static CFC_EBPF_ABI_V5: Global<u32> = Global::new(cfc_ebpf_proto::ABI_VERSION);
 
 /// Byte offset of `task_struct::real_parent`. 0 means "unresolved".
 #[unsafe(no_mangle)]
@@ -383,28 +319,11 @@ fn try_exec(ctx: &TracePointContext) -> Result<(), i64> {
 
     read_exec_filename(ctx, event);
 
-    // Whatever this pid was allowed to do, it was a different program that
-    // earned it. On the one path every execve takes, before anything can
-    // return: a grant that survived exec would hand the successor binary a
-    // mark that skips the queue, with no daemon needed for the hand-over - and
-    // with the daemon alive, the exec-to-consumer window would be a bypass
-    // rather than a missed deny, because a marked flow never reaches the
-    // packet path that "covers" that window for denies. One hash delete per
-    // execve - behind one array read, because on a host where the fast path is
-    // off (the default) the map is empty and the delete would be a hash op for
-    // nothing, on every execve on the machine.
-    if fast_path_armed() {
-        let _ = FAST_ALLOW.remove(&tgid);
-    }
-
     // Answer for this process without asking anybody. This is the half that
     // keeps working when there is no daemon - the case the pinned `VERDICTS`
     // map exists for and could not previously cover, because nothing wrote it.
     precommit_verdict(tgid, event);
 
-    // Insert first, publish second: by the time userspace sees the ring buffer
-    // entry, the map lookup is already guaranteed to succeed.
-    let _ = PROCS.insert(&tgid, &*event, u64::from(BPF_ANY));
     let _ = EXEC_EVENTS.output::<ExecEvent>(&*event, 0);
 
     Ok(())
@@ -485,19 +404,9 @@ fn read_exec_filename(ctx: &TracePointContext, event: &mut ExecEvent) {
 /// rule table.
 ///
 /// The whole point: no daemon is consulted, so this keeps working when there
-/// is none. Writes only denials, and the reason has changed: it used to be
-/// that "an allow would buy nothing, because the absence of an entry already
-/// means ask the packet path". An in-kernel allow buys a great deal now - it
-/// is what the fast path is - but it must not be minted *here*.
-///
-/// A grant is a mark on a socket that walks past the queue, and this function
-/// runs with no daemon alive: nothing would refresh the deadline that bounds
-/// it, nothing would re-decide it when the rules change, and the table it
-/// would read from is a hash of the execve string, which is the spelling
-/// `on_exec` exists to correct. So `VERDICTS` stays denials-only and grants
-/// stay a daemon decision, written to `FAST_ALLOW` and honoured only while a
-/// heartbeat keeps the deadline ahead of now. `try_exec` clears this pid's
-/// grant before calling this, for the same reason.
+/// is none. Writes only denials: the absence of an entry already means "ask
+/// the packet path", and the table this reads is a hash of the execve string,
+/// which is the spelling `on_exec` exists to correct.
 #[inline(always)]
 fn precommit_verdict(tgid: u32, event: &ExecEvent) {
     // Cheap gate - but the *clear* half runs regardless. Userspace's
@@ -619,10 +528,6 @@ pub fn cfc_sched_process_exit(ctx: TracePointContext) -> u32 {
     // running under the same tgid (evicting there is a fail-open), and a worker
     // that exits last never satisfies it at all (so nothing is ever evicted).
     if !process_is_gone(&ctx) {
-        // Removing an allow is safe even when the remaining workers live.
-        if fast_path_armed() {
-            let _ = FAST_ALLOW.remove(&tgid);
-        }
         // A candidate is not a kernel-confirmed death. The daemon verifies
         // /proc before dropping its identity or pinned denial.
         if tgid == tid {
@@ -634,9 +539,7 @@ pub fn cfc_sched_process_exit(ctx: TracePointContext) -> u32 {
         return 0;
     }
 
-    let _ = PROCS.remove(&tgid);
-
-    // And the verdict, here in the kernel rather than only from userspace.
+    // The verdict, here in the kernel rather than only from userspace.
     //
     // `VERDICTS` is pinned, so an entry outlives the daemon. Userspace evicts
     // on exit too (`enforce::VerdictSink::on_exit`), which is enough while the
@@ -646,15 +549,8 @@ pub fn cfc_sched_process_exit(ctx: TracePointContext) -> u32 {
     // and an unrelated program silently loses the network. It fails closed, so
     // nothing breaks loudly; the protection just rots.
     //
-    // Cheap and idempotent: one map delete, in a program that already does one,
-    // and deleting a key that is not there is not an error.
+    // Cheap and idempotent: deleting a key that is not there is not an error.
     let _ = VERDICTS.remove(&tgid);
-    // Same for a grant, and here the stale entry is the fail-open one: a
-    // recycled pid inheriting an allow would mark its sockets past the queue.
-    // Gated like the exec side: with the fast path off the map is empty.
-    if fast_path_armed() {
-        let _ = FAST_ALLOW.remove(&tgid);
-    }
 
     // Publish the eviction so the userspace cache drops the pid too. Without
     // this, a recycled pid would be attributed to the process that died.
@@ -979,28 +875,15 @@ fn bump(slot: u32) {
     }
 }
 
-/// Whether any daemon has armed the fast path.
-///
-/// `UNARMED` in the mark map means `FAST_ALLOW` is empty, by construction: the
-/// daemon flushes the map before it withdraws or disarms, and both of those
-/// write `UNARMED`. So a program that only needs to *clear* a grant can skip
-/// the hash delete when this says no - which is every host by default, since
-/// the feature is opt-in. One array read against one hash op, on the two
-/// paths every process on the machine takes.
-#[inline(always)]
-fn fast_path_armed() -> bool {
-    matches!(FAST_ALLOW_MARK.get(0), Some(&m) if m != cfc_ebpf_proto::fast_allow::UNARMED)
-}
-
-/// Reports an in-kernel decision so it is not a silent one - a refusal to
-/// `DENY_EVENTS`, a fast-allow to `ALLOW_EVENTS`. See [`ConnectReport`].
+/// Reports an in-kernel refusal to `DENY_EVENTS`, so it is not a silent one.
+/// See [`ConnectReport`].
 ///
 /// Best effort: a full ring buffer drops the record and the refusal stands.
 /// The alternative - letting the connection through because we could not
 /// describe it - is not a trade a firewall gets to make.
 #[inline(always)]
-fn report_connect(ring: &RingBuf, ctx: &SockAddrContext, tgid: u32, family: u8) {
-    let Some(mut entry) = ring.reserve::<ConnectReport>(0) else {
+fn report_connect(ctx: &SockAddrContext, tgid: u32, family: u8) {
+    let Some(mut entry) = DENY_EVENTS.reserve::<ConnectReport>(0) else {
         // The connection is already decided; this record is the only thing
         // lost. Counted rather than dropped in silence - see REPORT_DROPPED.
         bump(cfc_ebpf_proto::enforce_stat::REPORT_DROPPED);
@@ -1048,12 +931,6 @@ fn report_connect(ring: &RingBuf, ctx: &SockAddrContext, tgid: u32, family: u8) 
 #[inline(always)]
 fn connect_verdict(ctx: &SockAddrContext, family: u8, record_cookie: bool) -> i32 {
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
-    // `record_cookie` doubles as "this is the full-featured variant": the
-    // `_basic` twins exist for kernels whose verifier lacks
-    // `bpf_get_socket_cookie` on sock_addr programs, and `bpf_setsockopt`
-    // arrived for them in the same era (5.7 and 5.8). A kernel with one and
-    // not the other is below the 5.10 floor; tying the two keeps this at two
-    // variants per family instead of four.
     // `record_cookie` is a literal at every call site and this function is
     // `inline(always)`, so the `false` variants compile to programs that never
     // reference the helper - which is the whole point: `bpf_get_socket_cookie`
@@ -1076,198 +953,16 @@ fn connect_verdict(ctx: &SockAddrContext, family: u8, record_cookie: bool) -> i3
     match unsafe { VERDICTS.get(&tgid) } {
         Some(&v) if v == cfc_ebpf_proto::verdict::DENY => {
             bump(cfc_ebpf_proto::enforce_stat::DENIED);
-            report_connect(&DENY_EVENTS, ctx, tgid, family);
+            report_connect(ctx, tgid, family);
             CONNECT_REFUSE
         }
         // Absent, or a value from an ABI this object does not know. Both mean
-        // "no refusal here"; the fast path below may still wave it through,
-        // and otherwise the packet path decides. Never a deny - see the
-        // `verdict` module's docs for why that direction is load-bearing.
+        // "no refusal here", and the packet path decides. Never a deny - see
+        // the `verdict` module's docs for why that direction is load-bearing.
         _ => {
-            if record_cookie {
-                mark_decision(ctx, tgid, family);
-            } else {
-                bump(cfc_ebpf_proto::enforce_stat::UNKNOWN);
-            }
+            bump(cfc_ebpf_proto::enforce_stat::UNKNOWN);
             CONNECT_PROCEED
         }
-    }
-}
-
-/// `IPPROTO_TCP`. The only protocol whose sockets are ever marked - read from
-/// the sock_addr context. See `mark_decision`. Protocol numbers are the same on
-/// every architecture, unlike the two below.
-const IPPROTO_TCP: u32 = 6;
-
-/// `SOL_SOCKET` / `SO_MARK` from the Linux UAPI, spelled here because the
-/// generated bindings carry helpers, not socket option numbers. These are the
-/// x86_64 (and aarch64) values; `ExclusiveArch: x86_64` in the spec is what
-/// makes hardcoding them honest. Alpha, MIPS, PA-RISC and SPARC number
-/// `SO_MARK` differently.
-const SOL_SOCKET: i32 = 1;
-const SO_MARK: i32 = 36;
-
-/// The fast path: decide, on every flow-initiating call, whether this socket
-/// carries the daemon's mark. Called by the cookie connect hooks.
-///
-/// **Re-decided at every hook that runs, never left in place.** `SO_MARK`
-/// lives on the socket for as long as the socket does, and the socket may
-/// outlive the grant: the rule is deleted, the deadline lapses because the
-/// daemon died, the process drops privileges, or the fd crosses an execve into
-/// a program that earned nothing. So the decision is not "grant, then forget"
-/// but "set the mark if the grant is current and *strip it* if it is not",
-/// every time one of these hooks runs.
-///
-/// Which is not the same as "at every flow start", and the difference is why
-/// only TCP is ever marked. `cgroup/connect{4,6}` runs at `connect()`, and a
-/// **connected UDP socket** never passes it again, so a mark given to one could
-/// never be taken back - and unreplied UDP is conntrack-NEW on every datagram
-/// (see `nfqueue.rs`), so that mark would carry every datagram past the queue
-/// for as long as the socket lived. The body below is the allowlist that
-/// closes this; `docs/internals/architecture.md` records the two narrower rules that
-/// leaked first.
-///
-/// Sockets that already carry a mark of their own are left alone entirely,
-/// in both directions: a VPN or proxy that marks its sockets for policy
-/// routing would be broken by an overwrite, and stripping to zero would
-/// break it just as surely. Such a socket takes the queue - fail closed for
-/// the flow, and no interference with the routing the mark was there for.
-#[inline(always)]
-fn mark_decision(ctx: &SockAddrContext, tgid: u32, family: u8) {
-    use cfc_ebpf_proto::{enforce_stat, fast_allow};
-
-    // Only a TCP socket is ever marked, from either hook.
-    //
-    // The property that matters is not "which protocol" but "does this socket
-    // pass one of our hooks again after it is set up?" - because the mark
-    // lives on the socket and only a hook can take it back. TCP does: it
-    // passes the connect hook for every connection it opens. Nothing else
-    // reliably does. A UDP socket that has called `connect()` sends with
-    // `send()`, which carries no destination and so passes neither hook; the
-    // mark it holds at that point is the mark it keeps until it is closed,
-    // past a revocation, past the deadline, and past the daemon's death. That
-    // is the one case where "a dead daemon fails closed within one deadline"
-    // would not hold - no hook runs, so the deadline is never consulted.
-    //
-    // Two narrower guards were tried before this one and both leaked, which is
-    // why this is an allowlist and not a list of protocols to exclude:
-    //
-    // * refusing UDP only at `connect()` left the sendmsg hooks this object
-    //   carried until 0.7 free to mark a socket that was *already* connected - `sendto` with an explicit
-    //   address is legal on a connected UDP socket, and `udp_sendmsg` runs the
-    //   hook whenever `msg_name` is supplied. Closed one door, left the other.
-    // * naming UDP at all only covers what someone thought to name. UDP-Lite,
-    //   DCCP and SCTP connect the same way.
-    //
-    // The cost is small and lands where it does least harm. The ruleset queues
-    // `ct state new`; a UDP peer that answers makes the flow
-    // conntrack-established after one exchange, and established traffic is not
-    // queued with or without a mark. A marked UDP socket only kept *gaining*
-    // anything while its peer stayed silent - and unreplied UDP is
-    // conntrack-NEW on every datagram, which is exactly the shape in which an
-    // unrevocable mark does the most damage. Benefit and hazard were the same
-    // case.
-    //
-    // Refusing is never a bare `return`: a socket that already carries our
-    // mark must still be stripped of it, and returning early here reopened the
-    // very hole this closes. Never set, always strip - the protocol test folds
-    // into `granted` below, so a refusal takes the same path as any other
-    // ungranted socket and the strip runs exactly as it would.
-
-    // Unarmed: the daemon never drew a value, or disarmed on the way out.
-    // Nothing to set, and nothing of ours to strip either.
-    let mark = match FAST_ALLOW_MARK.get(0) {
-        Some(&m) if m != fast_allow::UNARMED => m,
-        _ => {
-            bump(enforce_stat::UNKNOWN);
-            return;
-        }
-    };
-
-    let mut current: u32 = 0;
-    // SAFETY: the program's own context pointer, a stack variable the helper
-    // writes into, and its exact size; the verifier checks all three.
-    let read = unsafe {
-        aya_ebpf::helpers::generated::bpf_getsockopt(
-            ctx.as_ptr(),
-            SOL_SOCKET,
-            SO_MARK,
-            (&mut current as *mut u32).cast(),
-            core::mem::size_of::<u32>() as i32,
-        )
-    };
-    if read != 0 {
-        // Cannot read the mark: cannot know whether it is ours to touch.
-        bump(enforce_stat::UNKNOWN);
-        return;
-    }
-    if current != 0 && current != mark {
-        bump(enforce_stat::FOREIGN_MARK);
-        return;
-    }
-
-    // "Markable *and* granted", one boolean rather than two - and in that
-    // order, which is not cosmetic.
-    //
-    // `&&` short-circuits, so the cheaper test goes first: reading a context
-    // field against comparing a hash-map key. With the map lookup first, every
-    // UDP `connect()` on the machine paid a hash lookup to reach a conclusion
-    // the protocol alone settles. Reversed, it pays a load and a compare.
-    //
-    // The protocol test folds in here instead of standing beside `want` as its
-    // own flag. Two booleans live across the tail made the verifier walk the
-    // setsockopt and all three counter arms in four states rather than two,
-    // and this is the hottest path in CFC. Folding also deletes a tail branch:
-    // a socket that is not TCP is simply not granted, so it falls to the same
-    // `UNKNOWN` arm as a pid with no entry - which is exactly what it is, a
-    // fall-through to the packet path.
-    //
-    // SAFETY: map reads from a program context, and a context field the
-    // verifier permits a `cgroup_sock_addr` program to read directly.
-    let granted = (unsafe { (*ctx.sock_addr).protocol }) == IPPROTO_TCP
-        && unsafe { FAST_ALLOW.get(&tgid) }.is_some();
-    // The deadline read and the clock helper both sit inside the `&&`, so a
-    // hook that is not granted pays for neither - and most are not: every DNS
-    // query on the machine reaches this line.
-    //
-    // SAFETY: a helper with no arguments and no memory effects; unsafe only
-    // because every generated helper is.
-    let want = if granted
-        && unsafe { bpf_ktime_get_boot_ns() } < FAST_ALLOW_UNTIL.get(0).map_or(0, |&u| u)
-    {
-        mark
-    } else {
-        0
-    };
-    if current != want {
-        let mut value = want;
-        // SAFETY: as for the read above.
-        let set = unsafe {
-            aya_ebpf::helpers::generated::bpf_setsockopt(
-                ctx.as_ptr(),
-                SOL_SOCKET,
-                SO_MARK,
-                (&mut value as *mut u32).cast(),
-                core::mem::size_of::<u32>() as i32,
-            )
-        };
-        if set != 0 {
-            // Refused to set: the socket keeps whatever it had. For a grant
-            // that means the queue decides (fail closed); for a strip it means
-            // a stale mark lingers one flow longer, which the deadline bounds.
-            bump(enforce_stat::UNKNOWN);
-            return;
-        }
-    }
-    if want != 0 {
-        bump(enforce_stat::ALLOWED);
-        report_connect(&ALLOW_EVENTS, ctx, tgid, family);
-    } else if granted {
-        // Granted but the deadline has passed: the daemon that granted this is
-        // not refreshing. Counted so "the fast path stopped" has a reading.
-        bump(enforce_stat::STALE);
-    } else {
-        bump(enforce_stat::UNKNOWN);
     }
 }
 
