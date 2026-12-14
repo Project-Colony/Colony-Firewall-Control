@@ -415,6 +415,10 @@ impl VerdictSink {
     /// rules still make `process_wide_action` abstain, which means "no entry",
     /// which means "ask the packet path" - never "allow".
     ///
+    /// Only paths [`kernel_matchable`] accepts are compiled: for the others
+    /// the exec program's key and `/proc` disagree, and `on_exec` and resync
+    /// decide alone.
+    ///
     /// Full rebuild rather than a diff: the table is one entry per exe-scoped
     /// rule, and a diff would have to reason about which removals are safe.
     pub(super) fn compile_rules(&self) {
@@ -431,7 +435,7 @@ impl VerdictSink {
         let exes = self.engine.compilable_exe_paths().unwrap_or_default();
 
         let mut wanted: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
-        for exe in &exes {
+        for exe in exes.iter().filter(|exe| kernel_matchable(exe)) {
             let proc = Process {
                 exe: exe.clone(),
                 exe_confirmed: true,
@@ -524,6 +528,35 @@ impl VerdictSink {
             warn!(pid, "could not evict the in-kernel verdict: {e}");
         }
     }
+}
+
+/// Whether the exec program would hash `exe` only for a process `/proc`
+/// reports as `exe`.
+///
+/// The program hashes the string execve() was handed, cut to
+/// `FILENAME_LEN - 1` bytes; every userspace decider uses the image `/proc`
+/// reports. The two agree only for an ELF file run by its canonical path. A
+/// script's image is its interpreter, an alias (`/bin/curl` on a merged
+/// `/usr`) never appears in `/proc`, and a cut path also matches every longer
+/// one that starts with it. Compiling those refuses in-kernel, until
+/// `on_exec` catches up or for good when its record is lost, a program the
+/// packet path never matches. A path this daemon cannot open (its sandbox
+/// hides homes and /tmp) is kept, as before.
+fn kernel_matchable(exe: &Path) -> bool {
+    use std::io::Read as _;
+    if exe.as_os_str().len() >= cfc_ebpf_proto::FILENAME_LEN - 1 {
+        return false;
+    }
+    match std::fs::canonicalize(exe) {
+        Ok(real) if real != exe => return false,
+        Ok(_) => {}
+        Err(_) => return true,
+    }
+    let Ok(mut file) = std::fs::File::open(exe) else {
+        return true;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
 }
 
 /// One write a resync means to make, and what it was decided from.
@@ -1301,6 +1334,33 @@ mod tests {
         ) {
             assert_eq!(exe.as_os_str(), suffixed);
         }
+    }
+
+    /// Only paths the exec program and `/proc` spell the same way reach the
+    /// kernel's rule table.
+    #[test]
+    fn only_canonical_elf_paths_are_compiled() {
+        let me = std::fs::canonicalize("/proc/self/exe").expect("own image");
+        assert!(kernel_matchable(&me), "an ELF run by its canonical path");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let script = dir.join("tool");
+        std::fs::write(&script, b"#!/bin/sh\nexit 0\n").expect("write");
+        assert!(!kernel_matchable(&script), "/proc reports the interpreter");
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&me, &alias).expect("symlink");
+        assert!(!kernel_matchable(&alias), "/proc reports the target");
+        let stub = dir.join("stub");
+        std::fs::write(&stub, b"\x7fE").expect("write");
+        assert!(!kernel_matchable(&stub), "too short to be an ELF file");
+
+        let long = PathBuf::from(format!("/{}", "x".repeat(cfc_ebpf_proto::FILENAME_LEN)));
+        assert!(!kernel_matchable(&long), "the kernel would cut it");
+        assert!(
+            kernel_matchable(&dir.join("absent")),
+            "a path this daemon cannot see is kept"
+        );
     }
 
     /// The guard on `on_exec`'s deny: only the process judged, while it runs.
