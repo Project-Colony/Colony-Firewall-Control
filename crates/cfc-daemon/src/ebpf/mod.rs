@@ -150,7 +150,8 @@ use crate::dns::DnsCache;
 pub const DEFAULT_OBJECT_PATH: &str = "/usr/lib/colony-firewall/cfc-ebpf.o";
 
 /// The directory that holds every CFC pin, whatever its ABI version. Removing
-/// it lifts in-kernel enforcement; the README documents it as the manual way.
+/// it lifts in-kernel enforcement; docs/guide/hardening.md documents it as the
+/// manual way.
 const PIN_ROOT: &str = "/sys/fs/bpf/colony-firewall";
 
 /// Why the ring-0 layer did not fully come up.
