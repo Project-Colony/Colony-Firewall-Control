@@ -1,5 +1,5 @@
-//! Minimal NETLINK_SOCK_DIAG client: one INET_DIAG_REQ_V2 exact-tuple
-//! query per new connection instead of parsing entire /proc/net tables.
+//! Minimal NETLINK_SOCK_DIAG client: one INET_DIAG_REQ_V2 query per new
+//! connection instead of parsing entire /proc/net tables.
 //!
 //! Deliberately tiny: raw libc socket, hand-serialized request, fixed-part
 //! response parse. On ANY failure (EPERM in containers, unsupported
@@ -22,8 +22,9 @@ const REQ_LEN: usize = NLMSG_HDR_LEN + INET_DIAG_REQ_V2_LEN;
 /// Fixed part of struct inet_diag_msg (before any attributes).
 const INET_DIAG_MSG_LEN: usize = 72;
 
-/// Answer to an exact-tuple query. For UDP this identifies one compatible
-/// socket, not the sender; callers must independently establish uniqueness.
+/// Answer to a query. For UDP this identifies one socket on the port, not
+/// the sender; callers must check that one owner holds every socket on the
+/// port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SockInfo {
     pub inode: u64,
@@ -35,7 +36,9 @@ pub struct SockInfo {
     pub uid: u32,
 }
 
-/// Look up the socket for a flow by exact 4-tuple: one request.
+/// Look up the socket for a flow: one request. For TCP it matches the exact
+/// 4-tuple. For UDP it is the kernel's incoming-packet lookup, which also
+/// matches unconnected and wildcard-bound sockets.
 ///
 /// `src` is the local endpoint, `dst` the remote one. Returns None on any
 /// error or miss; the caller is expected to fall back to /proc/net.

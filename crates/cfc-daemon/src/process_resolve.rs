@@ -140,10 +140,12 @@ static HASH_BUDGETS: LazyLock<Mutex<[HashBudget; 2]>> =
 /// Unreplied UDP is conntrack-NEW on every datagram, so each one is queued
 /// and attributed. Without the memo each also read the whole identity again:
 /// image, cmdline, cwd, status, provenance. The memo is keyed on pid and
-/// start time and checked against the mapped image's key, so an exec, even
-/// at the same pid, misses it. What it can serve stale for this long is
-/// what changes without an exec: credentials after a setuid(), arguments,
-/// working directory, the mount namespace and the package database.
+/// start time and checked against the mapped image's key, so an exec of a
+/// different image, even at the same pid, misses it. What it can serve stale
+/// for this long is what changes without a change of image: credentials
+/// after a setuid(), arguments, working directory, the mount namespace, the
+/// package database, and the exe path and arguments after an exec of the
+/// same file through another name (a hard link or a bind mount).
 const IDENTITY_MEMO_TTL: Duration = Duration::from_secs(1);
 
 #[allow(clippy::type_complexity)]
@@ -1642,9 +1644,9 @@ mod tests {
     }
 
     #[test]
-    fn unconnected_udp_falls_back_to_zero_remote() {
-        // Plain sendto() UDP socket: rem_address is 00000000:0000, so an
-        // exact-remote match can never hit. Real-format line, hand-crafted.
+    fn udp_candidates_include_unconnected_sockets() {
+        // Plain sendto() UDP socket: rem_address is 00000000:0000. Only the
+        // local port selects candidates. Real-format line, hand-crafted.
         let local = v4(10, 0, 2, 15, 5353);
         let table = format!(
             "{HEADER}  272: 0F02000A:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 4242 2 0000000000000000 0\n"
@@ -1653,8 +1655,8 @@ mod tests {
     }
 
     #[test]
-    fn unconnected_fallback_is_udp_only() {
-        // The zero-remote UDP match must not attribute TCP to a listener.
+    fn tcp_never_matches_a_listener() {
+        // An outbound TCP flow is never attributed to a listener on its port.
         let local = v4(10, 0, 2, 15, 5353);
         let table = format!("{HEADER}{}", line(local, v4(0, 0, 0, 0, 0), "0A", 4242));
         assert_eq!(
