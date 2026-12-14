@@ -77,7 +77,9 @@ const INODE_CACHE_TTL: Duration = Duration::from_secs(2);
 ///
 /// Without the cache every new flow from an image that was not root-sealed
 /// reread and rehashed up to 64 MiB on the single packet thread, so one
-/// program in a connect loop stalled every new flow on the machine.
+/// program in a connect loop stalled every new flow on the machine. An image
+/// that has not settled cannot be cached, so the packet thread does not hash
+/// it at all (`MappedImage::finish`).
 ///
 /// Known limit: a store through a shared writable mapping moves ctime only
 /// when the page is first dirtied, so bytes changed that way before writeback
@@ -442,32 +444,74 @@ fn record_resolved_pid(pid: u32) {
     q.truncate(RESOLVED_PIDS_CAP);
 }
 
+/// Longest one process's descriptor table is walked for. A process can hold
+/// enough descriptors (RLIMIT_NOFILE allows hundreds of thousands) for one
+/// walk to cost the whole [`RESOLVE_BUDGET`]; capped, it cannot spend the
+/// budget of flows other processes own. About 6000 descriptors fit.
+const PID_WALK_SLICE: Duration = Duration::from_millis(20);
+
+/// How long a process whose walk overran [`PID_WALK_SLICE`] is not walked
+/// again.
+const OVERRUN_TTL: Duration = Duration::from_secs(10);
+
+/// `(pid, starttime)` of processes whose walk overran its slice.
+static OVERRUN_PIDS: LazyLock<Mutex<TtlCache<(u32, u64), ()>>> =
+    LazyLock::new(|| Mutex::new(TtlCache::new(OVERRUN_TTL, CACHE_CAP)));
+
+/// What one walk of a process's descriptor table found.
+#[derive(Debug, PartialEq, Eq)]
+enum Probe {
+    Found(SocketOwner),
+    Absent,
+    /// The walk used up its slice, now or within [`OVERRUN_TTL`].
+    Overran,
+}
+
 /// Does `/proc/<pid>/fd` contain a socket with this inode?
 ///
 /// The unit of work the probe lists reuse: one process's fd table instead of
 /// every process's.
-fn pid_has_socket_inode(pid: u32, inode: u64, deadline: Instant) -> Option<SocketOwner> {
+///
+/// The start time is read once, before the walk. A pid recycled during the
+/// walk is caught by [`SocketOwner::resolve`], which checks it again.
+fn pid_has_socket_inode(pid: u32, inode: u64, deadline: Instant) -> Probe {
+    walk_for_socket(pid, inode, deadline, PID_WALK_SLICE)
+}
+
+fn walk_for_socket(pid: u32, inode: u64, deadline: Instant, slice: Duration) -> Probe {
     if inode == 0 || Instant::now() >= deadline {
-        return None;
+        return Probe::Absent;
     }
-    let p = ProcFsProcess::new(pid as i32).ok()?;
-    let starttime = read_starttime(pid)?;
-    let fds = p.fd().ok()?;
+    let Ok(p) = ProcFsProcess::new(pid as i32) else {
+        return Probe::Absent;
+    };
+    let Some(starttime) = read_starttime(pid) else {
+        return Probe::Absent;
+    };
+    let start = Instant::now();
+    if OVERRUN_PIDS.lock().get(&(pid, starttime), start).is_some() {
+        return Probe::Overran;
+    }
+    let Ok(fds) = p.fd() else {
+        return Probe::Absent;
+    };
+    let slice_end = start + slice;
     // Not `flatten()`: it would skip a run of failed entries (descriptors
     // closing under the walk) inside one `next()`, past the deadline check.
     for fd in fds {
-        if Instant::now() >= deadline {
-            return None;
+        let now = Instant::now();
+        if now >= slice_end && slice_end <= deadline {
+            debug!(pid, "descriptor walk overran its slice");
+            OVERRUN_PIDS.lock().insert((pid, starttime), (), now);
+            return Probe::Overran;
+        }
+        if now >= deadline {
+            return Probe::Absent;
         }
         let Ok(fd) = fd else { continue };
         if matches!(fd.target, FDTarget::Socket(i) if i == inode) {
-            if read_starttime(pid) != Some(starttime) {
-                return None;
-            }
-            INODE_PID_CACHE
-                .lock()
-                .insert(inode, (pid, fd.fd), Instant::now());
-            return Some(SocketOwner {
+            INODE_PID_CACHE.lock().insert(inode, (pid, fd.fd), now);
+            return Probe::Found(SocketOwner {
                 pid,
                 starttime,
                 inode,
@@ -475,7 +519,7 @@ fn pid_has_socket_inode(pid: u32, inode: u64, deadline: Instant) -> Option<Socke
             });
         }
     }
-    None
+    Probe::Absent
 }
 
 /// Whether `pid` holds every socket in `inodes`, read in one walk of its
@@ -484,6 +528,7 @@ fn pid_holds_sockets(pid: u32, inodes: &[u64], deadline: Instant) -> bool {
     let Ok(fds) = ProcFsProcess::new(pid as i32).and_then(|p| p.fd()) else {
         return false;
     };
+    let deadline = deadline.min(Instant::now() + PID_WALK_SLICE);
     let mut missing: Vec<u64> = inodes.to_vec();
     for fd in fds {
         if missing.is_empty() || Instant::now() >= deadline {
@@ -732,27 +777,24 @@ fn format_addr_port(ip: IpAddr, port: u16) -> String {
 ///
 /// A verified cache fronts the /proc/*/fd walk: on a hit we re-readlink
 /// the remembered fd and only trust the pid if it still points at
-/// `socket:[inode]`; otherwise the entry is dropped and we re-walk.
+/// `socket:[inode]`; otherwise the entry is dropped and we re-walk. The
+/// cache goes first because its check is one readlink, where the cookie
+/// hint costs a walk of the hinted process's descriptors.
+///
+/// Every process walk is capped at [`PID_WALK_SLICE`]. A process that
+/// overran its slice is skipped for [`OVERRUN_TTL`]; when it is the
+/// connecting process the cookie names, attribution gives up rather than
+/// walking every other process for a socket it most likely holds.
 fn pid_owning_inode(inode: u64, cookie_pid: Option<u32>, deadline: Instant) -> Option<SocketOwner> {
     if inode == 0 || Instant::now() >= deadline {
         return None;
     }
-    // The connect-time cookie records a numeric PID, not its lifetime or
-    // current descriptor ownership. It is only a hint for the verified walk.
-    if let Some(pid) = cookie_pid {
-        if let Some(found) = pid_has_socket_inode(pid, inode, deadline) {
-            record_resolved_pid(found.pid);
-            return Some(found);
-        }
-    }
-    let now = Instant::now();
-    let cached = INODE_PID_CACHE.lock().get(&inode, now);
+    let cached = INODE_PID_CACHE.lock().get(&inode, Instant::now());
     if let Some((pid, fd)) = cached {
-        let starttime = read_starttime(pid);
-        if fd_points_at_socket(pid, fd, inode) && Instant::now() < deadline {
-            if let Some(starttime) =
-                starttime.filter(|starttime| read_starttime(pid) == Some(*starttime))
-            {
+        // One start time read: `SocketOwner::resolve` reads it again after
+        // the descriptor check, which catches a pid recycled in between.
+        if let Some(starttime) = read_starttime(pid) {
+            if fd_points_at_socket(pid, fd, inode) && Instant::now() < deadline {
                 return Some(SocketOwner {
                     pid,
                     starttime,
@@ -762,6 +804,19 @@ fn pid_owning_inode(inode: u64, cookie_pid: Option<u32>, deadline: Instant) -> O
             }
         }
         INODE_PID_CACHE.lock().remove(&inode);
+    }
+
+    // The connect-time cookie records a numeric PID, not its lifetime or
+    // current descriptor ownership. It is only a hint for the verified walk.
+    if let Some(pid) = cookie_pid {
+        match pid_has_socket_inode(pid, inode, deadline) {
+            Probe::Found(found) => {
+                record_resolved_pid(found.pid);
+                return Some(found);
+            }
+            Probe::Overran => return None,
+            Probe::Absent => {}
+        }
     }
 
     // Two cheap priors before the machine-wide walk, recently-resolved first.
@@ -779,14 +834,14 @@ fn pid_owning_inode(inode: u64, cookie_pid: Option<u32>, deadline: Instant) -> O
     // (16 entries against 24), which makes the miss cheaper as well.
     let recently_resolved: Vec<u32> = RESOLVED_PIDS.lock().iter().copied().collect();
     for pid in recently_resolved {
-        if let Some(found) = pid_has_socket_inode(pid, inode, deadline) {
+        if let Probe::Found(found) = pid_has_socket_inode(pid, inode, deadline) {
             record_resolved_pid(found.pid);
             return Some(found);
         }
     }
     let recent_execs = crate::ebpf::proc_table::global().recent_pids(24, Instant::now());
     for pid in recent_execs {
-        if let Some(found) = pid_has_socket_inode(pid, inode, deadline) {
+        if let Probe::Found(found) = pid_has_socket_inode(pid, inode, deadline) {
             record_resolved_pid(found.pid);
             return Some(found);
         }
@@ -806,7 +861,7 @@ fn pid_owning_inode(inode: u64, cookie_pid: Option<u32>, deadline: Instant) -> O
         if Instant::now() > deadline {
             return None;
         }
-        if let Some(found) = pid_has_socket_inode(pid, inode, deadline) {
+        if let Probe::Found(found) = pid_has_socket_inode(pid, inode, deadline) {
             record_resolved_pid(found.pid);
             return Some(found);
         }
@@ -916,7 +971,18 @@ impl MappedImage {
         if meta.len() > SHA256_MAX_LEN {
             trace!(len = meta.len(), "exe too large to hash; skipping");
         }
-        let sha256 = sha256_open_file(self.file, SHA256_MAX_LEN);
+        // An unsettled image's digest is never cached, so its owner could
+        // make every flow re-read up to 64 MiB on the packet thread just by
+        // touching the file. There it gets no digest until it settles: a
+        // rule pinned to a digest then asks instead of deciding.
+        let sha256 = if crate::provenance::is_datapath_thread()
+            && !settled(&meta, SystemTime::now())
+        {
+            trace!("exe changed in the last {DIGEST_SETTLE:?}; not hashed on the packet thread");
+            None
+        } else {
+            sha256_open_file(self.file, SHA256_MAX_LEN)
+        };
         if image_key(&fs::metadata(link).ok()?) != self.key
             || fs::read_link(link).ok()? != self.path
         {
@@ -1739,6 +1805,86 @@ mod tests {
             None,
             "mixed image identity is unknown"
         );
+    }
+
+    #[test]
+    fn the_packet_thread_does_not_hash_an_unsettled_image() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh");
+        fs::write(&fresh, b"hello world").unwrap();
+        let fresh_link = dir.path().join("fresh-link");
+        symlink(&fresh, &fresh_link).unwrap();
+        let settled_image = ["/usr/bin/sleep", "/bin/sleep", "/bin/sh"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.exists())
+            .unwrap();
+        let settled_link = dir.path().join("settled-link");
+        symlink(settled_image, &settled_link).unwrap();
+        let digest = |link: &Path| {
+            MappedImage::open(link)
+                .and_then(|i| i.finish(link, HOST_MOUNT_NS))
+                .unwrap()
+                .sha256
+        };
+
+        let (fresh_there, settled_there) = std::thread::scope(|s| {
+            s.spawn(|| {
+                crate::provenance::mark_datapath_thread();
+                (digest(&fresh_link), digest(&settled_link))
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(fresh_there, None, "touched just now, so not hashed here");
+        assert!(settled_there.is_some(), "a settled image is still hashed");
+        assert_eq!(
+            digest(&fresh_link).as_deref(),
+            Some("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"),
+            "off the packet thread it is"
+        );
+    }
+
+    #[test]
+    fn a_process_that_overruns_its_walk_is_not_walked_again() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixDatagram;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        while read_starttime(pid).is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A zero slice stands in for a descriptor table too long to walk.
+        let first = walk_for_socket(pid, u64::MAX, deadline(), Duration::ZERO);
+        let again = pid_has_socket_inode(pid, u64::MAX, deadline());
+
+        // Ours, and never resolved, so only a walk can find it.
+        let socket = UnixDatagram::unbound().unwrap();
+        let link = fs::read_link(format!("/proc/self/fd/{}", socket.as_raw_fd())).unwrap();
+        let inode: u64 = link
+            .to_str()
+            .and_then(|l| l.strip_prefix("socket:["))
+            .and_then(|l| l.strip_suffix(']'))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let hinted = pid_owning_inode(inode, Some(pid), deadline());
+        let unhinted = pid_owning_inode(inode, None, deadline()).map(|o| o.pid());
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(first, Probe::Overran);
+        assert_eq!(again, Probe::Overran, "remembered, not walked again");
+        assert_eq!(
+            hinted, None,
+            "the hinted process overran, so the search stops there"
+        );
+        assert_eq!(unhinted, Some(std::process::id()));
     }
 
     #[test]
