@@ -82,12 +82,38 @@ fn a_new_rule_is_sent_once_while_its_save_is_in_flight() {
     let (mut app, _) = App::new(Startup::default());
     app.editor = Some(editor_with_scope());
     assert_eq!(app.update(Message::SaveRule).units(), 1);
-    assert!(app.editor.as_ref().unwrap().saving);
+    let save = app.editor.as_ref().unwrap().saving.expect("in flight");
     assert_eq!(app.update(Message::SaveRule).units(), 0, "in flight");
 
-    let _ = app.update(Message::RuleSaved(Err("dialog dismissed".into())));
-    assert!(!app.editor.as_ref().unwrap().saving);
+    // A rule toggled in the list meanwhile reports on its own.
+    let _ = app.update(Message::RuleToggled(Err("dialog dismissed".into())));
+    assert_eq!(app.update(Message::SaveRule).units(), 0, "still in flight");
+    let _ = app.update(Message::RuleToggled(Ok("rule saved".into())));
+    assert!(app.editor.is_some(), "a toggle does not close the editor");
+
+    let _ = app.update(Message::RuleSaved(save, Err("dialog dismissed".into())));
+    assert!(app.editor.as_ref().unwrap().saving.is_none());
     assert_eq!(app.update(Message::SaveRule).units(), 1, "can be retried");
+}
+
+/// The user closed the editor during the password dialog and opened
+/// another: the first save's result belongs to neither.
+#[test]
+fn a_save_result_reaches_only_the_editor_that_sent_it() {
+    let (mut app, _) = App::new(Startup::default());
+    app.editor = Some(editor_with_scope());
+    let _ = app.update(Message::SaveRule);
+    let first = app.editor.as_ref().unwrap().saving.unwrap();
+    let _ = app.update(Message::CloseEditor);
+    app.editor = Some(editor_with_scope());
+    let _ = app.update(Message::SaveRule);
+
+    let _ = app.update(Message::RuleSaved(first, Err("dismissed".into())));
+    let open = app.editor.as_ref().unwrap();
+    assert!(open.saving.is_some(), "its own save is still in flight");
+    assert!(open.validation.is_none());
+    let _ = app.update(Message::RuleSaved(first, Ok("rule saved".into())));
+    assert!(app.editor.is_some(), "not closed by another save");
 }
 
 #[test]
@@ -133,13 +159,18 @@ fn a_read_only_refusal_stays_on_screen_until_a_change_goes_through() {
          the installed Colony Firewall app and tray, or from root (sudo cfc ...).",
         cfc_client::READ_ONLY_DENIAL
     );
-    let _ = app.update(Message::RuleSaved(Err(refusal.clone())));
+    let _ = app.update(Message::RuleSaved(0, Err(refusal.clone())));
     let shown = app.read_only.clone().expect("the refusal is kept");
     assert!(shown.contains("is not an installed"), "{shown}");
     assert!(
         shown.ends_with("(sudo cfc ...)."),
         "the advice is cut: {shown}"
     );
+
+    // A refused enable/disable toggle says the same.
+    app.read_only = None;
+    let _ = app.update(Message::RuleToggled(Err(refusal.clone())));
+    assert!(app.read_only.is_some());
 
     // An upgraded app learns it from the prompt stream instead.
     app.read_only = None;
@@ -260,11 +291,11 @@ fn a_customization_the_daemon_was_too_late_for_stays_open_as_a_new_rule() {
     let _ = app.update(Message::CustomizePromptRule(event.prompt_id.clone()));
     assert_eq!(app.update(Message::SaveRule).units(), 1);
 
-    let _ = app.update(Message::PromptRuleSaved(Ok(done(
-        &event.prompt_id,
-        false,
-        true,
-    ))));
+    let save = app.editor.as_ref().unwrap().saving.unwrap();
+    let _ = app.update(Message::PromptRuleSaved(
+        save,
+        Ok(done(&event.prompt_id, false, true)),
+    ));
     assert!(app.prompts.is_empty(), "the daemon answered the prompt");
     let ed = app
         .editor

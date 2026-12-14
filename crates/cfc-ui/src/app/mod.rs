@@ -101,6 +101,9 @@ pub struct App {
     pub editor: Option<RuleEditor>,
     pub rules_filter: String,
     pub rules_sort: RuleSort,
+    /// Number of the last editor save sent, so a result reaches only the
+    /// editor that sent it.
+    pub saves_sent: u64,
     /// Rule id whose Delete button is armed, plus when it was armed.
     pub pending_delete: Option<(String, i64)>,
     pub live_filter: String,
@@ -309,8 +312,11 @@ pub enum Message {
     EditorDstPort(String),
     EditorProtocol(Option<proto::Protocol>),
     SaveRule,
-    RuleSaved(Result<String, String>),
-    PromptRuleSaved(Result<VerdictDone, VerdictFailure>),
+    /// The result of editor save number `.0` (see [`RuleEditor::saving`]).
+    RuleSaved(u64, Result<String, String>),
+    PromptRuleSaved(u64, Result<VerdictDone, VerdictFailure>),
+    /// The result of an enable/disable toggle in the rule list.
+    RuleToggled(Result<String, String>),
     /// Sent by the app name in the sidebar and by the page's Close button.
     TogglePreferences,
     PreferencesCategory(usize),
@@ -384,6 +390,7 @@ impl App {
             editor: None,
             rules_filter: String::new(),
             rules_sort: RuleSort::default(),
+            saves_sent: 0,
             pending_delete: None,
             live_filter: String::new(),
             live_verdict: VerdictFilter::All,

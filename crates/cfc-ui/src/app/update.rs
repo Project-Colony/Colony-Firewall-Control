@@ -287,10 +287,10 @@ impl App {
                 };
                 let updated = toggled_rule(rule);
                 // Optimistic: the row flips now, the next RulesLoaded (or
-                // the RuleSaved error path) re-reads the daemon's truth.
+                // the RuleToggled result) re-reads the daemon's truth.
                 rule.enabled = updated.enabled;
                 let socket = self.socket_path.clone();
-                Task::perform(upsert_rule(socket, updated), Message::RuleSaved)
+                Task::perform(upsert_rule(socket, updated), Message::RuleToggled)
             }
             Message::RulesFilterChanged(s) => {
                 self.rules_filter = s;
@@ -455,9 +455,11 @@ impl App {
                 let Some(editor) = &mut self.editor else {
                     return Task::none();
                 };
-                if editor.saving {
+                if editor.saving.is_some() {
                     return Task::none();
                 }
+                self.saves_sent = self.saves_sent.wrapping_add(1);
+                let save = self.saves_sent;
                 match build_rule_from_editor(editor) {
                     Ok(rule) => {
                         editor.validation = None;
@@ -496,7 +498,7 @@ impl App {
                                 self.log.warn(line, self.now_ms);
                                 return Task::none();
                             }
-                            editor.saving = true;
+                            editor.saving = Some(save);
                             card.submitting = true;
                             self.sync_key_target();
                             if let Some(line) = admin_line {
@@ -504,14 +506,16 @@ impl App {
                             }
                             Task::perform(
                                 submit_verdict(socket, prompt_id, action, scope, duration, true),
-                                Message::PromptRuleSaved,
+                                move |result| Message::PromptRuleSaved(save, result),
                             )
                         } else {
-                            editor.saving = true;
+                            editor.saving = Some(save);
                             if let Some(line) = admin_line {
                                 self.log.info(line, self.now_ms);
                             }
-                            Task::perform(upsert_rule(socket, rule), Message::RuleSaved)
+                            Task::perform(upsert_rule(socket, rule), move |result| {
+                                Message::RuleSaved(save, result)
+                            })
                         }
                     }
                     Err(e) => {
@@ -525,36 +529,40 @@ impl App {
                     }
                 }
             }
-            Message::PromptRuleSaved(Ok(done)) if done.accepted => {
-                self.editor = None;
+            Message::PromptRuleSaved(save, Ok(done)) if done.accepted => {
+                if self.saving_editor(save).is_some() {
+                    self.editor = None;
+                }
                 self.update(Message::VerdictSubmitted(Ok(done)))
             }
-            Message::PromptRuleSaved(Ok(done)) => {
+            Message::PromptRuleSaved(save, Ok(done)) => {
                 // The daemon had already answered the prompt, so it applied
                 // nothing and stored nothing. Keep what the user built as a
                 // plain new rule instead of closing the editor on it.
                 let task = self.update(Message::VerdictSubmitted(Ok(done)));
                 self.detach_orphaned_editor();
-                if let Some(ed) = &mut self.editor {
-                    ed.saving = false;
+                if let Some(ed) = self.saving_editor(save) {
+                    ed.saving = None;
                     ed.validation = Some(t("editor_prompt_expired_in_flight").into());
                 }
                 task
             }
-            Message::PromptRuleSaved(Err(failure)) => {
+            Message::PromptRuleSaved(save, Err(failure)) => {
                 // The editor stays open with the error. If the answer was
                 // applied the card is gone, and the editor then turns into a
                 // plain new rule the user can save again.
                 self.settle_card(&failure.prompt_id, failure.applied);
                 self.detach_orphaned_editor();
-                self.update(Message::RuleSaved(Err(failure.message)))
+                self.update(Message::RuleSaved(save, Err(failure.message)))
             }
-            Message::RuleSaved(Ok(line)) => {
+            Message::RuleSaved(save, Ok(line)) => {
                 self.read_only = None;
                 // Say what was stored: closing the editor in silence read
                 // as accepted whatever scope the rule ended up with.
                 self.log.info(line, self.now_ms);
-                self.editor = None;
+                if self.saving_editor(save).is_some() {
+                    self.editor = None;
+                }
                 let socket = self.socket_path.clone();
                 Task::perform(fetch_rules(socket), Message::RulesLoaded)
             }
@@ -603,20 +611,43 @@ impl App {
                 self.theme_toast = false;
                 Task::none()
             }
-            Message::RuleSaved(Err(e)) => {
+            Message::RuleSaved(save, Err(e)) => {
                 self.note_denial(&e);
-                if let Some(ed) = &mut self.editor {
-                    ed.saving = false;
+                if let Some(ed) = self.saving_editor(save) {
+                    ed.saving = None;
                     ed.validation = Some(e.clone());
                 }
                 self.log
                     .error(t_fmt("log_save_rule_failed", &[("error", &e)]), self.now_ms);
-                // The optimistic enable/disable toggle may now disagree
-                // with the daemon; re-read the truth.
+                Task::none()
+            }
+            Message::RuleToggled(result) => {
+                match result {
+                    Ok(line) => {
+                        self.read_only = None;
+                        self.log.info(line, self.now_ms);
+                    }
+                    Err(e) => {
+                        self.note_denial(&e);
+                        self.log.error(
+                            t_fmt("log_toggle_rule_failed", &[("error", &e)]),
+                            self.now_ms,
+                        );
+                    }
+                }
+                // The optimistic flip may disagree with the daemon; re-read
+                // the truth either way.
                 let socket = self.socket_path.clone();
                 Task::perform(fetch_rules(socket), Message::RulesLoaded)
             }
         }
+    }
+
+    /// The open editor, if it is the one that sent save number `save`. A
+    /// result for an editor the user has closed or replaced since must not
+    /// close, unblock or annotate the one open now.
+    fn saving_editor(&mut self, save: u64) -> Option<&mut RuleEditor> {
+        self.editor.as_mut().filter(|ed| ed.saving == Some(save))
     }
 
     /// Keyboard shortcuts. The subscription only delivers key presses no

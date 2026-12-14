@@ -75,6 +75,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("log_enforcement_resumed", "enforcement resumed"),
     ("log_pause_failed", "pause failed: {error}"),
     ("log_save_rule_failed", "saving rule failed: {error}"),
+    ("log_toggle_rule_failed", "changing the rule failed: {error}"),
     ("log_rule_saved", "rule saved: {summary}, {duration}"),
     (
         "log_rule_saved_disabled",

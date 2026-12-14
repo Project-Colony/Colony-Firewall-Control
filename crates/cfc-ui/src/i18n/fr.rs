@@ -83,6 +83,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "échec de l'enregistrement de la règle : {error}",
     ),
     (
+        "log_toggle_rule_failed",
+        "échec de la modification de la règle : {error}",
+    ),
+    (
         "log_rule_saved",
         "règle enregistrée : {summary}, {duration}",
     ),
