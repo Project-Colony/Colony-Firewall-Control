@@ -55,7 +55,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -73,7 +73,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked --no-fail-fast
 
@@ -97,7 +97,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy -p cfc-daemon --no-default-features --all-targets --locked -- -D warnings
       - run: cargo test -p cfc-daemon --no-default-features --locked --no-fail-fast
@@ -112,7 +112,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --workspace --profile fast --locked
 
@@ -128,7 +128,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --workspace --profile release --locked
 
@@ -173,7 +173,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked --no-fail-fast
 
