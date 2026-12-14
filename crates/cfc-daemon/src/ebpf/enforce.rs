@@ -662,13 +662,20 @@ fn raw_exe(pid: u32) -> Option<PathBuf> {
 /// as it does on the packet path: a host rule for that path must not refuse
 /// in-kernel a flow the packet path would prompt for. " (deleted)" is dropped
 /// only for an image on the process's own mount, in the daemon's user
-/// namespace, for the same reason.
+/// namespace, for the same reason. An image a live process runs that this
+/// daemon cannot open (a FUSE mount of another user, an LSM denial) is
+/// unknown too, as on the packet path.
 fn proc_exe(pid: u32) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
     let link = std::path::PathBuf::from(format!("/proc/{pid}/exe"));
     // Opened first, so the checks below all describe one image even if the
     // process execs meanwhile: a later path then names another file.
-    let image = std::fs::File::open(&link).ok()?;
+    let Ok(image) = std::fs::File::open(&link) else {
+        // A link that still reads belongs to a live process.
+        return std::fs::read_link(&link)
+            .ok()
+            .map(|_| std::path::PathBuf::from(cfc_core::UNKNOWN_EXE));
+    };
     let meta = image.metadata().ok()?;
     let path = std::fs::read_link(&link).ok()?;
     let elsewhere = std::fs::metadata(&path)
@@ -676,9 +683,11 @@ fn proc_exe(pid: u32) -> Option<std::path::PathBuf> {
     if elsewhere {
         return Some(std::path::PathBuf::from(cfc_core::UNKNOWN_EXE));
     }
+    // The namespace check first: it is two readlinks, and mountinfo can be
+    // megabytes in a namespace an unprivileged user filled with mounts.
     let unlinked = meta.nlink() == 0
-        && crate::process_resolve::mounted_in(&image, &link.with_file_name("mountinfo"))
-        && crate::process_resolve::in_our_user_namespace(pid);
+        && crate::process_resolve::in_our_user_namespace(pid)
+        && crate::process_resolve::mounted_in(&image, &link.with_file_name("mountinfo"));
     Some(crate::process_resolve::policy_exe_path(path, unlinked))
 }
 
@@ -1235,6 +1244,39 @@ mod tests {
         ) {
             assert_eq!(exe.as_os_str(), suffixed);
         }
+    }
+
+    /// An image this daemon cannot open, run by a live process, is unknown,
+    /// as on the packet path, rather than "gone", which kept any deny the
+    /// pid already had.
+    #[test]
+    fn an_image_that_cannot_be_opened_is_unknown() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = dir.path().join("cfc-exec-only");
+        std::fs::copy(sleep, &image).expect("copy sleep");
+        // Made unreadable, even by its owner, once it runs: exec'ing an
+        // unreadable image would also hide /proc/<pid>/exe from this test.
+        let unreadable = || {
+            std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o111))
+                .expect("chmod");
+        };
+        let exe = proc_exe_of(
+            image.to_str().unwrap(),
+            &["30".as_ref()],
+            &image,
+            unreadable,
+        );
+        assert_eq!(exe, Some(PathBuf::from(cfc_core::UNKNOWN_EXE)));
     }
 
     /// Only paths the exec program and `/proc` spell the same way reach the
