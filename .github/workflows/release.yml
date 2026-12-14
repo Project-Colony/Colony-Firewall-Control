@@ -150,7 +150,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev zstd
+          sudo apt-get install -y protobuf-compiler zstd
 
       # No build cache here: SignPath forbids release builds that reuse
       # outputs of earlier, unverified builds, and a cache restored into a

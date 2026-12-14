@@ -8,32 +8,21 @@
 # and running a stale one fails or - worse - passes, against code that is no
 # longer in the tree. Ask cargo instead.
 #
-# Usage: scripts/ebpf-test-binary.sh [--profile <name>]
+# Usage: scripts/ebpf-test-binary.sh
 set -euo pipefail
 
-PROFILE="fast"
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-    --profile)
-        PROFILE="$2"
-        shift 2
-        ;;
-    *)
-        echo "usage: $0 [--profile <name>]" >&2
-        exit 2
-        ;;
-    esac
-done
+if [[ $# -gt 0 ]]; then
+    echo "usage: $0" >&2
+    exit 2
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 
-# Build first; the JSON pass below is then a cheap no-op re-run that only
-# reports where things landed.
-cargo test -p cfc-daemon --profile "${PROFILE}" --locked --no-run >&2
-
-BIN="$(cargo test -p cfc-daemon --profile "${PROFILE}" --locked --no-run \
-    --message-format=json 2>/dev/null |
+# One build: json-render-diagnostics keeps compiler errors readable on stderr
+# while stdout carries the JSON that says where the binary landed.
+BIN="$(cargo test -p cfc-daemon --profile fast --locked --no-run \
+    --message-format=json-render-diagnostics |
     python3 -c '
 import json
 import sys

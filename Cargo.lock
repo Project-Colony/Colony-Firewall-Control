@@ -843,7 +843,6 @@ version = "0.9.3"
 dependencies = [
  "prost",
  "tonic",
- "tonic-build",
  "tonic-prost",
  "tonic-prost-build",
 ]

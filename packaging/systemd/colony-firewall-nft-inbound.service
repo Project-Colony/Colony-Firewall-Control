@@ -11,7 +11,9 @@
 # filtering. A plain stop or restart also stops or restarts the network
 # managers that require this unit; refresh the rules with reload. Its table
 # remains loaded across daemon restarts and stops; a missing queue listener
-# drops new inbound flows until the daemon returns.
+# drops new inbound flows until the daemon returns. For that reason, while this
+# unit is enabled it starts the daemon at boot (Wants=), and the daemon loads
+# the outbound table, even if both were disabled.
 
 [Unit]
 Description=Colony Firewall inbound nftables rules

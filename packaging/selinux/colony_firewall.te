@@ -1,4 +1,4 @@
-policy_module(colony_firewall, 0.3.0)
+policy_module(colony_firewall, 0.4.0)
 
 ########################################
 #
@@ -19,7 +19,10 @@ policy_module(colony_firewall, 0.3.0)
 #     enforcement outlives the daemon;
 #   * reads /sys/kernel/btf/vmlinux and the tracefs event format files, to
 #     resolve struct offsets without CO-RE;
-#   * walks other processes' /proc entries to attribute a socket to a program;
+#   * walks other processes' /proc entries to attribute a socket to a program,
+#     and opens /proc/<pid>/exe to hash the image that program runs;
+#   * reads the manifest of each confined application tree, under
+#     /run/colony-firewall-apps, to know which peers the tree may reach;
 #   * runs rpm(8) once per package-database generation, for provenance;
 #   * runs nft(8) once at start, to flush a legacy Fast Allow set, and once a
 #     minute, to ask whether the filtering table is loaded;
@@ -228,6 +231,40 @@ domain_read_all_domains_state(colony_firewalld_t)
 kernel_read_system_state(colony_firewalld_t)
 kernel_read_net_sysctls(colony_firewalld_t)
 
+# The image itself. Attribution opens /proc/<pid>/exe and hashes the file,
+# and SELinux checks that open against the image's label, not the /proc
+# entry's. A denied open publishes no identity: the flow resolves to
+# exe=<unknown>, no exe rule matches, and a root daemon with its own exec
+# type (chronyd_exec_t, NetworkManager_exec_t) falls to no_ui_action.
+# exec_type covers bin_t and every daemon's entry type; /opt is usr_t. Home
+# and /tmp images are granted by type: userdom_read_user_home_content_files
+# would also open ssh_home_t and every other home content type.
+# shortcut: only the home types below; config_home_t (~/.config: browser
+# profiles, tokens), fusefs_t (AppImage mounts), container storage and
+# /var/lib/flatpak stay denied and resolve to <unknown>; widen after the
+# enforcing-VM run shows which ones carry real programs.
+corecmd_read_all_executables(colony_firewalld_t)
+files_read_usr_files(colony_firewalld_t)
+files_read_generic_tmp_files(colony_firewalld_t)
+
+optional_policy(`
+	gen_require(`
+		type user_home_t, home_bin_t, user_tmp_t;
+	')
+	allow colony_firewalld_t { user_home_t home_bin_t user_tmp_t }:file read_file_perms;
+')
+
+# The gnome module labels ~/.local/share data_home_t (Steam, user Flatpak and
+# JetBrains Toolbox installs), ~/.cache cache_home_t (Playwright browsers) and
+# the rest of ~/.local gconf_home_t. A separate block, so a policy without that
+# module keeps the grants above.
+optional_policy(`
+	gen_require(`
+		type data_home_t, cache_home_t, gconf_home_t;
+	')
+	allow colony_firewalld_t { data_home_t cache_home_t gconf_home_t }:file read_file_perms;
+')
+
 ########################################
 #
 # Provenance
@@ -324,6 +361,10 @@ allow colony_firewalld_t var_run_t:dir { getattr search open read write add_name
 type_transition colony_firewalld_t var_run_t:dir colony_firewall_runtime_t;
 type_transition colony_firewalld_t var_run_t:file colony_firewall_runtime_t;
 type_transition colony_firewalld_t var_run_t:sock_file colony_firewall_runtime_t;
+# /run/colony-firewall-apps/<id>/manifest.json. `cfc applications run` writes
+# it from an admin shell, so it is var_run_t. The packet path reads it to
+# judge a confined tree's flows; denied, every flow of that tree is refused.
+allow colony_firewalld_t var_run_t:file { getattr open read };
 
 ########################################
 #

@@ -8,22 +8,37 @@
 //! ```text
 //! cargo xtask build-ebpf            # release (the default; debug BPF is huge)
 //! cargo xtask build-ebpf --debug
-//! cargo xtask build-ebpf --target bpfeb-unknown-none
 //! cargo xtask ebpf-path             # print where the object lands
 //! ```
+//!
+//! The target is always `bpfel-unknown-none`: `ebpf-check` refuses
+//! big-endian objects, and a bpfel object loads only on a little-endian
+//! kernel (releases build x86_64 only).
 
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const DEFAULT_TARGET: &str = "bpfel-unknown-none";
+const TARGET: &str = "bpfel-unknown-none";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
 
+    let opts = match cmd {
+        "build-ebpf" | "ebpf-path" | "ebpf-check" => match Options::parse(&args[1..]) {
+            Ok(opts) => opts,
+            Err(e) => {
+                eprintln!("error: {e}\n");
+                print_help();
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => Options::default(),
+    };
+
     match cmd {
-        "build-ebpf" => match build_ebpf(&args[1..]) {
+        "build-ebpf" => match build_ebpf(&opts) {
             Ok(path) => {
                 let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 println!("\nbuilt {} ({size} bytes)", path.display());
@@ -35,20 +50,16 @@ fn main() -> ExitCode {
             }
         },
         "ebpf-path" => {
-            let opts = Options::parse(&args[1..]);
             println!("{}", object_path(&opts).display());
             ExitCode::SUCCESS
         }
-        "ebpf-check" => {
-            let opts = Options::parse(&args[1..]);
-            match ebpf_check(&object_path(&opts)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::FAILURE
-                }
+        "ebpf-check" => match ebpf_check(&object_path(&opts)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
             }
-        }
+        },
         "help" | "--help" | "-h" => {
             print_help();
             ExitCode::SUCCESS
@@ -66,9 +77,9 @@ fn print_help() {
         "cargo xtask <task>\n\
          \n\
          Tasks:\n  \
-           build-ebpf [--debug] [--target <triple>]   build the BPF object\n  \
-           ebpf-path  [--debug] [--target <triple>]   print the object path\n  \
-           ebpf-check [--debug] [--target <triple>]   check the object is loadable\n"
+           build-ebpf [--debug]   build the BPF object\n  \
+           ebpf-path  [--debug]   print the object path\n  \
+           ebpf-check [--debug]   check the object is loadable\n"
     );
 }
 
@@ -310,29 +321,26 @@ fn str_at(buf: &[u8], off: usize, size: usize, idx: usize) -> String {
 
 struct Options {
     release: bool,
-    target: String,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { release: true }
+    }
 }
 
 impl Options {
-    fn parse(args: &[String]) -> Self {
-        let mut opts = Options {
-            release: true,
-            target: DEFAULT_TARGET.to_string(),
-        };
-        let mut it = args.iter();
-        while let Some(a) = it.next() {
+    /// Refuses what it does not know, so a removed flag such as `--target`
+    /// cannot be silently ignored into building something else.
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut opts = Options::default();
+        for a in args {
             match a.as_str() {
                 "--debug" => opts.release = false,
-                "--release" => opts.release = true,
-                "--target" => {
-                    if let Some(t) = it.next() {
-                        opts.target = t.clone();
-                    }
-                }
-                _ => {}
+                other => return Err(format!("unknown argument `{other}`")),
             }
         }
-        opts
+        Ok(opts)
     }
 
     fn profile_dir(&self) -> &'static str {
@@ -361,7 +369,7 @@ fn ebpf_dir() -> PathBuf {
 fn cargo_output_path(opts: &Options) -> PathBuf {
     ebpf_dir()
         .join("target")
-        .join(&opts.target)
+        .join(TARGET)
         .join(opts.profile_dir())
         .join("cfc-ebpf")
 }
@@ -377,8 +385,7 @@ fn object_path(opts: &Options) -> PathBuf {
     cargo_output_path(opts).with_extension("o")
 }
 
-fn build_ebpf(args: &[String]) -> Result<PathBuf, String> {
-    let opts = Options::parse(args);
+fn build_ebpf(opts: &Options) -> Result<PathBuf, String> {
     let dir = ebpf_dir();
     if !dir.join("Cargo.toml").is_file() {
         return Err(format!("{} is not a cargo package", dir.display()));
@@ -404,7 +411,7 @@ fn build_ebpf(args: &[String]) -> Result<PathBuf, String> {
         .env_remove("CARGO_TARGET_DIR")
         .arg("build")
         .arg("--target")
-        .arg(&opts.target)
+        .arg(TARGET)
         .arg("-Z")
         .arg("build-std=core");
     if opts.release {
@@ -412,8 +419,7 @@ fn build_ebpf(args: &[String]) -> Result<PathBuf, String> {
     }
 
     println!(
-        "running `cargo build --target {} -Z build-std=core{}` in {}",
-        opts.target,
+        "running `cargo build --target {TARGET} -Z build-std=core{}` in {}",
         if opts.release { " --release" } else { "" },
         dir.display()
     );
@@ -425,7 +431,7 @@ fn build_ebpf(args: &[String]) -> Result<PathBuf, String> {
         return Err(format!("cargo build failed with {status}"));
     }
 
-    let built = cargo_output_path(&opts);
+    let built = cargo_output_path(opts);
     if !built.is_file() {
         return Err(format!(
             "expected object at {} but it is missing",
@@ -435,8 +441,29 @@ fn build_ebpf(args: &[String]) -> Result<PathBuf, String> {
     // Give it the name every consumer already uses. A copy rather than a
     // rename so a rebuild is idempotent and cargo's own freshness tracking
     // still has its file where it left it.
-    let out = object_path(&opts);
+    let out = object_path(opts);
     std::fs::copy(&built, &out)
         .map_err(|e| format!("copying {} to {}: {e}", built.display(), out.display()))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options, String> {
+        Options::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn release_is_the_default_and_debug_turns_it_off() {
+        assert!(parse(&[]).unwrap().release);
+        assert!(!parse(&["--debug"]).unwrap().release);
+    }
+
+    #[test]
+    fn removed_and_unknown_flags_are_refused() {
+        assert!(parse(&["--target", "bpfeb-unknown-none"]).is_err());
+        assert!(parse(&["--release"]).is_err());
+    }
 }

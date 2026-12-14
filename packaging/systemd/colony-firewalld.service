@@ -103,7 +103,10 @@ ProtectHome=true
 # only ever creates /sys/fs/bpf/colony-firewall/; it writes nothing else there.
 # StateDirectory= and RuntimeDirectory= below are writable without a line here.
 # The daemon logs to the journal and owns no log directory.
-ReadWritePaths=/sys/fs/bpf
+# The "-" is the one the ReadOnlyPaths note below explains: a kernel without
+# CONFIG_BPF_SYSCALL has no /sys/fs/bpf, and the daemon must still start and
+# report the eBPF layer unavailable instead of failing at 226/NAMESPACE.
+ReadWritePaths=-/sys/fs/bpf
 RuntimeDirectory=colony-firewall
 RuntimeDirectoryMode=0755
 StateDirectory=colony-firewall
