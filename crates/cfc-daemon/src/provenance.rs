@@ -824,9 +824,31 @@ pub(crate) fn errno_of(err: &anyhow::Error) -> Option<i32> {
 /// package transaction.
 const RPM_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How often the timeout is re-checked while waiting. Small enough that the
-/// deadline means something, large enough not to spin.
-const RPM_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How often a child's deadline is re-checked while waiting. Small enough
+/// that the deadline means something, large enough not to spin.
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Waits for `child` until `timeout` has passed, then kills and reaps it.
+/// `Ok(None)` means the deadline passed and the child was killed.
+///
+/// Also the eBPF backend's nft runner, for the same reason as [`errno_of`].
+pub(crate) fn wait_with_deadline(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(CHILD_POLL_INTERVAL);
+    }
+}
 
 /// RHEL, Rocky, Fedora, SUSE - and the only backend here that can actually
 /// verify a binary.
@@ -966,23 +988,15 @@ impl Rpm {
             stdout.read_to_string(&mut buf).map(|_| buf)
         });
 
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {}
-                Err(e) => return Err(anyhow::Error::new(e).context("waiting for rpm")),
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                anyhow::bail!(
-                    "rpm did not answer within {:?} (a package transaction may hold \
-                     the database); leaving the provenance index empty",
-                    self.timeout
-                );
-            }
-            std::thread::sleep(RPM_POLL_INTERVAL);
+        if wait_with_deadline(&mut child, self.timeout)
+            .context("waiting for rpm")?
+            .is_none()
+        {
+            anyhow::bail!(
+                "rpm did not answer within {:?} (a package transaction may hold \
+                 the database); leaving the provenance index empty",
+                self.timeout
+            );
         }
         reader
             .join()
