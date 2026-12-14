@@ -84,8 +84,12 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, trace, warn};
 
 /// Consecutive hard `recv` errors tolerated before the worker gives up and
-/// the daemon exits non-zero (transient errors reset the count).
+/// the daemon exits non-zero. Only a received packet resets the count.
 const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 100;
+
+/// How often a stale verdict ack is logged at info: the first one, then every
+/// this many. See [`Worker::note_stale_verdict`].
+const STALE_VERDICT_LOG_EVERY: u64 = 256;
 
 /// Backoff after a hard `recv` error, so a permanently broken socket drains
 /// the error budget over ~25s instead of spinning a core.
@@ -458,6 +462,7 @@ pub fn spawn(
         next_prompt_id: prompt_session_seed(),
         verdict_channel_open: true,
         tuning: Tuning::default(),
+        stale_verdicts: 0,
         stop: stop.clone(),
         last_activity: last_activity.clone(),
     };
@@ -611,6 +616,9 @@ struct Worker<Q: PacketQueue> {
     /// which would turn the idle wait into a busy loop.
     verdict_channel_open: bool,
     tuning: Tuning,
+    /// Verdicts the kernel answered with ENOENT; see
+    /// [`Worker::note_stale_verdict`].
+    stale_verdicts: u64,
     /// Set by main's shutdown path; observed at the top of every iteration.
     stop: Arc<AtomicBool>,
     /// Watchdog liveness cell shared with main's heartbeat task: the
@@ -656,6 +664,10 @@ impl<Q: PacketQueue> Worker<Q> {
                 // No packet ready: spend the beat waiting for a verdict.
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.idle_wait()?,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                // The kernel's answer to a verdict for a packet it no longer
+                // holds. Not a socket failure: no backoff, and the error
+                // budget is neither spent nor reset.
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => self.note_stale_verdict(),
                 Err(e) => {
                     consecutive_errors += 1;
                     error!("NFQUEUE recv error ({consecutive_errors} consecutive): {e}");
@@ -667,6 +679,32 @@ impl<Q: PacketQueue> Worker<Q> {
                     std::thread::sleep(self.tuning.error_backoff);
                 }
             }
+        }
+    }
+
+    /// Counts a verdict the kernel answered with ENOENT.
+    ///
+    /// nfq sends verdicts without NLM_F_ACK, but the kernel acks every
+    /// verdict that fails, and `nfqnl_recv_verdict` fails with ENOENT when the
+    /// packet id is gone. That happens when the kernel flushed its queue
+    /// entries without a verdict: a base chain was deleted (`systemctl reload
+    /// colony-firewall-nft`, a firewalld reload) or a parked packet's device
+    /// went down. The packet was already dropped, so nothing here can open a
+    /// flow. A recv on a netlink socket has no other source of ENOENT. Logged
+    /// at info on the first one and every [`STALE_VERDICT_LOG_EVERY`] after
+    /// it, so a real packet-id bug stays visible without a line per packet.
+    fn note_stale_verdict(&mut self) {
+        self.stale_verdicts += 1;
+        if self.stale_verdicts == 1 || self.stale_verdicts.is_multiple_of(STALE_VERDICT_LOG_EVERY) {
+            info!(
+                total = self.stale_verdicts,
+                "verdict for a packet the kernel no longer held (a ruleset reload or a device going down flushed it)"
+            );
+        } else {
+            debug!(
+                total = self.stale_verdicts,
+                "verdict for a packet the kernel already dropped"
+            );
         }
     }
 

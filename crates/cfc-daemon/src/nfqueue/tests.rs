@@ -1239,6 +1239,7 @@ impl LoopHarness {
             next_prompt_id: 1,
             verdict_channel_open: true,
             tuning: test_tuning(),
+            stale_verdicts: 0,
             stop: stop.clone(),
             last_activity: Arc::new(AtomicI64::new(unix_ms())),
         };
@@ -1860,6 +1861,31 @@ fn recv_error_budget_resets_on_a_successful_recv() {
         "worker survived a reset error budget"
     );
 
+    h.stop_and_expect_ok(&done);
+}
+
+/// The kernel answers a verdict for a packet it already flushed with an
+/// ENOENT ack. Before, each one cost the 250 ms error backoff on the only
+/// datapath thread, and a hundred in a row ended the daemon.
+#[test]
+fn stale_verdict_acks_cost_no_backoff_and_no_error_budget() {
+    let enoent = || Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+    // More acks than the budget of 3, then a packet.
+    let mut script: Vec<_> = (0..10).map(|_| enoent()).collect();
+    script.push(Ok(FakeMsg::new(9, tcp_packet(443))));
+    let mut h =
+        LoopHarness::new(script, vec![allow_port_rule(443)], dp_deny()).with_tuning(Tuning {
+            // Longer than `wait_until` waits: one backoff fails the test.
+            error_backoff: Duration::from_secs(60),
+            ..test_tuning()
+        });
+    let done = h.start();
+    assert!(
+        wait_until(|| h.verdicts().len() == 1),
+        "the packet behind the acks was verdicted without a backoff"
+    );
+    assert_eq!(h.verdicts(), vec![(9, NfqVerdict::Accept)]);
+    // An exhausted budget would have ended the loop with an error.
     h.stop_and_expect_ok(&done);
 }
 
