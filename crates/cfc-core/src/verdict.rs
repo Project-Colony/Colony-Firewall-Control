@@ -8,8 +8,9 @@ pub enum VerdictSource {
     Rule(uuid::Uuid),
     /// User answered a live prompt.
     UserPrompt,
-    /// Default policy applied: no rule matched and nobody answered, because
-    /// no UI was there or the prompt timed out.
+    /// Applied by configuration rather than by a rule or an answer:
+    /// `no_ui_action`, `timeout_action`, `inbound_action`, or the refusal of
+    /// a legacy hostname rule that cannot be decided.
     DefaultPolicy,
 }
 

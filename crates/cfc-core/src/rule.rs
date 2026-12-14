@@ -27,8 +27,12 @@ pub enum Duration {
 /// Every predicate is optional; `#[serde(default)]` on each field keeps old
 /// readers compatible with scopes serialized by newer versions that add
 /// fields (unknown fields are ignored, missing fields fall back to `None`).
-/// An ignored field is usually a predicate, so ignoring it widens the rule:
-/// the daemon's rule store quarantines a stored Allow that carries one.
+/// An ignored field is usually a predicate, so ignoring it widens the rule.
+/// The daemon's rule store quarantines a stored Allow that carries one, but
+/// only from the build that added that check: daemons up to 0.9.3 load the
+/// rule without the field. If downgrades to those versions must stay safe,
+/// adding a narrowing predicate needs a bump of the rule store's
+/// `SCHEMA_VERSION`, and those daemons then refuse to open the database.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleScope {
     /// Which way the flow goes. `None` means **outbound**, not both.
