@@ -79,8 +79,11 @@ pub fn hidden_scope_summary(scope: &proto::RuleScope) -> String {
             .to_string(),
         );
     }
+    // Rule fields may come from an imported ruleset: escape them like any
+    // other untrusted string.
+    let safe = cfc_client::convert::display_safe;
     if !scope.src_net.is_empty() {
-        parts.push(t_fmt("scope_from", &[("net", &scope.src_net)]));
+        parts.push(t_fmt("scope_from", &[("net", &safe(&scope.src_net))]));
     }
     if scope.has_src_port {
         parts.push(t_fmt(
@@ -92,10 +95,10 @@ pub fn hidden_scope_summary(scope: &proto::RuleScope) -> String {
         parts.push(t_fmt("scope_uid", &[("uid", &scope.uid.to_string())]));
     }
     if !scope.parent_exe.is_empty() {
-        parts.push(t_fmt("scope_parent", &[("exe", &scope.parent_exe)]));
+        parts.push(t_fmt("scope_parent", &[("exe", &safe(&scope.parent_exe))]));
     }
     if !scope.exe_sha256.is_empty() {
-        let short: String = scope.exe_sha256.chars().take(12).collect();
+        let short: String = safe(&scope.exe_sha256).chars().take(12).collect();
         parts.push(t_fmt("scope_sha256", &[("digest", &short)]));
     }
     parts.join(", ")
@@ -719,6 +722,14 @@ pub(crate) mod tests {
         assert!(summary.contains("/usr/bin/bash"), "{summary}");
         assert!(summary.contains("sha256 abc123def456"), "{summary}");
         assert!(!hidden_scope_is_set(&proto::RuleScope::default()));
+
+        let bidi = proto::RuleScope {
+            parent_exe: "/home/u/\u{202e}hs.exe".into(),
+            src_net: "\u{2066}10.0.0.0/8".into(),
+            ..Default::default()
+        };
+        let summary = hidden_scope_summary(&bidi);
+        assert!(!summary.contains(['\u{202e}', '\u{2066}']), "{summary}");
     }
 
     #[test]

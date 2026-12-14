@@ -1,7 +1,7 @@
 //! Daemon counters, the health signals that come with them, and two
 //! breakdowns computed from the live feed this session.
 
-use cfc_client::proto;
+use cfc_client::{convert, proto};
 use iced::widget::{column, container, row, scrollable, Space};
 use iced::{Element, Length};
 
@@ -160,12 +160,12 @@ fn stat_small<'a>(label: &'a str, value: String) -> Element<'a, Message> {
         .into()
 }
 
-/// `shorten_path` trims executables to their basename; destinations are
-/// already short enough to show whole.
+/// `programs` labels the keys with [`app_labels`]; destinations are already
+/// display-safe and short enough to show whole.
 fn top_table<'a>(
     title: &'a str,
     rows: Vec<(&'a str, Counts)>,
-    shorten_path: bool,
+    programs: bool,
 ) -> Element<'a, Message> {
     let mut body: Vec<Element<'a, Message>> = vec![row![
         ui_text(title).size(sz(13)),
@@ -179,11 +179,16 @@ fn top_table<'a>(
         body.push(ui_text(t("stats_nothing")).size(sz(11)).into());
     }
 
-    for (key, counts) in rows {
-        let label = if shorten_path { basename(key) } else { key };
+    let keys: Vec<&str> = rows.iter().map(|(key, _)| *key).collect();
+    let labels = if programs {
+        app_labels(&keys)
+    } else {
+        keys.iter().map(|key| key.to_string()).collect()
+    };
+    for ((_, counts), label) in rows.into_iter().zip(labels) {
         body.push(
             row![
-                ui_text(label.to_string()).size(sz(11)).width(Length::Fill),
+                ui_text(label).size(sz(11)).width(Length::Fill),
                 ui_text(format!(
                     "{} / {} / {}",
                     counts.total, counts.allowed, counts.denied
@@ -203,11 +208,21 @@ fn top_table<'a>(
         .into()
 }
 
-fn basename(path: &str) -> &str {
-    match path.rsplit_once('/') {
-        Some((_, name)) if !name.is_empty() => name,
-        _ => path,
-    }
+/// Labels for the Top apps rows: each program's file name, or its whole
+/// path where two rows share a file name, so a `/tmp/firefox` cannot pass
+/// for `/usr/bin/firefox`. Escaped like every other program name.
+fn app_labels(keys: &[&str]) -> Vec<String> {
+    let name = |key: &str| {
+        std::path::Path::new(key)
+            .file_name()
+            .map_or_else(|| key.to_string(), |n| n.to_string_lossy().into_owned())
+    };
+    keys.iter()
+        .map(|key| {
+            let shared = keys.iter().filter(|other| name(other) == name(key)).count() > 1;
+            convert::display_safe(&if shared { key.to_string() } else { name(key) })
+        })
+        .collect()
 }
 
 fn humanize_seconds(s: u64) -> String {
@@ -243,10 +258,17 @@ mod tests {
     }
 
     #[test]
-    fn basename_handles_bare_and_trailing_slash_names() {
-        assert_eq!(basename("/usr/bin/curl"), "curl");
-        assert_eq!(basename("curl"), "curl");
-        assert_eq!(basename("/usr/bin/"), "/usr/bin/");
-        assert_eq!(basename("unknown"), "unknown");
+    fn app_labels_escape_names_and_tell_same_named_programs_apart() {
+        assert_eq!(
+            app_labels(&["/usr/bin/curl", "curl", "unknown"]),
+            ["/usr/bin/curl", "curl", "unknown"]
+        );
+        assert_eq!(
+            app_labels(&["/usr/bin/firefox", "/tmp/firefox", "/usr/bin/curl"]),
+            ["/usr/bin/firefox", "/tmp/firefox", "curl"]
+        );
+        let label = &app_labels(&["/home/u/\u{202e}gpj.exe"])[0];
+        assert!(!label.contains('\u{202e}'), "{label}");
+        assert!(label.ends_with("gpj.exe"), "{label}");
     }
 }

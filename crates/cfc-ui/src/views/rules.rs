@@ -435,7 +435,11 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
             .into()
     } else {
         column![
-            ui_text(t_fmt("editor_legacy_hostname", &[("host", &ed.dst_host)])).size(sz(11)),
+            ui_text(t_fmt(
+                "editor_legacy_hostname",
+                &[("host", &convert::display_safe(&ed.dst_host))]
+            ))
+            .size(sz(11)),
             button(ui_text(t("editor_remove_hostname")).size(sz(12)))
                 .on_press(Message::EditorDstHost(String::new())),
         ]
