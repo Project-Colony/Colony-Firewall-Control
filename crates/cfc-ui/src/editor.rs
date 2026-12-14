@@ -41,8 +41,12 @@ pub struct RuleEditor {
     /// a sha256-pinned allow would lose its binary pin, and an inbound rule
     /// (unset direction means outbound) would turn outbound with its source
     /// scope gone. Its visible fields are stale once the form is edited, so
-    /// only [`hidden_scope_is_set`], [`hidden_scope_summary`] and the
-    /// unchanged-path check read it, and saving overwrites them from the form.
+    /// only [`hidden_scope_is_set`], [`hidden_scope_summary`], the
+    /// unchanged-path check and the prompted-image pin read it, and saving
+    /// overwrites them from the form.
+    ///
+    /// Seeded from a hash-bound prompt, it holds the prompted path and its
+    /// digest.
     pub carried_scope: proto::RuleScope,
 }
 
@@ -118,6 +122,24 @@ impl Default for RuleEditor {
 }
 
 impl RuleEditor {
+    /// Whether a rule saved with `exe` is an Allow for the image the prompt
+    /// was about.
+    fn pins_prompted_image(&self, exe: &str) -> bool {
+        self.action == proto::Action::Allow && exe == self.carried_scope.exe_path
+    }
+
+    /// The digest a save with `exe` stores. An edited rule keeps its own. A
+    /// new rule keeps the prompted image's digest only as an Allow for that
+    /// image: a Deny pinned to it stops matching once the file changes, and
+    /// the digest of one program never matches another typed in its place.
+    pub fn saved_digest(&self, exe: &str) -> String {
+        if self.editing_id.is_some() || self.pins_prompted_image(exe) {
+            self.carried_scope.exe_sha256.clone()
+        } else {
+            String::new()
+        }
+    }
+
     pub fn from_existing(rule: &proto::RuleInfo) -> Self {
         let scope = rule.scope.as_ref();
         let protocol = scope
@@ -177,6 +199,9 @@ impl RuleEditor {
         editor.prompt_id = Some(ev.prompt_id.clone());
         editor.prompt_hash_required = ev.binds_to_hash;
         if ev.binds_to_hash {
+            // The prompted image: its digest is kept only for an Allow that
+            // still names this path (see `build_rule_from_editor`).
+            editor.carried_scope.exe_path = exe.to_string();
             editor.carried_scope.exe_sha256 = ev
                 .process
                 .as_ref()
@@ -323,22 +348,19 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
         return Err(t("error_timed").into());
     }
 
-    if ed.prompt_hash_required
-        && ed.action == proto::Action::Allow
-        && ed.carried_scope.exe_sha256.is_empty()
-    {
-        return Err(t("error_hash_required").into());
-    }
-
     // Need at least one scope predicate, else the rule would match
     // everything. Carried predicates count: a uid-only rule created from
     // the CLI is narrow, and refusing to save it would make it uneditable.
+    // A digest the save drops does not count (the exe is empty by then).
     let scope_empty = ed.exe.trim().is_empty()
         && ed.dst_host.trim().is_empty()
         && dst_net.is_empty()
         && dst_port.is_none()
         && ed.protocol.is_none()
-        && !hidden_scope_is_set(&ed.carried_scope);
+        && !hidden_scope_is_set(&proto::RuleScope {
+            exe_sha256: ed.saved_digest(""),
+            ..ed.carried_scope.clone()
+        });
     if scope_empty {
         return Err(t("error_scope_empty").into());
     }
@@ -362,10 +384,18 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
             .into_owned()
     };
 
+    if ed.prompt_hash_required
+        && ed.pins_prompted_image(&exe)
+        && ed.carried_scope.exe_sha256.is_empty()
+    {
+        return Err(t("error_hash_required").into());
+    }
+
     // Every field this form shows is rebuilt from it; everything else is
     // carried, so a predicate the editor cannot show is never dropped and the
     // rule never widens on save.
     let scope = proto::RuleScope {
+        exe_sha256: ed.saved_digest(&exe),
         exe_path: exe,
         dst_host: ed.dst_host.trim().to_string(),
         dst_net: dst_net.to_string(),
@@ -788,6 +818,40 @@ pub(crate) mod tests {
                 .exe_sha256,
             "a".repeat(64)
         );
+    }
+
+    /// A blocked self-updating program must stay blocked after its file
+    /// changes, so a customized Deny is a path rule like the card's own.
+    #[test]
+    fn only_an_allow_for_the_prompted_image_keeps_its_digest() {
+        let mut event = prompt_event();
+        event.binds_to_hash = true;
+        event.process.as_mut().unwrap().sha256 = "a".repeat(64);
+        let mut editor = RuleEditor::from_prompt(&event);
+        let digest = |ed: &RuleEditor| {
+            build_rule_from_editor(ed)
+                .unwrap()
+                .scope
+                .unwrap()
+                .exe_sha256
+        };
+        for action in [proto::Action::Deny, proto::Action::Reject] {
+            editor.action = action;
+            assert!(digest(&editor).is_empty(), "{action:?}");
+        }
+        editor.action = proto::Action::Allow;
+        assert_eq!(digest(&editor), "a".repeat(64));
+        // Another program typed in its place is not pinned to this one's
+        // digest, and is not held to the prompted image's hash either.
+        editor.exe = "/usr/bin/cfc-test-other".into();
+        assert!(digest(&editor).is_empty());
+
+        // A dropped digest does not count as a predicate.
+        editor.action = proto::Action::Deny;
+        editor.exe.clear();
+        editor.dst_port.clear();
+        editor.protocol = None;
+        assert!(build_rule_from_editor(&editor).is_err());
     }
 
     #[test]

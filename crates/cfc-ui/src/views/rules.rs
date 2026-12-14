@@ -446,11 +446,15 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
     // This rule restricts more than the fields above can show. Saving keeps
     // those predicates, but the user should know they are there rather than
     // read the visible fields as the whole rule.
-    let carried: Element<'_, Message> = if hidden_scope_is_set(&ed.carried_scope) {
+    let kept = proto::RuleScope {
+        exe_sha256: ed.saved_digest(&ed.exe),
+        ..ed.carried_scope.clone()
+    };
+    let carried: Element<'_, Message> = if hidden_scope_is_set(&kept) {
         container(
             ui_text(t_fmt(
                 "editor_carried",
-                &[("scope", &hidden_scope_summary(&ed.carried_scope))],
+                &[("scope", &hidden_scope_summary(&kept))],
             ))
             .size(sz(11)),
         )
