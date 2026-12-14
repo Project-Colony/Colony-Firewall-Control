@@ -142,7 +142,12 @@ with tempfile.TemporaryDirectory(prefix="cfc-startup-check-") as directory:
             "action": "Allow", "duration": "UntilRestart", "enabled": True,
             "scope": {"direction": "In", "dst_port": 22},
         }),))
-    assert guard().returncode != 0, "Transient rules cannot admit persistent inbound filtering"
+    refused = guard()
+    assert refused.returncode != 0, "Transient rules cannot admit persistent inbound filtering"
+    # enable --now keeps the unit enabled after this refusal, and the next boot
+    # passes the check with no session to see.
+    assert "systemctl disable colony-firewall-nft-inbound" in refused.stderr, \
+        "A refusal must say the unit stays enabled and how to disable it"
     db.write_bytes(b"unreadable rule database")
     assert guard().returncode != 0, "Unreadable saved rules cannot vouch for remote access"
     ss.write_text("#!/bin/sh\nexit 0\n")
