@@ -72,7 +72,9 @@ service Firewall {
 }
 
 message SubscribeRequest {
-  string client_id = 1;
+  // Field 1 was `client_id`, which the daemon never read.
+  reserved 1;
+  reserved "client_id";
 }
 
 message PromptEvent {
@@ -103,7 +105,9 @@ message VerdictRequest {
 
 message VerdictResponse {
   bool accepted = 1;
-  string error = 2;
+  // Field 2 was `error`, which no client read: `accepted` says the same.
+  reserved 2;
+  reserved "error";
   // Set when persist_scope was given AND the rule was actually stored.
   //
   // `accepted` is about the *prompt* - it says the verdict reached a waiting
@@ -223,7 +227,9 @@ message UpsertRuleRequest {
 }
 message UpsertRuleResponse {
   string id = 1;
-  string error = 2;
+  // Field 2 was `error`, always empty: a failed upsert is an RPC error.
+  reserved 2;
+  reserved "error";
 }
 
 message ApplyRulesRequest {
@@ -348,7 +354,9 @@ message ListEventsRequest {
 }
 message ListEventsResponse {
   repeated Event events = 1;
-  uint64 total_returned = 2;
+  // Field 2 was `total_returned`, always the length of `events`.
+  reserved 2;
+  reserved "total_returned";
 }
 
 enum Action {

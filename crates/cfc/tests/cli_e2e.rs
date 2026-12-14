@@ -152,7 +152,6 @@ impl Firewall for FakeDaemon {
         let persisted = wanted_rule && !self.rule_persist_fails;
         Ok(Response::new(pb::VerdictResponse {
             accepted: !self.verdict_too_late,
-            error: String::new(),
             persisted_rule_id: if persisted {
                 "11111111-1111-4111-8111-111111111111".to_string()
             } else {
@@ -222,10 +221,7 @@ impl Firewall for FakeDaemon {
             r.id.to_ascii_lowercase()
         };
         self.calls.lock().unwrap().push(Call::Upsert(id.clone()));
-        Ok(Response::new(pb::UpsertRuleResponse {
-            id,
-            error: String::new(),
-        }))
+        Ok(Response::new(pb::UpsertRuleResponse { id }))
     }
 
     async fn apply_rules(
@@ -342,10 +338,7 @@ impl Firewall for FakeDaemon {
             source: "rule".into(),
             rule_id: "r-7".into(),
         }];
-        Ok(Response::new(pb::ListEventsResponse {
-            total_returned: events.len() as u64,
-            events,
-        }))
+        Ok(Response::new(pb::ListEventsResponse { events }))
     }
 }
 
@@ -1523,7 +1516,7 @@ async fn a_dropped_prompt_stream_unsubscribes_at_once() {
     let fake = FakeDaemon::default();
     let unsubscribed = fake.unsubscribed.clone();
     let server = serve(socket.clone(), fake).await;
-    let mut stream = Box::pin(cfc_client::stream_prompts_resilient(&socket, "test".into()));
+    let mut stream = Box::pin(cfc_client::stream_resilient::<pb::PromptEvent>(&socket));
     loop {
         match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
             Ok(Some(cfc_client::StreamItem::Event(_))) => break,

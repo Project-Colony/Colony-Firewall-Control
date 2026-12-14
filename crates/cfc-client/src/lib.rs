@@ -338,22 +338,20 @@ impl Client {
 
     pub async fn stream_connections(
         &mut self,
-        client_id: String,
     ) -> Result<tonic::Streaming<proto::ConnectionEvent>, ClientError> {
         let resp = self
             .inner
-            .stream_connections(proto::SubscribeRequest { client_id })
+            .stream_connections(proto::SubscribeRequest {})
             .await?;
         Ok(resp.into_inner())
     }
 
     pub async fn stream_prompts(
         &mut self,
-        client_id: String,
     ) -> Result<tonic::Streaming<proto::PromptEvent>, ClientError> {
         let resp = self
             .inner
-            .stream_prompts(proto::SubscribeRequest { client_id })
+            .stream_prompts(proto::SubscribeRequest {})
             .await?;
         Ok(resp.into_inner())
     }
@@ -485,25 +483,18 @@ pub fn next_backoff(current: Duration) -> Duration {
 pub trait ResilientSubscription: Sized + Send + 'static {
     fn subscribe(
         client: &mut Client,
-        client_id: String,
     ) -> impl std::future::Future<Output = Result<tonic::Streaming<Self>, ClientError>> + Send;
 }
 
 impl ResilientSubscription for proto::ConnectionEvent {
-    async fn subscribe(
-        client: &mut Client,
-        client_id: String,
-    ) -> Result<tonic::Streaming<Self>, ClientError> {
-        client.stream_connections(client_id).await
+    async fn subscribe(client: &mut Client) -> Result<tonic::Streaming<Self>, ClientError> {
+        client.stream_connections().await
     }
 }
 
 impl ResilientSubscription for proto::PromptEvent {
-    async fn subscribe(
-        client: &mut Client,
-        client_id: String,
-    ) -> Result<tonic::Streaming<Self>, ClientError> {
-        client.stream_prompts(client_id).await
+    async fn subscribe(client: &mut Client) -> Result<tonic::Streaming<Self>, ClientError> {
+        client.stream_prompts().await
     }
 }
 
@@ -519,7 +510,6 @@ enum PumpOutcome {
 /// Connect, subscribe, and forward events until something breaks.
 async fn pump_once<T: ResilientSubscription>(
     path: &Path,
-    client_id: &str,
     tx: &tokio::sync::mpsc::Sender<StreamItem<T>>,
 ) -> PumpOutcome {
     let mut client = match Client::connect(path).await {
@@ -531,7 +521,7 @@ async fn pump_once<T: ResilientSubscription>(
             }
         }
     };
-    let mut stream = match T::subscribe(&mut client, client_id.to_string()).await {
+    let mut stream = match T::subscribe(&mut client).await {
         Ok(s) => s,
         Err(err) => {
             return PumpOutcome::Lost {
@@ -577,17 +567,17 @@ async fn pump_once<T: ResilientSubscription>(
 ///
 /// Connect, subscribe, forward; on any failure emit
 /// [`StreamItem::Disconnected`] and retry with exponential backoff capped
-/// at [`RECONNECT_MAX`]. The returned stream ends only when dropped.
+/// at [`RECONNECT_MAX`]. The returned stream ends only when dropped. `T`
+/// picks the feed: `proto::ConnectionEvent` or `proto::PromptEvent`.
 pub fn stream_resilient<T: ResilientSubscription>(
     socket_path: impl AsRef<Path>,
-    client_id: String,
 ) -> impl Stream<Item = StreamItem<T>> {
     let path = socket_path.as_ref().to_path_buf();
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     tokio::spawn(async move {
         let mut backoff = RECONNECT_INITIAL;
         loop {
-            match pump_once::<T>(&path, &client_id, &tx).await {
+            match pump_once::<T>(&path, &tx).await {
                 PumpOutcome::ConsumerGone => return,
                 PumpOutcome::Lost { err, connected } => {
                     // A subscription that actually came up resets the
@@ -606,22 +596,6 @@ pub fn stream_resilient<T: ResilientSubscription>(
         }
     });
     ReceiverStream::new(rx)
-}
-
-/// [`stream_resilient`] for the live connection feed.
-pub fn stream_connections_resilient(
-    socket_path: impl AsRef<Path>,
-    client_id: String,
-) -> impl Stream<Item = StreamItem<proto::ConnectionEvent>> {
-    stream_resilient::<proto::ConnectionEvent>(socket_path, client_id)
-}
-
-/// [`stream_resilient`] for the prompt feed.
-pub fn stream_prompts_resilient(
-    socket_path: impl AsRef<Path>,
-    client_id: String,
-) -> impl Stream<Item = StreamItem<proto::PromptEvent>> {
-    stream_resilient::<proto::PromptEvent>(socket_path, client_id)
 }
 
 #[cfg(test)]

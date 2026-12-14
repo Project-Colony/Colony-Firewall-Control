@@ -220,7 +220,7 @@ pub async fn run_once(
     filters: LiveFilters,
     format: OutputFormat,
 ) -> CliResult {
-    let mut stream = client.stream_connections("cfc-cli".into()).await?;
+    let mut stream = client.stream_connections().await?;
     if !format.is_json() {
         print_header();
     }
@@ -242,7 +242,7 @@ pub async fn run_once(
 /// Follow mode: reconnects forever, marking each reconnection. Survives a
 /// daemon restart, which is what a `cfc live` left in tmux needs.
 pub async fn run_follow(socket: &Path, filters: LiveFilters, format: OutputFormat) -> CliResult {
-    let mut stream = cfc_client::stream_connections_resilient(socket, "cfc-cli".into());
+    let mut stream = cfc_client::stream_resilient::<proto::ConnectionEvent>(socket);
     let mut first = true;
     if !format.is_json() {
         print_header();

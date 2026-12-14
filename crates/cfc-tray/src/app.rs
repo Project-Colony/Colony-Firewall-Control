@@ -36,9 +36,6 @@ pub fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Subscriber id the daemon sees for this tray's StreamPrompts.
-const CLIENT_ID: &str = "colony-firewall-tray";
-
 /// One GetStatus round-trip. Keeps the client across polls and drops it
 /// on any failure so the next tick reconnects from scratch.
 async fn poll_once(client: &mut Option<Client>, socket: &Path) -> DaemonView {
@@ -485,9 +482,8 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
 /// fast path - worth it exactly when the tray can answer them, harmful when
 /// it cannot.
 fn prompt_stream(socket: &Path) -> PromptStream {
-    Box::pin(cfc_client::stream_prompts_resilient(
+    Box::pin(cfc_client::stream_resilient::<proto::PromptEvent>(
         socket.to_path_buf(),
-        CLIENT_ID.to_string(),
     ))
 }
 
