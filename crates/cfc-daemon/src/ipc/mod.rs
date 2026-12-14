@@ -1230,8 +1230,7 @@ impl Firewall for FirewallService {
         let resume_cell = self.resume_at_ms.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-            if stats.pause_generation() == generation && stats.is_paused() {
-                stats.set_paused(false);
+            if stats.resume_if_current(generation) {
                 resume_cell.store(0, Ordering::Relaxed);
                 info!(
                     after_secs = secs,
