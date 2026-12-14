@@ -11,7 +11,6 @@ pub struct Stats {
 
 struct StatsInner {
     started: Instant,
-    connections_total: AtomicU64,
     connections_allowed: AtomicU64,
     connections_denied: AtomicU64,
     prompts_pending: AtomicU64,
@@ -70,7 +69,6 @@ impl Stats {
         Self {
             inner: Arc::new(StatsInner {
                 started: Instant::now(),
-                connections_total: AtomicU64::new(0),
                 connections_allowed: AtomicU64::new(0),
                 connections_denied: AtomicU64::new(0),
                 prompts_pending: AtomicU64::new(0),
@@ -81,14 +79,12 @@ impl Stats {
     }
 
     pub fn record_allow(&self) {
-        self.inner.connections_total.fetch_add(1, Ordering::Relaxed);
         self.inner
             .connections_allowed
             .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_deny(&self) {
-        self.inner.connections_total.fetch_add(1, Ordering::Relaxed);
         self.inner
             .connections_denied
             .fetch_add(1, Ordering::Relaxed);
@@ -119,7 +115,7 @@ impl Stats {
     }
 
     pub fn connections_total(&self) -> u64 {
-        self.inner.connections_total.load(Ordering::Relaxed)
+        self.connections_allowed() + self.connections_denied()
     }
 
     pub fn connections_allowed(&self) -> u64 {

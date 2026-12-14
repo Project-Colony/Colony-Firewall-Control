@@ -197,9 +197,7 @@ fn direction_for_hook(hook: u8) -> Direction {
 /// differences are compared, so occasional NTP steps are harmless at the
 /// minute-scale staleness threshold.
 pub fn unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
+    chrono::Utc::now().timestamp_millis()
 }
 
 pub type PromptTx = mpsc::Sender<PromptRequest>;
@@ -1164,7 +1162,7 @@ impl<Q: PacketQueue> Worker<Q> {
     /// also written to the journal as "connection blocked", within the
     /// budget of [`RefusalLog`], then published to the lossy live feed.
     fn deliver(&mut self, msg: Q::Msg, obs: ObservedConnection) -> anyhow::Result<()> {
-        self.apply_action(msg, obs.verdict.action)?;
+        self.apply_action(msg, &obs.connection, obs.verdict.action)?;
         if obs.verdict.action == Action::Allow {
             self.dns.enqueue(obs.connection.dst_ip);
         } else {
@@ -1189,30 +1187,21 @@ impl<Q: PacketQueue> Worker<Q> {
     /// unreachable) so the app fails immediately instead of retransmitting
     /// until its own timeout. The injection is best-effort: if it can't be
     /// sent the packet is still dropped, i.e. Reject degrades to Deny.
-    fn apply_action(&mut self, msg: Q::Msg, action: Action) -> anyhow::Result<()> {
+    ///
+    /// `conn` is this packet's own parse, so the addresses and ports are
+    /// this segment's; the per-segment fields (TCP sequence numbers, the
+    /// bytes an ICMP error quotes) come from the payload itself.
+    fn apply_action(
+        &mut self,
+        msg: Q::Msg,
+        conn: &Connection,
+        action: Action,
+    ) -> anyhow::Result<()> {
         if action == Action::Reject {
-            self.inject_refusal(&msg);
+            let outcome = self.rejecter.reject(conn, msg.payload());
+            trace!(?outcome, dst = %conn.dst_ip, "reject response");
         }
         self.send_verdict(msg, nfq_verdict_for(action))
-    }
-
-    /// Reparses this specific packet (cheap, and only on the Reject path)
-    /// because the refusal depends on per-segment fields the pipeline's
-    /// [`Connection`] does not carry - TCP sequence numbers and the bytes
-    /// quoted back in an ICMP error.
-    fn inject_refusal(&self, msg: &Q::Msg) {
-        let payload = msg.payload();
-        // The direction does not change the refusal - `reject` swaps the
-        // 5-tuple to answer whoever sent the packet, which is right both ways -
-        // but pass the true one anyway rather than a literal that happens not
-        // to be read yet.
-        match packet::parse(payload, direction_for_hook(msg.hook())) {
-            Ok(conn) => {
-                let outcome = self.rejecter.reject(&conn, payload);
-                trace!(?outcome, dst = %conn.dst_ip, "reject response");
-            }
-            Err(e) => trace!("reject: unparseable packet ({e}); dropping only"),
-        }
     }
 
     fn send_verdict(&mut self, mut msg: Q::Msg, verdict: NfqVerdict) -> anyhow::Result<()> {
