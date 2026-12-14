@@ -10,16 +10,20 @@ use crate::i18n::{t, t_fmt};
 use crate::theme::{self, sz, ui_text};
 
 /// Which column the list is ordered by, and in which direction.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum RuleSort {
-    /// Busiest rules first - the useful default when auditing.
-    #[default]
-    HitsDesc,
-    HitsAsc,
-    CreatedDesc,
-    CreatedAsc,
-    NameAsc,
-    NameDesc,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleSort {
+    pub key: SortKey,
+    pub desc: bool,
+}
+
+/// Busiest rules first - the useful default when auditing.
+impl Default for RuleSort {
+    fn default() -> Self {
+        Self {
+            key: SortKey::Hits,
+            desc: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,34 +34,28 @@ pub enum SortKey {
 }
 
 impl RuleSort {
-    pub fn key(self) -> SortKey {
-        match self {
-            RuleSort::HitsDesc | RuleSort::HitsAsc => SortKey::Hits,
-            RuleSort::CreatedDesc | RuleSort::CreatedAsc => SortKey::Created,
-            RuleSort::NameAsc | RuleSort::NameDesc => SortKey::Name,
-        }
-    }
-
     /// Result of clicking `key`'s header: same column flips direction, a
-    /// new column starts at its most useful direction.
+    /// new column starts at its most useful direction (names A to Z, the
+    /// rest largest first).
     pub fn toggled(self, key: SortKey) -> RuleSort {
-        match (key, self) {
-            (SortKey::Hits, RuleSort::HitsDesc) => RuleSort::HitsAsc,
-            (SortKey::Hits, _) => RuleSort::HitsDesc,
-            (SortKey::Created, RuleSort::CreatedDesc) => RuleSort::CreatedAsc,
-            (SortKey::Created, _) => RuleSort::CreatedDesc,
-            (SortKey::Name, RuleSort::NameAsc) => RuleSort::NameDesc,
-            (SortKey::Name, _) => RuleSort::NameAsc,
+        if self.key == key {
+            Self {
+                desc: !self.desc,
+                ..self
+            }
+        } else {
+            Self {
+                key,
+                desc: key != SortKey::Name,
+            }
         }
     }
 
     fn arrow(self, key: SortKey) -> &'static str {
-        if self.key() != key {
-            return "";
-        }
-        match self {
-            RuleSort::HitsDesc | RuleSort::CreatedDesc | RuleSort::NameDesc => " ▼",
-            RuleSort::HitsAsc | RuleSort::CreatedAsc | RuleSort::NameAsc => " ▲",
+        match (self.key == key, self.desc) {
+            (false, _) => "",
+            (true, true) => " ▼",
+            (true, false) => " ▲",
         }
     }
 }
@@ -65,21 +63,20 @@ impl RuleSort {
 /// Total order over rules. Ties always break on id so the table never
 /// reshuffles between refreshes.
 pub fn compare_rules(a: &proto::RuleInfo, b: &proto::RuleInfo, sort: RuleSort) -> Ordering {
-    let primary = match sort {
-        RuleSort::HitsDesc => b.hit_count.cmp(&a.hit_count),
-        RuleSort::HitsAsc => a.hit_count.cmp(&b.hit_count),
-        RuleSort::CreatedDesc => b.created_at_unix_ms.cmp(&a.created_at_unix_ms),
-        RuleSort::CreatedAsc => a.created_at_unix_ms.cmp(&b.created_at_unix_ms),
-        RuleSort::NameAsc => a
+    let primary = match sort.key {
+        SortKey::Hits => a.hit_count.cmp(&b.hit_count),
+        SortKey::Created => a.created_at_unix_ms.cmp(&b.created_at_unix_ms),
+        SortKey::Name => a
             .name
             .to_ascii_lowercase()
             .cmp(&b.name.to_ascii_lowercase()),
-        RuleSort::NameDesc => b
-            .name
-            .to_ascii_lowercase()
-            .cmp(&a.name.to_ascii_lowercase()),
     };
-    primary.then_with(|| a.id.cmp(&b.id))
+    if sort.desc {
+        primary.reverse()
+    } else {
+        primary
+    }
+    .then_with(|| a.id.cmp(&b.id))
 }
 
 pub struct ListArgs<'a> {
@@ -665,6 +662,16 @@ impl std::fmt::Display for DurationOption {
 mod tests {
     use super::*;
 
+    const fn by(key: SortKey, desc: bool) -> RuleSort {
+        RuleSort { key, desc }
+    }
+    const HITS_DESC: RuleSort = by(SortKey::Hits, true);
+    const HITS_ASC: RuleSort = by(SortKey::Hits, false);
+    const CREATED_DESC: RuleSort = by(SortKey::Created, true);
+    const CREATED_ASC: RuleSort = by(SortKey::Created, false);
+    const NAME_ASC: RuleSort = by(SortKey::Name, false);
+    const NAME_DESC: RuleSort = by(SortKey::Name, true);
+
     fn rule(id: &str, name: &str, hits: u64, created: i64) -> proto::RuleInfo {
         proto::RuleInfo {
             duration_seconds: 0,
@@ -709,10 +716,10 @@ mod tests {
             rule("b", "bravo", 50, 50),
             rule("c", "charlie", 0, 300),
         ];
-        assert_eq!(sorted(&rules, RuleSort::HitsDesc), ["b", "a", "c"]);
-        assert_eq!(sorted(&rules, RuleSort::HitsAsc), ["c", "a", "b"]);
-        assert_eq!(sorted(&rules, RuleSort::CreatedDesc), ["c", "a", "b"]);
-        assert_eq!(sorted(&rules, RuleSort::CreatedAsc), ["b", "a", "c"]);
+        assert_eq!(sorted(&rules, HITS_DESC), ["b", "a", "c"]);
+        assert_eq!(sorted(&rules, HITS_ASC), ["c", "a", "b"]);
+        assert_eq!(sorted(&rules, CREATED_DESC), ["c", "a", "b"]);
+        assert_eq!(sorted(&rules, CREATED_ASC), ["b", "a", "c"]);
     }
 
     #[test]
@@ -722,41 +729,38 @@ mod tests {
             rule("2", "apple", 0, 0),
             rule("3", "Mango", 0, 0),
         ];
-        assert_eq!(sorted(&rules, RuleSort::NameAsc), ["2", "3", "1"]);
-        assert_eq!(sorted(&rules, RuleSort::NameDesc), ["1", "3", "2"]);
+        assert_eq!(sorted(&rules, NAME_ASC), ["2", "3", "1"]);
+        assert_eq!(sorted(&rules, NAME_DESC), ["1", "3", "2"]);
     }
 
     #[test]
     fn ties_break_on_id_so_the_table_is_stable() {
         let rules = vec![rule("z", "same", 7, 1), rule("a", "same", 7, 1)];
-        assert_eq!(sorted(&rules, RuleSort::HitsDesc), ["a", "z"]);
-        assert_eq!(sorted(&rules, RuleSort::CreatedDesc), ["a", "z"]);
+        assert_eq!(sorted(&rules, HITS_DESC), ["a", "z"]);
+        assert_eq!(sorted(&rules, CREATED_DESC), ["a", "z"]);
     }
 
     #[test]
     fn clicking_a_header_flips_only_its_own_column() {
-        assert_eq!(RuleSort::HitsDesc.toggled(SortKey::Hits), RuleSort::HitsAsc);
-        assert_eq!(RuleSort::HitsAsc.toggled(SortKey::Hits), RuleSort::HitsDesc);
+        assert_eq!(HITS_DESC.toggled(SortKey::Hits), HITS_ASC);
+        assert_eq!(HITS_ASC.toggled(SortKey::Hits), HITS_DESC);
         // Switching columns starts at the most useful direction.
-        assert_eq!(
-            RuleSort::HitsAsc.toggled(SortKey::Created),
-            RuleSort::CreatedDesc
-        );
-        assert_eq!(RuleSort::HitsDesc.toggled(SortKey::Name), RuleSort::NameAsc);
-        assert_eq!(RuleSort::NameAsc.toggled(SortKey::Name), RuleSort::NameDesc);
+        assert_eq!(HITS_ASC.toggled(SortKey::Created), CREATED_DESC);
+        assert_eq!(HITS_DESC.toggled(SortKey::Name), NAME_ASC);
+        assert_eq!(NAME_ASC.toggled(SortKey::Name), NAME_DESC);
     }
 
     #[test]
     fn default_sort_is_busiest_first() {
-        assert_eq!(RuleSort::default(), RuleSort::HitsDesc);
-        assert_eq!(RuleSort::default().key(), SortKey::Hits);
+        assert_eq!(RuleSort::default(), HITS_DESC);
+        assert_eq!(RuleSort::default().key, SortKey::Hits);
     }
 
     #[test]
     fn arrow_only_marks_the_active_column() {
-        assert_eq!(RuleSort::HitsDesc.arrow(SortKey::Hits), " ▼");
-        assert_eq!(RuleSort::HitsAsc.arrow(SortKey::Hits), " ▲");
-        assert_eq!(RuleSort::HitsDesc.arrow(SortKey::Name), "");
+        assert_eq!(HITS_DESC.arrow(SortKey::Hits), " ▼");
+        assert_eq!(HITS_ASC.arrow(SortKey::Hits), " ▲");
+        assert_eq!(HITS_DESC.arrow(SortKey::Name), "");
     }
 
     #[test]
