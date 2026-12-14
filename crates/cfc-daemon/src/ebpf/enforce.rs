@@ -758,20 +758,8 @@ fn still_owned(pid: u32, judged_at: Option<u64>) -> bool {
 /// not match a process with no uid, so guessing turns an exemption into a
 /// refusal that stands.
 fn proc_uid(pid: u32) -> Option<u32> {
-    // Bytes, decoded lossily - not `read_to_string`. The `Name:` line carries
-    // the process's comm raw, so a program whose name is not valid UTF-8 (an
-    // execve of such a filename, or any `prctl(PR_SET_NAME)`) made this answer
-    // `None` for a live process, permanently. U+FFFD cannot introduce a colon
-    // or a digit, so the parse below is unchanged.
-    let status =
-        String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/status")).ok()?).into_owned();
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
+    let p = procfs::process::Process::new(pid as i32).ok()?;
+    crate::process_resolve::live_ids(&p).map(|(_, uid, _)| uid)
 }
 
 /// Start time of a live process, or `None` when it is gone: the one property

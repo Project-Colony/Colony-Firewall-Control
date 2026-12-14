@@ -385,13 +385,15 @@ fn resolve_keyed(
     Ok((process, key))
 }
 
-/// `PPid` and the real `Uid` and `Gid` from `/proc/<pid>/status`.
+/// `PPid` and the real `Uid` and `Gid` from `/proc/<pid>/status`. The
+/// eBPF resync's `proc_uid` reads the uid through this too.
 ///
-/// Read as bytes and decoded lossily, as resync's `proc_uid` does. The
-/// `Name:` line carries the comm raw, so a process named with bytes that are
-/// not UTF-8 (`prctl(PR_SET_NAME)` needs no privilege) made procfs's
-/// `status()` fail, and the exec-time uid stood in for the live one.
-fn live_ids(p: &ProcFsProcess) -> Option<(Option<u32>, u32, u32)> {
+/// Read as bytes and decoded lossily. The `Name:` line carries the comm raw,
+/// so a process named with bytes that are not UTF-8 (`prctl(PR_SET_NAME)`
+/// needs no privilege) made procfs's `status()` fail, and the exec-time uid
+/// stood in for the live one. U+FFFD cannot introduce a colon or a digit, so
+/// the parse is unchanged.
+pub(crate) fn live_ids(p: &ProcFsProcess) -> Option<(Option<u32>, u32, u32)> {
     use std::io::Read as _;
     let mut buf = Vec::new();
     p.open_relative("status").ok()?.read_to_end(&mut buf).ok()?;
