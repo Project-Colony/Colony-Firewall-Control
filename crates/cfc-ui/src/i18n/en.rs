@@ -237,6 +237,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          it: answer it on its card, then Save again to store this rule",
     ),
     (
+        "editor_prompt_expired_in_flight",
+        "the prompt expired before Save reached the daemon, so no rule was stored; Save \
+         again to store this rule",
+    ),
+    (
         "editor_scope_intro",
         "At least one match below is required:",
     ),

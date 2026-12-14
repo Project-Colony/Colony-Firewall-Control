@@ -507,8 +507,15 @@ impl App {
                 self.update(Message::VerdictSubmitted(Ok((id, true, note))))
             }
             Message::PromptRuleSaved(Ok((id, false, _))) => {
-                self.editor = None;
-                self.update(Message::VerdictSubmitted(Ok((id, false, None))))
+                // The daemon had already answered the prompt, so it applied
+                // nothing and stored nothing. Keep what the user built as a
+                // plain new rule instead of closing the editor on it.
+                let task = self.update(Message::VerdictSubmitted(Ok((id, false, None))));
+                self.detach_orphaned_editor();
+                if let Some(ed) = &mut self.editor {
+                    ed.validation = Some(t("editor_prompt_expired_in_flight").into());
+                }
+                task
             }
             Message::PromptRuleSaved(Err(failure)) => {
                 // The editor stays open with the error. If the answer was

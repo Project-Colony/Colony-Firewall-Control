@@ -206,6 +206,32 @@ fn a_customization_that_covers_the_flow_answers_it() {
 }
 
 #[test]
+fn a_customization_the_daemon_was_too_late_for_stays_open_as_a_new_rule() {
+    let (mut app, _) = App::new(Startup::default());
+    let event = prompt_event();
+    app.prompts.push(PromptCard::new(event.clone(), 0));
+    let _ = app.update(Message::CustomizePromptRule(event.prompt_id.clone()));
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+
+    let _ = app.update(Message::PromptRuleSaved(Ok((
+        event.prompt_id.clone(),
+        false,
+        None,
+    ))));
+    assert!(app.prompts.is_empty(), "the daemon answered the prompt");
+    let ed = app
+        .editor
+        .as_ref()
+        .expect("the rule the user built is kept");
+    assert!(ed.prompt_id.is_none());
+    assert!(ed
+        .validation
+        .as_deref()
+        .is_some_and(|v| v.contains("no rule was stored")));
+    assert_eq!(app.update(Message::SaveRule).units(), 1, "Save stores it");
+}
+
+#[test]
 fn a_verdict_that_was_not_applied_leaves_the_prompt_answerable() {
     let (mut app, _) = App::new(Startup::default());
     let event = prompt_event();

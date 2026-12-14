@@ -267,6 +267,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          règle",
     ),
     (
+        "editor_prompt_expired_in_flight",
+        "la demande a expiré avant que l'enregistrement n'atteigne le démon, donc aucune \
+         règle n'a été créée ; enregistrez à nouveau pour créer cette règle",
+    ),
+    (
         "editor_scope_intro",
         "Au moins un critère ci-dessous est requis :",
     ),
