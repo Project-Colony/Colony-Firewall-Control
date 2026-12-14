@@ -510,7 +510,7 @@ async fn handle_prompt(
     // unattended process should not be writing firewall policy.
     if let Some(action) = auto {
         let accepted = submit(client, &ev.prompt_id, action, proto::Duration::Once, None).await?;
-        report(ev, action, accepted, format, timeout_action)?;
+        report(ev, action, accepted, format)?;
         return Ok(false);
     }
 
@@ -625,7 +625,7 @@ async fn handle_prompt(
     };
 
     let accepted = submit(client, &ev.prompt_id, action, duration, scope).await?;
-    report(ev, action, accepted, format, timeout_action)?;
+    report(ev, action, accepted, format)?;
     Ok(false)
 }
 
@@ -665,7 +665,6 @@ fn report(
     action: proto::Action,
     accepted: bool,
     format: OutputFormat,
-    timeout_action: &str,
 ) -> CliResult {
     let label = convert::action_label(action as i32);
     if format.is_json() {
@@ -674,7 +673,12 @@ fn report(
     if accepted {
         println!("  {label} -> {}", ev.prompt_id);
     } else {
-        expired(timeout_action);
+        // Every UI gets the prompt, so another one may have answered first;
+        // the timeout action is not necessarily what was applied.
+        println!(
+            "  not applied: the prompt was already resolved (answered elsewhere or \
+             expired); no rule was saved"
+        );
     }
     Ok(())
 }

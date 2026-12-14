@@ -32,6 +32,9 @@ struct FakeDaemon {
     /// Answer SubmitVerdict with "applied, but the rule was not saved" - the
     /// state a full or read-only /var/lib produces.
     rule_persist_fails: bool,
+    /// Answer SubmitVerdict with accepted=false, as when another UI answered
+    /// the prompt first.
+    verdict_too_late: bool,
     /// Rule names whose upsert should fail, so a mid-file import failure can be
     /// tested. Without this the fake daemon has no failure mode at all and the
     /// central atomicity claim goes unexercised.
@@ -117,7 +120,7 @@ impl Firewall for FakeDaemon {
         // apply one without saving the other.
         let persisted = wanted_rule && !self.rule_persist_fails;
         Ok(Response::new(pb::VerdictResponse {
-            accepted: true,
+            accepted: !self.verdict_too_late,
             error: String::new(),
             persisted_rule_id: if persisted {
                 "11111111-1111-4111-8111-111111111111".to_string()
@@ -449,33 +452,35 @@ async fn auto_deny_answers_one_prompt_and_exits() {
     assert_eq!(v["provenance"], "verified");
 }
 
-/// Drives the interactive decision tree over piped stdin (line mode).
-async fn answer_interactively(tag: &str, keys: &'static str) -> (Vec<Verdict>, String) {
+/// Runs `cfc prompts` with `args` against `fake`, feeding it `keys`.
+async fn run_prompts(
+    tag: &str,
+    fake: FakeDaemon,
+    args: &'static [&'static str],
+    keys: Option<&'static str>,
+) -> (Vec<Verdict>, std::process::Output) {
     let path = socket_path(tag);
-    let verdicts = Arc::new(Mutex::new(Vec::new()));
-    let server = serve(
-        path.clone(),
-        FakeDaemon {
-            verdicts: verdicts.clone(),
-            ..Default::default()
-        },
-    )
-    .await;
+    let verdicts = fake.verdicts.clone();
+    let server = serve(path.clone(), fake).await;
 
     let sock = path.to_string_lossy().into_owned();
     let out = tokio::task::spawn_blocking(move || {
-        run_cli_with_stdin(
-            &["--socket", &sock, "prompts", "--count", "1"],
-            Some(keys),
-            Duration::from_secs(20),
-        )
+        let mut argv = vec!["--socket", &sock, "prompts"];
+        argv.extend_from_slice(args);
+        run_cli_with_stdin(&argv, keys, Duration::from_secs(20))
     })
     .await
     .unwrap();
 
     server.abort();
     let _ = std::fs::remove_file(&path);
+    let got = verdicts.lock().unwrap().clone();
+    (got, out)
+}
 
+/// Drives the interactive decision tree over piped stdin (line mode).
+async fn answer_interactively(tag: &str, keys: &'static str) -> (Vec<Verdict>, String) {
+    let (got, out) = run_prompts(tag, FakeDaemon::default(), &["--count", "1"], Some(keys)).await;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
         out.status.success(),
@@ -483,8 +488,24 @@ async fn answer_interactively(tag: &str, keys: &'static str) -> (Vec<Verdict>, S
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-    let got = verdicts.lock().unwrap().clone();
     (got, stdout)
+}
+
+// Prompts go to every UI and the daemon takes the first answer. The CLI used
+// to report a late one as "expired (daemon applied deny)" while the GUI's
+// allow had been applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_lost_the_race_says_nothing_was_applied() {
+    let fake = FakeDaemon {
+        verdict_too_late: true,
+        ..Default::default()
+    };
+    let (got, out) = run_prompts("late", fake, &["--count", "1"], Some("d\n1\n")).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(stdout.contains("already resolved"), "{stdout}");
+    assert!(!stdout.contains("daemon applied"), "{stdout}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
