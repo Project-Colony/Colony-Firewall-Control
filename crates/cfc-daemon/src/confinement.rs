@@ -12,6 +12,12 @@
 //! The unit's own cgroup filter (`IPAddressAllow=`) enforces the same list
 //! after the OUTPUT hook. The daemon's answer agrees with it, so the live
 //! feed does not report an Allow for a packet the kernel then drops.
+//!
+//! A flow is placed in a tree by the cgroup of the process holding its
+//! socket, or, when no process was found for the socket, by its uid: the
+//! tree whose unit cgroup holds a process of that uid. A flow with neither
+//! a pid nor a uid (the kernel refused uid reporting) takes the ordinary
+//! path, where a desktop UI cannot see its prompt.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -26,6 +32,12 @@ use tracing::warn;
 pub const DYNAMIC_UIDS: RangeInclusive<u32> = 61184..=65519;
 
 const CONTROL: &str = "/run/colony-firewall-apps";
+/// Where the CLI's units (`Slice=system.slice`) have their cgroups.
+const UNITS: &str = "/sys/fs/cgroup/system.slice";
+/// Pids of a unit cgroup checked for a uid. The root gate that starts a
+/// tree may be listed before its payload; the cap bounds the reads a large
+/// tree costs a flow of another uid.
+const PROCS_CHECKED: usize = 16;
 const MANIFEST_MAX_BYTES: u64 = 1_048_576;
 /// Tree ids are random per launch and never reused; the cache only needs a
 /// bound, not an eviction policy.
@@ -60,12 +72,15 @@ pub fn tree_id(cgroup: &str) -> Option<&str> {
     let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
     let unit = path.strip_prefix("/system.slice/")?.split('/').next()?;
     let id = unit.strip_prefix("cfc-app-")?.strip_suffix(".service")?;
-    // The CLI's `valid_id`: 32 lowercase hex digits.
-    (id.len() == 32
+    valid_id(id).then_some(id)
+}
+
+/// The CLI's `valid_id`: 32 lowercase hex digits.
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
         && id
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-    .then_some(id)
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Reads the manifest of tree `id` from `control`, with the checks the CLI's
@@ -88,21 +103,55 @@ fn read_manifest(control: &Path, id: &str) -> anyhow::Result<Vec<IpAddr>> {
 /// Manifests already read, by tree id. Owned by the packet worker's resolver.
 pub struct Trees {
     control: PathBuf,
+    units: PathBuf,
     cache: Mutex<HashMap<String, Arc<Tree>>>,
 }
 
 impl Default for Trees {
     fn default() -> Self {
-        Self::at(PathBuf::from(CONTROL))
+        Self::at(PathBuf::from(CONTROL), PathBuf::from(UNITS))
     }
 }
 
 impl Trees {
-    fn at(control: PathBuf) -> Self {
+    fn at(control: PathBuf, units: PathBuf) -> Self {
         Self {
             control,
+            units,
             cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The tree whose processes run as `uid`, for a flow whose socket no
+    /// process was found for. Every process of a tree but its root gate
+    /// runs as the tree's DynamicUser uid, so a live unit cgroup holding a
+    /// process of that uid names the tree. A stale control directory has no
+    /// cgroup and matches nothing.
+    pub fn of_uid(&self, uid: u32) -> Option<Arc<Tree>> {
+        for entry in std::fs::read_dir(&self.control).ok()?.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().filter(|id| valid_id(id)) else {
+                continue;
+            };
+            let procs = self
+                .units
+                .join(format!("cfc-app-{id}.service"))
+                .join("cgroup.procs");
+            let procs = std::fs::read_to_string(procs).unwrap_or_default();
+            let runs_as_uid = procs
+                .lines()
+                .take(PROCS_CHECKED)
+                .filter_map(|pid| pid.parse::<i32>().ok())
+                .any(|pid| {
+                    procfs::process::Process::new(pid)
+                        .and_then(|p| p.status())
+                        .is_ok_and(|status| status.ruid == uid)
+                });
+            if runs_as_uid {
+                return self.by_id(id);
+            }
+        }
+        None
     }
 
     /// The tree process `pid` belongs to, read from its cgroup. `None` for a
@@ -184,7 +233,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let trees = Trees::at(control.clone());
+        let trees = Trees::at(control.clone(), control.clone());
         let tree = trees.by_id(ID).unwrap();
         // A test temp dir is owned by the test user, so it is never sealed
         // unless the test runs as root over a root-owned tree.
@@ -197,8 +246,44 @@ mod tests {
             assert!(!tree.approves("203.0.113.7".parse().unwrap()));
         }
         // A tree with no manifest at all is refused everything too.
-        let missing = Trees::at(control.join("absent"));
+        let missing = Trees::at(control.join("absent"), control.clone());
         assert!(missing.by_id(ID).unwrap().allow.is_empty());
+    }
+
+    /// A flow with no attributed process is placed in the tree whose unit
+    /// cgroup holds a process of its uid.
+    #[test]
+    fn a_tree_is_found_by_the_uid_its_processes_run_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("control");
+        let units = dir.path().join("units");
+        let other = "fedcba9876543210fedcba9876543210";
+        for id in [ID, other, "not-a-tree"] {
+            std::fs::create_dir_all(control.join(id)).unwrap();
+            std::fs::create_dir_all(units.join(format!("cfc-app-{id}.service"))).unwrap();
+        }
+        let me = std::process::id();
+        // pid 1 runs as root, like the gate a unit starts with.
+        std::fs::write(
+            units.join(format!("cfc-app-{ID}.service/cgroup.procs")),
+            format!("1\n{me}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            units.join("cfc-app-not-a-tree.service/cgroup.procs"),
+            format!("{me}\n"),
+        )
+        .unwrap();
+        // `other` has no live cgroup: its unit is gone.
+        std::fs::remove_dir(units.join(format!("cfc-app-{other}.service"))).unwrap();
+
+        let trees = Trees::at(control, units);
+        let uid = nix::unistd::getuid().as_raw();
+        assert_eq!(
+            trees.of_uid(uid).map(|t| t.id.clone()),
+            Some(ID.to_string())
+        );
+        assert_eq!(trees.of_uid(uid.wrapping_add(1)), None);
     }
 
     #[test]

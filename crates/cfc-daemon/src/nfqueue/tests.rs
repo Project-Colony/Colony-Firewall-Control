@@ -106,7 +106,7 @@ impl ProcessResolver for StubResolver {
         self.process.clone()
     }
 
-    fn confined_tree(&self, _pid: u32) -> Option<Arc<confinement::Tree>> {
+    fn confined_tree(&self, _pid: Option<u32>, _uid: u32) -> Option<Arc<confinement::Tree>> {
         self.tree_lookups
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.tree.clone()
@@ -1136,6 +1136,19 @@ fn a_confined_tree_is_refused_over_loopback() {
         delivered(env.handle(&tcp_packet(443), &meta)).action,
         Action::Deny
     );
+}
+
+/// A tree flow whose socket no process was found for (ambiguous UDP,
+/// a spent attribution budget) is still judged by the manifest, found
+/// through its uid. Before, it took the ordinary path and was prompted
+/// where no desktop UI could see it.
+#[test]
+fn an_unattributed_tree_flow_is_judged_by_its_manifest() {
+    let mut env = confined_env(vec![], dp_deny(), &["5.6.7.8"]);
+    unattributed(&mut env);
+    let verdict = delivered(env.handle(&tcp_packet(443), &TREE_META));
+    assert_eq!(verdict.action, Action::Allow);
+    assert_eq!(env.resolver.tree_lookups.load(Ordering::Relaxed), 1);
 }
 
 /// Only a DynamicUser uid makes the cgroup read happen.

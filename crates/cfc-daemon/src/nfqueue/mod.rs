@@ -1226,8 +1226,9 @@ trait ProcessResolver {
         uid: Option<u32>,
     ) -> Option<process_resolve::SocketOwner>;
     fn resolve(&self, owner: &process_resolve::SocketOwner) -> Process;
-    /// The `cfc applications run` tree `pid` belongs to, if any.
-    fn confined_tree(&self, pid: u32) -> Option<Arc<confinement::Tree>>;
+    /// The `cfc applications run` tree the flow belongs to, if any: by the
+    /// cgroup of `pid`, else by the processes running as `uid`.
+    fn confined_tree(&self, pid: Option<u32>, uid: u32) -> Option<Arc<confinement::Tree>>;
 }
 
 /// Production resolver backed by /proc.
@@ -1254,8 +1255,9 @@ impl ProcessResolver for ProcfsResolver {
         owner.resolve()
     }
 
-    fn confined_tree(&self, pid: u32) -> Option<Arc<confinement::Tree>> {
-        self.trees.of_pid(pid)
+    fn confined_tree(&self, pid: Option<u32>, uid: u32) -> Option<Arc<confinement::Tree>> {
+        pid.and_then(|pid| self.trees.of_pid(pid))
+            .or_else(|| self.trees.of_uid(uid))
     }
 }
 
@@ -1434,9 +1436,9 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
 
     // A confined tree always runs as a DynamicUser uid, so no other flow
     // pays for the cgroup read.
-    let tree = match (pid_hint, proc.uid) {
-        (Some(pid), Some(uid)) if confinement::DYNAMIC_UIDS.contains(&uid) => {
-            deps.resolver.confined_tree(pid)
+    let tree = match proc.uid {
+        Some(uid) if confinement::DYNAMIC_UIDS.contains(&uid) => {
+            deps.resolver.confined_tree(pid_hint, uid)
         }
         _ => None,
     };
