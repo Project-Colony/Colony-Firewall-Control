@@ -475,13 +475,7 @@ impl ExportedRule {
 
 pub fn exported_rule(r: &proto::RuleInfo) -> ExportedRule {
     let scope = r.scope.as_ref();
-    let opt_string = |s: &str| {
-        if s.is_empty() {
-            None
-        } else {
-            Some(s.to_string())
-        }
-    };
+    let opt_string = |s: &str| output::opt(s).map(str::to_owned);
     ExportedRule {
         id: r.id.clone(),
         name: r.name.clone(),

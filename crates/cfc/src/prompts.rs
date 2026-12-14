@@ -5,7 +5,7 @@
 //! first-class front-end for the firewall.
 
 use crate::error::{CliError, CliResult};
-use crate::output::{self, OutputFormat};
+use crate::output::{self, opt, OutputFormat};
 use crate::tty::{self, Key, RawMode};
 use anyhow::Context;
 use cfc_client::{convert, proto, Client, ClientError, StreamItem};
@@ -123,15 +123,6 @@ struct PromptJson<'a> {
     verdict: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     accepted: Option<bool>,
-}
-
-/// Empty proto strings mean "absent"; JSON should say null, not "".
-fn opt(s: &str) -> Option<&str> {
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
 }
 
 fn to_json<'a>(
