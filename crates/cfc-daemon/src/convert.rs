@@ -415,7 +415,9 @@ pub fn event_row_from_observed(
         src_port: Some(conn.src_port),
         dst_ip: Some(conn.dst_ip.to_string()),
         dst_port: Some(conn.dst_port),
-        dst_host: conn.dst_host.clone(),
+        // The event row has no verified flag, so an observed name, which
+        // any peer answering from port 53 can plant, is not logged.
+        dst_host: conn.dst_host.clone().filter(|_| conn.dst_host_verified),
         exe: Some(proc.exe.to_string_lossy().into_owned()).filter(|e| !e.is_empty()),
         pid: Some(proc.pid),
         uid: proc.uid,
@@ -902,7 +904,7 @@ mod tests {
 
     #[test]
     fn event_row_roundtrips_through_the_wire_shape() {
-        let mut conn = cfc_core::Connection::new(
+        let conn = cfc_core::Connection::new(
             Protocol::Udp,
             Direction::Outbound,
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
@@ -910,14 +912,15 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
             53,
         );
-        conn.dst_host = Some("one.one.one.one".into());
+        let unconfirmed = conn.clone().with_host("planted.example");
+        let conn = conn.with_host_verified("one.one.one.one", true);
         let mut proc = cfc_core::Process::unknown(4242);
         proc.exe = PathBuf::from("/usr/bin/dig");
         proc.uid = Some(1000);
         let rule_id = uuid::Uuid::new_v4();
         let verdict = cfc_core::Verdict::deny_from_rule(rule_id);
 
-        let row = event_row_from_observed(&observed(conn, proc, verdict, None));
+        let row = event_row_from_observed(&observed(conn, proc.clone(), verdict, None));
         assert_eq!(row.action, "Deny");
         assert_eq!(row.source, "rule");
         assert_eq!(row.rule_id.as_deref(), Some(rule_id.to_string().as_str()));
@@ -931,6 +934,9 @@ mod tests {
         assert_eq!(ev.pid, 4242);
         assert_eq!(ev.uid, Some(1000));
         assert_eq!(ev.action, cfc_proto::v1::Action::Deny as i32);
+
+        let row = event_row_from_observed(&observed(unconfirmed, proc, verdict, None));
+        assert_eq!(row.dst_host, None, "an unconfirmed name is not logged");
     }
 
     #[test]

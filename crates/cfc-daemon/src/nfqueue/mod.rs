@@ -1280,9 +1280,10 @@ impl ProcessResolver for ProcfsResolver {
 /// production.
 trait HostCache {
     fn is_self(&self, pid: u32) -> bool;
-    /// The name for this address, and whether it was confirmed to belong to
-    /// it. Both, because the packet path needs the name for the record and the
-    /// confirmation for the decision, and asking twice would race.
+    /// The name for this address, and whether a forward-confirmed PTR lookup
+    /// vouches for it (`false` for a name only observed in a DNS answer).
+    /// Both label the flow; no rule decides on them. One call, because asking
+    /// twice would race.
     fn cached_host(&self, ip: IpAddr) -> Option<(String, bool)>;
     fn enqueue(&self, ip: IpAddr);
 }
@@ -1468,7 +1469,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
         conn.uid = proc.uid;
     }
 
-    // Cached policy names never cause network work for a refused flow.
+    // Cached names never cause network work for a refused flow.
     if let Some((host, verified)) = deps.dns.cached_host(conn.dst_ip) {
         conn = conn.with_host_verified(host, verified);
     }

@@ -1,5 +1,5 @@
-//! Minimal NETLINK_SOCK_DIAG client: one INET_DIAG_REQ_V2 exact-tuple
-//! query per new connection instead of parsing entire /proc/net tables.
+//! Minimal NETLINK_SOCK_DIAG client: one INET_DIAG_REQ_V2 query per new
+//! connection instead of parsing entire /proc/net tables.
 //!
 //! Deliberately tiny: raw libc socket, hand-serialized request, fixed-part
 //! response parse. On ANY failure (EPERM in containers, unsupported
@@ -22,8 +22,9 @@ const REQ_LEN: usize = NLMSG_HDR_LEN + INET_DIAG_REQ_V2_LEN;
 /// Fixed part of struct inet_diag_msg (before any attributes).
 const INET_DIAG_MSG_LEN: usize = 72;
 
-/// Answer to an exact-tuple query. For UDP this identifies one compatible
-/// socket, not the sender; callers must independently establish uniqueness.
+/// Answer to a query. For UDP this identifies one socket on the port, not
+/// the sender; callers must check that one owner holds every socket on the
+/// port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SockInfo {
     pub inode: u64,
@@ -35,7 +36,9 @@ pub struct SockInfo {
     pub uid: u32,
 }
 
-/// Look up the socket for a flow by exact 4-tuple.
+/// Look up the socket for a flow: one request. For TCP it matches the exact
+/// 4-tuple. For UDP it is the kernel's incoming-packet lookup, which also
+/// matches unconnected and wildcard-bound sockets.
 ///
 /// `src` is the local endpoint, `dst` the remote one. Returns None on any
 /// error or miss; the caller is expected to fall back to /proc/net.
@@ -56,33 +59,17 @@ pub fn query(
         IpAddr::V6(_) => libc::AF_INET6 as u8,
     };
 
-    let req = build_request(
-        family,
-        proto_num,
-        (src_ip, src_port),
-        (dst_ip, dst_port),
-        next_seq(),
-    );
-    if let Some(info) = ask(&req) {
-        return Some(info);
-    }
-
-    // udp_diag's exact lookup historically interprets the sockid with
-    // src/dst swapped relative to tcp_diag (it feeds the request straight
-    // into the incoming-packet lookup). Retry swapped before giving up;
-    // for unconnected sockets the kernel may still miss, in which case
-    // the /proc scan's zero-remote pass takes over.
-    if protocol == Protocol::Udp {
-        let req = build_request(
-            family,
-            proto_num,
-            (dst_ip, dst_port),
-            (src_ip, src_port),
-            next_seq(),
-        );
-        return ask(&req);
-    }
-    None
+    // udp_diag feeds the sockid straight into the incoming-packet lookup
+    // (`__udp4_lib_lookup(saddr = idiag_src, ..., daddr = idiag_dst)`), so the
+    // remote endpoint goes in `idiag_src`, the reverse of tcp_diag. That
+    // lookup finds connected and unconnected sockets alike. The local-first
+    // order would ask for a socket bound on the remote port, and a local
+    // wildcard listener there (avahi on 5353, a DNS server on 53) answered.
+    let (first, second) = match protocol {
+        Protocol::Udp => ((dst_ip, dst_port), (src_ip, src_port)),
+        _ => ((src_ip, src_port), (dst_ip, dst_port)),
+    };
+    ask(&build_request(family, proto_num, first, second, next_seq()))
 }
 
 thread_local! {
@@ -206,7 +193,6 @@ fn write_addr(dst: &mut [u8], ip: IpAddr) {
     }
 }
 
-/// Parse the first netlink message of a reply. Exact (non-dump) queries
 /// The `nlmsg_seq` of a netlink message, or `None` if there is no header.
 fn reply_seq(buf: &[u8]) -> Option<u32> {
     buf.get(8..12)
@@ -214,6 +200,7 @@ fn reply_seq(buf: &[u8]) -> Option<u32> {
         .map(u32::from_ne_bytes)
 }
 
+/// Parse the first netlink message of a reply. Exact (non-dump) queries
 /// answer with a single SOCK_DIAG_BY_FAMILY message or an NLMSG_ERROR.
 fn parse_response(buf: &[u8], protocol: u8) -> Option<SockInfo> {
     if buf.len() < NLMSG_HDR_LEN {
@@ -237,9 +224,11 @@ fn parse_response(buf: &[u8], protocol: u8) -> Option<SockInfo> {
     // struct inet_diag_msg: id.idiag_cookie sits at payload offset 44
     // (family/state/timer/retrans = 4, sport+dport = 4, src = 16, dst = 16,
     // if = 4), then expires, rqueue, wqueue, uid at 64, inode at 68. The
-    // kernel splits `sk_cookie` into two native-endian u32s, which on the
-    // architectures this daemon targets reads back as one ne u64.
-    let cookie_raw = u64::from_ne_bytes(payload[44..52].try_into().ok()?);
+    // kernel stores `sk_cookie` as two native-endian u32s, low half first
+    // (`sock_diag_save_cookie`).
+    let low = u32::from_ne_bytes(payload[44..48].try_into().ok()?);
+    let high = u32::from_ne_bytes(payload[48..52].try_into().ok()?);
+    let cookie_raw = u64::from(high) << 32 | u64::from(low);
     let cookie = (cookie_raw != 0 && cookie_raw != u64::MAX).then_some(cookie_raw);
     let uid = u32::from_ne_bytes(payload[64..68].try_into().ok()?);
     let inode = u32::from_ne_bytes(payload[68..72].try_into().ok()?) as u64;
@@ -692,6 +681,53 @@ mod tests {
             got.map(|i| i.inode),
             Some(inode),
             "sock_diag should find the test's own connected UDP socket"
+        );
+    }
+
+    #[test]
+    fn a_udp_query_names_the_sender_not_a_listener_on_the_remote_port() {
+        // The local-first request was an incoming-packet lookup for a socket
+        // on the remote port, so a wildcard listener there answered for the
+        // unconnected sender.
+        let listener = UdpSocket::bind("0.0.0.0:0").expect("bind listener");
+        let remote_port = listener.local_addr().unwrap().port();
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        let local = sender.local_addr().unwrap();
+
+        let got = query(
+            Protocol::Udp,
+            local.ip(),
+            local.port(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            remote_port,
+        )
+        .map(|i| i.inode);
+        assert_ne!(got, Some(socket_inode(&listener)));
+        if got.is_none() {
+            eprintln!("skipped: sock_diag unavailable here");
+            return;
+        }
+        assert_eq!(got, Some(socket_inode(&sender)));
+    }
+
+    #[test]
+    fn the_cookie_is_read_as_two_native_halves() {
+        let mut buf = vec![0u8; NLMSG_HDR_LEN + INET_DIAG_MSG_LEN];
+        let len = buf.len() as u32;
+        buf[0..4].copy_from_slice(&len.to_ne_bytes());
+        buf[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+        buf[NLMSG_HDR_LEN + 44..NLMSG_HDR_LEN + 48].copy_from_slice(&0x89ab_cdefu32.to_ne_bytes());
+        buf[NLMSG_HDR_LEN + 48..NLMSG_HDR_LEN + 52].copy_from_slice(&0x0123_4567u32.to_ne_bytes());
+        buf[NLMSG_HDR_LEN + 68..NLMSG_HDR_LEN + 72].copy_from_slice(&7u32.to_ne_bytes());
+        assert_eq!(
+            parse_response(&buf, libc::IPPROTO_UDP as u8).and_then(|i| i.cookie),
+            Some(0x0123_4567_89ab_cdef)
+        );
+        // INET_DIAG_NOCOOKIE in both halves is no cookie.
+        buf[NLMSG_HDR_LEN + 44..NLMSG_HDR_LEN + 52].copy_from_slice(&[0xFF; 8]);
+        assert_eq!(
+            parse_response(&buf, libc::IPPROTO_UDP as u8).and_then(|i| i.cookie),
+            None
         );
     }
 }
