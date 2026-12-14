@@ -163,6 +163,9 @@ impl Answers {
     /// before the reply comes. Signals about bubble `id` are kept for
     /// [`Self::next_for`]; the others cannot be about a bubble the call
     /// creates, since the server replies before it says anything about it.
+    ///
+    /// The reply is checked first: zbus hands it over before it reads the
+    /// next message, so a signal sent after the reply is never taken here.
     async fn until_reply<T>(
         &mut self,
         call: impl Future<Output = zbus::Result<T>>,
@@ -171,6 +174,7 @@ impl Answers {
         tokio::pin!(call);
         loop {
             tokio::select! {
+                biased;
                 reply = &mut call => return reply,
                 Some(message) = self.stream.next() => {
                     if let Ok(message) = message {
