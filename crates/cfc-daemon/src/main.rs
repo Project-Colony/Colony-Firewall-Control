@@ -133,7 +133,7 @@ async fn run() -> anyhow::Result<()> {
 
     let (observed_tx, _) = tokio::sync::broadcast::channel(1024);
     let stats = stats::Stats::new();
-    let dns_cache = dns::DnsCache::new();
+    let dns_cache = dns::DnsCache::with_reverse_lookups(cfg.dns.reverse_lookups);
     // Verdict responses flow from the async prompt router back to the
     // NFQUEUE worker thread over a std channel.
     let (verdict_tx, verdict_rx) = std::sync::mpsc::channel();

@@ -57,6 +57,9 @@ struct Inner {
     policy: RwLock<HashMap<IpAddr, Entry>>,
     lookups: Arc<tokio::sync::Semaphore>,
     daemon_pid: u32,
+    /// `[dns] reverse_lookups`: whether [`DnsCache::enqueue_lookup`] does
+    /// anything at all.
+    reverse_lookups: bool,
 }
 
 #[derive(Clone)]
@@ -86,13 +89,22 @@ impl Entry {
 }
 
 impl DnsCache {
+    /// A cache that never starts a reverse lookup of its own. It still files
+    /// names the eBPF layer observes.
     pub fn new() -> Self {
+        Self::with_reverse_lookups(false)
+    }
+
+    /// A cache whose [`Self::enqueue_lookup`] runs PTR lookups when
+    /// `reverse_lookups` is true (`[dns] reverse_lookups`).
+    pub fn with_reverse_lookups(reverse_lookups: bool) -> Self {
         Self {
             inner: Arc::new(Inner {
                 cache: RwLock::new(HashMap::new()),
                 policy: RwLock::new(HashMap::new()),
                 lookups: Arc::new(tokio::sync::Semaphore::new(LOOKUP_MAX_IN_FLIGHT)),
                 daemon_pid: std::process::id(),
+                reverse_lookups,
             }),
         }
     }
@@ -205,6 +217,9 @@ impl DnsCache {
     /// A no-op when fresh policy identity or an in-flight PTR lookup already
     /// exists. Display observations do not suppress policy enrichment.
     pub fn enqueue_lookup(&self, ip: IpAddr) {
+        if !self.inner.reverse_lookups {
+            return;
+        }
         let now = Instant::now();
         {
             let cache = self.inner.policy.read();
@@ -470,13 +485,27 @@ mod tests {
 
     #[test]
     fn saturated_lookups_do_not_spawn_or_reserve_another_job() {
-        let cache = DnsCache::new();
+        let cache = DnsCache::with_reverse_lookups(true);
         let _permits: Vec<_> = (0..8)
             .map(|_| cache.inner.lookups.clone().try_acquire_owned().unwrap())
             .collect();
         // No runtime and no network: saturation must return before spawning.
         cache.enqueue_lookup(ip("203.0.113.9"));
         assert!(cache.inner.policy.read().is_empty());
+    }
+
+    #[test]
+    fn reverse_lookups_are_off_unless_configured() {
+        // No runtime: a lookup that tried to spawn would panic here.
+        let cache = DnsCache::new();
+        cache.enqueue_lookup(ip("203.0.113.9"));
+        assert!(cache.inner.policy.read().is_empty());
+        // Enabled, it reserves the slot, then needs a runtime to spawn.
+        let enabled = DnsCache::with_reverse_lookups(true);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            enabled.enqueue_lookup(ip("203.0.113.9"))
+        }));
+        assert!(enabled.inner.policy.read().contains_key(&ip("203.0.113.9")));
     }
 
     #[test]

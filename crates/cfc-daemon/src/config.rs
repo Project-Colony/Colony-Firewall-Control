@@ -36,6 +36,7 @@ pub struct Config {
     pub ipc: IpcConfig,
     pub provenance: ProvenanceConfig,
     pub ebpf: EbpfConfig,
+    pub dns: DnsConfig,
 }
 
 impl Default for Config {
@@ -337,6 +338,23 @@ impl Default for ProvenanceConfig {
     }
 }
 
+/// Hostname enrichment (see `crate::dns`).
+///
+/// Needs a **restart**: the cache is built once, at startup.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsConfig {
+    /// Look up the reverse (PTR) name of every newly allowed destination,
+    /// then confirm it with a forward lookup, to label flows in the feed,
+    /// prompts and log.
+    ///
+    /// Off by default. The names decorate flows and decide nothing, and each
+    /// lookup is the daemon's own traffic: two or three queries per new
+    /// destination, sent to the system resolver in clear text even when the
+    /// application itself used encrypted DNS.
+    pub reverse_lookups: bool,
+}
+
 /// The eBPF enrichment layer (see `crate::ebpf`).
 ///
 /// Needs a **restart**: programs are loaded and attached once, at startup.
@@ -467,6 +485,7 @@ struct ConfigToml {
     ipc: IpcConfig,
     provenance: ProvenanceConfig,
     ebpf: EbpfConfig,
+    dns: DnsConfig,
 }
 
 impl ConfigToml {
@@ -494,6 +513,7 @@ impl ConfigToml {
             ipc: self.ipc,
             provenance: self.provenance,
             ebpf: self.ebpf,
+            dns: self.dns,
         }
     }
 }
