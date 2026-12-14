@@ -26,7 +26,8 @@
 //! answers for the user (see docs/guide/hardening.md).
 
 use crate::model::KEY_CLOSED;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::sync::OnceLock;
 use tokio_stream::StreamExt as _;
 use zbus::message::Type;
@@ -76,6 +77,8 @@ pub struct Answers {
     conn: zbus::Connection,
     owner: OwnedUniqueName,
     stream: MessageStream,
+    /// Signals read while a call waited for its reply, for [`Self::next_for`].
+    early: VecDeque<Message>,
 }
 
 impl Answers {
@@ -97,22 +100,24 @@ impl Answers {
             conn: conn.clone(),
             owner,
             stream,
+            early: VecDeque::new(),
         })
     }
 
     /// Shows `bubble` and returns the server's id for it. Sent to the server
     /// this subscription listens to, from the connection it listens on (see
     /// the module docs).
-    pub async fn show(&self, bubble: &Bubble) -> zbus::Result<u32> {
+    pub async fn show(&mut self, bubble: &Bubble) -> zbus::Result<u32> {
         let actions: Vec<&str> = bubble
             .actions
             .iter()
             .flat_map(|&(key, label)| [key, label])
             .collect();
         let hints = HashMap::from([("image-data", image_data())]);
-        self.conn
-            .call_method(
-                Some(self.owner.as_ref()),
+        let (conn, owner) = (self.conn.clone(), self.owner.clone());
+        let call = async move {
+            conn.call_method(
+                Some(owner.as_ref()),
                 PATH,
                 Some(SERVER),
                 "Notify",
@@ -127,40 +132,82 @@ impl Answers {
                     bubble.timeout_ms,
                 ),
             )
+            .await
+        };
+        self.until_reply(call, bubble.replaces_id)
             .await?
             .body()
             .deserialize()
     }
 
     /// Closes bubble `id`; the server then reports it closed.
-    pub async fn close(&self, id: u32) -> zbus::Result<()> {
-        self.conn
-            .call_method(
-                Some(self.owner.as_ref()),
+    pub async fn close(&mut self, id: u32) -> zbus::Result<()> {
+        let (conn, owner) = (self.conn.clone(), self.owner.clone());
+        let call = async move {
+            conn.call_method(
+                Some(owner.as_ref()),
                 PATH,
                 Some(SERVER),
                 "CloseNotification",
                 &(id,),
             )
-            .await?;
+            .await
+        };
+        self.until_reply(call, id).await?;
         Ok(())
+    }
+
+    /// Awaits `call` while still reading this subscription: zbus stops
+    /// reading the whole connection, replies included, while a stream holds
+    /// 64 unread messages, and other notifications' signals can fill it
+    /// before the reply comes. Signals about bubble `id` are kept for
+    /// [`Self::next_for`]; the others cannot be about a bubble the call
+    /// creates, since the server replies before it says anything about it.
+    async fn until_reply<T>(
+        &mut self,
+        call: impl Future<Output = zbus::Result<T>>,
+        id: u32,
+    ) -> zbus::Result<T> {
+        tokio::pin!(call);
+        loop {
+            tokio::select! {
+                reply = &mut call => return reply,
+                Some(message) = self.stream.next() => {
+                    if let Ok(message) = message {
+                        if answer(&message, &self.owner, id).is_some() {
+                            self.early.push_back(message);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The action picked on notification `id`, or [`KEY_CLOSED`] once it
     /// closed. `None` when the bus connection ended first.
     pub async fn next_for(&mut self, id: u32) -> Option<Answer> {
+        while let Some(message) = self.early.pop_front() {
+            if let Some(answer) = self.read(&message, id) {
+                return Some(answer);
+            }
+        }
         while let Some(message) = self.stream.next().await {
             let Ok(message) = message else { continue };
-            if let Some(key) = answer(&message, &self.owner, id) {
-                let header = message.header();
-                let us = self.conn.unique_name().map(|n| n.as_str());
-                let addressed = header
-                    .destination()
-                    .is_some_and(|to| Some(to.as_str()) == us);
-                return Some(Answer { key, addressed });
+            if let Some(answer) = self.read(&message, id) {
+                return Some(answer);
             }
         }
         None
+    }
+
+    fn read(&self, message: &Message, id: u32) -> Option<Answer> {
+        let key = answer(message, &self.owner, id)?;
+        let us = self.conn.unique_name().map(|n| n.as_str());
+        let addressed = message
+            .header()
+            .destination()
+            .is_some_and(|to| Some(to.as_str()) == us);
+        Some(Answer { key, addressed })
     }
 }
 
@@ -528,6 +575,66 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answers.next_for(7).await, Some(Answer::closed()));
+    }
+
+    /// zbus stops reading a connection while one of its streams has 64
+    /// unread messages, method replies included. A burst of other
+    /// notifications' signals while the tray waits for its Notify reply must
+    /// not leave that reply unread.
+    #[tokio::test]
+    async fn a_burst_of_other_signals_does_not_stall_the_notify_reply() {
+        let Some(bus) = private_bus() else {
+            eprintln!("skipped: dbus-daemon is not available");
+            return;
+        };
+        let server = Builder::address(bus.address.as_str())
+            .name(SERVER)
+            .build()
+            .await
+            .unwrap();
+        let mut calls = MessageStream::from(&server);
+        let conn = server.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(call)) = calls.next().await {
+                let header = call.header();
+                if header.member().is_none_or(|m| m != "Notify") {
+                    continue;
+                }
+                for other in 100..300u32 {
+                    conn.emit_signal(
+                        None::<BusName<'_>>,
+                        PATH,
+                        SERVER,
+                        "NotificationClosed",
+                        &(other, 1u32),
+                    )
+                    .await
+                    .unwrap();
+                }
+                conn.reply(&header, &(7u32,)).await.unwrap();
+                conn.emit_signal(
+                    None::<BusName<'_>>,
+                    PATH,
+                    SERVER,
+                    "ActionInvoked",
+                    &(7u32, "deny"),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let tray = connect(&bus).await;
+        let mut answers = Answers::subscribe(&tray).await.unwrap();
+        let shown = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            answers.show(&prompt_bubble()),
+        )
+        .await;
+        assert_eq!(shown.expect("the reply was never read").unwrap(), 7);
+        assert_eq!(
+            answers.next_for(7).await.map(|a| a.key).as_deref(),
+            Some("deny")
+        );
     }
 
     #[tokio::test]
