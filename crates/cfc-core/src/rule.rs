@@ -29,7 +29,7 @@ pub enum Duration {
 /// fields (unknown fields are ignored, missing fields fall back to `None`).
 /// An ignored field is usually a predicate, so ignoring it widens the rule:
 /// the daemon's rule store quarantines a stored Allow that carries one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleScope {
     /// Which way the flow goes. `None` means **outbound**, not both.
     ///
@@ -119,20 +119,9 @@ pub fn canonical_exe_sha256(hex: &str) -> Result<String, String> {
 }
 
 impl RuleScope {
+    /// The scope with no predicate set.
     pub fn any() -> Self {
-        Self {
-            direction: None,
-            src_net: None,
-            src_port: None,
-            exe_path: None,
-            exe_sha256: None,
-            parent_exe: None,
-            uid: None,
-            dst_host: None,
-            dst_net: None,
-            dst_port: None,
-            protocol: None,
-        }
+        Self::default()
     }
 
     /// Number of populated (`Some`) predicates. Higher means more specific;
@@ -425,23 +414,10 @@ impl RuleScope {
         true
     }
 
+    /// A legacy hostname rule never definitely matches: no lookup can
+    /// establish the name.
     pub fn matches(&self, conn: &crate::Connection, proc: &crate::Process) -> bool {
-        self.matches_process(proc) && self.matches_connection(conn)
-    }
-
-    /// The connection half of [`Self::matches`], on its own.
-    ///
-    /// The mirror of [`Self::matches_process`], and split out for the mirror
-    /// reason: a caller that has a connection needs to ask "could this rule
-    /// be about this flow at all?" *before* asking whether the process half
-    /// can be decided. Without that order, a rule undecidable for the process
-    /// would stop the search for every flow, including the ones its own
-    /// destination predicates exclude - `deny --exe X --sha256 H
-    /// --dst-port 25` would abstain on a connection to port 80, which it can
-    /// never be about. [`Self::matches`] is defined in terms of both halves,
-    /// so none of the three can drift.
-    pub fn matches_connection(&self, conn: &crate::Connection) -> bool {
-        self.dst_host.is_none() && self.matches_known_connection(conn)
+        self.matches_process(proc) && self.dst_host.is_none() && self.matches_known_connection(conn)
     }
 
     /// Checks the numeric scope while preserving an unevaluable legacy name.
@@ -544,10 +520,6 @@ impl Rule {
         }
     }
 
-    /// True when this rule should no longer match at `now_unix_ms`.
-    ///
-    /// Only `Duration::Seconds(n)` expires here, at `created_at + n` seconds.
-    /// Startup purges `UntilRestart` and `Once` rules separately.
     /// True when this is an Allow scoped to an executable path alone, and
     /// `proc` reports that path without it being confirmed to name the
     /// running image (see [`crate::Process::exe_confirmed`]).
@@ -567,6 +539,10 @@ impl Rule {
             && self.scope.matches_process(proc)
     }
 
+    /// True when this rule should no longer match at `now_unix_ms`.
+    ///
+    /// Only `Duration::Seconds(n)` expires here, at `created_at + n` seconds.
+    /// Startup purges `UntilRestart` and `Once` rules separately.
     pub fn is_expired(&self, now_unix_ms: i64) -> bool {
         match self.duration {
             Duration::Seconds(n) => {
@@ -969,7 +945,7 @@ mod tests {
         let mut conn = mk_conn();
         for host in [None, Some("example.com"), Some("another.example.com")] {
             conn.dst_host = host.map(str::to_owned);
-            assert!(!scope.matches_connection(&conn));
+            assert!(!scope.matches(&conn, &mk_proc("/usr/bin/curl")));
         }
     }
 
@@ -1122,47 +1098,6 @@ mod tests {
             set.lookup(&smtp, &unhashed, now()),
             Match::Undecidable(_)
         ));
-    }
-
-    #[test]
-    fn matches_is_still_exactly_its_two_halves() {
-        // The split must not have changed what `matches` means.
-        let conn = mk_conn();
-        let proc = mk_proc("/usr/bin/curl");
-        for scope in [
-            RuleScope::any(),
-            {
-                let mut s = RuleScope::any();
-                s.exe_path = Some(PathBuf::from("/usr/bin/curl"));
-                s
-            },
-            {
-                let mut s = RuleScope::any();
-                s.dst_port = Some(443);
-                s
-            },
-            {
-                let mut s = RuleScope::any();
-                s.dst_port = Some(80);
-                s
-            },
-            {
-                let mut s = RuleScope::any();
-                s.exe_path = Some(PathBuf::from("/usr/bin/wget"));
-                s
-            },
-            {
-                let mut s = RuleScope::any();
-                s.direction = Some(Direction::Inbound);
-                s
-            },
-        ] {
-            assert_eq!(
-                scope.matches(&conn, &proc),
-                scope.matches_process(&proc) && scope.matches_connection(&conn),
-                "the halves must recompose into the whole for {scope:?}"
-            );
-        }
     }
 
     #[test]
