@@ -45,3 +45,14 @@ fn related_traffic_skips_the_queue_only_as_an_icmp_error() {
         }
     }
 }
+
+/// A DHCPv6 client listens on 546. Port 547 belongs to a server or relay,
+/// which needs an inbound rule like any other service.
+#[test]
+fn inbound_dhcpv6_admits_only_the_client_port() {
+    let dhcp: Vec<&str> = rules(INBOUND)
+        .into_iter()
+        .filter(|l| l.contains("546") || l.contains("547"))
+        .collect();
+    assert_eq!(dhcp, ["ip6 saddr fe80::/10 udp dport 546 accept"]);
+}

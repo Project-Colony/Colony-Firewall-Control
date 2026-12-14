@@ -386,7 +386,8 @@ pub(super) fn bundles() -> Vec<Bundle> {
                 // IPv6-only speakers in exactly the "device that sometimes
                 // disappears" way this comment promises to prevent. DHCPv6
                 // needs no entry here: the shipped inbound snippet accepts
-                // fe80::/10 to ports 546/547 in-kernel, before the queue.
+                // fe80::/10 to the client port 546 in-kernel, before the
+                // queue.
                 //
                 // A LAN outside RFC1918 needs a hand-written rule. That is the
                 // right trade: a missing rule is a visible symptom, an
