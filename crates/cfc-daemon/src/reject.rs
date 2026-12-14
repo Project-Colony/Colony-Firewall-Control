@@ -753,11 +753,7 @@ fn open_raw_v4(protocol: libc::c_int, mark: u32) -> std::io::Result<OwnedFd> {
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     set_flag(&fd, libc::IPPROTO_IP, libc::IP_HDRINCL)?;
     set_socket_option(&fd, libc::SOL_SOCKET, libc::SO_MARK, mark as libc::c_int)?;
-    // Best effort: a kernel that refuses the filter still sends
-    // correctly, it just keeps paying for receives nobody reads.
-    if let Err(e) = drop_all_incoming(&fd) {
-        debug!("could not make the raw socket send-only: {e}");
-    }
+    make_send_only(&fd, protocol);
     Ok(fd)
 }
 
@@ -782,11 +778,7 @@ fn open_raw_v6(protocol: libc::c_int, mark: u32) -> std::io::Result<OwnedFd> {
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     set_flag(&fd, libc::IPPROTO_IPV6, libc::IPV6_HDRINCL)?;
     set_socket_option(&fd, libc::SOL_SOCKET, libc::SO_MARK, mark as libc::c_int)?;
-    // Best effort: a kernel that refuses the filter still sends
-    // correctly, it just keeps paying for receives nobody reads.
-    if let Err(e) = drop_all_incoming(&fd) {
-        debug!("could not make the raw socket send-only: {e}");
-    }
+    make_send_only(&fd, protocol);
     Ok(fd)
 }
 
@@ -962,17 +954,36 @@ impl Budget {
 const INBOUND_REJECTS_PER_SEC: u32 = 20;
 const INBOUND_REJECT_BURST: u32 = 20;
 
+/// Best effort: a kernel that refuses a filter still sends correctly, it just
+/// keeps paying for receives nobody reads.
+fn make_send_only(fd: &OwnedFd, protocol: libc::c_int) {
+    if let Err(e) = drop_all_incoming(fd) {
+        debug!("could not make the raw socket send-only: {e}");
+    }
+    let icmp_level = match protocol {
+        libc::IPPROTO_ICMP => libc::SOL_RAW,
+        libc::IPPROTO_ICMPV6 => libc::SOL_ICMPV6,
+        _ => return,
+    };
+    if let Err(e) = block_every_icmp_type(fd, icmp_level) {
+        debug!("could not set the ICMP type filter on the raw socket: {e}");
+    }
+}
+
 /// Refuses every packet the kernel would otherwise queue on a raw socket.
 ///
 /// A `SOCK_RAW` socket bound to a protocol receives a *copy of every packet of
 /// that protocol delivered to this host*, whether or not anyone reads it -
-/// `IP_HDRINCL` governs sends and nothing else. These four sockets exist only
-/// to send, and are never read, so without this every inbound TCP segment and
-/// every ICMP packet on the machine paid an `skb_clone` and an enqueue into a
-/// buffer that could only ever fill and drop. A one-instruction classic BPF
-/// filter that returns 0 is the standard way to say "send-only": the kernel
-/// drops the packet before the clone. `SO_RCVBUF` would only shrink the waste,
-/// and `shutdown(SHUT_RD)` is not honoured for raw sockets.
+/// `IP_HDRINCL` governs sends and nothing else. These eight sockets, four per
+/// mark, exist only to send and are never read. A one-instruction classic BPF
+/// filter that returns 0 is the standard way to say "send-only". It does not
+/// save the clone: `raw_v4_input` and `ipv6_raw_deliver` clone the packet for
+/// each matching socket, and the filter runs afterwards, in
+/// `sock_queue_rcv_skb`. What it saves is the enqueue into a buffer that could
+/// only fill and drop. So every TCP segment the host receives costs one
+/// `skb_clone` per TCP raw socket of its family, two with both marks; ICMP is
+/// spared by [`block_every_icmp_type`]. `SO_RCVBUF` would only shrink the
+/// waste, and `shutdown(SHUT_RD)` is not honoured for raw sockets.
 fn drop_all_incoming(fd: &OwnedFd) -> std::io::Result<()> {
     // BPF_RET | BPF_K with k = 0: "accept 0 bytes of this packet", i.e. drop.
     let mut insns = [libc::sock_filter {
@@ -995,6 +1006,34 @@ fn drop_all_incoming(fd: &OwnedFd) -> std::io::Result<()> {
             libc::SO_ATTACH_FILTER,
             (&prog as *const libc::sock_fprog).cast(),
             std::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Blocks every ICMP type on an ICMP raw socket: `ICMP_FILTER` at `SOL_RAW`
+/// for IPv4, `ICMPV6_FILTER` at `SOL_ICMPV6` for IPv6. The kernel checks this
+/// filter before it clones the packet for the socket. IPv4 filters only types
+/// below 32; the rarer others are still cloned and then dropped by the BPF
+/// filter.
+fn block_every_icmp_type(fd: &OwnedFd, level: libc::c_int) -> std::io::Result<()> {
+    /// `ICMP_FILTER` (linux/icmp.h) and `ICMPV6_FILTER` (linux/icmpv6.h).
+    const FILTER: libc::c_int = 1;
+    // Bit set = type blocked. Eight words cover the 256 ICMPv6 types; the
+    // kernel copies no more than its filter struct holds, one word for IPv4.
+    let blocked = [u32::MAX; 8];
+    // SAFETY: fd is valid and owned; `blocked` outlives the call and the
+    // length passed is its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            level,
+            FILTER,
+            blocked.as_ptr().cast(),
+            std::mem::size_of_val(&blocked) as libc::socklen_t,
         )
     };
     if rc < 0 {
@@ -1448,7 +1487,7 @@ mod tests {
 
     #[test]
     fn the_send_only_filter_really_drops_what_arrives() {
-        // `drop_all_incoming` is what stops four raw sockets receiving a copy
+        // `drop_all_incoming` is what stops eight raw sockets queueing a copy
         // of every TCP segment and every ICMP packet on the machine for the
         // daemon's whole life. It cannot be exercised on a raw socket without
         // CAP_NET_RAW, but `SO_ATTACH_FILTER` is not raw-specific: a UDP
