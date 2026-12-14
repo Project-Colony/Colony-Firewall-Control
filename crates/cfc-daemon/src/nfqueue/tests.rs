@@ -65,6 +65,7 @@ fn test_process(pid: u32, exe: &str) -> Process {
         exe_confirmed: true,
         cmdline: vec![exe.to_string()],
         sha256: Some("aa".repeat(32)),
+        started_at: chrono::DateTime::from_timestamp(1_700_000_000, 0),
         ..Process::unknown(pid)
     }
 }
@@ -1082,6 +1083,43 @@ fn prompts_do_not_share_authorization_between_users_or_images() {
     );
 }
 
+/// The answer to a prompt reaches only the process the card showed. A
+/// second process of the same image, connecting to the same place while
+/// the prompt is open, gets a prompt of its own.
+#[test]
+fn an_answer_does_not_release_another_process_of_the_same_image() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    let shown = test_process(4242, "/usr/bin/python3");
+    let other = test_process(5353, "/usr/bin/python3");
+    for (id, process) in [(1, shown), (2, other)] {
+        h.worker()
+            .park_for_prompt(
+                FakeMsg::new(id, tcp_packet(443)),
+                conn_to(443, 10000 + id as u16),
+                process,
+                Verdict::default_deny(),
+                None,
+            )
+            .unwrap();
+    }
+    let first = h.prompt_rx.try_recv().expect("first process prompted");
+    let second = h.prompt_rx.try_recv().expect("second process prompted");
+    assert_eq!(first.process.pid, 4242);
+    assert_eq!(second.process.pid, 5353);
+
+    h.worker()
+        .resolve_prompt(PromptVerdict {
+            prompt_id: first.prompt_id,
+            verdict: Verdict {
+                action: Action::Allow,
+                source: VerdictSource::UserPrompt,
+            },
+        })
+        .unwrap();
+    assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Accept)]);
+    assert_eq!(h.worker().waiters.len(), 1, "the other process still waits");
+}
+
 #[test]
 fn prompt_release_checks_each_packets_current_policy() {
     let mut h = LoopHarness::new(vec![], vec![], dp_deny());
@@ -1202,12 +1240,31 @@ fn ambiguous_udp_with_no_rules_is_prompted() {
 }
 
 #[test]
-fn flow_key_uses_exe_when_known_else_pid() {
+fn flow_key_is_one_process_of_a_known_image() {
     let conn = conn_to(443, 1111);
-    // Same app, different pids: one prompt.
-    assert_eq!(
+    // Same image, different processes: the card shows one process, so
+    // each gets its own prompt.
+    assert_ne!(
         FlowKey::for_flow(&conn, &test_process(1, "/usr/bin/curl")),
         FlowKey::for_flow(&conn, &test_process(2, "/usr/bin/curl"))
+    );
+    // A reused pid is another process.
+    let reused = Process {
+        started_at: chrono::DateTime::from_timestamp(1_700_000_500, 0),
+        ..test_process(1, "/usr/bin/curl")
+    };
+    assert_ne!(
+        FlowKey::for_flow(&conn, &test_process(1, "/usr/bin/curl")),
+        FlowKey::for_flow(&conn, &reused)
+    );
+    // Without a start time the pid cannot be told from a reused one.
+    let timeless = Process {
+        started_at: None,
+        ..test_process(1, "/usr/bin/curl")
+    };
+    assert_ne!(
+        FlowKey::for_flow(&conn, &timeless),
+        FlowKey::for_flow(&conn, &timeless)
     );
     // Different apps: separate prompts.
     assert_ne!(
@@ -1236,14 +1293,25 @@ fn digest_less_images_share_a_prompt_only_on_a_sealed_path() {
         sha256: None,
         ..test_process(pid, exe)
     };
-    // Over 64 MiB, so no digest: retransmits and siblings still share.
+    // Over 64 MiB, so no digest: retransmits and parallel connections of
+    // one process still share.
     assert_eq!(
         FlowKey::for_flow(&conn, &digest_less(1, sealed)),
-        FlowKey::for_flow(&conn, &digest_less(2, sealed))
+        FlowKey::for_flow(&conn_to(443, 2222), &digest_less(1, sealed))
+    );
+    // Not when the path is unconfirmed: another mount namespace may
+    // have a different file there.
+    let unconfirmed = Process {
+        exe_confirmed: false,
+        ..digest_less(1, sealed)
+    };
+    assert_ne!(
+        FlowKey::for_flow(&conn, &unconfirmed),
+        FlowKey::for_flow(&conn, &unconfirmed)
     );
     let other_user = Process {
         uid: Some(1001),
-        ..digest_less(2, sealed)
+        ..digest_less(1, sealed)
     };
     assert_ne!(
         FlowKey::for_flow(&conn, &digest_less(1, sealed)),
