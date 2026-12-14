@@ -178,7 +178,8 @@ pub(super) struct VerdictSink {
     /// read and writes afterwards, so two overlapping runs could finish in the
     /// wrong order and leave the older rule set's answers in the kernel.
     resync: Arc<Mutex<()>>,
-    /// Whether an exit path removes a denial once its process is gone. Until
+    /// Whether an exit path removes a denial once its process is gone, and
+    /// the exec program clears one when its process execs. Until
     /// [`Self::set_exits_evicted`] says so, neither the daemon nor the exec
     /// program writes one. Written under `exe_rules_on`'s lock.
     exits_evicted: Arc<std::sync::atomic::AtomicBool>,
@@ -258,8 +259,8 @@ impl VerdictSink {
     /// consumers, and a stalled exec ring is a dropped record, which is a
     /// process with no in-kernel verdict at all.
     ///
-    /// Without an exit path that evicts (see [`Self::set_exits_evicted`]) it
-    /// only clears.
+    /// Without an exit path that evicts and an exec program that clears on
+    /// exec (see [`Self::set_exits_evicted`]) it only clears.
     pub(super) fn resync(&self) {
         // One run at a time, so the last run to write is the one that read the
         // newest rules. Not the map lock: the ring consumers never wait on this.
@@ -507,14 +508,16 @@ impl VerdictSink {
     }
 
     /// Records whether an exit path removes a denial once its process is gone,
-    /// before the first resync runs.
+    /// and the exec program clears one on exec, before the first resync runs.
     ///
-    /// Without one (the exit program is not attached, or it cannot tell a
-    /// process's death from a thread's and the exit consumer that confirms it
-    /// is not running) a denial stays on the pid after the process dies, and
-    /// a later process given that pid inherits it. So the daemon then writes
-    /// none, it only clears, and the exec program's gate is shut; the exec
-    /// program still clears a pid's entry on exec.
+    /// Without an exit path (the exit program is not attached, or it cannot
+    /// tell a process's death from a thread's and the exit consumer that
+    /// confirms it is not running) a denial stays on the pid after the process
+    /// dies, and a later process given that pid inherits it. Without the exec
+    /// program, a denial stays on a process that exec'd a program no rule
+    /// refuses. So the daemon then writes none, it only clears, and the exec
+    /// program's gate is shut; an attached exec program still clears a pid's
+    /// entry on exec.
     pub(super) fn set_exits_evicted(&self, evicted: bool) {
         let gate = self.exe_rules_on.as_ref().map(|on| on.lock());
         self.exits_evicted
@@ -605,8 +608,9 @@ impl Planned {
 
 /// What a resync writes: a deny for every process on the machine that the
 /// rules refuse outright, and a decision for every pid in `entries` (the map's
-/// current keys). Reads /proc and the rules only. With `evicted` false no
-/// exit path would remove a deny, so none is planned and entries clear.
+/// current keys). Reads /proc and the rules only. With `evicted` false
+/// nothing would remove a deny on exit or exec, so none is planned and
+/// entries clear.
 ///
 /// A process the daemon cannot read keeps its entry: only "gone" clears one,
 /// and the exit tracepoint owns eviction for the rest. Anything short of a
