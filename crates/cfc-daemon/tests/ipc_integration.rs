@@ -99,7 +99,7 @@ impl TestDaemonBuilder {
         let socket = dir.path().join("cfc.sock");
 
         let store = RuleStore::open(&db).expect("opening rule store");
-        let policy: SharedPolicy = Arc::new(std::sync::RwLock::new(self.policy));
+        let policy: SharedPolicy = Arc::new(parking_lot::RwLock::new(self.policy));
         let engine = Engine::new(store.snapshot().expect("initial snapshot"), policy.clone());
         let (observed_tx, _) = broadcast::channel(256);
         let stats = Stats::new();
@@ -1423,7 +1423,7 @@ async fn status_reports_rules_policy_and_skipped_rows() {
     assert_eq!(client.status().await.expect("status").rules_count, 1);
 
     // A SIGHUP-style policy swap is visible without a restart.
-    *d.policy.write().expect("policy lock") = DefaultPolicy {
+    *d.policy.write() = DefaultPolicy {
         no_ui_action: Action::Deny,
         timeout_action: Action::Deny,
         inbound_action: cfc_core::Action::Deny,

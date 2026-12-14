@@ -1174,10 +1174,7 @@ impl FirewallService {
     }
 
     fn policy(&self) -> crate::config::DefaultPolicy {
-        *self
-            .policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.policy.read()
     }
 }
 

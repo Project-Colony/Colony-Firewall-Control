@@ -172,7 +172,10 @@ struct TestEnv {
 impl TestEnv {
     fn new(rules: Vec<Rule>, policy: DefaultPolicy) -> Self {
         Self {
-            engine: Engine::new(RuleSet { rules }, Arc::new(std::sync::RwLock::new(policy))),
+            engine: Engine::new(
+                RuleSet { rules },
+                Arc::new(parking_lot::RwLock::new(policy)),
+            ),
             stats: Stats::new(),
             dns: StubDns {
                 self_pid: None,
@@ -1680,7 +1683,10 @@ impl LoopHarness {
             },
             loopback_ifindex: 1,
             uid_reported: false,
-            engine: Engine::new(RuleSet { rules }, Arc::new(std::sync::RwLock::new(policy))),
+            engine: Engine::new(
+                RuleSet { rules },
+                Arc::new(parking_lot::RwLock::new(policy)),
+            ),
             rejecter: Rejecter::open(),
             prompt_tx,
             verdict_rx,

@@ -223,12 +223,7 @@ pub fn spawn_watchdog(last_activity: Arc<AtomicI64>, dry_run: bool) {
 pub fn reload_policy(path: &std::path::Path, policy: &decision::SharedPolicy) {
     match config::Config::load(path) {
         Ok(new_cfg) => {
-            let old = {
-                let mut guard = policy
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::mem::replace(&mut *guard, new_cfg.default_policy)
-            };
+            let old = std::mem::replace(&mut *policy.write(), new_cfg.default_policy);
             info!(
                 profile = new_cfg.profile.as_deref().unwrap_or("<none>"),
                 old = ?old,
@@ -262,7 +257,7 @@ mod tests {
     fn engine(store: &storage::RuleStore) -> decision::Engine {
         decision::Engine::new(
             store.snapshot().unwrap(),
-            Arc::new(std::sync::RwLock::new(
+            Arc::new(parking_lot::RwLock::new(
                 config::Config::default().default_policy,
             )),
         )
@@ -320,7 +315,7 @@ mod tests {
             RuleSet {
                 rules: vec![rule.clone()],
             },
-            Arc::new(std::sync::RwLock::new(
+            Arc::new(parking_lot::RwLock::new(
                 config::Config::default().default_policy,
             )),
         );

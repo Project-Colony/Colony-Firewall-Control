@@ -1401,7 +1401,7 @@ mod tests {
             .push(cfc_core::Rule::new("deny-test-image", Action::Deny, scope));
         Engine::new(
             rules,
-            Arc::new(std::sync::RwLock::new(crate::config::DefaultPolicy {
+            Arc::new(parking_lot::RwLock::new(crate::config::DefaultPolicy {
                 no_ui_action: Action::Deny,
                 timeout_action: Action::Deny,
                 inbound_action: Action::Deny,
@@ -1895,7 +1895,7 @@ mod tests {
         ));
         let engine = crate::decision::Engine::new(
             rules,
-            Arc::new(std::sync::RwLock::new(crate::config::DefaultPolicy {
+            Arc::new(parking_lot::RwLock::new(crate::config::DefaultPolicy {
                 // Irrelevant here - `process_wide_action` never consults it -
                 // but set to Deny so a bug that did consult it would show up as
                 // the control run failing too.
