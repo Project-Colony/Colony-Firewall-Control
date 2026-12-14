@@ -420,6 +420,17 @@ pub fn verdict_for(
     }
 }
 
+/// Whether `choice` asks for a standing rule that `exe` cannot scope (see
+/// [`cfc_client::convert::exe_is_rule_scopable`]). The bubble offers no such
+/// button, so only a server that invokes an action it was never given gets
+/// here, and the tray then submits nothing.
+pub fn rule_without_scope(choice: PromptChoice, exe: &str) -> bool {
+    matches!(
+        choice,
+        PromptChoice::AllowAlways | PromptChoice::BlockAlways
+    ) && !cfc_client::convert::exe_is_rule_scopable(exe)
+}
+
 /// Body of the brief confirmation after "Block app always" succeeded.
 pub fn block_confirmation(exe: &str) -> String {
     t_fmt("confirm_deny_always", &[("name", &exe_display_name(exe))])
@@ -447,22 +458,6 @@ pub fn rule_not_saved(exe: &str, why: Option<&str>) -> String {
 /// something they can see and undo rather than discover months later.
 pub fn allow_confirmation(exe: &str) -> String {
     t_fmt("confirm_allow_always", &[("name", &exe_display_name(exe))])
-}
-
-/// Said when a persisted choice fell back to a one-shot verdict because the
-/// prompt's executable cannot scope a rule (see [`verdict_for`]).
-///
-/// Distinct from [`rule_not_saved`], which is a rule that was asked for and
-/// failed: here no rule was ever requested, and announcing "Rule created"
-/// anyway - which is what keying the confirmation off the button pressed did -
-/// told the user a standing rule existed for a program the daemon could not
-/// even identify. The next prompt from it then looks like the firewall forgot.
-pub fn one_shot_fallback(choice: PromptChoice, exe: &str) -> String {
-    let key = match choice {
-        PromptChoice::AllowAlways | PromptChoice::AllowOnce => "fallback_allowed",
-        PromptChoice::BlockAlways | PromptChoice::DenyOnce => "fallback_denied",
-    };
-    t_fmt(key, &[("name", &exe_display_name(exe))])
 }
 
 /// The basename, for a message meant to be read at a glance.
@@ -1204,25 +1199,27 @@ mod tests {
             assert_eq!(scope.unwrap().exe_path, "/usr/bin/curl");
         }
 
-        /// The degraded verdict's message must never read as the confirmation
-        /// it replaces. The tray announced "Rule created: allow <unknown>
-        /// always" for a click that submitted no scope at all - and the user,
-        /// prompted again by the very next connection, concluded the firewall
-        /// forgot.
+        /// A persisted choice for an exe that cannot scope a rule is not
+        /// submitted at all: an empty exe_path would be a rule for every
+        /// program on the machine.
         #[test]
-        fn the_fallback_message_does_not_claim_a_rule() {
-            for choice in [PromptChoice::AllowAlways, PromptChoice::BlockAlways] {
-                let m = one_shot_fallback(choice, cfc_client::convert::UNKNOWN_EXE);
-                assert!(
-                    !m.to_lowercase().contains("rule created"),
-                    "must not be mistakable for a confirmation: {m}"
-                );
-                assert!(m.contains("asked again"), "{m}");
-                assert!(m.contains(cfc_client::convert::UNKNOWN_EXE), "{m}");
+        fn a_persisted_choice_needs_an_exe_that_scopes_a_rule() {
+            for exe in ["", cfc_client::convert::UNKNOWN_EXE, "curl"] {
+                for choice in [PromptChoice::AllowAlways, PromptChoice::BlockAlways] {
+                    assert!(rule_without_scope(choice, exe), "{choice:?} {exe:?}");
+                }
+                for choice in [PromptChoice::AllowOnce, PromptChoice::DenyOnce] {
+                    assert!(!rule_without_scope(choice, exe), "{choice:?} {exe:?}");
+                }
             }
-            // The verb matches the verdict that actually applied.
-            assert!(one_shot_fallback(PromptChoice::AllowAlways, "curl").contains("Allowed"));
-            assert!(one_shot_fallback(PromptChoice::BlockAlways, "curl").contains("Denied"));
+            assert!(!rule_without_scope(
+                PromptChoice::AllowAlways,
+                "/usr/bin/curl"
+            ));
+            assert!(!rule_without_scope(
+                PromptChoice::BlockAlways,
+                "/usr/bin/curl"
+            ));
         }
     }
 }

@@ -101,14 +101,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "rule_not_saved_why",
         "{name}: the answer applied, but no lasting rule was saved ({reason})",
     ),
-    (
-        "fallback_allowed",
-        "Allowed this time - no rule can be pinned to {name}, so you may be asked again",
-    ),
-    (
-        "fallback_denied",
-        "Denied this time - no rule can be pinned to {name}, so you may be asked again",
-    ),
     ("verdict_refused", "Your answer was not accepted: {reason}"),
     (
         "verdict_too_late",

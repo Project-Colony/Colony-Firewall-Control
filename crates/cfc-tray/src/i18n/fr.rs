@@ -114,16 +114,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          ({reason})",
     ),
     (
-        "fallback_allowed",
-        "Autorisé cette fois : aucune règle ne peut être liée à {name}, la question pourra \
-         donc revenir",
-    ),
-    (
-        "fallback_denied",
-        "Refusé cette fois : aucune règle ne peut être liée à {name}, la question pourra donc \
-         revenir",
-    ),
-    (
         "verdict_refused",
         "Votre réponse n'a pas été acceptée : {reason}",
     ),
