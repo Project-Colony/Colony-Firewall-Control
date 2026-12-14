@@ -65,6 +65,7 @@ fn test_process(pid: u32, exe: &str) -> Process {
         exe_confirmed: true,
         cmdline: vec![exe.to_string()],
         sha256: Some("aa".repeat(32)),
+        // The resolver reports one (`a_resolved_process_carries_its_start_time`).
         started_at: chrono::DateTime::from_timestamp(1_700_000_000, 0),
         ..Process::unknown(pid)
     }
@@ -1181,6 +1182,37 @@ fn prompts_do_not_share_authorization_between_users_or_images() {
         FlowKey::for_flow(&conn, &owner),
         FlowKey::for_flow(&conn, &other)
     );
+}
+
+/// Retransmits and parallel connections of one process ride one prompt,
+/// with the start time the production resolver reports for it.
+#[test]
+fn one_process_parks_its_parallel_connections_on_one_prompt() {
+    let me = std::process::id();
+    let started_at = crate::process_resolve::resolve(me).started_at;
+    assert!(started_at.is_some(), "the resolver reports a start time");
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    h.worker().resolver = Box::new(StubResolver {
+        pid: Some(me),
+        process: Process {
+            started_at,
+            ..test_process(me, "/usr/bin/curl")
+        },
+        socket_lookups: std::sync::atomic::AtomicUsize::new(0),
+        tree: None,
+        tree_lookups: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let syn = tcp_packet(443);
+    let mut parallel = tcp_packet(443);
+    parallel[20..22].copy_from_slice(&6666u16.to_be_bytes());
+    for (id, packet) in [(1, syn.clone()), (2, syn), (3, parallel)] {
+        h.worker().handle_message(FakeMsg::new(id, packet)).unwrap();
+    }
+    assert!(h.prompt_rx.try_recv().is_ok());
+    assert!(h.prompt_rx.try_recv().is_err(), "one prompt only");
+    assert_eq!(h.worker().waiters.len(), 1);
+    let parked = h.worker().waiters.values().next().unwrap().packets.len();
+    assert_eq!(parked, 3);
 }
 
 /// The answer to a prompt reaches only the process the card showed. A
