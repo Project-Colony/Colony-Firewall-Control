@@ -166,6 +166,7 @@ struct TestEnv {
     stats: Stats,
     dns: StubDns,
     resolver: StubResolver,
+    unowned: std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>>,
 }
 
 impl TestEnv {
@@ -185,6 +186,7 @@ impl TestEnv {
                 tree: None,
                 tree_lookups: std::sync::atomic::AtomicUsize::new(0),
             },
+            unowned: unowned_cache(),
         }
     }
 
@@ -194,6 +196,7 @@ impl TestEnv {
             stats: &self.stats,
             dns: &self.dns,
             resolver: &self.resolver,
+            unowned: &self.unowned,
         };
         handle_packet(payload, meta, &deps)
     }
@@ -488,14 +491,15 @@ fn an_outbound_flow_still_resolves_its_process() {
     );
 }
 
-/// Only `LOCAL_OUT` is outbound. An unexpected hook must land on the
-/// inbound side, because that is the side that cannot end in Allow.
 /// A packet the kernel sent without NFQA_UID, while uid reporting is
-/// on, comes from a kernel socket. The attribution walk cannot find a
-/// fileless socket, so it is not started.
+/// on, has a fileless socket. When the search finds no owner for it (a
+/// kernel socket), the next packets of that 5-tuple are not searched
+/// again.
 #[test]
-fn a_kernel_socket_does_not_pay_for_socket_attribution() {
-    let env = TestEnv::new(vec![], dp_deny());
+fn a_kernel_socket_pays_for_socket_attribution_once() {
+    let mut env = TestEnv::new(vec![], dp_deny());
+    unattributed(&mut env);
+    let lookups = |env: &TestEnv| env.resolver.socket_lookups.load(Ordering::Relaxed);
     let meta = PacketMeta {
         uid_reported: true,
         ..NO_META
@@ -512,22 +516,56 @@ fn a_kernel_socket_does_not_pay_for_socket_attribution() {
         }
         other => panic!("expected a prompt, got {other:?}"),
     }
-    assert_eq!(env.resolver.socket_lookups.load(Ordering::Relaxed), 0);
+    assert_eq!(lookups(&env), 1);
+    // A retransmit is not searched again; another tuple is.
+    let _ = env.handle(&tcp_packet(443), &meta);
+    assert_eq!(lookups(&env), 1);
+    let _ = env.handle(&tcp_packet(80), &meta);
+    assert_eq!(lookups(&env), 2);
 
-    // A reported owner still gets the lookup.
+    // A reported owner is always searched for.
     let owned = PacketMeta {
         uid: Some(1000),
         ..meta
     };
     let _ = env.handle(&tcp_packet(443), &owned);
-    assert_eq!(env.resolver.socket_lookups.load(Ordering::Relaxed), 1);
+    assert_eq!(lookups(&env), 3);
 
-    // So does every packet when the kernel never agreed to report owners:
-    // the walk is then the only attribution left.
+    // So is every packet when the kernel never agreed to report owners:
+    // a missing uid then says nothing about the socket.
     let _ = env.handle(&tcp_packet(443), &NO_META);
-    assert_eq!(env.resolver.socket_lookups.load(Ordering::Relaxed), 2);
+    let _ = env.handle(&tcp_packet(443), &NO_META);
+    assert_eq!(lookups(&env), 5);
 }
 
+/// An MPTCP subflow is fileless, but the search finds the process that
+/// holds its MPTCP socket, and that owner is kept: skipping the search
+/// judged such flows as an unknown process, so an exe-scoped Deny
+/// could not decide them.
+#[test]
+fn a_fileless_socket_with_a_found_owner_keeps_it() {
+    let env = TestEnv::new(vec![], dp_deny());
+    let meta = PacketMeta {
+        uid_reported: true,
+        ..NO_META
+    };
+    for expected_lookups in [1, 2] {
+        match env.handle(&tcp_packet(443), &meta) {
+            PacketOutcome::Prompt { process, .. } => {
+                assert_eq!(process.pid, 4242);
+                assert!(process.exe_is_known());
+            }
+            other => panic!("expected a prompt, got {other:?}"),
+        }
+        assert_eq!(
+            env.resolver.socket_lookups.load(Ordering::Relaxed),
+            expected_lookups
+        );
+    }
+}
+
+/// Only `LOCAL_OUT` is outbound. An unexpected hook must land on the
+/// inbound side, because that is the side that cannot end in Allow.
 #[test]
 fn an_unexpected_hook_is_treated_as_inbound_not_outbound() {
     assert_eq!(direction_for_hook(NF_INET_LOCAL_OUT), Direction::Outbound);
@@ -779,6 +817,7 @@ fn decisions_do_not_start_dns_enrichment_before_delivery() {
         stats: &env.stats,
         dns: &dns,
         resolver: &env.resolver,
+        unowned: &env.unowned,
     };
     assert!(matches!(
         handle_packet(&tcp_packet(443), &NO_META, &deps),
@@ -1667,6 +1706,7 @@ impl LoopHarness {
             tuning: test_tuning(),
             stale_verdicts: 0,
             refusal_log: RefusalLog::new(Instant::now()),
+            unowned: unowned_cache(),
             stop: stop.clone(),
             last_activity: Arc::new(AtomicI64::new(unix_ms())),
         };

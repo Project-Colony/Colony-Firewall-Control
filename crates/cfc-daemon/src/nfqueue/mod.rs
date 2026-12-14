@@ -161,6 +161,15 @@ fn overflow_refusal() -> Verdict {
     Verdict::from_policy(Action::Deny)
 }
 
+/// How long a fileless socket's 5-tuple whose owner the search did not find
+/// is not searched again. Covers a SYN's retransmits (1, 3, 7, 15 and 31 s
+/// after it) and kernel WireGuard's handshake retries every 5 s.
+const UNOWNED_TTL: Duration = Duration::from_secs(60);
+const UNOWNED_CAP: usize = 1024;
+
+/// A flow's protocol, local address and port, remote address and port.
+type SocketTuple = (Protocol, IpAddr, u16, IpAddr, u16);
+
 /// `NF_INET_LOCAL_IN` - a packet addressed to this machine.
 const NF_INET_LOCAL_IN: u8 = 1;
 /// `NF_INET_LOCAL_OUT` - a packet this machine is sending.
@@ -509,8 +518,8 @@ pub fn spawn(
         warn!("clearing NFQUEUE fail-open failed (older kernel?): {e}");
     }
     // Recorded, not only logged: once the kernel reports socket owners, a
-    // packet without one comes from a socket that has no file, and the
-    // attribution walk cannot find it (see `handle_packet`).
+    // packet without one comes from a socket that has no file, and a failed
+    // owner search for it is not repeated (see `handle_packet`).
     let uid_reported = match queue.set_recv_uid_gid(queue_num, true) {
         Ok(()) => true,
         Err(e) => {
@@ -551,6 +560,7 @@ pub fn spawn(
         tuning: Tuning::default(),
         stale_verdicts: 0,
         refusal_log: RefusalLog::new(Instant::now()),
+        unowned: unowned_cache(),
         stop: stop.clone(),
         last_activity: last_activity.clone(),
     };
@@ -729,6 +739,8 @@ struct Worker<Q: PacketQueue> {
     /// [`Worker::note_stale_verdict`].
     stale_verdicts: u64,
     refusal_log: RefusalLog,
+    /// Fileless sockets whose owner was not found; see [`handle_packet`].
+    unowned: std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>>,
     /// Set by main's shutdown path; observed at the top of every iteration.
     stop: Arc<AtomicBool>,
     /// Watchdog liveness cell shared with main's heartbeat task: the
@@ -959,6 +971,7 @@ impl<Q: PacketQueue> Worker<Q> {
             stats: &self.stats,
             dns: self.dns.as_ref(),
             resolver: self.resolver.as_ref(),
+            unowned: &self.unowned,
         };
         match handle_packet(msg.payload(), &meta, &deps) {
             PacketOutcome::Silent(verdict) => self.send_verdict(msg, verdict),
@@ -1294,7 +1307,8 @@ struct PacketMeta {
     /// The queue was bound with uid reporting on. The kernel then omits
     /// NFQA_UID only when the socket has no file (`sk_socket->file` is
     /// NULL): a socket the kernel opened for itself (NFS, Ceph, kernel
-    /// WireGuard, VXLAN). No process holds such a socket in an fd table.
+    /// WireGuard, VXLAN), or an MPTCP subflow, which reports the inode of
+    /// the MPTCP socket its process holds.
     uid_reported: bool,
     /// Socket group from NFQA_GID; authoritative when present.
     gid: Option<u32>,
@@ -1310,6 +1324,11 @@ struct PipelineDeps<'a> {
     stats: &'a Stats,
     dns: &'a dyn HostCache,
     resolver: &'a dyn ProcessResolver,
+    unowned: &'a std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>>,
+}
+
+fn unowned_cache() -> std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>> {
+    std::cell::RefCell::new(process_resolve::TtlCache::new(UNOWNED_TTL, UNOWNED_CAP))
 }
 
 /// Outcome of the pure per-packet decision pipeline.
@@ -1377,14 +1396,28 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
     // have failed - the firewall would just be fourteen times slower on the
     // inbound side and say nothing about it.
     //
-    // A kernel socket is skipped for the same reason: no fd table can hold
-    // it, so the search walked every process's fds until its 50 ms budget
-    // ran out, for every retransmit, and always came back empty.
-    let kernel_socket = meta.uid_reported && meta.uid.is_none();
-    let owner = if conn.direction == Direction::Inbound || kernel_socket {
+    // A packet queued without NFQA_UID, while uid reporting is on, has a
+    // socket with no file. Mostly the kernel opened it (NFS, Ceph, kernel
+    // WireGuard); no fd table holds it, and the search walked every
+    // process's fds until its 50 ms budget ran out. An MPTCP subflow is
+    // fileless too, but it carries its owner socket's inode, which the
+    // search does find. So the search runs once per 5-tuple, and a miss is
+    // remembered: retransmits and handshake retries do not pay again.
+    let fileless = meta.uid_reported && meta.uid.is_none();
+    let tuple = (
+        conn.protocol,
+        conn.src_ip,
+        conn.src_port,
+        conn.dst_ip,
+        conn.dst_port,
+    );
+    let now = Instant::now();
+    let owner = if conn.direction == Direction::Inbound
+        || (fileless && deps.unowned.borrow_mut().get(&tuple, now).is_some())
+    {
         None
     } else {
-        deps.resolver.socket_owner(
+        let owner = deps.resolver.socket_owner(
             conn.protocol,
             conn.direction,
             conn.src_ip,
@@ -1392,7 +1425,11 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
             conn.dst_ip,
             conn.dst_port,
             meta.uid,
-        )
+        );
+        if fileless && owner.is_none() {
+            deps.unowned.borrow_mut().insert(tuple, (), now);
+        }
+        owner
     };
     let pid_hint = owner.as_ref().map(process_resolve::SocketOwner::pid);
 
