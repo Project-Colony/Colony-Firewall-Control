@@ -31,10 +31,19 @@
 //!
 //! # Output filtering
 //!
-//! Dedicated raw sockets carry [`REJECT_MARK`]. The nftables exception requires
-//! this mark, socket UID 0, and a TCP RST or ICMP port-unreachable response.
-//! Other INVALID and UNTRACKED outbound packets drop. Outbound refusals route
-//! to the local application over loopback; inbound refusals may leave the host.
+//! Dedicated raw sockets carry [`REJECT_MARK`] (inbound refusals, which may
+//! leave the host) or [`LOOPBACK_REJECT_MARK`] (outbound refusals, which go to
+//! a local application). The nftables exception requires the mark, socket
+//! UID 0 and a TCP RST or ICMP port-unreachable response. The snippet's first
+//! rule drops [`LOOPBACK_REJECT_MARK`] on any interface but `lo`, before
+//! conntrack state can accept a refusal that matches a known flow. Other
+//! INVALID and UNTRACKED outbound packets drop.
+//!
+//! The daemon also checks before sending: the end of the flow on this host
+//! (the source of an outbound packet, the destination of an inbound one) has
+//! to be an address the host holds. An unprivileged IPv6 socket can send from
+//! any source with `IPV6_FREEBIND`, so the source of an outbound packet does
+//! not prove that the refusal stays on the machine.
 //!
 //! # Degradation
 //!
@@ -49,11 +58,15 @@ use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{debug, trace, warn};
 
 /// Public packet marker, constrained by socket UID and refusal type in nftables.
+/// Carried by inbound refusals, which answer a remote peer.
 const REJECT_MARK: u32 = 0xcfc0_0001;
+/// Carried by outbound refusals. nftables drops it on any interface but
+/// `lo`, so a forged source address cannot route one of them off the host.
+const LOOPBACK_REJECT_MARK: u32 = 0xcfc0_0002;
 
 /// IANA protocol numbers we emit.
 const IPPROTO_ICMP: u8 = 1;
@@ -121,7 +134,7 @@ pub enum RejectOutcome {
 ///
 /// Each is `None` when its creation failed; the whole struct being inert
 /// is the normal state in an unprivileged environment.
-pub struct Rejecter {
+struct Sockets {
     /// AF_INET / IPPROTO_TCP with `IP_HDRINCL` - TCP RSTs.
     v4: Option<OwnedFd>,
     /// AF_INET6 / IPPROTO_TCP with `IPV6_HDRINCL` - TCP RSTs.
@@ -130,12 +143,62 @@ pub struct Rejecter {
     icmp4: Option<OwnedFd>,
     /// AF_INET6 / IPPROTO_ICMPV6 with `IPV6_HDRINCL` - port unreachable.
     icmp6: Option<OwnedFd>,
+}
+
+impl Sockets {
+    /// Opens the four sockets with `mark`, recording each failure in
+    /// `missing`.
+    fn open(mark: u32, label: &str, missing: &mut Vec<String>) -> Self {
+        let mut track = |what: &str, result: std::io::Result<OwnedFd>| match result {
+            Ok(fd) => Some(fd),
+            Err(e) => {
+                missing.push(format!("{label} {what}: {e}"));
+                None
+            }
+        };
+        Self {
+            v4: track("ipv4 tcp", open_raw_v4(libc::IPPROTO_TCP, mark)),
+            v6: track("ipv6 tcp", open_raw_v6(libc::IPPROTO_TCP, mark)),
+            icmp4: track("ipv4 icmp", open_raw_v4(libc::IPPROTO_ICMP, mark)),
+            icmp6: track("ipv6 icmpv6", open_raw_v6(libc::IPPROTO_ICMPV6, mark)),
+        }
+    }
+
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            v4: None,
+            v6: None,
+            icmp4: None,
+            icmp6: None,
+        }
+    }
+}
+
+/// Injects refusals through the [`Sockets`] that match the flow's direction.
+pub struct Rejecter {
+    /// Marked [`REJECT_MARK`]: refusals to a remote peer.
+    inbound: Sockets,
+    /// Marked [`LOOPBACK_REJECT_MARK`]: refusals to a local application.
+    outbound: Sockets,
     /// Latches after the first send failure so a persistently unroutable
     /// destination logs once at WARN and then only at DEBUG.
     warned_send_failure: AtomicBool,
     /// Budget for refusals that leave the machine. See [`Rejecter::reject`].
     inbound_budget: Budget,
+    /// The last read of [`held_addresses`] and when it was taken.
+    held: Mutex<Option<(Instant, HeldAddresses)>>,
 }
+
+/// The host's addresses, each with the IPv6 scope a refusal to or from it
+/// needs: the interface index for a link-local address, else 0.
+type HeldAddresses = Vec<(IpAddr, u32)>;
+
+/// How long one read of the host's addresses is reused. getifaddrs is a
+/// netlink dump, and refusals run on the packet thread. An address added in
+/// that window answers with a drop; outbound, one removed in it cannot carry a
+/// refusal off the host, because nftables keeps that mark on `lo`.
+const HELD_ADDRESSES_TTL: Duration = Duration::from_secs(1);
 
 impl Rejecter {
     /// Opens the injection sockets. Never fails: whatever could not be
@@ -143,18 +206,8 @@ impl Rejecter {
     /// degrades to drop-only.
     pub fn open() -> Self {
         let mut missing: Vec<String> = Vec::new();
-        let mut track = |what: &str, result: std::io::Result<OwnedFd>| match result {
-            Ok(fd) => Some(fd),
-            Err(e) => {
-                missing.push(format!("{what}: {e}"));
-                None
-            }
-        };
-
-        let v4 = track("ipv4 tcp", open_raw_v4(libc::IPPROTO_TCP));
-        let v6 = track("ipv6 tcp", open_raw_v6(libc::IPPROTO_TCP));
-        let icmp4 = track("ipv4 icmp", open_raw_v4(libc::IPPROTO_ICMP));
-        let icmp6 = track("ipv6 icmpv6", open_raw_v6(libc::IPPROTO_ICMPV6));
+        let inbound = Sockets::open(REJECT_MARK, "inbound", &mut missing);
+        let outbound = Sockets::open(LOOPBACK_REJECT_MARK, "outbound", &mut missing);
 
         if missing.is_empty() {
             debug!("reject injection ready (TCP RST + ICMP port-unreachable, v4 + v6)");
@@ -170,12 +223,11 @@ impl Rejecter {
         }
 
         Self {
-            v4,
-            v6,
-            icmp4,
-            icmp6,
+            inbound,
+            outbound,
             warned_send_failure: AtomicBool::new(false),
             inbound_budget: Budget::new(INBOUND_REJECTS_PER_SEC, INBOUND_REJECT_BURST),
+            held: Mutex::new(None),
         }
     }
 
@@ -184,12 +236,11 @@ impl Rejecter {
     #[cfg(test)]
     fn disabled() -> Self {
         Self {
-            v4: None,
-            v6: None,
-            icmp4: None,
-            icmp6: None,
+            inbound: Sockets::none(),
+            outbound: Sockets::none(),
             warned_send_failure: AtomicBool::new(false),
             inbound_budget: Budget::new(INBOUND_REJECTS_PER_SEC, INBOUND_REJECT_BURST),
+            held: Mutex::new(None),
         }
     }
 
@@ -199,6 +250,37 @@ impl Rejecter {
     /// `original` is the exact packet NFQUEUE handed us, needed for the
     /// TCP sequence arithmetic and the ICMP quotation.
     pub fn reject(&self, conn: &Connection, original: &[u8]) -> RejectOutcome {
+        self.reject_with(conn, original, || {
+            self.held_at(Instant::now(), held_addresses)
+        })
+    }
+
+    /// The host's addresses, from `read` when the copy taken at most
+    /// [`HELD_ADDRESSES_TTL`] before `now` is missing or stale.
+    fn held_at(&self, now: Instant, read: impl FnOnce() -> HeldAddresses) -> HeldAddresses {
+        let mut held = self.held.lock();
+        match &*held {
+            Some((at, list)) if now.saturating_duration_since(*at) < HELD_ADDRESSES_TTL => {
+                list.clone()
+            }
+            _ => {
+                let list = read();
+                *held = Some((now, list.clone()));
+                list
+            }
+        }
+    }
+
+    /// [`Rejecter::reject`] with the host's addresses supplied by `held`.
+    /// It is called after the unicast and protocol checks, and before the
+    /// inbound budget, so that refusals which will never be sent (to a
+    /// subnet broadcast, for one) do not spend it.
+    fn reject_with(
+        &self,
+        conn: &Connection,
+        original: &[u8],
+        held: impl FnOnce() -> HeldAddresses,
+    ) -> RejectOutcome {
         // Both endpoints have to be ordinary unicast addresses before a single
         // byte is forged. The destination because it is where the refusal
         // goes; the source because `IP_HDRINCL` means whatever is written
@@ -222,15 +304,33 @@ impl Rejecter {
             return RejectOutcome::Unsupported;
         }
 
+        let answer = match conn.protocol {
+            Protocol::Tcp => Self::reject_tcp,
+            Protocol::Udp => Self::reject_udp,
+            other => {
+                trace!(protocol = ?other, "no reject response defined; dropping only");
+                return RejectOutcome::Unsupported;
+            }
+        };
+
+        let Some(scope) = refusal_scope(conn, held) else {
+            trace!(
+                src = %conn.src_ip, dst = %conn.dst_ip,
+                "reject: no address of this host, or no single link, to answer from; dropping only"
+            );
+            return RejectOutcome::Unsupported;
+        };
+
         // Off-box refusals are budgeted; on-box ones are not.
         //
         // Outbound, the refusal goes to the local application that dialled,
-        // over loopback, and throttling it would turn the immediate refusal
-        // this feature exists for back into the timeout it replaces. Inbound,
-        // the refusal goes to whoever sent the packet - an address taken from
-        // the packet - so an attacker spoofing a victim's source address turns
-        // this daemon into a reflector. `nft reject` cannot be used that way
-        // because the kernel's `icmp_send` is governed by
+        // over loopback (checked above, and enforced again by nftables on
+        // `LOOPBACK_REJECT_MARK`), and throttling it would turn the immediate
+        // refusal this feature exists for back into the timeout it replaces.
+        // Inbound, the refusal goes to whoever sent the packet - an address
+        // taken from the packet - so an attacker spoofing a victim's source
+        // address turns this daemon into a reflector. `nft reject` cannot be
+        // used that way because the kernel's `icmp_send` is governed by
         // `net.ipv4.icmp_ratelimit`; a raw socket with `IP_HDRINCL` is not
         // governed by anything, so the budget has to be here.
         if conn.direction == Direction::Inbound && !self.inbound_budget.take() {
@@ -238,17 +338,20 @@ impl Rejecter {
             return RejectOutcome::RateLimited;
         }
 
-        match conn.protocol {
-            Protocol::Tcp => self.reject_tcp(conn, original),
-            Protocol::Udp => self.reject_udp(conn, original),
-            other => {
-                trace!(protocol = ?other, "no reject response defined; dropping only");
-                RejectOutcome::Unsupported
-            }
-        }
+        let sockets = match conn.direction {
+            Direction::Outbound => &self.outbound,
+            Direction::Inbound => &self.inbound,
+        };
+        answer(self, sockets, scope, conn, original)
     }
 
-    fn reject_tcp(&self, conn: &Connection, original: &[u8]) -> RejectOutcome {
+    fn reject_tcp(
+        &self,
+        sockets: &Sockets,
+        scope: u32,
+        conn: &Connection,
+        original: &[u8],
+    ) -> RejectOutcome {
         let Some(offset) = l4_offset(original) else {
             trace!("reject: cannot locate TCP header; dropping only");
             return RejectOutcome::Unsupported;
@@ -269,37 +372,48 @@ impl Rejecter {
             return RejectOutcome::Unsupported;
         };
         let socket = match conn.src_ip {
-            IpAddr::V4(_) => &self.v4,
-            IpAddr::V6(_) => &self.v6,
+            IpAddr::V4(_) => &sockets.v4,
+            IpAddr::V6(_) => &sockets.v6,
         };
-        self.emit(socket, conn.src_ip, &packet)
+        self.emit(socket, conn.src_ip, scope, &packet)
     }
 
-    fn reject_udp(&self, conn: &Connection, original: &[u8]) -> RejectOutcome {
+    fn reject_udp(
+        &self,
+        sockets: &Sockets,
+        scope: u32,
+        conn: &Connection,
+        original: &[u8],
+    ) -> RejectOutcome {
         let Some(packet) = build_icmp_port_unreachable(conn.dst_ip, conn.src_ip, original) else {
             trace!("reject: cannot quote the offending datagram; dropping only");
             return RejectOutcome::Unsupported;
         };
         let socket = match conn.src_ip {
-            IpAddr::V4(_) => &self.icmp4,
-            IpAddr::V6(_) => &self.icmp6,
+            IpAddr::V4(_) => &sockets.icmp4,
+            IpAddr::V6(_) => &sockets.icmp6,
         };
-        self.emit(socket, conn.src_ip, &packet)
+        self.emit(socket, conn.src_ip, scope, &packet)
     }
 
-    fn emit(&self, socket: &Option<OwnedFd>, dst: IpAddr, bytes: &[u8]) -> RejectOutcome {
+    fn emit(
+        &self,
+        socket: &Option<OwnedFd>,
+        dst: IpAddr,
+        scope: u32,
+        bytes: &[u8],
+    ) -> RejectOutcome {
         let Some(fd) = socket.as_ref() else {
             return RejectOutcome::Unavailable;
         };
-        match send_raw(fd, dst, bytes) {
+        match send_raw(fd, dst, scope, bytes) {
             Ok(()) => {
                 trace!(%dst, len = bytes.len(), "reject response injected");
                 RejectOutcome::Sent
             }
             Err(e) => {
                 // This sits on the per-packet path: an unroutable
-                // destination (or an IPv6 link-local one, which would need
-                // a scope id we do not carry) must not flood the log.
+                // destination must not flood the log.
                 if self.warned_send_failure.swap(true, Ordering::Relaxed) {
                     debug!(%dst, "sending reject response failed: {e}");
                 } else {
@@ -628,7 +742,7 @@ fn l4_offset(packet: &[u8]) -> Option<usize> {
 
 /// AF_INET raw socket with `IP_HDRINCL`, so the source address we write is
 /// the one that goes on the wire.
-fn open_raw_v4(protocol: libc::c_int) -> std::io::Result<OwnedFd> {
+fn open_raw_v4(protocol: libc::c_int, mark: u32) -> std::io::Result<OwnedFd> {
     // SAFETY: plain socket(2); the return value is checked before use and
     // ownership is transferred to OwnedFd exactly once.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, protocol) };
@@ -638,17 +752,8 @@ fn open_raw_v4(protocol: libc::c_int) -> std::io::Result<OwnedFd> {
     // SAFETY: fd is a freshly created, valid descriptor we own.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     set_flag(&fd, libc::IPPROTO_IP, libc::IP_HDRINCL)?;
-    set_socket_option(
-        &fd,
-        libc::SOL_SOCKET,
-        libc::SO_MARK,
-        REJECT_MARK as libc::c_int,
-    )?;
-    // Best effort: a kernel that refuses the filter still sends
-    // correctly, it just keeps paying for receives nobody reads.
-    if let Err(e) = drop_all_incoming(&fd) {
-        debug!("could not make the raw socket send-only: {e}");
-    }
+    set_socket_option(&fd, libc::SOL_SOCKET, libc::SO_MARK, mark as libc::c_int)?;
+    make_send_only(&fd, protocol);
     Ok(fd)
 }
 
@@ -657,7 +762,7 @@ fn open_raw_v4(protocol: libc::c_int) -> std::io::Result<OwnedFd> {
 /// routing, defeating the impersonation the refusal depends on; on an
 /// older kernel the setsockopt fails and this family degrades to
 /// drop-only, which is the honest outcome.
-fn open_raw_v6(protocol: libc::c_int) -> std::io::Result<OwnedFd> {
+fn open_raw_v6(protocol: libc::c_int, mark: u32) -> std::io::Result<OwnedFd> {
     // SAFETY: plain socket(2); see open_raw_v4.
     let fd = unsafe {
         libc::socket(
@@ -672,17 +777,8 @@ fn open_raw_v6(protocol: libc::c_int) -> std::io::Result<OwnedFd> {
     // SAFETY: fd is a freshly created, valid descriptor we own.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     set_flag(&fd, libc::IPPROTO_IPV6, libc::IPV6_HDRINCL)?;
-    set_socket_option(
-        &fd,
-        libc::SOL_SOCKET,
-        libc::SO_MARK,
-        REJECT_MARK as libc::c_int,
-    )?;
-    // Best effort: a kernel that refuses the filter still sends
-    // correctly, it just keeps paying for receives nobody reads.
-    if let Err(e) = drop_all_incoming(&fd) {
-        debug!("could not make the raw socket send-only: {e}");
-    }
+    set_socket_option(&fd, libc::SOL_SOCKET, libc::SO_MARK, mark as libc::c_int)?;
+    make_send_only(&fd, protocol);
     Ok(fd)
 }
 
@@ -690,9 +786,10 @@ fn open_raw_v6(protocol: libc::c_int) -> std::io::Result<OwnedFd> {
 ///
 /// Deliberately conservative: anything that is not a plain unicast address a
 /// host could hold and answer for is refused. A subnet-directed broadcast
-/// (`192.0.2.255` on a /24) cannot be recognised without knowing the mask and
-/// is not covered; the limited broadcast, every multicast group, the
-/// unspecified address and IPv4-mapped forms of all of those are.
+/// (`192.0.2.255` on a /24) cannot be recognised here without knowing the
+/// mask; [`Rejecter::reject`] refuses it because the host does not hold it.
+/// The limited broadcast, every multicast group, the unspecified address and
+/// IPv4-mapped forms of all of those are refused here.
 fn unicast_addressable(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => !(a.is_multicast() || a.is_broadcast() || a.is_unspecified()),
@@ -704,6 +801,99 @@ fn unicast_addressable(ip: IpAddr) -> bool {
             IpAddr::V6(v6) => !(v6.is_multicast() || v6.is_unspecified()),
         },
     }
+}
+
+/// Checks that the end of `conn` on this host is an address the host holds,
+/// and returns the IPv6 scope the refusal needs: 0, or the index of the
+/// interface that holds our link-local address when the refusal goes to a
+/// link-local address. `None` means no refusal may be sent.
+///
+/// The end on this host is the packet's source outbound (the refusal's
+/// destination) and its destination inbound (the refusal's source).
+/// `IPV6_FREEBIND` lets an unprivileged socket send from any source, so
+/// outbound this check is what keeps the refusal, and the datagram it quotes,
+/// from being routed off the machine. Inbound, a subnet-directed broadcast
+/// (`192.0.2.255` on a /24) is no address of ours, and answering it would put
+/// a martian source on the wire. `held` lists the host's addresses with their
+/// scope, and is called only when `ours` is not loopback.
+fn refusal_scope(conn: &Connection, held: impl FnOnce() -> HeldAddresses) -> Option<u32> {
+    let ours = match conn.direction {
+        Direction::Outbound => conn.src_ip,
+        Direction::Inbound => conn.dst_ip,
+    };
+    // The refusal always goes to the packet's sender.
+    let to = conn.src_ip;
+    if ours.is_loopback() {
+        // With route_localnet a remote peer can reach 127.0.0.1; a refusal
+        // sourced from there must not leave the host.
+        return to.is_loopback().then_some(0);
+    }
+    let scopes: Vec<u32> = held()
+        .into_iter()
+        .filter(|(ip, _)| *ip == ours)
+        .map(|(_, scope)| scope)
+        .collect();
+    let (&first, rest) = scopes.split_first()?;
+    match to {
+        // With scope 0 the kernel takes the first fe80::/64 route, which may
+        // be another link. Our own link-local address names the link the
+        // packet used; a global address does not, and one held on two links
+        // is ambiguous.
+        IpAddr::V6(a) if a.is_unicast_link_local() => {
+            (first != 0 && rest.iter().all(|&s| s == first)).then_some(first)
+        }
+        _ => Some(0),
+    }
+}
+
+/// The addresses this host holds, read fresh with getifaddrs(3), each with
+/// its IPv6 scope: the interface index for a link-local address, else 0.
+///
+/// A failure is logged and yields an empty list, so only loopback counts as
+/// ours and every other refusal degrades to a drop.
+fn held_addresses() -> HeldAddresses {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs stores a list head in `head`, freed below.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        debug!(
+            "reject: listing local addresses failed: {}",
+            std::io::Error::last_os_error()
+        );
+        return Vec::new();
+    }
+    let mut held = Vec::new();
+    let mut node = head;
+    while !node.is_null() {
+        // SAFETY: `node` is an element of the list getifaddrs returned, which
+        // lives until freeifaddrs below.
+        let ifa = unsafe { &*node };
+        if !ifa.ifa_addr.is_null() {
+            // SAFETY: a non-null ifa_addr points at a sockaddr whose family
+            // field names the sockaddr_* behind it; read_unaligned does not
+            // assume the allocation is aligned for the larger type.
+            match i32::from(unsafe { (*ifa.ifa_addr).sa_family }) {
+                libc::AF_INET => {
+                    let sin = unsafe {
+                        std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>())
+                    };
+                    held.push((IpAddr::from(sin.sin_addr.s_addr.to_ne_bytes()), 0));
+                }
+                libc::AF_INET6 => {
+                    let sin6 = unsafe {
+                        std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>())
+                    };
+                    // glibc and musl fill the scope for link-local
+                    // addresses only.
+                    held.push((IpAddr::from(sin6.sin6_addr.s6_addr), sin6.sin6_scope_id));
+                }
+                _ => {}
+            }
+        }
+        node = ifa.ifa_next;
+    }
+    // SAFETY: `head` came from a successful getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(head) };
+    held
 }
 
 /// A token bucket, monotonic and lock-light.
@@ -764,17 +954,36 @@ impl Budget {
 const INBOUND_REJECTS_PER_SEC: u32 = 20;
 const INBOUND_REJECT_BURST: u32 = 20;
 
+/// Best effort: a kernel that refuses a filter still sends correctly, it just
+/// keeps paying for receives nobody reads.
+fn make_send_only(fd: &OwnedFd, protocol: libc::c_int) {
+    if let Err(e) = drop_all_incoming(fd) {
+        debug!("could not make the raw socket send-only: {e}");
+    }
+    let icmp_level = match protocol {
+        libc::IPPROTO_ICMP => libc::SOL_RAW,
+        libc::IPPROTO_ICMPV6 => libc::SOL_ICMPV6,
+        _ => return,
+    };
+    if let Err(e) = block_every_icmp_type(fd, icmp_level) {
+        debug!("could not set the ICMP type filter on the raw socket: {e}");
+    }
+}
+
 /// Refuses every packet the kernel would otherwise queue on a raw socket.
 ///
 /// A `SOCK_RAW` socket bound to a protocol receives a *copy of every packet of
 /// that protocol delivered to this host*, whether or not anyone reads it -
-/// `IP_HDRINCL` governs sends and nothing else. These four sockets exist only
-/// to send, and are never read, so without this every inbound TCP segment and
-/// every ICMP packet on the machine paid an `skb_clone` and an enqueue into a
-/// buffer that could only ever fill and drop. A one-instruction classic BPF
-/// filter that returns 0 is the standard way to say "send-only": the kernel
-/// drops the packet before the clone. `SO_RCVBUF` would only shrink the waste,
-/// and `shutdown(SHUT_RD)` is not honoured for raw sockets.
+/// `IP_HDRINCL` governs sends and nothing else. These eight sockets, four per
+/// mark, exist only to send and are never read. A one-instruction classic BPF
+/// filter that returns 0 is the standard way to say "send-only". It does not
+/// save the clone: `raw_v4_input` and `ipv6_raw_deliver` clone the packet for
+/// each matching socket, and the filter runs afterwards, in
+/// `sock_queue_rcv_skb`. What it saves is the enqueue into a buffer that could
+/// only fill and drop. So every TCP segment the host receives costs one
+/// `skb_clone` per TCP raw socket of its family, two with both marks; ICMP is
+/// spared by [`block_every_icmp_type`]. `SO_RCVBUF` would only shrink the
+/// waste, and `shutdown(SHUT_RD)` is not honoured for raw sockets.
 fn drop_all_incoming(fd: &OwnedFd) -> std::io::Result<()> {
     // BPF_RET | BPF_K with k = 0: "accept 0 bytes of this packet", i.e. drop.
     let mut insns = [libc::sock_filter {
@@ -797,6 +1006,34 @@ fn drop_all_incoming(fd: &OwnedFd) -> std::io::Result<()> {
             libc::SO_ATTACH_FILTER,
             (&prog as *const libc::sock_fprog).cast(),
             std::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Blocks every ICMP type on an ICMP raw socket: `ICMP_FILTER` at `SOL_RAW`
+/// for IPv4, `ICMPV6_FILTER` at `SOL_ICMPV6` for IPv6. The kernel checks this
+/// filter before it clones the packet for the socket. IPv4 filters only types
+/// below 32; the rarer others are still cloned and then dropped by the BPF
+/// filter.
+fn block_every_icmp_type(fd: &OwnedFd, level: libc::c_int) -> std::io::Result<()> {
+    /// `ICMP_FILTER` (linux/icmp.h) and `ICMPV6_FILTER` (linux/icmpv6.h).
+    const FILTER: libc::c_int = 1;
+    // Bit set = type blocked. Eight words cover the 256 ICMPv6 types; the
+    // kernel copies no more than its filter struct holds, one word for IPv4.
+    let blocked = [u32::MAX; 8];
+    // SAFETY: fd is valid and owned; `blocked` outlives the call and the
+    // length passed is its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            level,
+            FILTER,
+            blocked.as_ptr().cast(),
+            std::mem::size_of_val(&blocked) as libc::socklen_t,
         )
     };
     if rc < 0 {
@@ -832,10 +1069,10 @@ fn set_socket_option(
     Ok(())
 }
 
-/// Hands a fully built IP packet to the kernel for routing. `dst` only
-/// selects the route - the addresses that go on the wire are the ones
-/// inside `bytes`.
-fn send_raw(fd: &OwnedFd, dst: IpAddr, bytes: &[u8]) -> std::io::Result<()> {
+/// Hands a fully built IP packet to the kernel for routing. `dst` and, for
+/// IPv6, `scope` only select the route - the addresses that go on the wire
+/// are the ones inside `bytes`.
+fn send_raw(fd: &OwnedFd, dst: IpAddr, scope: u32, bytes: &[u8]) -> std::io::Result<()> {
     let sent = match dst {
         IpAddr::V4(v4) => {
             // SAFETY: an all-zero sockaddr_in is valid; every field we
@@ -864,10 +1101,10 @@ fn send_raw(fd: &OwnedFd, dst: IpAddr, bytes: &[u8]) -> std::io::Result<()> {
             addr.sin6_addr = libc::in6_addr {
                 s6_addr: v6.octets(),
             };
-            // sin6_scope_id stays 0: a link-local destination would need
-            // the ingress ifindex, which the queue metadata does not carry
-            // through to here. Such sends fail with EINVAL and are logged
-            // once, rather than being silently mis-routed.
+            // A link-local destination needs its interface: with scope 0
+            // the kernel does not fail, it takes the first fe80::/64 route.
+            // `refusal_scope` supplies it, or refuses to send.
+            addr.sin6_scope_id = scope;
             // SAFETY: bytes is a valid initialized buffer of the stated
             // length and addr outlives the call.
             unsafe {
@@ -903,20 +1140,35 @@ mod tests {
     /// Any process can set a socket mark, so the shipped snippet may accept
     /// on a mark only together with root ownership, and only for this
     /// module's refusals. A Fast Allow style `meta mark ... accept` must not
-    /// come back.
+    /// come back, and the outbound refusal mark must stay on loopback.
     #[test]
     fn the_snippet_accepts_marks_only_for_root_refusals() {
         let snippet = include_str!("../../../packaging/systemd/nftables-snippet.conf");
-        let exception = format!("meta skuid 0 meta mark {REJECT_MARK:#x} ");
-        let marked: Vec<&str> = snippet
+        let inbound = format!("meta skuid 0 meta mark {REJECT_MARK:#x} ");
+        let outbound = format!("oifname \"lo\" meta skuid 0 meta mark {LOOPBACK_REJECT_MARK:#x} ");
+        let guard = format!("meta mark {LOOPBACK_REJECT_MARK:#x} oifname != \"lo\" drop");
+        let rules: Vec<&str> = snippet
             .lines()
             .map(str::trim)
-            .filter(|l| !l.starts_with('#') && l.contains("mark"))
-            .filter(|l| !matches!(*l, "set fast_allow {" | "type mark"))
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .collect();
-        assert_eq!(marked.len(), 3, "{marked:#?}");
+        // A refusal that matches a known flow is `ct state established` or
+        // `related`, and those accepts would let it out on any interface.
+        let guard_at = rules.iter().position(|l| *l == guard).expect(&guard);
+        let first_ct = rules.iter().position(|l| l.starts_with("ct state"));
+        assert!(Some(guard_at) < first_ct, "{rules:#?}");
+        let marked: Vec<&str> = rules
+            .into_iter()
+            .filter(|l| l.contains("mark") && *l != guard)
+            .collect();
+        assert_eq!(marked.len(), 6, "{marked:#?}");
+        let from_loopback = marked.iter().filter(|l| l.starts_with(&outbound)).count();
+        assert_eq!(from_loopback, 3, "{marked:#?}");
         for line in marked {
-            assert!(line.starts_with(&exception), "{line}");
+            assert!(
+                line.starts_with(&inbound) || line.starts_with(&outbound),
+                "{line}"
+            );
             assert!(
                 line.ends_with("tcp flags & rst == rst accept")
                     || line.ends_with("type destination-unreachable accept"),
@@ -1004,6 +1256,17 @@ mod tests {
         Connection::new(protocol, Direction::Inbound, peer, PEER_PORT, us, APP_PORT)
     }
 
+    /// The address inbound tests use for this host.
+    const US: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
+
+    /// Rejects as if this host held `APP`, `APP6` and `US`, so the
+    /// local-address check passes and the check under test decides.
+    fn reject_here(r: &Rejecter, c: &Connection, packet: &[u8]) -> RejectOutcome {
+        r.reject_with(c, packet, || {
+            vec![(APP.into(), 0), (APP6.into(), 2), (US.into(), 0)]
+        })
+    }
+
     // ---- who may appear on a forged refusal ----
 
     #[test]
@@ -1057,20 +1320,174 @@ mod tests {
             "192.0.2.50".parse().unwrap(),
             "224.0.0.251".parse().unwrap(),
         );
-        assert_eq!(r.reject(&c, &udp), RejectOutcome::Unsupported);
+        assert_eq!(reject_here(&r, &c, &udp), RejectOutcome::Unsupported);
         // The same peer to our real address gets past the guard and stops at
         // the missing socket, which is the next check along.
-        let c = inbound(
-            Protocol::Udp,
-            "192.0.2.50".parse().unwrap(),
-            "192.0.2.10".parse().unwrap(),
+        let c = inbound(Protocol::Udp, "192.0.2.50".parse().unwrap(), US.into());
+        assert_eq!(reject_here(&r, &c, &udp), RejectOutcome::Unavailable);
+    }
+
+    #[test]
+    fn a_subnet_broadcast_is_never_answered() {
+        // NetBIOS or LAN-sync datagrams sent to 192.0.2.255 on a /24. The
+        // address passes `unicast_addressable` (the mask is unknown there),
+        // but this host does not hold it, so no refusal is sourced from it.
+        let r = Rejecter::disabled();
+        let udp = ipv4_packet(17, &udp_header(0));
+        let peer: IpAddr = "192.0.2.50".parse().unwrap();
+        let broadcast = inbound(Protocol::Udp, peer, "192.0.2.255".parse().unwrap());
+        for _ in 0..(INBOUND_REJECT_BURST * 2) {
+            assert_eq!(
+                reject_here(&r, &broadcast, &udp),
+                RejectOutcome::Unsupported
+            );
+        }
+        // Those were refused before the budget, so a refusal to our own
+        // address still has its whole burst.
+        assert_eq!(
+            reject_here(&r, &inbound(Protocol::Udp, peer, US.into()), &udp),
+            RejectOutcome::Unavailable
         );
-        assert_eq!(r.reject(&c, &udp), RejectOutcome::Unavailable);
+
+        // The same martian source from loopback: with route_localnet a remote
+        // peer can reach 127.0.0.1, and loopback answers loopback only.
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let lo2: IpAddr = "127.0.0.2".parse().unwrap();
+        let held = || vec![(lo, 0)];
+        assert_eq!(refusal_scope(&inbound(Protocol::Udp, peer, lo), held), None);
+        assert_eq!(
+            refusal_scope(&inbound(Protocol::Udp, lo2, lo), held),
+            Some(0)
+        );
+        assert_eq!(refusal_scope(&conn(Protocol::Udp, lo, lo2), held), Some(0));
+    }
+
+    #[test]
+    fn an_outbound_refusal_goes_only_to_an_address_this_host_holds() {
+        // An unprivileged IPv6 socket with IPV6_FREEBIND can send from an
+        // address the host does not hold. The refusal would go to that
+        // address, quoting up to 1232 bytes of the datagram, and leave the
+        // machine.
+        let r = Rejecter::disabled();
+        let udp6 = ipv6_packet(17, &[udp_header(1200), vec![0xab; 1200]].concat());
+        let forged: IpAddr = "2001:db8:ffff::5".parse().unwrap();
+        let peer: IpAddr = "2001:db8::1".parse().unwrap();
+        let flow = conn(Protocol::Udp, forged, peer);
+        assert_eq!(
+            r.reject_with(&flow, &udp6, || vec![(APP6.into(), 2)]),
+            RejectOutcome::Unsupported
+        );
+        // The live address list does not hold a documentation address either.
+        assert_eq!(r.reject(&flow, &udp6), RejectOutcome::Unsupported);
+        let tcp6 = ipv6_packet(6, &tcp_header(7, 0, TCP_FLAG_SYN));
+        assert_eq!(
+            r.reject_with(&conn(Protocol::Tcp, forged, peer), &tcp6, Vec::new),
+            RejectOutcome::Unsupported
+        );
+
+        // The same flow from an address the host holds reaches the socket
+        // stage, and loopback counts as held without being listed.
+        assert_eq!(
+            r.reject_with(&flow, &udp6, || vec![(forged, 0)]),
+            RejectOutcome::Unavailable
+        );
+        let lo = conn(Protocol::Udp, Ipv6Addr::LOCALHOST.into(), peer);
+        assert_eq!(
+            r.reject_with(&lo, &udp6, Vec::new),
+            RejectOutcome::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_link_local_refusal_names_the_link_its_address_belongs_to() {
+        let peer: IpAddr = "fe80::99".parse().unwrap();
+        let ours: IpAddr = "fe80::1".parse().unwrap();
+        let global: IpAddr = "2001:db8::10".parse().unwrap();
+        let held = || vec![(ours, 3), (global, 0)];
+
+        // To or from our link-local address: the link that holds it.
+        assert_eq!(
+            refusal_scope(&inbound(Protocol::Udp, peer, ours), held),
+            Some(3)
+        );
+        assert_eq!(
+            refusal_scope(&conn(Protocol::Udp, ours, peer), held),
+            Some(3)
+        );
+        // A link-local peer that addressed our global address: nothing names
+        // the link, and scope 0 would take whichever fe80::/64 route is first.
+        assert_eq!(
+            refusal_scope(&inbound(Protocol::Udp, peer, global), held),
+            None
+        );
+        // The same link-local address on two links is ambiguous.
+        assert_eq!(
+            refusal_scope(&inbound(Protocol::Udp, peer, ours), || {
+                vec![(ours, 3), (ours, 4)]
+            }),
+            None
+        );
+        // A refusal to a global address needs no scope.
+        let far: IpAddr = "2001:db8::99".parse().unwrap();
+        assert_eq!(
+            refusal_scope(&inbound(Protocol::Udp, far, global), held),
+            Some(0)
+        );
+
+        // Through the rejecter: the unpinned case is drop-only, the pinned
+        // one reaches the socket stage.
+        let r = Rejecter::disabled();
+        let udp6 = ipv6_packet(17, &udp_header(0));
+        assert_eq!(
+            r.reject_with(&inbound(Protocol::Udp, peer, global), &udp6, held),
+            RejectOutcome::Unsupported
+        );
+        assert_eq!(
+            r.reject_with(&inbound(Protocol::Udp, peer, ours), &udp6, held),
+            RejectOutcome::Unavailable
+        );
+    }
+
+    #[test]
+    fn held_link_local_addresses_carry_their_interface() {
+        // `refusal_scope` relies on getifaddrs filling sin6_scope_id for
+        // link-local addresses. On a host with none this checks nothing.
+        for (ip, scope) in held_addresses() {
+            if let IpAddr::V6(v6) = ip {
+                assert_eq!(v6.is_unicast_link_local(), scope != 0, "{ip} scope {scope}");
+            }
+        }
+    }
+
+    #[test]
+    fn outbound_refusals_use_the_loopback_sockets() {
+        // Raw sockets need CAP_NET_RAW, so a UDP socket stands in for one: a
+        // sendto to port 0 fails with EINVAL, which shows that this socket was
+        // picked without anything being sent.
+        fn stand_in() -> Option<OwnedFd> {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+            Some(OwnedFd::from(s))
+        }
+        let syn = ipv4_packet(6, &tcp_header(7, 0, TCP_FLAG_SYN));
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let other: IpAddr = "127.0.0.2".parse().unwrap();
+        let outbound_flow = conn(Protocol::Tcp, lo, other);
+        let inbound_flow = inbound(Protocol::Tcp, other, lo);
+
+        let mut r = Rejecter::disabled();
+        r.outbound.v4 = stand_in();
+        assert_eq!(r.reject(&outbound_flow, &syn), RejectOutcome::SendFailed);
+        assert_eq!(r.reject(&inbound_flow, &syn), RejectOutcome::Unavailable);
+
+        let mut r = Rejecter::disabled();
+        r.inbound.v4 = stand_in();
+        assert_eq!(r.reject(&outbound_flow, &syn), RejectOutcome::Unavailable);
+        assert_eq!(r.reject(&inbound_flow, &syn), RejectOutcome::SendFailed);
     }
 
     #[test]
     fn the_send_only_filter_really_drops_what_arrives() {
-        // `drop_all_incoming` is what stops four raw sockets receiving a copy
+        // `drop_all_incoming` is what stops eight raw sockets queueing a copy
         // of every TCP segment and every ICMP packet on the machine for the
         // daemon's whole life. It cannot be exercised on a raw socket without
         // CAP_NET_RAW, but `SO_ATTACH_FILTER` is not raw-specific: a UDP
@@ -1131,7 +1548,7 @@ mod tests {
     #[test]
     fn only_refusals_that_leave_the_machine_are_budgeted() {
         let peer: IpAddr = "192.0.2.50".parse().unwrap();
-        let us: IpAddr = "192.0.2.10".parse().unwrap();
+        let us: IpAddr = US.into();
         let udp = ipv4_packet(17, &udp_header(0));
 
         // Outbound refusals go to the local application over loopback and are
@@ -1140,7 +1557,7 @@ mod tests {
         let r = Rejecter::disabled();
         for i in 0..(INBOUND_REJECT_BURST * 4) {
             assert_eq!(
-                r.reject(&conn(Protocol::Udp, us, peer), &udp),
+                reject_here(&r, &conn(Protocol::Udp, us, peer), &udp),
                 RejectOutcome::Unavailable,
                 "outbound refusal {i} must not be budgeted"
             );
@@ -1151,16 +1568,54 @@ mod tests {
         let r = Rejecter::disabled();
         for i in 0..INBOUND_REJECT_BURST {
             assert_eq!(
-                r.reject(&inbound(Protocol::Udp, peer, us), &udp),
+                reject_here(&r, &inbound(Protocol::Udp, peer, us), &udp),
                 RejectOutcome::Unavailable,
                 "inbound refusal {i} is within the burst"
             );
         }
         assert_eq!(
-            r.reject(&inbound(Protocol::Udp, peer, us), &udp),
+            reject_here(&r, &inbound(Protocol::Udp, peer, us), &udp),
             RejectOutcome::RateLimited,
             "past the burst the refusal is dropped, not sent"
         );
+    }
+
+    #[test]
+    fn a_reject_flood_reads_the_host_addresses_once_per_interval() {
+        // getifaddrs is a netlink dump on the packet thread. Run per refusal,
+        // a ping flood or a SYN scan judged Reject capped the whole queue.
+        let r = Rejecter::disabled();
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            vec![(IpAddr::from(US), 0)]
+        };
+        let t0 = Instant::now();
+        let peer: IpAddr = "192.0.2.50".parse().unwrap();
+
+        // No refusal exists for ICMP, and that is known without the list.
+        let echo = ipv4_packet(IPPROTO_ICMP, &[8, 0, 0, 0, 0, 0, 0, 0]);
+        let ping = inbound(Protocol::Icmp, peer, US.into());
+        assert_eq!(
+            r.reject_with(&ping, &echo, || r.held_at(t0, read)),
+            RejectOutcome::Unsupported
+        );
+        assert_eq!(reads.get(), 0);
+
+        // A flood well past the inbound budget, within one interval, reads
+        // the list once.
+        let udp = ipv4_packet(17, &udp_header(0));
+        let flood = inbound(Protocol::Udp, peer, US.into());
+        let outcomes: Vec<RejectOutcome> = (0..INBOUND_REJECT_BURST * 3)
+            .map(|_| r.reject_with(&flood, &udp, || r.held_at(t0, read)))
+            .collect();
+        assert!(outcomes.contains(&RejectOutcome::Unavailable));
+        assert!(outcomes.contains(&RejectOutcome::RateLimited));
+        assert_eq!(reads.get(), 1);
+
+        // The next interval reads it again.
+        r.reject_with(&flood, &udp, || r.held_at(t0 + HELD_ADDRESSES_TTL, read));
+        assert_eq!(reads.get(), 2);
     }
 
     // ---- checksum helper ----
@@ -1253,7 +1708,8 @@ mod tests {
         // missing socket.
         let rejecter = Rejecter::disabled();
         assert_eq!(
-            rejecter.reject(
+            reject_here(
+                &rejecter,
                 &conn(Protocol::Tcp, IpAddr::V4(APP), IpAddr::V4(PEER)),
                 &ipv4_packet(6, &tcp_header(1, 0, TCP_FLAG_RST))
             ),
@@ -1539,7 +1995,8 @@ mod tests {
         let rejecter = Rejecter::disabled();
         let tcp = ipv4_packet(6, &tcp_header(7, 0, TCP_FLAG_SYN));
         assert_eq!(
-            rejecter.reject(
+            reject_here(
+                &rejecter,
                 &conn(Protocol::Tcp, IpAddr::V4(APP), IpAddr::V4(PEER)),
                 &tcp
             ),
@@ -1548,7 +2005,8 @@ mod tests {
 
         let udp = ipv4_packet(17, &udp_header(0));
         assert_eq!(
-            rejecter.reject(
+            reject_here(
+                &rejecter,
                 &conn(Protocol::Udp, IpAddr::V4(APP), IpAddr::V4(PEER)),
                 &udp
             ),
@@ -1557,7 +2015,8 @@ mod tests {
 
         let tcp6 = ipv6_packet(6, &tcp_header(7, 0, TCP_FLAG_SYN));
         assert_eq!(
-            rejecter.reject(
+            reject_here(
+                &rejecter,
                 &conn(Protocol::Tcp, IpAddr::V6(APP6), IpAddr::V6(PEER6)),
                 &tcp6
             ),
@@ -1573,7 +2032,8 @@ mod tests {
         // socket is even consulted.
         for protocol in [Protocol::Icmp, Protocol::Other(50), Protocol::Other(132)] {
             assert_eq!(
-                rejecter.reject(
+                reject_here(
+                    &rejecter,
                     &conn(protocol, IpAddr::V4(APP), IpAddr::V4(PEER)),
                     &ipv4_packet(1, &[0u8; 8])
                 ),
@@ -1590,14 +2050,19 @@ mod tests {
         // conformant sequence numbers, so no RST is attempted.
         let truncated = ipv4_packet(6, &[0u8; 8]);
         assert_eq!(
-            rejecter.reject(
+            reject_here(
+                &rejecter,
                 &conn(Protocol::Tcp, IpAddr::V4(APP), IpAddr::V4(PEER)),
                 &truncated
             ),
             RejectOutcome::Unsupported
         );
         assert_eq!(
-            rejecter.reject(&conn(Protocol::Tcp, IpAddr::V4(APP), IpAddr::V4(PEER)), &[]),
+            reject_here(
+                &rejecter,
+                &conn(Protocol::Tcp, IpAddr::V4(APP), IpAddr::V4(PEER)),
+                &[]
+            ),
             RejectOutcome::Unsupported
         );
     }
