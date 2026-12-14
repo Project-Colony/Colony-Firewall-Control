@@ -361,21 +361,7 @@ fn exe_scope(ev: &proto::PromptEvent) -> Option<proto::RuleScope> {
     }
     Some(proto::RuleScope {
         exe_path: p.exe.clone(),
-        exe_sha256: String::new(),
-        parent_exe: String::new(),
-        uid: 0,
-        has_uid: false,
-        dst_host: String::new(),
-        dst_net: String::new(),
-        dst_port: 0,
-        has_dst_port: false,
-        protocol: 0,
-        has_protocol: false,
-        direction: 0,
-        has_direction: false,
-        src_net: String::new(),
-        src_port: 0,
-        has_src_port: false,
+        ..Default::default()
     })
 }
 
