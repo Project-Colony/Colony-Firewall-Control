@@ -396,40 +396,28 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
         None => labeled_input(t("editor_name"), &ed.name, Message::EditorName, "ui-added"),
     };
 
-    let action_pick = pick_list(
-        [
-            ActionOption::Allow,
-            ActionOption::Deny,
-            ActionOption::Reject,
-        ],
-        Some(ActionOption::from(ed.action)),
-        |a| Message::EditorAction(a.into()),
-    )
+    let action_pick = pick_list(ACTIONS, selected(&ACTIONS, ed.action), |c| {
+        Message::EditorAction(c.0)
+    })
+    .placeholder(t("editor_not_listed"))
     .font(colony_ui::ui_font())
     .text_size(sz(13));
     // Once is intentionally absent: the daemon rejects a persisted Once
     // rule, so offering it here would only produce an error.
-    let duration_pick = pick_list(
-        if ed.duration == proto::Duration::Seconds {
-            vec![DurationOption::Seconds, DurationOption::UntilRestart]
-        } else {
-            vec![DurationOption::UntilRestart, DurationOption::Always]
-        },
-        Some(DurationOption::from(ed.duration)),
-        |d| Message::EditorDuration(d.into()),
-    )
-    .font(colony_ui::ui_font())
-    .text_size(sz(13));
-    let protocol_pick = pick_list(
-        [
-            ProtoOption::Any,
-            ProtoOption::Tcp,
-            ProtoOption::Udp,
-            ProtoOption::Icmp,
-        ],
-        Some(ProtoOption::from(ed.protocol)),
-        |p| Message::EditorProtocol(p.into()),
-    )
+    let durations = if ed.duration == proto::Duration::Seconds {
+        vec![TIMED, UNTIL_RESTART]
+    } else {
+        vec![UNTIL_RESTART, ALWAYS]
+    };
+    let duration_now = selected(&durations, ed.duration);
+    let duration_pick = pick_list(durations, duration_now, |c| Message::EditorDuration(c.0))
+        .placeholder(t("editor_not_listed"))
+        .font(colony_ui::ui_font())
+        .text_size(sz(13));
+    let protocol_pick = pick_list(PROTOCOLS, selected(&PROTOCOLS, ed.protocol), |c| {
+        Message::EditorProtocol(c.0)
+    })
+    .placeholder(t("editor_not_listed"))
     .font(colony_ui::ui_font())
     .text_size(sz(13));
 
@@ -564,131 +552,67 @@ fn labeled<'a>(field: Element<'a, Message>, label: &'a str, width: f32) -> Eleme
     .into()
 }
 
-/// Wraps Option<proto::Protocol> so iced's pick_list can show "Any".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProtoOption {
-    Any,
-    Tcp,
-    Udp,
-    Icmp,
-}
+/// A pick-list entry: a proto value and the i18n key of its label. The
+/// proto enums live in another crate, so they cannot implement `Display`
+/// here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Choice<T>(T, &'static str);
 
-impl From<Option<proto::Protocol>> for ProtoOption {
-    fn from(v: Option<proto::Protocol>) -> Self {
-        match v {
-            None => ProtoOption::Any,
-            Some(proto::Protocol::Tcp) => ProtoOption::Tcp,
-            Some(proto::Protocol::Udp) => ProtoOption::Udp,
-            Some(proto::Protocol::Icmp) => ProtoOption::Icmp,
-            _ => ProtoOption::Any,
-        }
-    }
-}
-
-impl From<ProtoOption> for Option<proto::Protocol> {
-    fn from(v: ProtoOption) -> Self {
-        match v {
-            ProtoOption::Any => None,
-            ProtoOption::Tcp => Some(proto::Protocol::Tcp),
-            ProtoOption::Udp => Some(proto::Protocol::Udp),
-            ProtoOption::Icmp => Some(proto::Protocol::Icmp),
-        }
-    }
-}
-
-impl std::fmt::Display for ProtoOption {
+impl<T> std::fmt::Display for Choice<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            ProtoOption::Any => t("protocol_any"),
-            ProtoOption::Tcp => "TCP",
-            ProtoOption::Udp => "UDP",
-            ProtoOption::Icmp => "ICMP",
-        })
+        f.write_str(t(self.1))
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActionOption {
-    Allow,
-    Deny,
-    Reject,
-}
+const ACTIONS: [Choice<proto::Action>; 3] = [
+    Choice(proto::Action::Allow, "option_allow"),
+    Choice(proto::Action::Deny, "option_deny"),
+    Choice(proto::Action::Reject, "option_reject"),
+];
+const PROTOCOLS: [Choice<Option<proto::Protocol>>; 4] = [
+    Choice(None, "protocol_any"),
+    Choice(Some(proto::Protocol::Tcp), "protocol_tcp"),
+    Choice(Some(proto::Protocol::Udp), "protocol_udp"),
+    Choice(Some(proto::Protocol::Icmp), "protocol_icmp"),
+];
+const TIMED: Choice<proto::Duration> = Choice(proto::Duration::Seconds, "option_timed");
+const UNTIL_RESTART: Choice<proto::Duration> =
+    Choice(proto::Duration::UntilRestart, "option_until_restart");
+const ALWAYS: Choice<proto::Duration> = Choice(proto::Duration::Always, "option_always");
 
-impl From<proto::Action> for ActionOption {
-    fn from(v: proto::Action) -> Self {
-        match v {
-            proto::Action::Deny => ActionOption::Deny,
-            proto::Action::Reject => ActionOption::Reject,
-            _ => ActionOption::Allow,
-        }
-    }
-}
-
-impl From<ActionOption> for proto::Action {
-    fn from(v: ActionOption) -> Self {
-        match v {
-            ActionOption::Allow => proto::Action::Allow,
-            ActionOption::Deny => proto::Action::Deny,
-            ActionOption::Reject => proto::Action::Reject,
-        }
-    }
-}
-
-impl std::fmt::Display for ActionOption {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            ActionOption::Allow => t("option_allow"),
-            ActionOption::Deny => t("option_deny"),
-            ActionOption::Reject => t("option_reject"),
-        })
-    }
-}
-
-/// Shared with the prompt cards, which offer the same three choices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DurationOption {
-    Seconds,
-    Once,
-    UntilRestart,
-    Always,
-}
-
-impl From<proto::Duration> for DurationOption {
-    fn from(v: proto::Duration) -> Self {
-        match v {
-            proto::Duration::Seconds => DurationOption::Seconds,
-            proto::Duration::Once => DurationOption::Once,
-            proto::Duration::UntilRestart => DurationOption::UntilRestart,
-            _ => DurationOption::Always,
-        }
-    }
-}
-
-impl From<DurationOption> for proto::Duration {
-    fn from(v: DurationOption) -> Self {
-        match v {
-            DurationOption::Seconds => proto::Duration::Seconds,
-            DurationOption::Once => proto::Duration::Once,
-            DurationOption::UntilRestart => proto::Duration::UntilRestart,
-            DurationOption::Always => proto::Duration::Always,
-        }
-    }
-}
-
-impl std::fmt::Display for DurationOption {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            DurationOption::Seconds => t("option_timed"),
-            DurationOption::Once => t("option_once"),
-            DurationOption::UntilRestart => t("option_until_restart"),
-            DurationOption::Always => t("option_always"),
-        })
-    }
+/// The entry for `value`, or none: a value the list does not offer (a
+/// stored `other` protocol, an unset action) must not be shown under another
+/// entry's label. The picker shows "(not listed)" for it, and Save sends it
+/// back unchanged.
+fn selected<T: Copy + PartialEq>(choices: &[Choice<T>], value: T) -> Option<Choice<T>> {
+    choices.iter().copied().find(|c| c.0 == value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_the_list_does_not_offer_is_not_shown_as_another() {
+        assert_eq!(
+            selected(&PROTOCOLS, Some(proto::Protocol::Other)),
+            None,
+            "Save sends Other back; the picker must not say Any"
+        );
+        assert_eq!(
+            selected(&PROTOCOLS, None).map(|c| c.to_string()),
+            Some("Any".to_string())
+        );
+        assert_eq!(selected(&ACTIONS, proto::Action::Unspecified), None);
+        assert_eq!(
+            selected(&ACTIONS, proto::Action::Reject).map(|c| c.to_string()),
+            Some("Reject".to_string())
+        );
+        assert_eq!(
+            selected(&[UNTIL_RESTART, ALWAYS], proto::Duration::Seconds),
+            None
+        );
+    }
 
     const fn by(key: SortKey, desc: bool) -> RuleSort {
         RuleSort { key, desc }
