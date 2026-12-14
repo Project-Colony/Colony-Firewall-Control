@@ -116,6 +116,31 @@ fn heal_stored_rule(rule: &mut Rule) -> Vec<&'static str> {
     healed
 }
 
+/// Fields of a stored rule, top level and `scope`, that this build does not
+/// know and that are set (not null). `json` is the row `rule` was parsed
+/// from; serde ignores unknown fields, and this build serializes every
+/// field it knows.
+fn unknown_fields(json: &str, rule: &Rule) -> Vec<String> {
+    let (Ok(stored), Ok(known)) = (
+        serde_json::from_str::<serde_json::Value>(json),
+        serde_json::to_value(rule),
+    ) else {
+        return Vec::new();
+    };
+    let extra = |stored: &serde_json::Value, known: &serde_json::Value, prefix: &str| {
+        stored
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, v)| !v.is_null() && known.get(k.as_str()).is_none())
+            .map(|(k, _)| format!("{prefix}{k}"))
+            .collect::<Vec<_>>()
+    };
+    let mut fields = extra(&stored, &known, "");
+    fields.extend(extra(&stored["scope"], &known["scope"], "scope."));
+    fields
+}
+
 /// Why a stored rule must not be applied, or `None` when it may be.
 ///
 /// The API validation gates, except legacy hostname rules: those remain
@@ -326,7 +351,33 @@ impl RuleStore {
                         );
                         healed_ids.push(id.clone());
                     }
-                    if let Some(reason) = quarantine_reason(&rule) {
+                    let unknown = unknown_fields(&json, &rule);
+                    let reason = quarantine_reason(&rule).or_else(|| {
+                        // Parsing dropped these, and a newer build adds
+                        // fields to narrow rules. A refusal without one only
+                        // refuses more; a legacy hostname rule never grants.
+                        (rule.action == cfc_core::Action::Allow
+                            && rule.scope.dst_host.is_none()
+                            && !unknown.is_empty())
+                        .then(|| {
+                            format!(
+                                "carries fields this build does not know ({}); \
+                                 without them the Allow could admit more than \
+                                 it says",
+                                unknown.join(", ")
+                            )
+                        })
+                    });
+                    if reason.is_none() && !unknown.is_empty() {
+                        tracing::warn!(
+                            rule_id = %id,
+                            rule_name = %rule.name,
+                            fields = ?unknown,
+                            "stored rule carries fields this build does not \
+                             know; it is applied without them"
+                        );
+                    }
+                    if let Some(reason) = reason {
                         // One warning per rule, naming it and saying why, in
                         // the gate's own words. A quarantine with no log line
                         // is indistinguishable from the rule silently
@@ -533,15 +584,26 @@ impl RuleStore {
                 .query_row(rusqlite::params![&id_str], |row| row.get(0))
                 .ok();
             let Some(json) = row else { continue };
-            let mut rule: Rule = match serde_json::from_str(&json) {
-                Ok(r) => r,
+            // Only `hit_count` is touched. A round trip through `Rule` would
+            // drop every field a newer build wrote, and with it a predicate.
+            let mut data: serde_json::Value = match serde_json::from_str(&json) {
+                Ok(v) => v,
                 Err(e) => {
                     tracing::warn!("skipping hit merge for {id}: bad JSON: {e}");
                     continue;
                 }
             };
-            rule.hit_count = rule.hit_count.saturating_add(*extra);
-            let new_json = serde_json::to_string(&rule)?;
+            let Some(fields) = data.as_object_mut() else {
+                tracing::warn!("skipping hit merge for {id}: stored rule is not an object");
+                continue;
+            };
+            let count = fields
+                .get("hit_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                .saturating_add(*extra);
+            fields.insert("hit_count".into(), count.into());
+            let new_json = serde_json::to_string(&data)?;
             tx.prepare_cached("UPDATE rules SET data = ?2 WHERE id = ?1")?
                 .execute(rusqlite::params![id_str, new_json])?;
         }
@@ -1026,6 +1088,64 @@ mod tests {
             );
         }
         assert!(super::quarantine_reason(&Rule::new("in", Action::Allow, scope)).is_some());
+    }
+
+    #[test]
+    fn fields_from_a_newer_build_fail_closed_and_survive_the_hit_merge() {
+        // A downgrade: rows written by a build that knows a predicate this
+        // one does not. Parsing drops it, which widens the rule.
+        let store = RuleStore::open_in_memory().unwrap();
+        let write_raw = |rule: &Rule, extra: serde_json::Value| {
+            let mut data = serde_json::to_value(rule).unwrap();
+            data["scope"]["dst_port_range"] = extra;
+            store
+                .conn
+                .lock()
+                .execute(
+                    "INSERT INTO rules(id, enabled, data) VALUES(?1, 1, ?2)",
+                    rusqlite::params![rule.id.to_string(), data.to_string()],
+                )
+                .unwrap();
+        };
+        let allow = sample_rule("app");
+        write_raw(&allow, serde_json::json!("8000-8100"));
+        let mut deny = sample_rule("tool");
+        deny.action = Action::Deny;
+        write_raw(&deny, serde_json::json!("8000-8100"));
+        // Set to null, the newer build's "no predicate": nothing to lose.
+        let unset = sample_rule("other");
+        write_raw(&unset, serde_json::Value::Null);
+
+        let loaded: Vec<_> = store
+            .snapshot()
+            .unwrap()
+            .rules
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(store.skipped_rules(), 1);
+        assert!(
+            !loaded.contains(&allow.id),
+            "the Allow would admit every port"
+        );
+        assert!(loaded.contains(&deny.id) && loaded.contains(&unset.id));
+
+        // The hit merge rewrites the row; it must not erase the field.
+        store
+            .merge_hit_counts(&[(deny.id, 3)].into_iter().collect())
+            .unwrap();
+        let json: String = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT data FROM rules WHERE id = ?1",
+                rusqlite::params![deny.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(data["scope"]["dst_port_range"], "8000-8100");
+        assert_eq!(data["hit_count"], 3);
     }
 
     #[test]

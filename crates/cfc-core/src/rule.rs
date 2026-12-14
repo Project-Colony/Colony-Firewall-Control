@@ -27,6 +27,8 @@ pub enum Duration {
 /// Every predicate is optional; `#[serde(default)]` on each field keeps old
 /// readers compatible with scopes serialized by newer versions that add
 /// fields (unknown fields are ignored, missing fields fall back to `None`).
+/// An ignored field is usually a predicate, so ignoring it widens the rule:
+/// the daemon's rule store quarantines a stored Allow that carries one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleScope {
     /// Which way the flow goes. `None` means **outbound**, not both.
@@ -506,7 +508,8 @@ impl RuleScope {
 /// required; `enabled` (true), `duration` (`Always`), and `hit_count` (0)
 /// default when absent so older snapshots keep parsing after fields grow
 /// defaults. Unknown fields are ignored (no `deny_unknown_fields`), so newer
-/// writers do not break older readers. Frozen v0.1.0 wire-format fixtures
+/// writers do not break older readers; see [`RuleScope`] for what the
+/// daemon's store does with them. Frozen v0.1.0 wire-format fixtures
 /// live in `crates/cfc-core/testdata/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
