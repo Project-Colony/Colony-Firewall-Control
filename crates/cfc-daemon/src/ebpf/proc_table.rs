@@ -3,20 +3,17 @@
 //!
 //! This is the userspace mirror of the BPF `PROCS` hash map, kept in sync by
 //! the two ring-buffer consumers in [`crate::ebpf`]. Process resolution
-//! consults it before reading `/proc/<pid>/{stat,status}`.
+//! falls back to it when `/proc/<pid>/status` can no longer be read.
 //!
 //! # What it does and does not buy us
 //!
-//! It buys three things:
+//! It buys two things:
 //!
 //! * **Credentials for processes that are already gone.** NFQUEUE hands the
 //!   daemon a packet some microseconds after the socket wrote it; a
 //!   short-lived process (`curl`, a shell one-liner, an installer hook) can
 //!   easily be reaped before `/proc/<pid>` is opened. An exec record retains
 //!   uid/gid/ppid, but its filename cannot attest the mapped executable path.
-//! * **Exec-time uid/gid/ppid instead of read-time.** `/proc/<pid>/status`
-//!   reports whatever the process is *now*; the exec event reports what it was
-//!   when it was launched, which is the thing a rule is really about.
 //! * **Explicit eviction.** A confirmed thread-group death evicts the entry.
 //!   On kernels without `group_dead`, the exit consumer checks that the group
 //!   is gone before treating a thread exit as process death.

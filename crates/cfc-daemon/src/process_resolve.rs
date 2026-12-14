@@ -18,20 +18,21 @@
 //! # Where the kernel exec table fits
 //!
 //! When the eBPF layer is running (see [`crate::ebpf`]), a table fed by the
-//! `sched_process_exec` / `sched_process_exit` tracepoints is consulted
-//! *before* `/proc` in [`resolve`]. Precisely what that changes:
+//! `sched_process_exec` / `sched_process_exit` tracepoints backs up `/proc`
+//! in [`resolve`]. Precisely what that changes:
 //!
 //! | field | without eBPF | with eBPF |
 //! |---|---|---|
-//! | `ppid` | `/proc/<pid>/stat` field 4 | exec event (or `None` if BTF offsets were unresolved) |
-//! | `uid`/`gid` | `/proc/<pid>/status` `Ruid`/`Rgid` | exec event, i.e. the values at `execve()` |
+//! | `ppid` | `/proc/<pid>/status` `PPid` | the same; the exec event once `/proc` is gone (or `None` if BTF offsets were unresolved) |
+//! | `uid`/`gid` | `/proc/<pid>/status` `Ruid`/`Rgid` | the same; the exec event, i.e. the values at `execve()`, once `/proc` is gone |
 //! | `exe` | `/proc/<pid>/exe` | unchanged; an exec argument cannot attest the mapped path |
 //! | `cmdline`, `cwd` | `/proc/<pid>/{cmdline,cwd}` | unchanged - no kernel source |
 //! | `sha256`, package | `/proc/<pid>/exe` | unchanged - the digest must be of the mapped image |
 //!
-//! So it removes two `/proc` file parses per resolve and preserves credentials
-//! when a short-lived process is already gone. Its executable stays unknown
-//! unless a consistent mapped image is readable through `/proc`.
+//! So it preserves credentials when a short-lived process is already gone.
+//! Live credentials win while `/proc` can be read, because resync judges the
+//! same process by them. Its executable stays unknown unless a consistent
+//! mapped image is readable through `/proc`.
 //!
 //! It does **not** remove the socket -> pid step: NFQUEUE hands the daemon a
 //! packet, not a pid, so `sock_diag` (or the table walk, or the `/proc/*/fd`
@@ -111,8 +112,8 @@ type ImageKey = (u64, u64, u64, i64, i64, i64, i64);
 static SHA_CACHE: LazyLock<Mutex<TtlCache<ImageKey, String>>> =
     LazyLock::new(|| Mutex::new(TtlCache::new(SHA_CACHE_TTL, CACHE_CAP)));
 
-/// Build a full Process record for `pid`, from the kernel exec table where
-/// one is available and from /proc/{pid} for everything else.
+/// Build a full Process record for `pid` from /proc/{pid}, with credentials
+/// from the kernel exec table once /proc/{pid}/status is gone.
 ///
 /// Start time verifies the kernel exec table against pid reuse. It cannot
 /// validate a cached Process: exec replaces the image without changing it.
@@ -202,19 +203,14 @@ fn resolve_inner(
     let mut cmdline = p.as_ref().map(read_cmdline).unwrap_or_default();
     let mut cwd = p.as_ref().and_then(|p| p.cwd().ok());
 
-    let (ppid, uid, gid) = match &kern {
-        // The exec event already carries all three, so /proc/{pid}/stat and
-        // /proc/{pid}/status are not read at all on this path.
-        Some(k) => (k.ppid, Some(k.uid), Some(k.gid)),
-        None => {
-            let stat = p.as_ref().and_then(|p| p.stat().ok());
-            let status = p.as_ref().and_then(|p| p.status().ok());
-            (
-                stat.map(|s| s.ppid as u32),
-                status.as_ref().map(|s| s.ruid),
-                status.as_ref().map(|s| s.rgid),
-            )
-        }
+    // Live credentials, the ones resync reads too: a process can change its
+    // uid after exec without exec'ing again. The exec record stands in only
+    // once /proc/{pid}/status is gone.
+    let status = p.as_ref().and_then(|p| p.status().ok());
+    let (ppid, uid, gid) = match (&status, &kern) {
+        (Some(s), _) => (u32::try_from(s.ppid).ok(), Some(s.ruid), Some(s.rgid)),
+        (None, Some(k)) => (k.ppid, Some(k.uid), Some(k.gid)),
+        (None, None) => (None, None, None),
     };
 
     // Read before the start time check, so a recycled pid cannot answer.
@@ -2233,18 +2229,16 @@ mod tests {
     }
 
     #[test]
-    fn kernel_uid_gid_and_ppid_replace_the_proc_status_read() {
+    fn live_credentials_win_over_the_exec_record() {
+        // A process can setuid() after exec. Resync judges it by the live
+        // uid, so the packet path must too while /proc can be read.
         let me = std::process::id();
         let table = kernel_table(me, "/nonexistent/from-the-exec-event", 4242, 77);
         let st = read_starttime(me);
         let p = resolve_inner(me, st, Instant::now(), &table).unwrap();
-        assert_eq!(
-            p.uid,
-            Some(4242),
-            "exec-time uid wins over /proc/self/status"
-        );
-        assert_eq!(p.gid, Some(4243));
-        assert_eq!(p.ppid, Some(77));
+        assert_eq!(p.uid, Some(nix::unistd::getuid().as_raw()));
+        assert_eq!(p.gid, Some(nix::unistd::getgid().as_raw()));
+        assert_eq!(p.ppid, Some(std::os::unix::process::parent_id()));
     }
 
     #[test]
