@@ -38,11 +38,6 @@ pub enum Cmd {
         serial: u64,
         id: u32,
     },
-    /// The collapsed overflow notification was shown; `id` is the server
-    /// id needed to update its count in place later.
-    OverflowShown {
-        id: u32,
-    },
     /// The collapsed overflow notification resolved.
     OverflowResult {
         key: String,

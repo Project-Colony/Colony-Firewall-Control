@@ -132,6 +132,20 @@ impl Answers {
             .deserialize()
     }
 
+    /// Closes bubble `id`; the server then reports it closed.
+    pub async fn close(&self, id: u32) -> zbus::Result<()> {
+        self.conn
+            .call_method(
+                Some(self.owner.as_ref()),
+                PATH,
+                Some(SERVER),
+                "CloseNotification",
+                &(id,),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// The action picked on notification `id`, or [`KEY_CLOSED`] once it
     /// closed. `None` when the bus connection ended first.
     pub async fn next_for(&mut self, id: u32) -> Option<Answer> {

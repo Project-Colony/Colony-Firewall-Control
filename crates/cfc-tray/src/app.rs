@@ -365,7 +365,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                notifier.reclaim_expired();
+                notifier.reclaim_expired(now_unix_ms());
                 // After an upgrade the daemon refuses this process: say so
                 // instead of failing every answer and pause quietly.
                 if !told_replaced
@@ -438,9 +438,9 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                     // the daemon's timeout_action covers it.
                 }
                 Some(Cmd::PromptShown { prompt_id, serial, id }) => notifier.on_prompt_shown(&prompt_id, serial, id),
-                Some(Cmd::OverflowShown { id }) => notifier.on_overflow_shown(id),
+                // The next over-cap prompt finds the bubble's task gone and
+                // starts a new one; nothing to reset here.
                 Some(Cmd::OverflowResult { key }) => {
-                    notifier.on_overflow_result();
                     if key == model::KEY_DEFAULT {
                         open_gui();
                     }

@@ -5,7 +5,7 @@ use anyhow::Context as _;
 use cfc_client::proto;
 use std::collections::HashMap;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::app::now_unix_ms;
@@ -71,8 +71,9 @@ const CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// A plain OS thread carries no runtime context, so the nested runtime is
 /// free to exist. Each one is short-lived - a single notification, bounded by
-/// its own timeout - and detached; the number in flight is bounded upstream by
-/// the overflow bubble, which collapses the tail into one.
+/// its own timeout - and detached. Only the generic count bubble (at most one
+/// per 30 s) and the brief follow-ups to the user's own clicks use one; prompt
+/// and overflow bubbles go through [`answers`] instead.
 ///
 /// Related: [`actions_supported`] avoids `notify_rust::get_capabilities` for a
 /// sibling reason. Anything in this crate that calls into notify-rust's
@@ -135,16 +136,12 @@ pub fn notify_brief(body: String) {
     });
 }
 
-/// The collapsed overflow bubble, on screen or on its way there.
-///
-/// `Opening` covers the gap between spawning the blocking show task and
-/// its `Cmd::OverflowShown` coming back; prompts arriving in that window
-/// only bump the count, and the count is reconciled on `OverflowShown`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OverflowBubble {
-    Down,
-    Opening,
-    Up(u32),
+/// The collapsed overflow bubble. Its task ([`overflow_bubble`]) shows the
+/// count it is sent and closes the bubble once this sender is dropped.
+struct Overflow {
+    count: watch::Sender<u64>,
+    /// The latest deadline of the prompts it covers.
+    deadline_unix_ms: i64,
 }
 
 /// Live actionable-notification bookkeeping, owned by the main loop.
@@ -157,9 +154,8 @@ pub struct PromptNotifier {
     pub active: HashMap<String, model::Slot>,
     /// The [`model::Slot::serial`] of the next bubble.
     next_serial: u64,
-    /// Prompts folded into the overflow bubble since it appeared.
-    overflow_count: u64,
-    bubble: OverflowBubble,
+    /// The overflow bubble, while its prompts are pending.
+    overflow: Option<Overflow>,
 }
 
 impl PromptNotifier {
@@ -169,26 +165,30 @@ impl PromptNotifier {
             bus,
             active: HashMap::new(),
             next_serial: 0,
-            overflow_count: 0,
-            bubble: OverflowBubble::Down,
+            overflow: None,
         }
     }
 
     /// One prompt arrived: its own actionable notification while a slot
     /// is free, otherwise folded into the single overflow bubble.
     pub fn on_prompt(&mut self, ev: &proto::PromptEvent) {
-        self.reclaim_expired();
+        self.reclaim_expired(now_unix_ms());
         // Already on screen: a second bubble would leave the first with
         // buttons nothing listens to.
         if self.active.contains_key(&ev.prompt_id) {
             debug!(prompt_id = ev.prompt_id, "prompt already shown");
             return;
         }
-        match model::present_prompt(self.active.len(), self.overflow_count) {
+        // What the overflow bubble on screen covers; 0 once its task ended.
+        let overflowed = self
+            .overflow
+            .as_ref()
+            .filter(|o| !o.count.is_closed())
+            .map_or(0, |o| *o.count.borrow());
+        match model::present_prompt(self.active.len(), overflowed) {
             PromptPresentation::Actionable => self.show_actionable(ev),
             PromptPresentation::Overflow { count } => {
-                self.overflow_count = count;
-                self.show_or_update_overflow();
+                self.show_overflow(count, ev.deadline_unix_ms);
             }
         }
     }
@@ -259,62 +259,22 @@ impl PromptNotifier {
         });
     }
 
-    /// Show the overflow bubble, or update its count in place. Only the
-    /// first show spawns a wait task: an in-place replace keeps the
-    /// server id, so the original wait keeps listening for the whole
-    /// bubble lifetime and exactly one `OverflowResult` comes back.
-    fn show_or_update_overflow(&mut self) {
-        let body = model::overflow_body(self.overflow_count);
-        match self.bubble {
-            OverflowBubble::Down => {
-                self.bubble = OverflowBubble::Opening;
-                let tx = self.tx.clone();
-                on_notification_thread(move || {
-                    let shown = overflow_notification(&body).show();
-                    match shown {
-                        Ok(handle) => {
-                            let _ = tx.send(Cmd::OverflowShown { id: handle.id() });
-                            // notify-rust takes this answer from any sender
-                            // (see `answers`); here that can only open the GUI.
-                            handle.wait_for_action(|key: &str| {
-                                let _ = tx.send(Cmd::OverflowResult {
-                                    key: key.to_string(),
-                                });
-                            });
-                        }
-                        Err(e) => {
-                            warn!("showing overflow notification: {e}");
-                            let _ = tx.send(Cmd::OverflowResult {
-                                key: model::KEY_CLOSED.to_string(),
-                            });
-                        }
-                    }
-                });
-            }
-            // Count already bumped; reconciled when OverflowShown lands.
-            OverflowBubble::Opening => {}
-            OverflowBubble::Up(id) => {
-                on_notification_thread(move || {
-                    let _ = overflow_notification(&body).id(id).show();
-                });
+    /// Shows `count` in the overflow bubble: an update when its task still
+    /// listens, otherwise a new bubble, which starts at 1.
+    fn show_overflow(&mut self, count: u64, deadline_unix_ms: i64) {
+        if let Some(o) = self.overflow.as_mut().filter(|_| count > 1) {
+            // Err once the task has ended (answered, closed, or failed).
+            if o.count.send(count).is_ok() {
+                o.deadline_unix_ms = o.deadline_unix_ms.max(deadline_unix_ms);
+                return;
             }
         }
-    }
-
-    /// The overflow bubble reported its server id. Re-show if prompts
-    /// piled up while it was opening, so the visible count catches up.
-    pub fn on_overflow_shown(&mut self, id: u32) {
-        self.bubble = OverflowBubble::Up(id);
-        if self.overflow_count > 1 {
-            self.show_or_update_overflow();
-        }
-    }
-
-    /// The overflow bubble resolved (clicked or closed); reset so the
-    /// next over-cap prompt starts a fresh bubble and count.
-    pub fn on_overflow_result(&mut self) {
-        self.bubble = OverflowBubble::Down;
-        self.overflow_count = 0;
+        let (count, shown) = watch::channel(1);
+        tokio::spawn(overflow_bubble(self.bus.clone(), shown, self.tx.clone()));
+        self.overflow = Some(Overflow {
+            count,
+            deadline_unix_ms,
+        });
     }
 
     /// The prompt stream dropped. A restarted daemon has lost its prompts,
@@ -324,16 +284,24 @@ impl PromptNotifier {
     pub fn on_disconnect(&mut self) {
         let shown = self.active.drain().filter_map(|(_, slot)| slot.server_id);
         close_notifications(&self.bus, shown.collect());
-        self.overflow_count = 0;
+        self.overflow = None;
     }
 
     /// Frees the slots of prompts past their deadline and closes their
-    /// bubbles (see [`model::reclaim_expired`]).
-    pub fn reclaim_expired(&mut self) {
+    /// bubbles (see [`model::reclaim_expired`]), and the overflow bubble once
+    /// every prompt it covers is past its deadline.
+    pub fn reclaim_expired(&mut self, now_unix_ms: i64) {
         close_notifications(
             &self.bus,
-            model::reclaim_expired(&mut self.active, now_unix_ms()),
+            model::reclaim_expired(&mut self.active, now_unix_ms),
         );
+        if self
+            .overflow
+            .as_ref()
+            .is_some_and(|o| model::past_deadline(o.deadline_unix_ms, now_unix_ms))
+        {
+            self.overflow = None;
+        }
     }
 
     /// Bubble `serial` of `prompt_id` is on screen as `id`. If its slot was
@@ -410,14 +378,59 @@ fn close_notifications(bus: &zbus::Connection, ids: Vec<u32>) {
 
 /// The collapsed "N more connections waiting" notification. Actionable
 /// only through the default (body-click) action, which opens the GUI.
-fn overflow_notification(body: &str) -> notify_rust::Notification {
-    let mut n = notify_rust::Notification::new();
-    brand(&mut n)
-        .summary(t("overflow_title"))
-        .body(body)
-        .timeout(notify_rust::Timeout::Milliseconds(8000))
-        .action(model::KEY_DEFAULT, t("menu_open"));
-    n
+fn overflow_notification(count: u64, replaces_id: u32) -> answers::Bubble {
+    answers::Bubble {
+        replaces_id,
+        summary: t("overflow_title").into(),
+        body: model::overflow_body(count),
+        actions: vec![(model::KEY_DEFAULT, t("menu_open"))],
+        timeout_ms: 8000,
+    }
+}
+
+/// Runs the overflow bubble until the user answers it, the server closes it,
+/// or the main loop drops the sender of `count`, and reports the answer.
+///
+/// Updates replace the bubble in place over `bus`, the connection that showed
+/// it: dunst sends a replaced bubble's answers to the client that replaced it.
+async fn overflow_bubble(
+    bus: zbus::Connection,
+    count: watch::Receiver<u64>,
+    tx: mpsc::UnboundedSender<Cmd>,
+) {
+    let key = match overflow_until_answered(&bus, count).await {
+        Ok(key) => key,
+        Err(e) => {
+            warn!("overflow notification: {e}");
+            model::KEY_CLOSED.to_string()
+        }
+    };
+    let _ = tx.send(Cmd::OverflowResult { key });
+}
+
+async fn overflow_until_answered(
+    bus: &zbus::Connection,
+    mut count: watch::Receiver<u64>,
+) -> anyhow::Result<String> {
+    let mut answers = answers::Answers::subscribe(bus).await?;
+    // Copied out first: a watch borrow held across an await blocks the sender.
+    let shown = *count.borrow_and_update();
+    let mut id = answers.show(&overflow_notification(shown, 0)).await?;
+    loop {
+        tokio::select! {
+            answer = answers.next_for(id) => {
+                return Ok(answer.map_or_else(|| model::KEY_CLOSED.to_string(), |a| a.key));
+            }
+            changed = count.changed() => {
+                if changed.is_err() {
+                    answers.close(id).await?;
+                    return Ok(model::KEY_CLOSED.to_string());
+                }
+                let shown = *count.borrow_and_update();
+                id = answers.show(&overflow_notification(shown, id)).await?;
+            }
+        }
+    }
 }
 
 /// Asks the notification server whether it renders action buttons.
@@ -509,7 +522,38 @@ pub fn warm_notification_spec_version() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::answers::test_support::{connect, fake_server, private_bus};
+    use crate::answers::test_support::{connect, fake_server, private_bus, NotifyArgs};
+    use zbus::Message;
+
+    /// The next call named `member` the fake server got, within 5 s.
+    async fn next_call(
+        calls: &mut mpsc::UnboundedReceiver<Message>,
+        member: &str,
+    ) -> Option<Message> {
+        let wanted = async {
+            loop {
+                let call = calls.recv().await?;
+                if call.header().member().is_some_and(|m| m == member) {
+                    return Some(call);
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wanted)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The next Notify call for the overflow bubble: (replaces_id, body).
+    async fn next_overflow_notify(calls: &mut mpsc::UnboundedReceiver<Message>) -> (u32, String) {
+        loop {
+            let call = next_call(calls, "Notify").await.expect("no Notify call");
+            let args: NotifyArgs = call.body().deserialize().unwrap();
+            if args.3 == t("overflow_title") {
+                return (args.1, args.4);
+            }
+        }
+    }
 
     fn prompt(prompt_id: &str) -> proto::PromptEvent {
         proto::PromptEvent {
@@ -520,6 +564,58 @@ mod tests {
             }),
             deadline_unix_ms: now_unix_ms() + 60_000,
             ..Default::default()
+        }
+    }
+
+    /// GNOME Shell keeps an expired bubble in its list and reports nothing,
+    /// so the overflow bubble used to stay "up" all session and its count
+    /// kept growing across unrelated bursts. It now closes once the prompts
+    /// it covers are past their deadline, and its count updates go over the
+    /// connection that showed it.
+    #[tokio::test]
+    async fn the_overflow_bubble_closes_when_its_prompts_are_over() {
+        let Some(bus) = private_bus() else {
+            eprintln!("skipped: dbus-daemon is not available");
+            return;
+        };
+        let (_server, mut calls) = fake_server(&bus, None).await;
+        let tray = connect(&bus).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut notifier = PromptNotifier::new(tx, tray.clone());
+
+        for n in 0..=model::MAX_ACTIONABLE_NOTIFICATIONS {
+            notifier.on_prompt(&prompt(&n.to_string()));
+        }
+        let (replaces, body) = next_overflow_notify(&mut calls).await;
+        assert_eq!(replaces, 0);
+        assert!(body.starts_with("1 more"), "{body}");
+        notifier.on_prompt(&prompt("late"));
+        let (id, body) = next_overflow_notify(&mut calls).await;
+        assert_ne!(id, 0, "the count is updated in place");
+        assert!(body.starts_with("2 more"), "{body}");
+
+        let deadline = notifier.overflow.as_ref().unwrap().deadline_unix_ms;
+        notifier.reclaim_expired(deadline + model::SLOT_GRACE_MS + 1);
+        assert!(notifier.overflow.is_none());
+        let closed = loop {
+            let call = next_call(&mut calls, "CloseNotification")
+                .await
+                .expect("the overflow bubble must be closed");
+            let closed: u32 = call.body().deserialize().unwrap();
+            if closed == id {
+                break call;
+            }
+        };
+        assert_eq!(
+            closed.header().sender(),
+            tray.unique_name().map(|n| n.inner())
+        );
+        loop {
+            match rx.recv().await {
+                Some(Cmd::OverflowResult { key }) => break assert_eq!(key, model::KEY_CLOSED),
+                Some(_) => {}
+                None => panic!("no overflow result"),
+            }
         }
     }
 

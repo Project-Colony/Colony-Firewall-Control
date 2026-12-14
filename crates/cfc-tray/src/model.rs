@@ -534,6 +534,12 @@ pub fn take_slot(active: &mut HashMap<String, Slot>, prompt_id: &str, serial: u6
     held
 }
 
+/// Whether a prompt with this deadline is over, [`SLOT_GRACE_MS`] included.
+/// A deadline of 0 (none attached) never passes.
+pub fn past_deadline(deadline_unix_ms: i64, now_unix_ms: i64) -> bool {
+    deadline_unix_ms > 0 && now_unix_ms > deadline_unix_ms.saturating_add(SLOT_GRACE_MS)
+}
+
 /// Frees the slots of prompts the daemon has already decided, and returns
 /// the bubbles to close.
 ///
@@ -545,8 +551,7 @@ pub fn take_slot(active: &mut HashMap<String, Slot>, prompt_id: &str, serial: u6
 pub fn reclaim_expired(active: &mut HashMap<String, Slot>, now_unix_ms: i64) -> Vec<u32> {
     let mut close = Vec::new();
     active.retain(|_, slot| {
-        let expired = slot.deadline_unix_ms > 0
-            && now_unix_ms > slot.deadline_unix_ms.saturating_add(SLOT_GRACE_MS);
+        let expired = past_deadline(slot.deadline_unix_ms, now_unix_ms);
         if expired {
             close.extend(slot.server_id);
         }
@@ -991,6 +996,13 @@ mod tests {
             PromptPresentation::Actionable,
             "a freed slot takes the next prompt"
         );
+    }
+
+    #[test]
+    fn a_deadline_passes_after_the_grace_and_zero_never_does() {
+        assert!(!past_deadline(1_000, 1_000 + SLOT_GRACE_MS));
+        assert!(past_deadline(1_000, 1_000 + SLOT_GRACE_MS + 1));
+        assert!(!past_deadline(0, i64::MAX));
     }
 
     #[test]
