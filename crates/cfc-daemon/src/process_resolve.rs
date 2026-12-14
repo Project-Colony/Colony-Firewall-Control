@@ -11,7 +11,8 @@
 //!
 //! Socket ownership retains the process generation and descriptor across
 //! image reads. A changed generation or closed descriptor leaves identity unknown.
-//! Process identity is read on every resolve: exec preserves pid and starttime.
+//! Exec preserves pid and starttime, so a resolved identity is reused for at
+//! most a second and only while the mapped image's key is unchanged.
 //! The inode cache re-verifies its answer with a single readlink before
 //! trusting it.
 //!
@@ -112,6 +113,21 @@ type ImageKey = (u64, u64, u64, i64, i64, i64, i64);
 static SHA_CACHE: LazyLock<Mutex<TtlCache<ImageKey, String>>> =
     LazyLock::new(|| Mutex::new(TtlCache::new(SHA_CACHE_TTL, CACHE_CAP)));
 
+/// How long [`SocketOwner::resolve`] reuses a resolved identity.
+///
+/// Unreplied UDP is conntrack-NEW on every datagram, so each one is queued
+/// and attributed. Without the memo each also read the whole identity again:
+/// image, cmdline, cwd, status, provenance. The memo is keyed on pid and
+/// start time and checked against the mapped image's key, so an exec, even
+/// at the same pid, misses it. What it can serve stale for this long is
+/// what changes without an exec: credentials after a setuid(), arguments,
+/// working directory, the mount namespace and the package database.
+const IDENTITY_MEMO_TTL: Duration = Duration::from_secs(1);
+
+#[allow(clippy::type_complexity)]
+static IDENTITY_MEMO: LazyLock<Mutex<TtlCache<(u32, u64), (ImageKey, Process)>>> =
+    LazyLock::new(|| Mutex::new(TtlCache::new(IDENTITY_MEMO_TTL, 256)));
+
 /// Build a full Process record for `pid` from /proc/{pid}, with credentials
 /// from the kernel exec table once /proc/{pid}/status is gone.
 ///
@@ -142,17 +158,34 @@ impl SocketOwner {
         self.pid
     }
 
+    /// The process holding the socket, from [`IDENTITY_MEMO`] when it still
+    /// maps the same image, else read in full. A pid recycled at any point
+    /// fails the start time check after the descriptor check.
     pub fn resolve(&self) -> Process {
-        if read_starttime(self.pid) != Some(self.starttime) {
-            return Process::unknown(self.pid);
-        }
-        let process = resolve_inner(
-            self.pid,
-            Some(self.starttime),
-            Instant::now(),
-            crate::ebpf::proc_table::global(),
-        )
-        .unwrap_or_else(|_| Process::unknown(self.pid));
+        let generation = (self.pid, self.starttime);
+        let now = Instant::now();
+        let current = fs::metadata(format!("/proc/{}/exe", self.pid))
+            .ok()
+            .map(|m| image_key(&m));
+        let memo = IDENTITY_MEMO.lock().get(&generation, now);
+        let process = match memo {
+            Some((key, process)) if current == Some(key) => process,
+            _ => match resolve_keyed(
+                self.pid,
+                Some(self.starttime),
+                now,
+                crate::ebpf::proc_table::global(),
+            ) {
+                Ok((process, Some(key))) => {
+                    IDENTITY_MEMO
+                        .lock()
+                        .insert(generation, (key, process.clone()), now);
+                    process
+                }
+                Ok((process, None)) => process,
+                Err(_) => Process::unknown(self.pid),
+            },
+        };
         if fd_points_at_socket(self.pid, self.fd, self.inode)
             && read_starttime(self.pid) == Some(self.starttime)
         {
@@ -183,6 +216,17 @@ fn resolve_inner(
     now: Instant,
     table: &KernelProcTable,
 ) -> anyhow::Result<Process> {
+    resolve_keyed(pid, starttime, now, table).map(|(process, _)| process)
+}
+
+/// [`resolve_inner`], plus the key of the mapped image the record describes,
+/// `None` when no image identity was established.
+fn resolve_keyed(
+    pid: u32,
+    starttime: Option<u64>,
+    now: Instant,
+    table: &KernelProcTable,
+) -> anyhow::Result<(Process, Option<ImageKey>)> {
     // Kernel-sourced identity, if the exec tracepoint is attached and the
     // record still belongs to this process (the table checks `starttime`
     // itself, so a recycled pid returns None here rather than a stale name).
@@ -200,6 +244,7 @@ fn resolve_inner(
     // cannot pair an old path with a new digest.
     let proc_exe_path = PathBuf::from(format!("/proc/{pid}/exe"));
     let image = MappedImage::open(&proc_exe_path);
+    let mapped_key = image.as_ref().map(|i| i.key);
     let mut cmdline = p.as_ref().map(read_cmdline).unwrap_or_default();
     let mut cwd = p.as_ref().and_then(|p| p.cwd().ok());
 
@@ -216,12 +261,13 @@ fn resolve_inner(
     // Read before the start time check, so a recycled pid cannot answer.
     let image = image.and_then(|image| image.finish(&proc_exe_path, HOST_MOUNT_NS));
     let image = image.filter(|_| read_starttime(pid) == starttime);
-    let (exe, sha256, unlinked, exe_confirmed) = match image {
+    let (exe, sha256, unlinked, exe_confirmed, key) = match image {
         Some(i) => (
             i.path,
             i.sha256,
             i.unlinked && in_our_user_namespace(pid),
             i.confirmed,
+            mapped_key,
         ),
         None => {
             // The event filename is an exec argument, including aliases.
@@ -229,7 +275,13 @@ fn resolve_inner(
             // or changed during resolution. Kernel credentials remain useful.
             cmdline.clear();
             cwd = None;
-            (PathBuf::from(cfc_core::UNKNOWN_EXE), None, false, false)
+            (
+                PathBuf::from(cfc_core::UNKNOWN_EXE),
+                None,
+                false,
+                false,
+                None,
+            )
         }
     };
 
@@ -281,14 +333,15 @@ fn resolve_inner(
     // says which file was launched, not which bytes are running now.
     //
     // Provenance retains its own bounded caches. Policy identity itself is
-    // refreshed because a process can exec between two queued packets.
+    // checked against the mapped image whenever it is reused, because a
+    // process can exec between two queued packets.
     let (package, provenance) = if exe.as_os_str() == cfc_core::UNKNOWN_EXE {
         (None, cfc_core::Provenance::Unknown)
     } else {
         crate::provenance::describe(&exe_for_provenance, sha256.as_deref())
     };
 
-    Ok(Process {
+    let process = Process {
         pid,
         ppid,
         uid,
@@ -301,7 +354,8 @@ fn resolve_inner(
         started_at: None,
         package,
         provenance,
-    })
+    };
+    Ok((process, key))
 }
 
 /// The process's arguments, at most [`CMDLINE_MAX_BYTES`] of them. A cut
@@ -1368,6 +1422,70 @@ mod tests {
         // A closed descriptor cannot authorize a subsequently read image.
         drop(socket);
         assert_eq!(owner.resolve().exe.to_str(), Some(cfc_core::UNKNOWN_EXE));
+    }
+
+    #[test]
+    fn an_identity_is_reused_only_for_the_same_image_and_briefly() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixDatagram;
+        let socket = UnixDatagram::unbound().unwrap();
+        let link = fs::read_link(format!("/proc/self/fd/{}", socket.as_raw_fd())).unwrap();
+        let inode: u64 = link
+            .to_str()
+            .and_then(|l| l.strip_prefix("socket:["))
+            .and_then(|l| l.strip_suffix(']'))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let budget = Instant::now() + Duration::from_secs(2);
+        let owner = pid_owning_inode(inode, Some(std::process::id()), budget).unwrap();
+        let generation = (owner.pid, owner.starttime);
+        let first = owner.resolve();
+        assert!(first.exe_is_known());
+        let (key, _) = IDENTITY_MEMO
+            .lock()
+            .get(&generation, Instant::now())
+            .expect("a resolved identity is memoized");
+
+        // Mark the memo so a hit is visible.
+        let mut marked = first.clone();
+        marked.cmdline = vec!["memoized".into()];
+        let now = Instant::now();
+        IDENTITY_MEMO
+            .lock()
+            .insert(generation, (key, marked.clone()), now);
+        assert_eq!(
+            owner.resolve().cmdline,
+            marked.cmdline,
+            "same image: reused"
+        );
+
+        // Another image key, as after an exec at the same pid: read again.
+        let mut other = key;
+        other.1 ^= 1;
+        IDENTITY_MEMO
+            .lock()
+            .insert(generation, (other, marked.clone()), Instant::now());
+        assert_ne!(owner.resolve().cmdline, marked.cmdline, "exec: not reused");
+
+        // An entry older than the memo's lifetime is read again too.
+        IDENTITY_MEMO.lock().insert(
+            generation,
+            (key, marked.clone()),
+            Instant::now() - IDENTITY_MEMO_TTL - Duration::from_millis(1),
+        );
+        assert_ne!(
+            owner.resolve().cmdline,
+            marked.cmdline,
+            "expired: not reused"
+        );
+
+        // A reused identity still needs the descriptor.
+        IDENTITY_MEMO
+            .lock()
+            .insert(generation, (key, marked), Instant::now());
+        drop(socket);
+        assert!(!owner.resolve().exe_is_known());
     }
 
     const HEADER: &str =
