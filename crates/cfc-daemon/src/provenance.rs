@@ -100,7 +100,8 @@ pub trait PackageDb: Send + Sync {
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/// Set by [`crate::config::Config::load_or_default`], so the knob follows
+/// Set by every config load
+/// ([`crate::config::Config::apply_runtime_switches`]), so the knob follows
 /// the config file's lifecycle (including SIGHUP reload) without every
 /// caller having to thread it down the packet path.
 static ENABLED: AtomicBool = AtomicBool::new(true);

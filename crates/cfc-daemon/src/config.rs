@@ -73,10 +73,39 @@ impl Default for DefaultPolicy {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DefaultPolicyToml {
+    #[serde(deserialize_with = "action_any_case")]
     pub no_ui_action: Option<Action>,
+    #[serde(deserialize_with = "action_any_case")]
     pub timeout_action: Option<Action>,
+    #[serde(deserialize_with = "action_any_case")]
     pub inbound_action: Option<Action>,
     pub prompt_timeout_secs: Option<u32>,
+}
+
+/// Reads a policy action in any case (`Deny`, `deny`, `DENY`), the way the
+/// CLI spells them (`--action deny`). A word that names no action reads as
+/// Deny, with a warning.
+///
+/// A refused value would stop the daemon before READY=1, and with the
+/// fail-closed table loaded that leaves the host with no new outbound
+/// connections until someone edits the file by hand. Deny is the answer the
+/// firewall gives when it cannot ask anyway.
+fn action_any_case<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Action>, D::Error> {
+    let Some(raw) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    Ok(Some(match raw.trim().to_ascii_lowercase().as_str() {
+        "allow" => Action::Allow,
+        "deny" => Action::Deny,
+        "reject" => Action::Reject,
+        _ => {
+            tracing::warn!(
+                value = raw.as_str(),
+                "unrecognised [default_policy] action; expected \"Allow\", \"Deny\" or \"Reject\". Using Deny."
+            );
+            Action::Deny
+        }
+    }))
 }
 
 impl DefaultPolicyToml {
@@ -87,11 +116,13 @@ impl DefaultPolicyToml {
             no_ui_action: self.no_ui_action.unwrap_or(base.no_ui_action),
             timeout_action: self.timeout_action.unwrap_or(base.timeout_action),
             // Allow is not on the menu. A config that asks for it gets Deny and
-            // a warning rather than a parse error, for the same reason the
-            // whole of this file is forgiving: a rejected config exits before
-            // READY=1, and against a fail-closed ruleset that is a machine with
-            // no network. Refusing the *value* while keeping the daemon up is
-            // the only shape that is safe in both directions.
+            // a warning rather than a parse error, like an unknown action word,
+            // an unknown profile or [ebpf] enabled: a rejected config exits
+            // before READY=1, and against a fail-closed ruleset that is a
+            // machine with no network. Refusing the *value* while keeping the
+            // daemon up is the only shape that is safe in both directions.
+            // Other mistakes (a wrong type, a malformed table) still refuse
+            // the file.
             inbound_action: match self.inbound_action.unwrap_or(base.inbound_action) {
                 Action::Allow => {
                     tracing::warn!(
@@ -112,11 +143,11 @@ impl DefaultPolicyToml {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
-    /// Permissive: allow when there is no UI to ask, and wait a full
-    /// minute before denying an unanswered prompt.
+    /// Patient: deny when there is no UI to ask, wait a full minute before
+    /// denying an unanswered prompt, and reject unmatched inbound flows.
     Relaxed,
-    /// Default: allow when there is no UI to ask (so a machine still boots
-    /// and updates), deny an unanswered prompt after 30s.
+    /// Default: deny when there is no UI to ask, and deny an unanswered
+    /// prompt after 30s.
     Balanced,
     /// Lock down: deny when there is no UI to ask, and deny an unanswered
     /// prompt after 15s. Needs rules for every always-on service.
@@ -514,20 +545,34 @@ impl ConfigToml {
 
 impl Config {
     /// Loads the config file, or the built-in defaults when it is absent.
+    /// The startup path.
     ///
     /// Also publishes the process-wide switches that are not carried by a
     /// value anyone threads through the call graph - currently just
     /// `[provenance] enabled`, consumed deep inside process resolution.
     /// Doing it here rather than in `main` is what makes those switches
-    /// hot-reload: SIGHUP re-enters this function (see `reload_policy` in
-    /// `maintenance.rs`), so re-applying on every load is both the startup path
-    /// and the reload path.
+    /// hot-reload: SIGHUP loads the file through [`Config::load`] (see
+    /// `reload_policy` in `maintenance.rs`), which applies them the same way.
     pub fn load_or_default(path: &Path) -> anyhow::Result<Self> {
+        Self::read(path, true)
+    }
+
+    /// Loads the config file; a missing file is an error. The SIGHUP path:
+    /// a file moved aside, or replaced by unlink-then-write with the signal
+    /// in the gap, must keep the running policy rather than reset it to the
+    /// built-in defaults.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        Self::read(path, false)
+    }
+
+    fn read(path: &Path, missing_is_default: bool) -> anyhow::Result<Self> {
         let cfg = match std::fs::read_to_string(path) {
             Ok(txt) => {
                 Self::from_toml_str(&txt).with_context(|| format!("parsing {}", path.display()))?
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) if missing_is_default && e.kind() == std::io::ErrorKind::NotFound => {
+                Self::default()
+            }
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         cfg.apply_runtime_switches();
@@ -753,6 +798,29 @@ enabled = " Auto ""#
         let cfg = Config::load_or_default(Path::new("/nonexistent/cfc/daemon.toml")).unwrap();
         assert_eq!(cfg.default_policy.prompt_timeout_secs, 30);
         assert_eq!(cfg.pause.default_secs, 600);
+    }
+
+    #[test]
+    fn a_reload_of_a_missing_file_is_an_error_not_the_defaults() {
+        let error = Config::load(Path::new("/nonexistent/cfc/daemon.toml")).unwrap_err();
+        assert!(format!("{error:#}").contains("reading"), "{error:#}");
+    }
+
+    #[test]
+    fn actions_read_in_any_case_and_an_unknown_word_reads_as_deny() {
+        let policy = |toml: &str| Config::from_toml_str(toml).unwrap().default_policy;
+        let p = policy(
+            "[default_policy]\nno_ui_action = \"allow\"\ntimeout_action = \"REJECT\"\n\
+             inbound_action = \" reject \"\n",
+        );
+        assert_eq!(p.no_ui_action, Action::Allow);
+        assert_eq!(p.timeout_action, Action::Reject);
+        assert_eq!(p.inbound_action, Action::Reject);
+        let p = policy("profile = \"relaxed\"\n[default_policy]\nno_ui_action = \"permit\"\n");
+        assert_eq!(p.no_ui_action, Action::Deny, "fail closed, keep running");
+        assert_eq!(p.timeout_action, Action::Deny, "the profile still applies");
+        // Still refused: a value of the wrong type.
+        assert!(Config::from_toml_str("[default_policy]\nno_ui_action = 1\n").is_err());
     }
 
     #[test]
