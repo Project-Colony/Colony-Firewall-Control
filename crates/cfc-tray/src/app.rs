@@ -29,15 +29,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// `CFC_SOCKET`) is inherited, so the GUI talks to the same daemon.
 const GUI_BIN: &str = "colony-firewall";
 
-/// Control socket: `$CFC_SOCKET` when set, else the packaged default -
-/// the same resolution the GUI uses.
-fn socket_path_from_env() -> PathBuf {
-    match std::env::var_os("CFC_SOCKET") {
-        Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => PathBuf::from(cfc_proto::DEFAULT_SOCKET_PATH),
-    }
-}
-
 pub fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -310,7 +301,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
     let prefs = TrayPreferences::load();
     prefs.apply_language();
 
-    let socket = socket_path_from_env();
+    let socket = cfc_client::socket_path_from_env();
     info!(socket = %socket.display(), "starting colony-firewall-tray");
 
     let (tx, mut rx) = mpsc::unbounded_channel();

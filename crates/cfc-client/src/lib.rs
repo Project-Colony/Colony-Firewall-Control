@@ -18,6 +18,17 @@ pub mod convert;
 pub use cfc_proto::v1 as proto;
 pub use cfc_proto::READ_ONLY_DENIAL;
 
+/// Control socket for the app and tray: `$CFC_SOCKET` when set and not
+/// empty, else [`cfc_proto::DEFAULT_SOCKET_PATH`]. The CLI has `--socket`
+/// for the same purpose: pointing a client at another daemon (a `--dry-run`
+/// instance, a test socket in a temp dir) without a rebuild.
+pub fn socket_path_from_env() -> PathBuf {
+    match std::env::var_os("CFC_SOCKET") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => PathBuf::from(cfc_proto::DEFAULT_SOCKET_PATH),
+    }
+}
+
 /// First reconnect delay used by the resilient streams.
 pub const RECONNECT_INITIAL: Duration = Duration::from_millis(250);
 /// Upper bound on the reconnect delay. Exponential backoff stops here.

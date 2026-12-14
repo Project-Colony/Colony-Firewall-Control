@@ -60,7 +60,8 @@ Context=Applications
 /// theme spec: `$HOME/.icons` (legacy), `$XDG_DATA_HOME/icons`, the
 /// `icons` of every `$XDG_DATA_DIRS` entry, and the flat
 /// `/usr/share/pixmaps`. Unset *and empty* variables get their spec
-/// defaults, the same reading `socket_path_from_env` gives `CFC_SOCKET`.
+/// defaults, the same reading `cfc_client::socket_path_from_env` gives
+/// `CFC_SOCKET`.
 fn icon_roots(
     home: Option<&OsStr>,
     data_home: Option<&OsStr>,
