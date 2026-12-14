@@ -570,6 +570,9 @@ pub(super) fn load_and_attach(
         &mut exec_pinned,
     );
     report.exec_tracking = record_attach(&mut report, PROG_EXEC, "sched_process_exec", r);
+    // Read before the exec-without-exit downgrade below: the program stays
+    // attached, and clears a pid's verdict on exec, whatever the report says.
+    let exec_attached = report.exec_tracking;
 
     // Both tracepoints are pinned, for different reasons: exec so a process
     // that starts without a daemon still gets a verdict, exit so the map it
@@ -799,19 +802,20 @@ pub(super) fn load_and_attach(
         }
     }
 
-    // Only an exit path removes a denial: the exit consumer, or the exit
-    // program alone where it reads `group_dead`. Without either, every denied
-    // process would leave its denial on a pid for the next owner, so no
-    // denial is written at all.
-    let exits_evicted = exit_consumer || (report.exit_tracking && report.exit_precise);
+    let exits_evicted = denials_cleared(
+        exec_attached,
+        exit_consumer,
+        report.exit_tracking,
+        report.exit_precise,
+    );
     if let (Some(sink), Some(engine)) = (&sink, rules) {
         sink.set_exits_evicted(exits_evicted);
         if !exits_evicted {
-            report.notes.push(
-                "process exits are not tracked, so no in-kernel denial is \
-                 written; the packet path enforces every rule"
-                    .to_string(),
-            );
+            let untracked = if exec_attached { "exits" } else { "execs" };
+            report.notes.push(format!(
+                "process {untracked} are not tracked, so no in-kernel denial \
+                 is written; the packet path enforces every rule"
+            ));
         }
         // A rule change only signals. The engine calls its observer inline,
         // from IPC handlers and the flush task while they hold
@@ -928,6 +932,23 @@ pub(super) fn load_and_attach(
         },
         report,
     ))
+}
+
+/// Whether in-kernel denials may be written: something must clear a pid's
+/// deny both when its process execs another program and when it exits.
+///
+/// Only the exec program clears on exec: its precommit does, and `on_exec`
+/// runs only from its ring. On exit, the exit consumer clears, or the exit
+/// program alone where it reads `group_dead`. Without both, a deny stays on
+/// a program no rule refuses, or on a pid for its next owner, so the daemon
+/// only clears.
+fn denials_cleared(
+    exec_attached: bool,
+    exit_consumer: bool,
+    exit_tracking: bool,
+    exit_precise: bool,
+) -> bool {
+    exec_attached && (exit_consumer || (exit_tracking && exit_precise))
 }
 
 /// Folds one attach outcome into the report and says whether it is live.
@@ -1390,6 +1411,17 @@ mod tests {
         assert_eq!(queue.len(), MAX_PENDING_EXITS);
         assert_eq!(queue.first(), Some(&(2, None)));
         assert_eq!(queue.last(), Some(&(99_999, Some(7))));
+    }
+
+    #[test]
+    fn denials_are_written_only_when_exec_and_exit_both_clear_them() {
+        // exec attached, exit consumer, exit program, group_dead readable
+        assert!(denials_cleared(true, true, true, false));
+        assert!(denials_cleared(true, false, true, true));
+        assert!(!denials_cleared(true, false, true, false));
+        assert!(!denials_cleared(true, false, false, false));
+        // No exec program: nothing clears a deny when its process execs.
+        assert!(!denials_cleared(false, false, true, true));
     }
 
     #[test]

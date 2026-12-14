@@ -272,11 +272,12 @@ fn resolve_keyed(
     let mut cmdline = p.as_ref().map(read_cmdline).unwrap_or_default();
     let mut cwd = p.as_ref().and_then(|p| p.cwd().ok());
 
-    // Live credentials, the ones resync reads too: a process can change its
-    // uid after exec without exec'ing again. The exec record stands in only
-    // once /proc/{pid}/status is gone.
+    // Live credentials: a process can change its uid after exec without
+    // exec'ing again. The exec record stands in only once /proc/{pid}/status
+    // is gone. The real uid; NFQA_UID, the socket's fsuid, replaces it
+    // whenever the kernel reports one, and the eBPF writers read the fsuid.
     let (ppid, uid, gid) = match (p.as_ref().and_then(live_ids), &kern) {
-        (Some((ppid, uid, gid)), _) => (ppid, Some(uid), Some(gid)),
+        (Some((ppid, uid, gid, _)), _) => (ppid, Some(uid), Some(gid)),
         (None, Some(k)) => (k.ppid, Some(k.uid), Some(k.gid)),
         (None, None) => (None, None, None),
     };
@@ -385,29 +386,40 @@ fn resolve_keyed(
     Ok((process, key))
 }
 
-/// `PPid` and the real `Uid` and `Gid` from `/proc/<pid>/status`. The
-/// eBPF resync's `proc_uid` reads the uid through this too.
+/// `PPid`, the real `Uid` and `Gid`, and the filesystem uid from
+/// `/proc/<pid>/status`. The eBPF kernel writers' `proc_uid` reads the
+/// filesystem uid through this.
 ///
 /// Read as bytes and decoded lossily. The `Name:` line carries the comm raw,
 /// so a process named with bytes that are not UTF-8 (`prctl(PR_SET_NAME)`
 /// needs no privilege) made procfs's `status()` fail, and the exec-time uid
 /// stood in for the live one. U+FFFD cannot introduce a colon or a digit, so
 /// the parse is unchanged.
-pub(crate) fn live_ids(p: &ProcFsProcess) -> Option<(Option<u32>, u32, u32)> {
+pub(crate) fn live_ids(p: &ProcFsProcess) -> Option<(Option<u32>, u32, u32, u32)> {
     use std::io::Read as _;
     let mut buf = Vec::new();
     p.open_relative("status").ok()?.read_to_end(&mut buf).ok()?;
-    let status = String::from_utf8_lossy(&buf);
-    let field = |name: &str| {
+    status_ids(&String::from_utf8_lossy(&buf))
+}
+
+/// [`live_ids`] from the text of a status file. The `Uid:` line lists the
+/// real, effective, saved and filesystem uids, in that order.
+fn status_ids(status: &str) -> Option<(Option<u32>, u32, u32, u32)> {
+    let field = |name: &str, nth: usize| {
         status
             .lines()
             .find_map(|l| l.strip_prefix(name))?
             .split_whitespace()
-            .next()?
+            .nth(nth)?
             .parse::<u32>()
             .ok()
     };
-    Some((field("PPid:"), field("Uid:")?, field("Gid:")?))
+    Some((
+        field("PPid:", 0),
+        field("Uid:", 0)?,
+        field("Gid:", 0)?,
+        field("Uid:", 3)?,
+    ))
 }
 
 /// The process's arguments, at most [`CMDLINE_MAX_BYTES`] of them. A cut
@@ -2634,9 +2646,19 @@ mod tests {
     }
 
     #[test]
+    fn the_filesystem_uid_is_the_fourth_uid_field() {
+        // A setuid-root program run by uid 1000 that then set its fsuid to 33.
+        let status = "Name:\tmount.nfs\nPPid:\t77\nUid:\t1000\t0\t0\t33\n\
+                      Gid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(status_ids(status), Some((Some(77), 1000, 1000, 33)));
+        assert_eq!(status_ids("PPid:\t1\nUid:\t1000\nGid:\t1000\n"), None);
+    }
+
+    #[test]
     fn live_credentials_win_over_the_exec_record() {
-        // A process can setuid() after exec. Resync judges it by the live
-        // uid, so the packet path must too while /proc can be read.
+        // A process can setuid() after exec. While /proc can be read, the
+        // packet path's fallback takes the live real uid, not the exec
+        // record's. Resync reads the live fsuid, the uid NFQA_UID carries.
         let me = std::process::id();
         let table = kernel_table(me, "/nonexistent/from-the-exec-event", 4242, 77);
         let st = read_starttime(me);
@@ -2695,7 +2717,7 @@ mod tests {
 
         assert!(procfs_status.is_err(), "procfs cannot parse this status");
         let me = nix::unistd::getuid().as_raw();
-        let (ppid, live_uid, _) = ids.expect("the status file is read lossily");
+        let (ppid, live_uid, _, _) = ids.expect("the status file is read lossily");
         assert_eq!(ppid, Some(std::process::id()));
         assert_eq!(live_uid, me);
         assert_eq!(uid, Some(me));

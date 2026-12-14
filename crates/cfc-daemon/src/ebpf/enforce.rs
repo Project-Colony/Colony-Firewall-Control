@@ -178,7 +178,8 @@ pub(super) struct VerdictSink {
     /// read and writes afterwards, so two overlapping runs could finish in the
     /// wrong order and leave the older rule set's answers in the kernel.
     resync: Arc<Mutex<()>>,
-    /// Whether an exit path removes a denial once its process is gone. Until
+    /// Whether an exit path removes a denial once its process is gone, and
+    /// the exec program clears one when its process execs. Until
     /// [`Self::set_exits_evicted`] says so, neither the daemon nor the exec
     /// program writes one. Written under `exe_rules_on`'s lock.
     exits_evicted: Arc<std::sync::atomic::AtomicBool>,
@@ -258,8 +259,8 @@ impl VerdictSink {
     /// consumers, and a stalled exec ring is a dropped record, which is a
     /// process with no in-kernel verdict at all.
     ///
-    /// Without an exit path that evicts (see [`Self::set_exits_evicted`]) it
-    /// only clears.
+    /// Without an exit path that evicts and an exec program that clears on
+    /// exec (see [`Self::set_exits_evicted`]) it only clears.
     pub(super) fn resync(&self) {
         // One run at a time, so the last run to write is the one that read the
         // newest rules. Not the map lock: the ring consumers never wait on this.
@@ -349,25 +350,7 @@ impl VerdictSink {
         // Dated first, so the write below can tell this process from a later
         // owner of the pid.
         let judged_at = proc_starttime(pid);
-        let resolved = proc_exe(pid);
-        // The uid here stays the event's, not a fresh read: at the moment of an
-        // execve that *is* the process's uid, and a drop of privileges between
-        // the kernel's tracepoint and this consumer is both vanishingly narrow
-        // and re-decided by the next resync, which reads /proc for both.
-        // Mixing a live path with an event-time uid is worth naming rather
-        // than leaving for a reader to find.
-        // When /proc is unreadable, retain the unknown executable supplied by
-        // the event consumer. The execve argument cannot attest a mapped image,
-        // so missing identity leaves packet policy to NFQUEUE; it must not
-        // satisfy an executable-scoped rule.
-        let corrected = match resolved {
-            Some(exe) if exe != proc.exe => Some(Process {
-                exe,
-                ..proc.clone()
-            }),
-            _ => None,
-        };
-        let as_process = corrected.as_ref().unwrap_or(proc);
+        let as_process = &exec_view(pid, proc);
         let deny = self
             .exits_evicted
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -507,14 +490,16 @@ impl VerdictSink {
     }
 
     /// Records whether an exit path removes a denial once its process is gone,
-    /// before the first resync runs.
+    /// and the exec program clears one on exec, before the first resync runs.
     ///
-    /// Without one (the exit program is not attached, or it cannot tell a
-    /// process's death from a thread's and the exit consumer that confirms it
-    /// is not running) a denial stays on the pid after the process dies, and
-    /// a later process given that pid inherits it. So the daemon then writes
-    /// none, it only clears, and the exec program's gate is shut; the exec
-    /// program still clears a pid's entry on exec.
+    /// Without an exit path (the exit program is not attached, or it cannot
+    /// tell a process's death from a thread's and the exit consumer that
+    /// confirms it is not running) a denial stays on the pid after the process
+    /// dies, and a later process given that pid inherits it. Without the exec
+    /// program, a denial stays on a process that exec'd a program no rule
+    /// refuses. So the daemon then writes none, it only clears, and the exec
+    /// program's gate is shut; an attached exec program still clears a pid's
+    /// entry on exec.
     pub(super) fn set_exits_evicted(&self, evicted: bool) {
         let gate = self.exe_rules_on.as_ref().map(|on| on.lock());
         self.exits_evicted
@@ -605,8 +590,9 @@ impl Planned {
 
 /// What a resync writes: a deny for every process on the machine that the
 /// rules refuse outright, and a decision for every pid in `entries` (the map's
-/// current keys). Reads /proc and the rules only. With `evicted` false no
-/// exit path would remove a deny, so none is planned and entries clear.
+/// current keys). Reads /proc and the rules only. With `evicted` false
+/// nothing would remove a deny on exit or exec, so none is planned and
+/// entries clear.
 ///
 /// A process the daemon cannot read keeps its entry: only "gone" clears one,
 /// and the exit tracepoint owns eviction for the rest. Anything short of a
@@ -742,6 +728,25 @@ fn proc_view(pid: u32) -> Option<(Process, Option<u64>)> {
     ))
 }
 
+/// The process `on_exec` judges: the exec record, with the image and the uid
+/// /proc reports now.
+///
+/// The uid is the filesystem uid, as in [`proc_view`]. The record's uid is the
+/// real uid at exec (`bpf_get_current_uid_gid`): a setuid-root program run by
+/// uid 1000 carries 1000 there, while the packet path matches its sockets on
+/// NFQA_UID, which reads 0. The record stands in only once /proc is gone.
+fn exec_view(pid: u32, event: &Process) -> Process {
+    Process {
+        // When /proc is unreadable, retain the unknown executable supplied by
+        // the event consumer. The execve argument cannot attest a mapped
+        // image, so missing identity leaves packet policy to NFQUEUE; it must
+        // not satisfy an executable-scoped rule.
+        exe: proc_exe(pid).unwrap_or_else(|| event.exe.clone()),
+        uid: proc_uid(pid).or(event.uid),
+        ..event.clone()
+    }
+}
+
 /// Whether `pid` still holds the process judged at `judged_at`: the same
 /// start time, and a thread group not yet gone (a zombie leader alone is
 /// gone).
@@ -751,15 +756,27 @@ fn still_owned(pid: u32, judged_at: Option<u64>) -> bool {
         && !super::loader::process_group_is_gone(pid)
 }
 
-/// Real uid of a live process, from `/proc/<pid>/status`.
+/// Filesystem uid of a live process, from `/proc/<pid>/status`: the uid
+/// NFQA_UID reports for a socket the process opens (nfnetlink_queue reads the
+/// socket file's `f_cred->fsuid`), so the kernel writers judge uid-scoped
+/// rules as the packet path does. A socket keeps the fsuid of the process that
+/// opened it, so the two can still disagree when the process calling
+/// `connect()` now has another fsuid (a uid change after the open, or a socket
+/// inherited or passed from another process). The kernel only writes denies,
+/// so that can refuse a `connect()` the packet path would allow, never let one
+/// through.
 ///
 /// `None` when the process is gone or the line is missing, and the caller must
 /// treat that as "cannot decide" rather than "no uid": a uid-scoped allow does
 /// not match a process with no uid, so guessing turns an exemption into a
 /// refusal that stands.
 fn proc_uid(pid: u32) -> Option<u32> {
-    let p = procfs::process::Process::new(pid as i32).ok()?;
-    crate::process_resolve::live_ids(&p).map(|(_, uid, _)| uid)
+    fsuid_of(&procfs::process::Process::new(pid as i32).ok()?)
+}
+
+/// [`proc_uid`] of an opened /proc entry.
+fn fsuid_of(p: &procfs::process::Process) -> Option<u32> {
+    crate::process_resolve::live_ids(p).map(|(_, _, _, fsuid)| fsuid)
 }
 
 /// Start time of a live process, or `None` when it is gone: the one property
@@ -1129,8 +1146,9 @@ mod tests {
              property the live loop lacked, which made it skip such a process"
         );
 
-        // SAFETY: getuid(2) cannot fail and touches no memory.
-        assert_eq!(proc.uid, Some(unsafe { libc::getuid() }));
+        // SAFETY: geteuid(2) cannot fail and touches no memory. A test process
+        // has its fsuid equal to its euid.
+        assert_eq!(proc.uid, Some(unsafe { libc::geteuid() }));
         assert_eq!(
             proc.sha256, None,
             "the hash stays unread here on purpose: a hash-scoped rule \
@@ -1504,6 +1522,43 @@ mod tests {
             !still,
             "the deny judged for the shell must not land on sleep"
         );
+    }
+
+    /// The kernel writers judge the fourth `Uid:` field, the fsuid NFQA_UID
+    /// carries. A test process cannot make it differ from its real uid
+    /// without privileges, so this reads a status file written for it.
+    #[test]
+    fn proc_uid_reads_the_filesystem_uid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entry = dir.path().join("77");
+        std::fs::create_dir(&entry).unwrap();
+        std::fs::write(
+            entry.join("status"),
+            "PPid:\t1\nUid:\t1000\t0\t0\t33\nGid:\t1000\t1000\t1000\t1000\n",
+        )
+        .unwrap();
+        let p = procfs::process::Process::new_with_root(entry).unwrap();
+        assert_eq!(fsuid_of(&p), Some(33));
+    }
+
+    /// `on_exec` judges the uid /proc reports now, not the exec record's, and
+    /// falls back to the record only once /proc is gone.
+    #[test]
+    fn exec_view_prefers_the_live_uid_to_the_exec_record() {
+        let me = std::process::id();
+        let record = |pid| Process {
+            uid: Some(4242),
+            ..Process::unknown(pid)
+        };
+        let live = exec_view(me, &record(me));
+        // SAFETY: geteuid(2) cannot fail and touches no memory. A test process
+        // has its fsuid equal to its euid.
+        assert_eq!(live.uid, Some(unsafe { libc::geteuid() }));
+        assert_eq!(live.exe, std::fs::read_link("/proc/self/exe").unwrap());
+
+        let gone = exec_view(u32::MAX, &record(u32::MAX));
+        assert_eq!(gone.uid, Some(4242));
+        assert!(!gone.exe_is_known());
     }
 
     /// A view that cannot be read must not become a guess: both callers turn
