@@ -134,10 +134,7 @@ impl Answers {
             )
             .await
         };
-        self.until_reply(call, bubble.replaces_id)
-            .await?
-            .body()
-            .deserialize()
+        self.until_reply(call).await?.body().deserialize()
     }
 
     /// Closes bubble `id`; the server then reports it closed.
@@ -153,23 +150,19 @@ impl Answers {
             )
             .await
         };
-        self.until_reply(call, id).await?;
+        self.until_reply(call).await?;
         Ok(())
     }
 
     /// Awaits `call` while still reading this subscription: zbus stops
     /// reading the whole connection, replies included, while a stream holds
     /// 64 unread messages, and other notifications' signals can fill it
-    /// before the reply comes. Signals about bubble `id` are kept for
-    /// [`Self::next_for`]; the others cannot be about a bubble the call
-    /// creates, since the server replies before it says anything about it.
-    ///
-    /// The reply is checked first: zbus hands it over before it reads the
-    /// next message, so a signal sent after the reply is never taken here.
+    /// before the reply comes. Every signal read here is kept, in order, for
+    /// [`Self::next_for`]: one that follows the reply can still be read here
+    /// first, and it may be the answer to the bubble the call created.
     async fn until_reply<T>(
         &mut self,
         call: impl Future<Output = zbus::Result<T>>,
-        id: u32,
     ) -> zbus::Result<T> {
         tokio::pin!(call);
         loop {
@@ -178,9 +171,7 @@ impl Answers {
                 reply = &mut call => return reply,
                 Some(message) = self.stream.next() => {
                     if let Ok(message) = message {
-                        if answer(&message, &self.owner, id).is_some() {
-                            self.early.push_back(message);
-                        }
+                        self.early.push_back(message);
                     }
                 }
             }
@@ -587,6 +578,19 @@ mod tests {
     /// not leave that reply unread.
     #[tokio::test]
     async fn a_burst_of_other_signals_does_not_stall_the_notify_reply() {
+        show_after_a_burst(false).await;
+    }
+
+    /// The click on the new bubble can be read while the Notify call still
+    /// waits (here the server sends it before its reply). It used to be
+    /// dropped there, since the bubble had no id yet, and the wait then ran
+    /// out.
+    #[tokio::test]
+    async fn a_click_read_before_the_notify_reply_is_kept() {
+        show_after_a_burst(true).await;
+    }
+
+    async fn show_after_a_burst(click_before_reply: bool) {
         let Some(bus) = private_bus() else {
             eprintln!("skipped: dbus-daemon is not available");
             return;
@@ -615,16 +619,22 @@ mod tests {
                     .await
                     .unwrap();
                 }
-                conn.reply(&header, &(7u32,)).await.unwrap();
-                conn.emit_signal(
+                let click = conn.emit_signal(
                     None::<BusName<'_>>,
                     PATH,
                     SERVER,
                     "ActionInvoked",
                     &(7u32, "deny"),
-                )
-                .await
-                .unwrap();
+                );
+                if click_before_reply {
+                    click.await.unwrap();
+                    // Time for the tray's wait to read the click.
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    conn.reply(&header, &(7u32,)).await.unwrap();
+                } else {
+                    conn.reply(&header, &(7u32,)).await.unwrap();
+                    click.await.unwrap();
+                }
             }
         });
         let tray = connect(&bus).await;
@@ -635,8 +645,10 @@ mod tests {
         )
         .await;
         assert_eq!(shown.expect("the reply was never read").unwrap(), 7);
+        let click =
+            tokio::time::timeout(std::time::Duration::from_secs(5), answers.next_for(7)).await;
         assert_eq!(
-            answers.next_for(7).await.map(|a| a.key).as_deref(),
+            click.expect("the click was lost").map(|a| a.key).as_deref(),
             Some("deny")
         );
     }
