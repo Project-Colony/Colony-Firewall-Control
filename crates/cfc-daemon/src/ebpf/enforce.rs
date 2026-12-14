@@ -1240,6 +1240,21 @@ mod tests {
         assert!(starttime.is_some(), "a live pid has a start time");
     }
 
+    /// Spawns `command`, retrying while a fresh copy of its program is busy:
+    /// another test thread's fork() can briefly hold it open for writing.
+    fn spawn_retrying(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+        let mut tries = 0;
+        loop {
+            match command.spawn() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// Spawns `program args`, waits until `/proc/<pid>/exe` reads `shown`, and
     /// returns what `proc_exe` makes of it, after `before_read` ran. `None`
     /// when the image never showed up there (no unprivileged namespaces).
@@ -1249,12 +1264,13 @@ mod tests {
         shown: &Path,
         before_read: impl FnOnce(),
     ) -> Option<PathBuf> {
-        let mut child = std::process::Command::new(program)
-            .args(args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
+        let mut child = spawn_retrying(
+            std::process::Command::new(program)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .ok()?;
         let link = format!("/proc/{}/exe", child.id());
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let mapped = loop {
@@ -1413,10 +1429,7 @@ mod tests {
         shown: &Path,
         stdin: std::process::Stdio,
     ) -> std::process::Child {
-        let mut child = std::process::Command::new(program)
-            .args(args)
-            .stdin(stdin)
-            .spawn()
+        let mut child = spawn_retrying(std::process::Command::new(program).args(args).stdin(stdin))
             .expect("spawn");
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while raw_exe(child.id()).as_deref() != Some(shown) {
