@@ -626,15 +626,17 @@ impl FlowKey {
                 started_at,
             },
             // Images over 64 MiB (Chromium, Electron, VS Code) have no
-            // digest. A root-sealed path still names one image only root can
-            // change, which is why a standing Allow for it is path-only -
-            // but only when the path is confirmed to name the mapped file
-            // here. A process in another mount namespace can report a host
-            // path that names a different file in its own. Without this
-            // every packet, retransmits included, opened its own prompt.
+            // digest. A root-sealed image (on a mount no user made) still
+            // names one file only root can change, which is why a standing
+            // Allow for it is path-only - but only when the path is
+            // confirmed to name the mapped file here. A process in another
+            // mount namespace can report a host path that names a different
+            // file in its own. Without this every packet, retransmits
+            // included, opened its own prompt. The test is the prompt
+            // binding's, so the two agree on which paths identify an image.
             (None, true, Some(_), Some(started_at))
                 if proc.exe_confirmed
-                    && cfc_core::exe_path::is_root_sealed(&proc.exe).unwrap_or(false) =>
+                    && cfc_core::exe_path::is_root_sealed_image(&proc.exe).unwrap_or(false) =>
             {
                 FlowOrigin::Exe {
                     path: proc.exe.clone(),
