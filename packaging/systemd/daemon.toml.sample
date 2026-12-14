@@ -7,11 +7,12 @@
 #
 #     sudo systemctl kill -s HUP colony-firewalld
 #
-# The change applies without dropping a packet, and a file that fails to
-# parse is rejected with the running policy left in place. Every OTHER
-# section here - [nfqueue], [storage], [pause], [events], [ipc], [ebpf] - is
-# bound at startup and needs `systemctl restart colony-firewalld`. Each
-# section below says which it is.
+# The change applies without dropping a packet. A file that fails to parse,
+# or is missing when the signal arrives, is rejected with the running policy
+# left in place and an error in the journal. Every OTHER section here -
+# [nfqueue], [storage], [pause], [events], [ipc], [ebpf], [dns] - is bound at
+# startup and needs `systemctl restart colony-firewalld`. Each section below
+# says which it is.
 
 # Named preset. Pick one of: "relaxed", "balanced", "strict".
 # Omit to use "balanced" defaults.
@@ -43,17 +44,21 @@ profile = "balanced"
 # prompt; prompts already waiting keep the deadline they were created with.
 # [default_policy]
 # # Each field overrides the profile's value for that one field only.
+# # Action values are read in any case ("deny", "Deny", "DENY"). A word that
+# # names no action reads as "Deny" and logs a warning; a wrong type or a
+# # malformed table still stops the daemon from loading the file.
 # # What to do when no rule matches and NOTHING is subscribed to prompts -
 # # no GUI, no `cfc prompts`. Nobody is asked; this is applied directly.
 # # Every profile sets this to "Deny": on a headless machine nothing is
 # # ever subscribed, so an allow here means no outbound firewall at all.
 # # Set it to "Allow" only if you want an unattended box to fail open, and
 # # know that the firewall then enforces only what you wrote down.
-# # "Reject" is accepted here but behaves as "Deny" (no refusal is sent).
+# # "Reject" drops the packet like "Deny" and also sends the program a TCP
+# # reset or ICMP port-unreachable, so it fails at once instead of waiting.
 # no_ui_action = "Deny"
 # # What to do if a prompt was shown but expired unanswered. Every profile
 # # sets this to "Deny"; override only if you want an unanswered question
-# # to grant access. Same caveat about "Reject".
+# # to grant access. "Reject" works here as above.
 # timeout_action = "Deny"
 # # How long a prompt waits for an answer, in seconds.
 # prompt_timeout_secs = 30
@@ -136,7 +141,8 @@ default_secs = 600
 # Writing happens off the packet path through a bounded queue, so a slow
 # disk never delays a verdict; if that queue fills, rows are dropped and
 # the loss is logged. Blocked connections are additionally logged to the
-# journal, whether or not the row reaches disk.
+# journal, whether or not the row reaches disk: up to 20 lines a second,
+# then one line a second that counts the rest.
 max_rows = 100000
 
 # Reloads on SIGHUP.
@@ -202,9 +208,13 @@ enabled = true
 # #     because it was reaped between the packet and the /proc walk.
 # #   sched_process_exit  - evicts those records the moment the process dies,
 # #     so a recycled pid can never inherit another program's identity.
-# #   cgroup_skb/ingress  - observes DNS-shaped responses for diagnostics only.
-# #     The hook does not authenticate a resolver transaction. Confirmed PTR
-# #     policy names are cached independently; see docs/guide/hardening.md.
+# #   cgroup_skb/ingress  - reads the names in DNS responses this host
+# #     receives, to label flows in prompts and the live feed. The hook does
+# #     not authenticate a resolver transaction, so these names are shown as
+# #     unverified and decide no rule; see docs/guide/hardening.md.
+# #   cgroup/connect4|6   - refuse connect() for a program a rule denies
+# #     outright. These links are pinned under /sys/fs/bpf/colony-firewall
+# #     and keep refusing while no daemon runs.
 # #
 # # WHAT IT DOES NOT DO
 # # A process-wide Deny can refuse connect() in the kernel. Allow decisions and
@@ -214,10 +224,14 @@ enabled = true
 # #
 # # REQUIREMENTS - all of which degrade to a warning, never to a failure to
 # # start. If any of this is missing the daemon logs what it could not do and
-# # runs exactly as it does with this switched off.
+# # runs exactly as it does with this switched off. A daemon that does not run
+# # the layer (switched off, object missing or refused, failed load) removes
+# # the pins a previous daemon left under /sys/fs/bpf/colony-firewall, so old
+# # in-kernel denials do not outlive it; under --dry-run it removes nothing.
 # #   * a daemon with the `ebpf` cargo feature, which is on by default (only a
 # #     deliberate `--no-default-features` build lacks it);
-# #   * the object below, built by `cargo xtask build-ebpf`;
+# #   * the object below, built by `cargo xtask build-ebpf` from the same
+# #     release as the daemon (an object of another ABI version is refused);
 # #   * kernel >= 5.8 with BTF (/sys/kernel/btf/vmlinux) and cgroup v2;
 # #   * CAP_BPF and CAP_PERFMON, which the shipped unit grants, plus its
 # #     `SystemCallFilter=bpf perf_event_open` line. If you hand-edited the
@@ -242,6 +256,19 @@ enabled = true
 # # fast_allow and fast_allow_mark are legacy keys from the removed Fast Allow
 # # path: ignored, and a warning is logged if either is set. Delete them.
 
+# Needs a restart.
+[dns]
+# Look up the reverse (PTR) name of each newly allowed destination, and keep
+# it only when a forward lookup of that name returns the same address. The
+# names label flows in prompts, the live feed and `cfc log`; no rule decides
+# on them. Off by default: each lookup is two or three queries the daemon
+# sends to the system resolver in clear text, even when the program itself
+# used encrypted DNS. Refused flows start no lookup, and neither does an
+# address the eBPF layer already has a fresh name for from an observed DNS
+# answer. Without lookups, flows are labelled only with those observed names,
+# marked unverified.
+reverse_lookups = false
+
 # Needs a restart (the socket is secured once, right after bind).
 [ipc]
 # Access control for the gRPC control socket (/run/colony-firewall/cfc.sock).
@@ -263,7 +290,8 @@ enabled = true
 #          below), run by a member of the group: the daemon checks that the
 #          calling process runs that exact installed, root-owned binary, is
 #          not traced, holds the connection itself and loaded no executable
-#          code from outside root-owned directories.
+#          code from outside root-owned directories on mounts without
+#          nosuid.
 #      Every other program of the desktop user is READ-ONLY, including a
 #      non-root `cfc`. Its prompt subscription is not counted as a UI, so
 #      no_ui_action still applies when only it is listening.
@@ -282,9 +310,10 @@ enabled = true
 #     A prompt for a root-owned process (a system daemon) therefore reaches
 #     only root subscribers; with no root UI connected it is resolved by
 #     [default_policy] no_ui_action instead of being shown to a user.
-#   - A flow the daemon could not attribute to any uid (the process exited
-#     before /proc could be read) is offered to every session, because
-#     nobody owns it and restricting it would mean nobody is ever asked.
+#   - A flow with no socket owner (an in-kernel client such as the WireGuard
+#     or VXLAN underlay, NFS or Ceph) belongs to no session either, so it
+#     reaches only root subscribers; with none connected it takes
+#     no_ui_action at once.
 #
 # If the group does not exist the daemon does NOT fail to start: it warns,
 # leaves the socket root-only (0600), and only the root CLI can connect.
