@@ -101,6 +101,18 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "rule_not_saved_why",
         "{name}: the answer applied, but no lasting rule was saved ({reason})",
     ),
+    (
+        "answered_once_allow",
+        "Allowed once, not always: this notification server sends button clicks to every app, \
+         so a rule from it could be forged. To allow {name} always, add the rule in Colony \
+         Firewall.",
+    ),
+    (
+        "answered_once_block",
+        "Denied once, not always: this notification server sends button clicks to every app, \
+         so a rule from it could be forged. To block {name} always, add the rule in Colony \
+         Firewall.",
+    ),
     ("verdict_refused", "Your answer was not accepted: {reason}"),
     (
         "verdict_too_late",

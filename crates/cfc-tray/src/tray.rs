@@ -27,7 +27,7 @@ pub enum Cmd {
     PromptResult {
         prompt_id: String,
         exe: String,
-        key: String,
+        answer: crate::answers::Answer,
     },
     /// An actionable prompt notification was shown; `id` is the server id
     /// needed to close it once its prompt is over.

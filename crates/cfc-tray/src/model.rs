@@ -420,6 +420,27 @@ pub fn verdict_for(
     }
 }
 
+/// The choice submitted for a button press. Only an answer the server sent
+/// to the tray alone may save a rule. A broadcast one may come from another
+/// program's relabelled copy of the bubble, so its persisted choices are
+/// applied once.
+pub fn answer_choice(pressed: PromptChoice, addressed: bool) -> PromptChoice {
+    match pressed {
+        PromptChoice::AllowAlways if !addressed => PromptChoice::AllowOnce,
+        PromptChoice::BlockAlways if !addressed => PromptChoice::DenyOnce,
+        other => other,
+    }
+}
+
+/// Said when a persisted choice was applied once (see [`answer_choice`]).
+pub fn answered_once(pressed: PromptChoice, exe: &str) -> String {
+    let key = match pressed {
+        PromptChoice::AllowAlways | PromptChoice::AllowOnce => "answered_once_allow",
+        PromptChoice::BlockAlways | PromptChoice::DenyOnce => "answered_once_block",
+    };
+    t_fmt(key, &[("name", &exe_display_name(exe))])
+}
+
 /// Whether `choice` asks for a standing rule that `exe` cannot scope (see
 /// [`cfc_client::convert::exe_is_rule_scopable`]). The bubble offers no such
 /// button, so only a server that invokes an action it was never given gets
@@ -1197,6 +1218,45 @@ mod tests {
             assert_eq!(action, proto::Action::Allow);
             assert_eq!(duration, proto::Duration::Always);
             assert_eq!(scope.unwrap().exe_path, "/usr/bin/curl");
+        }
+
+        /// The relabelling route: another program re-posts the tray's bubble
+        /// under the same id with "allow" behind the "Deny" label, and a
+        /// server that broadcasts clicks hands the tray "allow". Such a click
+        /// must not become a standing rule.
+        #[test]
+        fn only_an_addressed_answer_saves_a_rule() {
+            for pressed in [
+                PromptChoice::AllowOnce,
+                PromptChoice::AllowAlways,
+                PromptChoice::DenyOnce,
+                PromptChoice::BlockAlways,
+            ] {
+                assert_eq!(answer_choice(pressed, true), pressed);
+            }
+            assert_eq!(
+                answer_choice(PromptChoice::AllowAlways, false),
+                PromptChoice::AllowOnce
+            );
+            assert_eq!(
+                answer_choice(PromptChoice::BlockAlways, false),
+                PromptChoice::DenyOnce
+            );
+            assert_eq!(
+                answer_choice(PromptChoice::AllowOnce, false),
+                PromptChoice::AllowOnce
+            );
+            assert_eq!(
+                answer_choice(PromptChoice::DenyOnce, false),
+                PromptChoice::DenyOnce
+            );
+
+            let m = answered_once(PromptChoice::AllowAlways, "/usr/bin/curl");
+            assert!(m.starts_with("Allowed once"), "{m}");
+            assert!(m.contains("allow curl always"), "{m}");
+            assert!(!m.to_lowercase().contains("rule created"), "{m}");
+            let m = answered_once(PromptChoice::BlockAlways, "/usr/bin/curl");
+            assert!(m.starts_with("Denied once"), "{m}");
         }
 
         /// A persisted choice for an exe that cannot scope a rule is not

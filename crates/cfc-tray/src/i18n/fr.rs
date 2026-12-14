@@ -114,6 +114,18 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          ({reason})",
     ),
     (
+        "answered_once_allow",
+        "Autorisé une fois, pas toujours : ce serveur de notifications envoie les clics sur les \
+         boutons à toutes les applications, une règle venant de lui pourrait donc être \
+         falsifiée. Pour toujours autoriser {name}, ajoutez la règle dans Colony Firewall.",
+    ),
+    (
+        "answered_once_block",
+        "Refusé une fois, pas toujours : ce serveur de notifications envoie les clics sur les \
+         boutons à toutes les applications, une règle venant de lui pourrait donc être \
+         falsifiée. Pour toujours bloquer {name}, ajoutez la règle dans Colony Firewall.",
+    ),
+    (
         "verdict_refused",
         "Votre réponse n'a pas été acceptée : {reason}",
     ),

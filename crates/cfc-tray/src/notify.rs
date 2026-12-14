@@ -228,12 +228,12 @@ impl PromptNotifier {
             u64::try_from(ev.deadline_unix_ms.saturating_sub(now_unix_ms())).unwrap_or(0),
         ) + ANSWER_GRACE;
         tokio::spawn(async move {
-            let key = match await_answer(&bus, &bubble, &prompt_id, &tx, wait).await {
-                Ok(key) => key,
+            let answer = match await_answer(&bus, &bubble, &prompt_id, &tx, wait).await {
+                Ok(answer) => answer,
                 Err(e) => {
                     // The daemon's timeout_action covers the prompt itself.
                     warn!("prompt notification: {e}");
-                    model::KEY_CLOSED.to_string()
+                    answers::Answer::closed()
                 }
             };
             // Failing only means the main loop is gone; the process is on
@@ -241,7 +241,7 @@ impl PromptNotifier {
             let _ = tx.send(Cmd::PromptResult {
                 prompt_id,
                 exe,
-                key,
+                answer,
             });
         });
     }
@@ -335,7 +335,7 @@ impl PromptNotifier {
 /// How long past a prompt's deadline its bubble's answer is waited for.
 const ANSWER_GRACE: Duration = Duration::from_secs(10);
 
-/// Shows `bubble` and returns the key the user picked, as told by the
+/// Shows `bubble` and returns the action the user picked, as told by the
 /// notification server only (see [`answers`]); [`model::KEY_CLOSED`] when it
 /// closed or `wait` ran out.
 async fn await_answer(
@@ -344,7 +344,7 @@ async fn await_answer(
     prompt_id: &str,
     tx: &mpsc::UnboundedSender<Cmd>,
     wait: Duration,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<answers::Answer> {
     let mut answers = answers::Answers::subscribe(bus).await?;
     let id = answers
         .show(bubble)
@@ -358,7 +358,7 @@ async fn await_answer(
         .await
         .ok()
         .flatten()
-        .unwrap_or_else(|| model::KEY_CLOSED.to_string()))
+        .unwrap_or_else(answers::Answer::closed))
 }
 
 /// Closes notification bubbles by server id, off the main loop.

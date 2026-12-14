@@ -176,12 +176,16 @@ fn open_gui() {
 /// Sends the verdict for one answered prompt. Late answers (the daemon
 /// already applied its default) surface as a brief follow-up; a created
 /// block rule gets a brief confirmation. Allow/Deny once succeed silently.
+///
+/// `addressed` is [`crate::answers::Answer::addressed`]: a broadcast press of
+/// a persisted choice is applied once and saves no rule.
 async fn submit_prompt_verdict(
     client: &mut Option<Client>,
     socket: &Path,
     prompt_id: &str,
-    choice: PromptChoice,
+    pressed: PromptChoice,
     exe: &str,
+    addressed: bool,
 ) {
     // A RuleScope with an empty exe_path matches EVERYTHING. As a deny that
     // is a machine with no network; as an allow it is a firewall that permits
@@ -189,15 +193,16 @@ async fn submit_prompt_verdict(
     // rather than only the block one - the buttons are not offered for
     // prompts whose exe cannot scope a rule, but a notification server is not
     // something to trust that far.
-    if model::rule_without_scope(choice, exe) {
+    if model::rule_without_scope(pressed, exe) {
         warn!(
             prompt_id,
-            ?choice,
+            ?pressed,
             exe,
             "persisted verdict for an exe that cannot scope a rule ignored"
         );
         return;
     }
+    let choice = model::answer_choice(pressed, addressed);
     if client.is_none() {
         match Client::connect(socket).await {
             Ok(c) => *client = Some(c),
@@ -223,6 +228,14 @@ async fn submit_prompt_verdict(
             // that does not exist is worse than announcing nothing - the user
             // stops watching for the prompt that will come back.
             match (choice, o.rule_persisted) {
+                (PromptChoice::DenyOnce | PromptChoice::AllowOnce, _) if choice != pressed => {
+                    info!(
+                        prompt_id,
+                        ?pressed,
+                        "broadcast answer applied once; no rule saved"
+                    );
+                    notify_brief(model::answered_once(pressed, exe));
+                }
                 (PromptChoice::DenyOnce | PromptChoice::AllowOnce, _) => {}
                 // `None` here is a daemon that did not say - an older build,
                 // most likely one not yet restarted after an upgrade.
@@ -410,15 +423,15 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                         break;
                     }
                 }
-                Some(Cmd::PromptResult { prompt_id, exe, key }) => {
+                Some(Cmd::PromptResult { prompt_id, exe, answer }) => {
                     // Slot freed regardless of outcome. After a stream
                     // drop the id is already gone; remove is a no-op.
                     let current = notifier.active.remove(&prompt_id).is_some();
-                    if key == model::KEY_DEFAULT {
+                    if answer.key == model::KEY_DEFAULT {
                         open_gui();
                     } else if current {
-                        if let Some(choice) = model::choice_from_key(&key) {
-                        submit_prompt_verdict(&mut client, &socket, &prompt_id, choice, &exe).await;
+                        if let Some(choice) = model::choice_from_key(&answer.key) {
+                            submit_prompt_verdict(&mut client, &socket, &prompt_id, choice, &exe, answer.addressed).await;
                         }
                     }
                     // KEY_CLOSED / anything else: dismissed or expired -

@@ -15,6 +15,13 @@
 //! `NotificationClosed` only to the client that called `Notify`, so a bubble
 //! shown from any other connection never hears back.
 //!
+//! The sender check does not say whose bubble was clicked. The spec lets any
+//! client pass the tray's id as `replaces_id` and put its own buttons under
+//! the tray's text. Servers that send the click only to the client that
+//! called `Notify` last (dunst, GNOME Shell) then send it to that client, not
+//! to the tray. Servers that broadcast it (mako) let the relabelled click
+//! reach the tray, so [`Answer::addressed`] tells the two apart.
+//!
 //! The server itself is still trusted: a same-user program that replaces it
 //! answers for the user (see docs/guide/hardening.md).
 
@@ -42,6 +49,26 @@ pub struct Bubble {
     pub actions: Vec<(&'static str, &'static str)>,
     /// The spec's `expire_timeout`, in milliseconds.
     pub timeout_ms: i32,
+}
+
+/// What the server said about one bubble.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// The action key, or [`KEY_CLOSED`].
+    pub key: String,
+    /// The server sent it to this connection only. A broadcast answer may
+    /// come from a relabelled copy of the bubble (see the module docs).
+    pub addressed: bool,
+}
+
+impl Answer {
+    /// The answer that ends a wait with no word from the server.
+    pub fn closed() -> Self {
+        Self {
+            key: KEY_CLOSED.to_string(),
+            addressed: false,
+        }
+    }
 }
 
 /// Signals of the notification server that owned its name at subscription.
@@ -105,12 +132,18 @@ impl Answers {
             .deserialize()
     }
 
-    /// The action key picked on notification `id`, or [`KEY_CLOSED`] once
-    /// it closed. `None` when the bus connection ended first.
-    pub async fn next_for(&mut self, id: u32) -> Option<String> {
+    /// The action picked on notification `id`, or [`KEY_CLOSED`] once it
+    /// closed. `None` when the bus connection ended first.
+    pub async fn next_for(&mut self, id: u32) -> Option<Answer> {
         while let Some(message) = self.stream.next().await {
-            if let Some(key) = message.ok().and_then(|m| answer(&m, &self.owner, id)) {
-                return Some(key);
+            let Ok(message) = message else { continue };
+            if let Some(key) = answer(&message, &self.owner, id) {
+                let header = message.header();
+                let us = self.conn.unique_name().map(|n| n.as_str());
+                let addressed = header
+                    .destination()
+                    .is_some_and(|to| Some(to.as_str()) == us);
+                return Some(Answer { key, addressed });
             }
         }
         None
@@ -328,7 +361,13 @@ mod tests {
         let mut overheard = Answers::subscribe(&elsewhere).await.unwrap();
 
         let id = answers.show(&prompt_bubble()).await.unwrap();
-        assert_eq!(answers.next_for(id).await.as_deref(), Some("deny"));
+        assert_eq!(
+            answers.next_for(id).await,
+            Some(Answer {
+                key: "deny".into(),
+                addressed: true
+            })
+        );
 
         // A listener on any other connection gets nothing until a broadcast.
         server
@@ -341,7 +380,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(overheard.next_for(id).await.as_deref(), Some(KEY_CLOSED));
+        assert_eq!(
+            overheard.next_for(id).await.map(|a| a.key).as_deref(),
+            Some(KEY_CLOSED)
+        );
 
         // The call itself: sent from the listening connection, with the
         // tray's name and icon, the buttons in order and the shield image.
@@ -412,10 +454,27 @@ mod tests {
             .await
             .unwrap();
 
-        // The server: another bubble first, then this one.
+        // The server: another bubble first, then this one, broadcast and
+        // then sent to the tray only.
         emit(&server, None, "ActionInvoked", &(8, "allow")).await;
         emit(&server, None, "ActionInvoked", &(7, "deny")).await;
-        assert_eq!(answers.next_for(7).await.as_deref(), Some("deny"));
+        let broadcast = answers.next_for(7).await.unwrap();
+        assert_eq!(
+            (broadcast.key.as_str(), broadcast.addressed),
+            ("deny", false)
+        );
+        emit(
+            &server,
+            Some(BusName::from(tray.unique_name().unwrap().clone())),
+            "ActionInvoked",
+            &(7, "allow"),
+        )
+        .await;
+        let addressed = answers.next_for(7).await.unwrap();
+        assert_eq!(
+            (addressed.key.as_str(), addressed.addressed),
+            ("allow", true)
+        );
 
         server
             .emit_signal(
@@ -427,7 +486,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(answers.next_for(7).await.as_deref(), Some(KEY_CLOSED));
+        assert_eq!(answers.next_for(7).await, Some(Answer::closed()));
     }
 
     #[tokio::test]
