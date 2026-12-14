@@ -436,7 +436,7 @@ pub async fn run(
         }
     }
 
-    let mut stream = cfc_client::stream_prompts_resilient(socket, "cfc-cli".into());
+    let mut stream = cfc_client::stream_resilient::<proto::PromptEvent>(socket);
     let mut seen = 0u32;
     let mut connected_once = false;
 

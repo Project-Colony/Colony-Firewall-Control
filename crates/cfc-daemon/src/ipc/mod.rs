@@ -997,10 +997,7 @@ impl FirewallService {
                 "rule upserted"
             );
             engine.upsert_rule(rule);
-            Ok(UpsertRuleResponse {
-                id,
-                error: String::new(),
-            })
+            Ok(UpsertRuleResponse { id })
         })
         .await
     }
@@ -1174,10 +1171,7 @@ impl FirewallService {
     }
 
     fn policy(&self) -> crate::config::DefaultPolicy {
-        *self
-            .policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.policy.read()
     }
 }
 
@@ -1339,11 +1333,6 @@ impl Firewall for FirewallService {
             persisted_rule_id: persisted_rule.map(|id| id.to_string()).unwrap_or_default(),
             persist_error,
             persist_note,
-            error: if accepted {
-                String::new()
-            } else {
-                format!("no pending prompt with id {}", req.prompt_id)
-            },
         }))
     }
 
@@ -1658,10 +1647,7 @@ impl Firewall for FirewallService {
                 event
             })
             .collect();
-        Ok(Response::new(ListEventsResponse {
-            total_returned: events.len() as u64,
-            events,
-        }))
+        Ok(Response::new(ListEventsResponse { events }))
     }
 }
 

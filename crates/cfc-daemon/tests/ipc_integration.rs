@@ -99,7 +99,7 @@ impl TestDaemonBuilder {
         let socket = dir.path().join("cfc.sock");
 
         let store = RuleStore::open(&db).expect("opening rule store");
-        let policy: SharedPolicy = Arc::new(std::sync::RwLock::new(self.policy));
+        let policy: SharedPolicy = Arc::new(parking_lot::RwLock::new(self.policy));
         let engine = Engine::new(store.snapshot().expect("initial snapshot"), policy.clone());
         let (observed_tx, _) = broadcast::channel(256);
         let stats = Stats::new();
@@ -477,7 +477,7 @@ async fn prompt_round_trip_answers_the_worker_and_persists_the_rule() {
     // to no_ui_action instead of broadcasting. `stream_prompts` returns only
     // after the server handler has subscribed, so this ordering is enough.
     let mut prompts = client
-        .stream_prompts("test".into())
+        .stream_prompts()
         .await
         .expect("subscribing to prompts");
 
@@ -530,18 +530,12 @@ async fn prompt_round_trip_answers_the_worker_and_persists_the_rule() {
 async fn a_ui_that_subscribes_late_is_shown_the_pending_prompt() {
     let d = TestDaemon::build().await;
     let mut tray = d.client().await;
-    let mut tray_prompts = tray
-        .stream_prompts("tray".into())
-        .await
-        .expect("subscribing to prompts");
+    let mut tray_prompts = tray.stream_prompts().await.expect("subscribing to prompts");
     d.push_prompt(43).await;
     let held = next_message(&mut tray_prompts).await;
 
     let mut gui = d.client().await;
-    let mut gui_prompts = gui
-        .stream_prompts("gui".into())
-        .await
-        .expect("subscribing to prompts");
+    let mut gui_prompts = gui.stream_prompts().await.expect("subscribing to prompts");
     let shown = next_message(&mut gui_prompts).await;
     assert_eq!(shown.prompt_id, "43");
     assert_eq!(shown.deadline_unix_ms, held.deadline_unix_ms);
@@ -560,7 +554,7 @@ async fn prompt_answered_without_a_scope_persists_nothing() {
     let d = TestDaemon::build().await;
     let mut client = d.client().await;
     let mut prompts = client
-        .stream_prompts("test".into())
+        .stream_prompts()
         .await
         .expect("subscribing to prompts");
 
@@ -594,7 +588,7 @@ async fn a_persist_scope_the_boundary_refuses_degrades_to_a_one_shot_verdict() {
     let d = TestDaemon::build().await;
     let mut client = d.client().await;
     let mut prompts = client
-        .stream_prompts("test".into())
+        .stream_prompts()
         .await
         .expect("subscribing to prompts");
 
@@ -640,7 +634,7 @@ async fn a_placeholder_exe_persist_scope_is_refused_with_the_reason() {
     let d = TestDaemon::build().await;
     let mut client = d.client().await;
     let mut prompts = client
-        .stream_prompts("test".into())
+        .stream_prompts()
         .await
         .expect("subscribing to prompts");
 
@@ -684,7 +678,7 @@ async fn prompt_timeout_falls_back_and_makes_a_late_answer_a_no_op() {
         .await;
     let mut client = d.client().await;
     let mut prompts = client
-        .stream_prompts("test".into())
+        .stream_prompts()
         .await
         .expect("subscribing to prompts");
 
@@ -735,7 +729,7 @@ async fn verdict_for_an_undelivered_prompt_is_refused() {
     let mut client = d.client().await;
     // A subscriber exists, but this prompt id was never broadcast to it.
     let _prompts = client
-        .stream_prompts("test".into())
+        .stream_prompts()
         .await
         .expect("subscribing to prompts");
 
@@ -782,7 +776,7 @@ async fn prompt_for_another_uid_is_not_delivered() {
         .await;
     let mut client = d.client().await;
     let mut prompts = client
-        .stream_prompts("test".into())
+        .stream_prompts()
         .await
         .expect("subscribing to prompts");
 
@@ -834,7 +828,7 @@ async fn unowned_prompt_is_delivered_to_root_only() {
         .await;
     let mut client = d.client().await;
     let mut prompts = client
-        .stream_prompts("test".into())
+        .stream_prompts()
         .await
         .expect("subscribing to prompts");
 
@@ -1313,9 +1307,8 @@ async fn list_events_filters_and_pages() {
         .expect("filtering by since");
     assert_eq!(recent.len(), 2);
 
-    // Filters AND together, and total_returned matches the page.
+    // Filters AND together.
     let combined = client
-        .raw()
         .list_events(pb::ListEventsRequest {
             limit: 10,
             exe_contains: "curl".into(),
@@ -1324,11 +1317,9 @@ async fn list_events_filters_and_pages() {
             ..Default::default()
         })
         .await
-        .expect("combined filter")
-        .into_inner();
-    assert_eq!(combined.events.len(), 1);
-    assert_eq!(combined.events[0].ts_unix_ms, 3000);
-    assert_eq!(combined.total_returned, 1);
+        .expect("combined filter");
+    assert_eq!(combined.len(), 1);
+    assert_eq!(combined[0].ts_unix_ms, 3000);
 
     // An unrecognised action filter is rejected rather than ignored.
     let status = client
@@ -1423,7 +1414,7 @@ async fn status_reports_rules_policy_and_skipped_rows() {
     assert_eq!(client.status().await.expect("status").rules_count, 1);
 
     // A SIGHUP-style policy swap is visible without a restart.
-    *d.policy.write().expect("policy lock") = DefaultPolicy {
+    *d.policy.write() = DefaultPolicy {
         no_ui_action: Action::Deny,
         timeout_action: Action::Deny,
         inbound_action: cfc_core::Action::Deny,
@@ -1461,7 +1452,7 @@ async fn stream_connections_maps_the_live_feed() {
     let mut client = d.client().await;
 
     let mut stream = client
-        .stream_connections("test".into())
+        .stream_connections()
         .await
         .expect("subscribing to connections");
 
@@ -1559,7 +1550,7 @@ fn spawn_user_writable_copy() -> Option<(tempfile::TempDir, std::path::PathBuf, 
 async fn a_required_hash_failure_refuses_a_standing_allow() {
     let d = TestDaemon::build().await;
     let mut client = d.client().await;
-    let mut prompts = client.stream_prompts("test".into()).await.unwrap();
+    let mut prompts = client.stream_prompts().await.unwrap();
     let tool = d._dir.path().join("unavailable-image");
     let process = Process {
         pid: 0,
@@ -1608,7 +1599,7 @@ async fn a_user_writable_binary_gets_its_allow_hash_bound() {
     let d = TestDaemon::build().await;
     let mut client = d.client().await;
     let mut prompts = client
-        .stream_prompts("test".into())
+        .stream_prompts()
         .await
         .expect("subscribing to prompts");
 
@@ -1661,7 +1652,7 @@ async fn a_deny_on_a_user_writable_binary_stays_path_keyed() {
     let d = TestDaemon::build().await;
     let mut client = d.client().await;
     let mut prompts = client
-        .stream_prompts("test".into())
+        .stream_prompts()
         .await
         .expect("subscribing to prompts");
 

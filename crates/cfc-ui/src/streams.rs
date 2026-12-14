@@ -11,9 +11,6 @@ use futures::{stream, Stream, StreamExt};
 use iced::Subscription;
 use std::path::PathBuf;
 
-/// How this client names itself to the daemon's subscriber bookkeeping.
-const CLIENT_ID: &str = "cfc-ui";
-
 /// Both feeds hand iced the same `PathBuf`, and stay two subscriptions:
 /// iced identifies one by its builder's type and function pointer as well
 /// as by the data.
@@ -46,7 +43,7 @@ fn map_prompts(item: StreamItem<proto::PromptEvent>) -> Message {
 /// its executor and a runtime is guaranteed to be in context.
 fn live_stream(path: PathBuf) -> impl Stream<Item = Message> + Send {
     stream::once(async move {
-        cfc_client::stream_connections_resilient(path, CLIENT_ID.to_string()).map(map_live)
+        cfc_client::stream_resilient::<proto::ConnectionEvent>(path).map(map_live)
     })
     .flatten()
 }
@@ -54,7 +51,7 @@ fn live_stream(path: PathBuf) -> impl Stream<Item = Message> + Send {
 /// See [`live_stream`] for why construction is deferred.
 fn prompts_stream(path: PathBuf) -> impl Stream<Item = Message> + Send {
     stream::once(async move {
-        cfc_client::stream_prompts_resilient(path, CLIENT_ID.to_string()).map(map_prompts)
+        cfc_client::stream_resilient::<proto::PromptEvent>(path).map(map_prompts)
     })
     .flatten()
 }

@@ -172,7 +172,10 @@ struct TestEnv {
 impl TestEnv {
     fn new(rules: Vec<Rule>, policy: DefaultPolicy) -> Self {
         Self {
-            engine: Engine::new(RuleSet { rules }, Arc::new(std::sync::RwLock::new(policy))),
+            engine: Engine::new(
+                RuleSet { rules },
+                Arc::new(parking_lot::RwLock::new(policy)),
+            ),
             stats: Stats::new(),
             dns: StubDns {
                 self_pid: None,
@@ -1490,7 +1493,7 @@ fn flow_key_is_one_process_of_a_known_image() {
 #[test]
 fn digest_less_images_share_a_prompt_only_on_a_sealed_path() {
     let sealed = "/usr/bin/env";
-    if !cfc_core::exe_path::is_root_sealed(std::path::Path::new(sealed)).unwrap_or(false) {
+    if !cfc_core::exe_path::is_root_sealed_image(std::path::Path::new(sealed)).unwrap_or(false) {
         return;
     }
     let conn = conn_to(443, 1111);
@@ -1522,6 +1525,15 @@ fn digest_less_images_share_a_prompt_only_on_a_sealed_path() {
         FlowKey::for_flow(&conn, &digest_less(1, sealed)),
         FlowKey::for_flow(&conn, &other_user)
     );
+    // Root-owned and read-only, but on a nosuid mount, the kind a user can
+    // make: the prompt binding refuses it, so the flow key does too.
+    let nosuid = "/proc/version";
+    if cfc_core::exe_path::is_root_sealed(std::path::Path::new(nosuid)).unwrap_or(false) {
+        assert_ne!(
+            FlowKey::for_flow(&conn, &digest_less(1, nosuid)),
+            FlowKey::for_flow(&conn, &digest_less(1, nosuid))
+        );
+    }
     // A path its user can rewrite is no identity without the digest.
     let dir = tempfile::tempdir().unwrap();
     let tool = dir.path().join("tool");
@@ -1680,7 +1692,10 @@ impl LoopHarness {
             },
             loopback_ifindex: 1,
             uid_reported: false,
-            engine: Engine::new(RuleSet { rules }, Arc::new(std::sync::RwLock::new(policy))),
+            engine: Engine::new(
+                RuleSet { rules },
+                Arc::new(parking_lot::RwLock::new(policy)),
+            ),
             rejecter: Rejecter::open(),
             prompt_tx,
             verdict_rx,

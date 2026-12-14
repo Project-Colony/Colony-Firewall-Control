@@ -156,13 +156,9 @@ impl RouterInner {
     }
 
     /// Copies the current shared policy. SIGHUP swaps it at runtime, so
-    /// each read observes the latest reload (poisoning is unrecoverable
-    /// only in theory: writers just store a Copy value, so recover it).
+    /// each read observes the latest reload.
     fn policy(&self) -> DefaultPolicy {
-        *self
-            .default_policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.default_policy.read()
     }
 
     /// Verbatim, so a policy of `reject` genuinely rejects rather than
@@ -476,7 +472,7 @@ mod tests {
     }
 
     fn shared(dp: DefaultPolicy) -> SharedPolicy {
-        Arc::new(std::sync::RwLock::new(dp))
+        Arc::new(parking_lot::RwLock::new(dp))
     }
 
     /// A prompt about an *unattributed* process (uid `None`), which only a
@@ -765,7 +761,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().verdict.action, Action::Deny);
 
         // Swap the shared policy in place (what SIGHUP does in main).
-        policy.write().unwrap().no_ui_action = Action::Allow;
+        policy.write().no_ui_action = Action::Allow;
 
         router.enqueue(req(2), PromptBinding::default());
         assert_eq!(rx.try_recv().unwrap().verdict.action, Action::Allow);

@@ -120,7 +120,7 @@ fn service(require_group: bool) -> FirewallService {
 
 fn service_with(require_group: bool, polkit: PolkitCheck) -> FirewallService {
     let store = RuleStore::open_in_memory().unwrap();
-    let policy: SharedPolicy = Arc::new(std::sync::RwLock::new(crate::config::DefaultPolicy {
+    let policy: SharedPolicy = Arc::new(parking_lot::RwLock::new(crate::config::DefaultPolicy {
         no_ui_action: cfc_core::Action::Deny,
         timeout_action: cfc_core::Action::Deny,
         inbound_action: cfc_core::Action::Deny,

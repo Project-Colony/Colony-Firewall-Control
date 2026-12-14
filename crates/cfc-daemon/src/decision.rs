@@ -13,7 +13,7 @@ use std::sync::Arc;
 /// Default policy shared between the decision engine, the prompt router
 /// and the SIGHUP reload path in `main`. Reads are cheap and uncontended;
 /// writes happen only on config reload.
-pub type SharedPolicy = Arc<std::sync::RwLock<DefaultPolicy>>;
+pub type SharedPolicy = Arc<RwLock<DefaultPolicy>>;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -406,27 +406,14 @@ impl Engine {
     /// for. `Reject` rather than `Deny` is offered because on a LAN an
     /// immediate refusal is kinder than a timeout, but it is still a refusal.
     pub fn inbound_default(&self) -> cfc_core::Action {
-        self.inner
-            .default_policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .inbound_action
+        self.inner.default_policy.read().inbound_action
     }
 
     /// The verdict applied when no rule matches and prompting is
     /// impossible (no UI connected, prompt router gone, unparseable
     /// packet): the configured `no_ui_action`.
     pub fn fallback_verdict(&self) -> Verdict {
-        // A poisoned lock can only mean a writer panicked mid-store of a
-        // Copy value; recover the value rather than poisoning the packet
-        // path.
-        let no_ui_action = self
-            .inner
-            .default_policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .no_ui_action;
-        Verdict::from_policy(no_ui_action)
+        Verdict::from_policy(self.inner.default_policy.read().no_ui_action)
     }
 
     /// Restores the fields the daemon owns onto an incoming rule.
@@ -571,7 +558,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn shared(dp: DefaultPolicy) -> SharedPolicy {
-        Arc::new(std::sync::RwLock::new(dp))
+        Arc::new(parking_lot::RwLock::new(dp))
     }
 
     fn dp_allow() -> DefaultPolicy {
@@ -1373,7 +1360,7 @@ mod tests {
         let engine = Engine::new(RuleSet::default(), policy.clone());
         assert_eq!(engine.fallback_verdict().action, Action::Allow);
 
-        *policy.write().unwrap() = dp_deny();
+        *policy.write() = dp_deny();
         assert_eq!(engine.fallback_verdict().action, Action::Deny);
         match engine.evaluate(&conn(443), &proc("/usr/bin/curl")) {
             Decision::NeedsPrompt { fallback, .. } => {

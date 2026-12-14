@@ -123,7 +123,7 @@ async fn run() -> anyhow::Result<()> {
     // Everything else is bound at startup and does NOT hot-reload:
     // [nfqueue] queue_num / queue_max_len, [storage] path and the IPC
     // socket path all require a restart to change.
-    let policy: decision::SharedPolicy = Arc::new(std::sync::RwLock::new(cfg.default_policy));
+    let policy: decision::SharedPolicy = Arc::new(parking_lot::RwLock::new(cfg.default_policy));
 
     let engine = decision::Engine::new(store.snapshot()?, policy.clone());
 

@@ -56,7 +56,7 @@ async fn main() -> anyhow::Result<()> {
     // 45s per prompt: enough time to read a notification and pick a
     // button. Timeout denies, like every shipped profile - an unanswered
     // question is not consent.
-    let policy: SharedPolicy = Arc::new(std::sync::RwLock::new(DefaultPolicy {
+    let policy: SharedPolicy = Arc::new(parking_lot::RwLock::new(DefaultPolicy {
         no_ui_action: Action::Allow,
         timeout_action: Action::Deny,
         inbound_action: cfc_core::Action::Deny,

@@ -258,10 +258,9 @@ pub fn file_is_sealed(uid: u32, mode: u32) -> bool {
 ///
 /// Owner and mode bits only. A program image the daemon will trust by its
 /// path also needs [`is_root_sealed_image`], which refuses files on mounts a
-/// user can make. Callers:
-/// * the CLI's confinement gate, for its manifests under `/run` (a `nosuid`
-///   tmpfs) and the launcher binary;
-/// * the daemon's flow key for an image with no digest (`nfqueue`).
+/// user can make. Callers: the CLI's confinement gate and the daemon's
+/// `confinement::read_manifest`, for manifests under `/run` (a `nosuid`
+/// tmpfs), and the CLI's launcher-binary check.
 ///
 /// Errors are the caller's to interpret: a path that cannot even be stat'd
 /// is certainly not sealed, but *why* it cannot matters differently to a
@@ -382,8 +381,9 @@ fn unescape_mount_field(field: &str) -> PathBuf {
 
 /// [`is_root_sealed`], and the host mounts the file without `nosuid`, so no
 /// user mounted it. For a program image whose path the daemon will trust:
-/// the prompt binding's choice between a path-keyed and a hash-bound Allow.
-/// An unreadable mount table reads as an error.
+/// the prompt binding's choice between a path-keyed and a hash-bound Allow,
+/// and the packet worker's flow key for an image with no digest. An
+/// unreadable mount table reads as an error.
 pub fn is_root_sealed_image(path: &Path) -> std::io::Result<bool> {
     if !is_root_sealed(path)? {
         return Ok(false);
