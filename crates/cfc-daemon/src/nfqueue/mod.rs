@@ -284,7 +284,9 @@ macro_rules! refusal_line {
 /// says how many. 20 a second is about 600 per 30 s, far under journald's
 /// default per-unit limit of 10000, so a flood can no longer push the
 /// control-plane audit lines ("rule upserted", "authorized") out of the
-/// journal. The event log still gets a row for every refusal.
+/// journal. Every refusal is still queued for the event log; rows a full
+/// queue could not take are counted in EventSink's own "events were not
+/// persisted" warning.
 const REFUSAL_LINES_PER_WINDOW: u32 = 20;
 const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(1);
 
@@ -329,7 +331,7 @@ impl RefusalLog {
         if suppressed > 0 {
             info!(
                 suppressed,
-                "connection blocked: {suppressed} more refused packets were counted but not logged one by one (journal budget); the event log has a row for each"
+                "connection blocked: {suppressed} more refused packets were counted but not logged one by one (journal budget); each was queued for the event log, and rows the queue could not take are reported as \"events were not persisted\""
             );
         }
         self.window_start = now;
