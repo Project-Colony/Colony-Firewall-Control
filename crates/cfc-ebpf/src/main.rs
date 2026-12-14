@@ -593,6 +593,16 @@ fn try_dns(ctx: &SkBuffContext) -> Result<(), i64> {
         return Ok(());
     }
 
+    // The protocol first, from ten bytes on the stack. This runs on every
+    // packet the host receives, nearly all of them TCP, and the header prefix
+    // below costs a map lookup and an 80-byte copy to reach the same answer.
+    let mut head = [0u8; net::L3_PROTO_PROBE_LEN];
+    if !load_at::<{ net::L3_PROTO_PROBE_LEN }>(ctx, 0, head.as_mut_ptr())
+        || !net::l3_carries_udp(&head, net::L3_PROTO_PROBE_LEN)
+    {
+        return Ok(());
+    }
+
     let slot = PKT_SCRATCH.get_ptr_mut(0).ok_or(-1i64)?;
     // SAFETY: per-CPU slot, non-preemptible program. See EXEC_SCRATCH.
     let buf = unsafe { &mut *slot };
@@ -834,9 +844,10 @@ fn load_at<const N: usize>(ctx: &SkBuffContext, offset: usize, dst: *mut u8) -> 
         return false;
     }
     // SAFETY: `ctx.skb.skb` is the kernel-provided `__sk_buff` for this
-    // invocation. `dst` is either the per-CPU `PKT_SCRATCH` slot or a position
-    // inside the `data` field of a reserved `DnsPacket` record; both callers
-    // establish that `N` bytes fit from there (see their doc comments). The
+    // invocation. `dst` is `try_dns`'s protocol probe on the stack, the
+    // per-CPU `PKT_SCRATCH` slot, or a position inside the `data` field of a
+    // reserved `DnsPacket` record; every caller establishes that `N` bytes
+    // fit from there (see their doc comments). The
     // helper bounds-checks the source itself and returns non-zero rather than
     // reading past the packet.
     let ret = unsafe {

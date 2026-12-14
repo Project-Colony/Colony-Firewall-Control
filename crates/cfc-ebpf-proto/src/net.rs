@@ -64,6 +64,26 @@ fn u16_at(buf: &[u8], valid: usize, off: usize) -> Option<u16> {
     Some((hi << 8) | lo)
 }
 
+/// Bytes of the IP header [`l3_carries_udp`] reads: through the IPv4
+/// protocol field at byte 9 (the IPv6 next-header field is byte 6).
+pub const L3_PROTO_PROBE_LEN: usize = 10;
+
+/// Whether a buffer whose byte 0 is the IP header holds a UDP datagram, from
+/// the version and the IPv4 protocol or IPv6 next-header byte alone.
+///
+/// The DNS observer asks this before it copies anything else, because it runs
+/// on every packet the host receives and nearly all of them are not UDP.
+/// Every packet it refuses, [`udp_payload_from_l3`] refuses too.
+#[inline(always)]
+pub fn l3_carries_udp(buf: &[u8], valid: usize) -> bool {
+    let protocol_at = match u8_at(buf, valid, 0).map(|b| b >> 4) {
+        Some(4) => 9,
+        Some(6) => 6,
+        _ => return false,
+    };
+    u8_at(buf, valid, protocol_at) == Some(IPPROTO_UDP)
+}
+
 /// Locates the UDP payload in a buffer whose byte 0 is the IP header.
 ///
 /// `valid` is how many bytes of `buf` were actually filled from the packet.
@@ -285,6 +305,37 @@ mod tests {
             let _ = udp_payload_from_l3(&p6, n);
         }
         assert!(udp_payload_from_l3(&[], 0).is_none());
+    }
+
+    /// The cheap test the observer runs first refuses only what the full
+    /// parse would refuse anyway, and lets every UDP datagram through.
+    #[test]
+    fn the_protocol_probe_agrees_with_the_full_parse() {
+        let mut tcp4 = ipv4_udp(b"x", 53, 5353, 5, 0);
+        tcp4[9] = 6;
+        let tcp6 = ipv6_udp(b"x", 53, 5353, 6);
+        let cases = [
+            (ipv4_udp(b"x", 53, 5353, 5, 0), true),
+            (ipv4_udp(b"x", 53, 5353, 6, 0), true),
+            (ipv6_udp(b"x", 53, 5353, IPPROTO_UDP), true),
+            (tcp4, false),
+            (tcp6, false),
+            (vec![0x50; 40], false),
+        ];
+        for (packet, udp) in cases {
+            assert_eq!(
+                l3_carries_udp(&packet, L3_PROTO_PROBE_LEN),
+                udp,
+                "{packet:?}"
+            );
+            if !udp {
+                assert_eq!(udp_payload_from_l3(&packet, packet.len()), None);
+            }
+        }
+        // Too short to say: not UDP, and no read past `valid`.
+        let udp4 = ipv4_udp(b"x", 53, 5353, 5, 0);
+        assert!(!l3_carries_udp(&udp4, 9));
+        assert!(!l3_carries_udp(&[], 0));
     }
 
     #[test]
