@@ -300,7 +300,8 @@ pub(super) fn load_and_attach(
     // Where the enforcement pins live, if they can. A failure here is not fatal
     // and not even a degrade: the connect programs still attach, they just do
     // not outlive this process. `prepare` also unpins any older event ABI,
-    // which has to happen before the attach below or that attach meets EEXIST.
+    // which has to happen before the attach below or the old programs would
+    // stay attached beside the new ones.
     let pin_dir = match enforce::prepare() {
         Ok(dir) => Some(dir),
         Err(e) => {
@@ -1138,33 +1139,18 @@ fn attach_dns(bpf: &mut Ebpf) -> anyhow::Result<Option<u32>> {
         .with_context(|| format!("`{PROG_DNS}` is not a cgroup_skb program"))?;
     prog.load().context("verifier rejected the program")?;
     let insns = verifier_cost(PROG_DNS, prog.info());
+    // The mode claims nothing: aya attaches through `bpf_link_create`, and
+    // the kernel stacks cgroup links whatever the mode says. The link is this
+    // process's and is not pinned, so it goes when the daemon does and a
+    // restart never stacks a copy; a second copy alive at once only parses
+    // each answer twice.
     prog.attach(
         dir.as_fd(),
         CgroupSkbAttachType::Ingress,
-        // `Single` rather than `AllowMultiple`: this is the root cgroup, and
-        // silently stacking a second copy of the observer on a restart that
-        // failed to clean up would double every answer.
         CgroupAttachMode::Single,
     )
-    .map_err(|e| {
-        // `Single` on an already-claimed slot answers EEXIST. Left to the
-        // generic context below it reads as "no cgroup2", which sends whoever
-        // is debugging it to look at mounts instead of at the program that
-        // actually holds the slot.
-        let taken = anyhow::Error::new(e);
-        if errno_of(&taken) == Some(libc::EEXIST) {
-            taken.context(format!(
-                "another program already holds the exclusive cgroup_skb/ingress \
-                 slot on {}; observed DNS answers are unavailable while it does",
-                root.display()
-            ))
-        } else {
-            taken.context(format!(
-                "attaching cgroup_skb/ingress to {}",
-                root.display()
-            ))
-        }
-    })?;
+    .map_err(anyhow::Error::new)
+    .with_context(|| format!("attaching cgroup_skb/ingress to {}", root.display()))?;
     Ok(insns)
 }
 

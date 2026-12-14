@@ -50,8 +50,13 @@
 //! inside a shared directory would mean reading it before knowing whether it
 //! can be trusted. Directories for other versions are unpinned on startup,
 //! which is what makes an upgrade work: without it the old program would stay
-//! attached forever, consulting a map nothing writes to, and the new one would
-//! fail to attach with `EEXIST`.
+//! attached forever beside the new one, consulting a map nothing writes to.
+//!
+//! The attach mode buys no exclusivity. aya attaches through `bpf_link_create`
+//! on every kernel this supports (5.7 and later), and the kernel stacks
+//! cgroup links whatever the mode says, so a second copy attaches without an
+//! error. Cgroup programs are AND-ed: a leftover keeps voting until its pin is
+//! removed, which is why [`prepare`] and [`attach`] remove leftovers by name.
 //!
 //! Nothing here survives a reboot. bpffs is an in-memory filesystem, so a
 //! stale pin from a previous boot is not a case that exists.
@@ -846,9 +851,9 @@ pub(super) fn prepare() -> anyhow::Result<PathBuf> {
 ///
 /// Best effort by design: a directory that cannot be cleaned is logged and
 /// skipped, because failing here would refuse to start enforcement over a
-/// leftover from a version that is no longer running anyway. The visible
-/// consequence of a failure is the `EEXIST` from the subsequent attach, which
-/// the caller reports with the same detail.
+/// leftover from a version that is no longer running anyway. The attach that
+/// follows succeeds either way (links stack), so the error log is the only
+/// sign that the old version's programs still refuse beside the new ones.
 fn unpin_other_versions(namespace: &Path) {
     let mine = format!("v{ABI_VERSION}");
     let entries = match std::fs::read_dir(namespace) {
@@ -872,9 +877,10 @@ fn unpin_other_versions(namespace: &Path) {
                  its in-kernel enforcement is now detached",
                 path.display()
             ),
-            Err(e) => warn!(
-                "could not remove stale BPF pins at {}: {e}; \
-                 in-kernel enforcement may fail to attach",
+            Err(e) => tracing::error!(
+                "could not remove stale BPF pins at {}: {e}; that version's \
+                 programs stay attached and keep refusing by a map nothing \
+                 steers until the directory is removed or the machine reboots",
                 path.display()
             ),
         }
@@ -887,10 +893,8 @@ fn unpin_other_versions(namespace: &Path) {
 /// Exactly one pin present is a half-attached leftover - a daemon that died
 /// between pinning connect4 and pinning connect6 - and it does not count as
 /// attached. [`attach`] removes it before attaching fresh; without that, the
-/// lone pin held the cgroup's Single-mode slot, every later start failed with
-/// EEXIST, and the stale program went on refusing IPv4 connect() from the
-/// shared pinned map with no daemon steering it and nobody consuming its deny
-/// events. That state never healed short of `rm` under bpffs or a reboot.
+/// leftover - possibly an older build's program - stays attached beside the
+/// fresh pair and votes on every connect() it sees, since links stack.
 pub(super) fn already_attached(dir: &Path) -> bool {
     dir.join("connect4").exists() && dir.join("connect6").exists()
 }
@@ -901,7 +905,7 @@ pub(super) fn already_attached(dir: &Path) -> bool {
 /// program, so the half that was still enforcing IPv4 stops for the moment
 /// between this and the attach a few lines later. That brief gap - covered by
 /// the packet path like any other unenforced moment - is the price of not
-/// being wedged forever.
+/// leaving a leftover attached beside the fresh pair.
 fn drop_half_attached(dir: &Path) {
     for name in ["connect4", "connect6"] {
         let pin = dir.join(name);
@@ -911,12 +915,12 @@ fn drop_half_attached(dir: &Path) {
         match std::fs::remove_file(&pin) {
             Ok(()) => warn!(
                 "removed a half-attached {name} pin at {}; a previous daemon \
-                 died mid-attach and its leftover held the cgroup slot",
+                 died mid-attach",
                 pin.display()
             ),
             Err(e) => warn!(
-                "could not remove the stale {name} pin at {}: {e}; \
-                 the attach below will likely fail with EEXIST",
+                "could not remove the stale {name} pin at {}: {e}; its \
+                 program stays attached beside the fresh one",
                 pin.display()
             ),
         }
@@ -940,10 +944,9 @@ fn attach_one(
         .with_context(|| format!("`{name}` is not a cgroup_sock_addr program"))?;
     prog.load().context("verifier rejected the program")?;
     let insns = super::loader::verifier_cost(name, prog.info());
-    // `Single`, as with the DNS observer: stacking a second copy would double
-    // nothing here (the verdicts are idempotent), but it would hide a failed
-    // cleanup, and cgroup programs are AND-ed - a leaked copy from an older
-    // build would keep voting.
+    // `Single` claims nothing on a link-based attach: the kernel stacks cgroup
+    // links regardless (see the module docs). Leftovers are removed by name
+    // before this runs instead.
     let id = prog
         .attach(cgroup.as_fd(), CgroupAttachMode::Single)
         .map_err(anyhow::Error::new)
@@ -966,11 +969,11 @@ fn attach_one(
         .with_context(|| format!("{name} link is not fd-based (needs kernel >= 5.7)"))?;
     // On failure this does NOT leave the program attached-but-unpinned:
     // `pin` consumes the link, the error path drops it, and dropping the last
-    // fd of a taken link detaches the program - so the Single-mode cgroup
-    // slot frees and the caller's `_basic` fallback attaches cleanly. Worth
-    // stating because the opposite reading (attached ghost holding the slot,
-    // fallback dying on EEXIST) is the natural first guess, and disproving it
-    // took a walk through aya's ownership rather than through this file.
+    // fd of a taken link detaches the program - so the caller's `_basic`
+    // fallback never runs beside it. Worth stating because the opposite
+    // reading (an attached ghost voting next to the fallback) is the natural
+    // first guess, and disproving it took a walk through aya's ownership
+    // rather than through this file.
     fd_link
         .pin(pin)
         .map_err(anyhow::Error::new)
@@ -997,8 +1000,8 @@ pub(super) fn attach(
         .with_context(|| format!("opening cgroup v2 root {}", root.display()))?;
 
     // This function only runs when already_attached() said no - which
-    // includes the half-attached case, where one leftover pin would make
-    // every attach below fail with EEXIST forever.
+    // includes the half-attached case, where one leftover pin would otherwise
+    // stay attached beside the pair attached below.
     if let Some(dir) = dir {
         drop_half_attached(dir);
     }
@@ -1028,8 +1031,8 @@ pub(super) fn attach(
             Err(first) => {
                 // Not "did not verify": attach_one can fail past the verifier
                 // (the attach itself, taking the link, pinning), and claiming
-                // a verifier rejection for an EEXIST sent a reader hunting a
-                // program bug where there was a state bug.
+                // a verifier rejection for an attach error sent a reader
+                // hunting a program bug where there was a state bug.
                 warn!(
                     "{name} could not load or attach ({first:#}); attaching \
                      {basic} - enforcement is unaffected; O(1) attribution is \

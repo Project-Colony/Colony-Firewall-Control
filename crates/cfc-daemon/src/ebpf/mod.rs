@@ -507,7 +507,7 @@ impl Report {
     ///   thing here most worth hearing about.
     /// * a *partial* bring-up - some programs attached and some did not, which
     ///   is neither the clean "this host cannot" nor the clean "it works", and
-    ///   usually means something is contended (see the exclusive cgroup slot).
+    ///   usually means one kernel feature is missing or one attach was refused.
     ///
     /// `NotPermitted` is deliberately **not** one of them under `Auto`.
     /// EPERM from `bpf(2)` is the *normal* answer inside a container with
