@@ -1234,7 +1234,7 @@ fn exec_process(event: &ExecEvent) -> Process {
 /// no thread left either, only its parent's wait. A leader that exited before
 /// its workers lists them, and any other read failure preserves identity and
 /// deny.
-fn process_group_is_gone(pid: u32) -> bool {
+pub(super) fn process_group_is_gone(pid: u32) -> bool {
     let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
         Ok(tasks) => tasks,
         Err(e) => return e.kind() == std::io::ErrorKind::NotFound,

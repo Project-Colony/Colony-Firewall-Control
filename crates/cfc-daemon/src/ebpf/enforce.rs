@@ -341,12 +341,17 @@ impl VerdictSink {
         // the time this runs, whatever the exec program wrote for a
         // mismatched spelling is overwritten or cleared. The residual window
         // is the exec-to-consumer latency, and the packet path covers it.
+        //
+        // Dated first, so the write below can tell this process from a later
+        // owner of the pid.
+        let judged_at = proc_starttime(pid);
         let resolved = proc_exe(pid);
         // The uid here stays the event's, not a fresh read: at the moment of an
         // execve that *is* the process's uid, and a drop of privileges between
         // the kernel's tracepoint and this consumer is both vanishingly narrow
-        // and re-decided by the next resync, which reads /proc for both. Mixing a live path with an event-time uid is worth naming
-        // rather than leaving for a reader to find.
+        // and re-decided by the next resync, which reads /proc for both.
+        // Mixing a live path with an event-time uid is worth naming rather
+        // than leaving for a reader to find.
         // When /proc is unreadable, retain the unknown executable supplied by
         // the event consumer. The execve argument cannot attest a mapped image,
         // so missing identity leaves packet policy to NFQUEUE; it must not
@@ -364,7 +369,13 @@ impl VerdictSink {
         // An abstention clears, like in resync: any existing entry for this
         // pid was written for the binary it just exec'd away from, and the
         // packet path decides the ambiguous case with the real hash in hand.
-        let r = if deny {
+        //
+        // A deny lands only on the process judged. The exit consumer runs on
+        // its own task and may already have cleared this pid - a refused
+        // program often exits within milliseconds - and a deny written after
+        // that stays on a dead pid for its next owner. Checked under the lock
+        // `on_exit` clears under, so the two cannot interleave.
+        let r = if deny && still_owned(pid, judged_at) {
             map.insert(pid, cfc_ebpf_proto::verdict::DENY, 0)
         } else {
             clear(&mut map, pid)
@@ -632,6 +643,15 @@ fn proc_view(pid: u32) -> Option<(Process, Option<u64>)> {
         },
         starttime,
     ))
+}
+
+/// Whether `pid` still holds the process judged at `judged_at`: the same
+/// start time, and a thread group not yet gone (a zombie leader alone is
+/// gone).
+fn still_owned(pid: u32, judged_at: Option<u64>) -> bool {
+    judged_at.is_some()
+        && proc_starttime(pid) == judged_at
+        && !super::loader::process_group_is_gone(pid)
 }
 
 /// Real uid of a live process, from `/proc/<pid>/status`.
@@ -1255,6 +1275,30 @@ mod tests {
         ) {
             assert_eq!(exe.as_os_str(), suffixed);
         }
+    }
+
+    /// The guard on `on_exec`'s deny: only the process judged, while it runs.
+    #[test]
+    fn a_deny_lands_only_on_the_process_judged_while_it_runs() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let judged_at = proc_starttime(pid);
+        assert!(still_owned(pid, judged_at));
+        assert!(!still_owned(pid, judged_at.map(|t| t + 1)), "another owner");
+        assert!(!still_owned(pid, None), "gone when judged");
+
+        child.kill().expect("kill");
+        // Exited and not reaped: the zombie holds the pid, and no thread.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while still_owned(pid, judged_at) && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!still_owned(pid, judged_at), "an exited process is gone");
+        child.wait().expect("reap");
+        assert!(!still_owned(pid, judged_at));
     }
 
     /// An engine whose only rule denies `exe` outright.
