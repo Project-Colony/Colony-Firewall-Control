@@ -809,11 +809,12 @@ fn print_prompt(ev: &proto::PromptEvent) {
     );
     // Before the user answers, because it changes what answering means: the
     // daemon judged this executable's path rewritable by a non-root user, so
-    // an allow-always will bind to the binary's current hash rather than
-    // follow whatever bytes sit at the path next.
+    // an allow-always that names this program will bind to the binary's
+    // current hash rather than follow whatever bytes sit at the path next.
+    // An allow for the endpoint IP names no program and is not pinned.
     if ev.binds_to_hash {
         if ev.process.as_ref().is_some_and(|p| !p.sha256.is_empty()) {
-            println!("  binding  allow-always will pin to this binary's sha256");
+            println!("  binding  an allow for this app will pin to this binary's sha256");
         } else {
             println!("  binding  image hash unavailable; an allow for this app cannot be saved");
         }

@@ -63,6 +63,8 @@ struct FakeDaemon {
     /// Send prompt 42 as the daemon replays one raised before the client
     /// subscribed: its deadline is 10 s short of a full prompt timeout.
     first_prompt_replayed: bool,
+    /// Mark every prompt as binding a persisted Allow to the image's digest.
+    binds_to_hash: bool,
     /// Rule names whose upsert should fail, so a mid-file import failure can be
     /// tested. Without this the fake daemon has no failure mode at all and the
     /// central atomicity claim goes unexercised.
@@ -93,6 +95,7 @@ impl Firewall for FakeDaemon {
         let unsubscribed = self.unsubscribed.clone();
         let prompts = self.prompts.max(1);
         let first_prompt_replayed = self.first_prompt_replayed;
+        let binds_to_hash = self.binds_to_hash;
         tokio::spawn(async move {
             for id in 42..42 + prompts {
                 let now = chrono::Utc::now().timestamp_millis();
@@ -130,7 +133,7 @@ impl Firewall for FakeDaemon {
                     } else {
                         now + 60_000
                     },
-                    binds_to_hash: false,
+                    binds_to_hash,
                     undecided_rule_id: String::new(),
                 };
                 let _ = tx.send(Ok(ev)).await;
@@ -729,6 +732,23 @@ async fn answering_once_persists_no_rule() {
     assert!(
         stdout.contains("curl 8.21.0-1 (verified)"),
         "provenance missing:\n{stdout}"
+    );
+}
+
+// The daemon pins only an allow that names the program. The binding line
+// said "allow-always will pin", while "this endpoint IP" saves an unpinned
+// allow for every program.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_binding_line_pins_only_an_allow_for_this_app() {
+    let fake = FakeDaemon {
+        binds_to_hash: true,
+        ..Default::default()
+    };
+    let (_, out) = run_prompts("binding", fake, &["--count", "1"], Some("s\n")).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("binding  an allow for this app will pin to this binary's sha256"),
+        "{stdout}"
     );
 }
 
