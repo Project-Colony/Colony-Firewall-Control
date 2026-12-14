@@ -8,7 +8,7 @@ use crate::error::{CliError, CliResult};
 use crate::output::{self, OutputFormat};
 use crate::tty::{self, Key, RawMode};
 use anyhow::Context;
-use cfc_client::{convert, proto, Client, StreamItem};
+use cfc_client::{convert, proto, Client, ClientError, StreamItem};
 use futures::StreamExt;
 use owo_colors::{OwoColorize, Stream::Stdout};
 use std::io::Write;
@@ -475,7 +475,7 @@ pub async fn run(
                     client,
                     &ev,
                     auto,
-                    term.as_mut(),
+                    &mut term,
                     &mut signals,
                     format,
                     &timeout_action,
@@ -496,12 +496,15 @@ pub async fn run(
 }
 
 /// Handles one prompt. Returns true when the user asked to quit.
+///
+/// A refused answer drops `terminal`: the daemon accepts answers only from
+/// root and the official app and tray, so the session goes on watching.
 #[allow(clippy::too_many_arguments)]
 async fn handle_prompt(
     client: &mut Client,
     ev: &proto::PromptEvent,
     auto: Option<proto::Action>,
-    term: Option<&mut Term>,
+    terminal: &mut Option<Term>,
     signals: &mut Signals,
     format: OutputFormat,
     timeout_action: &str,
@@ -509,8 +512,12 @@ async fn handle_prompt(
     // Automated modes answer immediately and never persist a rule: an
     // unattended process should not be writing firewall policy.
     if let Some(action) = auto {
-        let accepted = submit(client, &ev.prompt_id, action, proto::Duration::Once, None).await?;
-        report(ev, action, accepted, format)?;
+        match submit(client, &ev.prompt_id, action, proto::Duration::Once, None).await {
+            Ok(accepted) => report(ev, action, accepted, format)?,
+            // Every later answer would be refused too.
+            Err(error @ ClientError::Denied(_)) => return Err(error.into()),
+            Err(error) => not_delivered(&error),
+        }
         return Ok(false);
     }
 
@@ -519,7 +526,7 @@ async fn handle_prompt(
         return Ok(false);
     }
 
-    let Some(term) = term else {
+    let Some(term) = terminal.as_mut() else {
         // No terminal and no --auto-*: show it and let it time out.
         print_prompt(ev);
         return Ok(false);
@@ -624,9 +631,25 @@ async fn handle_prompt(
         }
     };
 
-    let accepted = submit(client, &ev.prompt_id, action, duration, scope).await?;
-    report(ev, action, accepted, format)?;
+    match submit(client, &ev.prompt_id, action, duration, scope).await {
+        Ok(accepted) => report(ev, action, accepted, format)?,
+        Err(ClientError::Denied(reason)) => {
+            println!("  refused: {reason}");
+            println!("  this session cannot answer prompts; watching only from now on");
+            *terminal = None;
+        }
+        Err(error) => not_delivered(&error),
+    }
     Ok(false)
+}
+
+/// An answer that did not reach the daemon, for example while it restarts.
+/// The prompt stream reconnects by itself, so the session goes on.
+fn not_delivered(error: &ClientError) {
+    eprintln!(
+        "  answer not delivered: {}",
+        output::terminal_safe(&error.to_string())
+    );
 }
 
 async fn submit(
@@ -635,7 +658,7 @@ async fn submit(
     action: proto::Action,
     duration: proto::Duration,
     scope: Option<proto::RuleScope>,
-) -> Result<bool, CliError> {
+) -> Result<bool, ClientError> {
     let wanted_rule = scope.is_some();
     let outcome = client
         .submit_verdict(prompt_id, action, duration, scope)

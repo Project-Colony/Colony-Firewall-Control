@@ -35,6 +35,10 @@ struct FakeDaemon {
     /// Answer SubmitVerdict with accepted=false, as when another UI answered
     /// the prompt first.
     verdict_too_late: bool,
+    /// Refuse SubmitVerdict the way the daemon refuses a regular user.
+    verdict_denied: bool,
+    /// Prompts sent per subscription, ids 42, 43, ...; 0 means one.
+    prompts: u32,
     /// Rule names whose upsert should fail, so a mid-file import failure can be
     /// tested. Without this the fake daemon has no failure mode at all and the
     /// central atomicity claim goes unexercised.
@@ -61,39 +65,42 @@ impl Firewall for FakeDaemon {
     ) -> Result<Response<Self::StreamPromptsStream>, Status> {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let unsubscribed = self.unsubscribed.clone();
+        let prompts = self.prompts.max(1);
         tokio::spawn(async move {
-            let ev = pb::PromptEvent {
-                prompt_id: "42".into(),
-                connection: Some(pb::ConnectionInfo {
-                    dst_host_verified: false,
-                    id: "c1".into(),
-                    timestamp_unix_ms: chrono::Utc::now().timestamp_millis(),
-                    protocol: pb::Protocol::Tcp as i32,
-                    direction: pb::Direction::Outbound as i32,
-                    src_ip: "192.0.2.10".into(),
-                    src_port: 5555,
-                    dst_ip: "93.184.216.34".into(),
-                    dst_port: 443,
-                    dst_host: "example.com".into(),
-                }),
-                process: Some(pb::ProcessInfo {
-                    pid: 4242,
-                    ppid: 1,
-                    uid: Some(1000),
-                    gid: Some(1000),
-                    exe: "/usr/bin/curl".into(),
-                    cmdline: vec!["curl".into(), "https://example.com".into()],
-                    cwd: "/home/u".into(),
-                    sha256: "9f2c1a3b4d5e6f70".into(),
-                    package: "curl 8.21.0-1".into(),
-                    provenance: pb::Provenance::Verified as i32,
-                }),
-                // Far enough out that a slow CI box cannot expire it.
-                deadline_unix_ms: chrono::Utc::now().timestamp_millis() + 60_000,
-                binds_to_hash: false,
-                undecided_rule_id: String::new(),
-            };
-            let _ = tx.send(Ok(ev)).await;
+            for id in 42..42 + prompts {
+                let ev = pb::PromptEvent {
+                    prompt_id: id.to_string(),
+                    connection: Some(pb::ConnectionInfo {
+                        dst_host_verified: false,
+                        id: "c1".into(),
+                        timestamp_unix_ms: chrono::Utc::now().timestamp_millis(),
+                        protocol: pb::Protocol::Tcp as i32,
+                        direction: pb::Direction::Outbound as i32,
+                        src_ip: "192.0.2.10".into(),
+                        src_port: 5555,
+                        dst_ip: "93.184.216.34".into(),
+                        dst_port: 443,
+                        dst_host: "example.com".into(),
+                    }),
+                    process: Some(pb::ProcessInfo {
+                        pid: 4242,
+                        ppid: 1,
+                        uid: Some(1000),
+                        gid: Some(1000),
+                        exe: "/usr/bin/curl".into(),
+                        cmdline: vec!["curl".into(), "https://example.com".into()],
+                        cwd: "/home/u".into(),
+                        sha256: "9f2c1a3b4d5e6f70".into(),
+                        package: "curl 8.21.0-1".into(),
+                        provenance: pb::Provenance::Verified as i32,
+                    }),
+                    // Far enough out that a slow CI box cannot expire it.
+                    deadline_unix_ms: chrono::Utc::now().timestamp_millis() + 60_000,
+                    binds_to_hash: false,
+                    undecided_rule_id: String::new(),
+                };
+                let _ = tx.send(Ok(ev)).await;
+            }
             // Hold the stream open; the CLI is expected to leave on its own
             // once --count is satisfied.
             tokio::select! {
@@ -116,6 +123,11 @@ impl Firewall for FakeDaemon {
             duration: req.duration,
             scope: req.persist_scope,
         });
+        if self.verdict_denied {
+            return Err(Status::permission_denied(
+                "this prompt was not delivered to you",
+            ));
+        }
         // A real daemon reports the rule separately from the verdict, and can
         // apply one without saving the other.
         let persisted = wanted_rule && !self.rule_persist_fails;
@@ -506,6 +518,38 @@ async fn an_answer_that_lost_the_race_says_nothing_was_applied() {
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(stdout.contains("already resolved"), "{stdout}");
     assert!(!stdout.contains("daemon applied"), "{stdout}");
+}
+
+// The daemon refuses a regular user's answers. `cfc prompts` used to exit 1
+// at the first one; it now says why and keeps watching.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_answer_leaves_the_session_watching() {
+    let fake = FakeDaemon {
+        verdict_denied: true,
+        prompts: 2,
+        ..Default::default()
+    };
+    let (got, out) = run_prompts("denied", fake, &["--count", "2"], Some("a\n1\na\n1\n")).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("not delivered to you"), "{stdout}");
+    assert!(stdout.contains("watching only"), "{stdout}");
+    // The second prompt is shown, not asked.
+    assert!(stdout.contains("prompt 43"), "{stdout}");
+    assert_eq!(got.len(), 1, "{got:?}");
+
+    // --auto-* has nothing to fall back to, so it still fails.
+    let fake = FakeDaemon {
+        verdict_denied: true,
+        ..Default::default()
+    };
+    let (_, out) = run_prompts("denied-auto", fake, &["--auto-deny", "--count", "1"], None).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not delivered to you"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

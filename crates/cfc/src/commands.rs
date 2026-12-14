@@ -81,7 +81,10 @@ enum Command {
     /// Without a subscriber the daemon applies its no-UI action to every
     /// prompt, so this is how a headless machine gets a say: run it as
     /// `sudo cfc prompts`. As a regular user it only watches; the daemon
-    /// neither counts it as a UI nor accepts its answers.
+    /// neither counts it as a UI nor accepts its answers, and the first
+    /// refused answer turns the questions off. An answer that cannot reach
+    /// the daemon, for example during a restart, is reported and the
+    /// session goes on.
     ///
     /// Keys: a=allow, d=deny, r=reject, s=skip (let it time out), q=quit.
     /// Then a duration (1=once, 2=until restart, 3=always) and, for the
