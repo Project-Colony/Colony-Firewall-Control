@@ -97,22 +97,10 @@ pub fn resolve(path: &Path) -> Resolved {
     // `Path` comparison is component-wise, so `/usr/bin/curl/` matches
     // `/usr/bin/curl` at packet time regardless. Strip it before asking the
     // filesystem anything, so the diagnostics describe the file rather than
-    // the spelling.
-    let trimmed;
-    let path = {
-        let raw = path.as_os_str().as_encoded_bytes();
-        if raw.len() > 1 && raw.ends_with(b"/") {
-            let end = raw.iter().rposition(|b| *b != b'/').map_or(1, |i| i + 1);
-            // SAFETY: the slice ends on a component boundary of a valid
-            // `OsStr`, since `/` is never part of a multi-byte sequence.
-            trimmed = PathBuf::from(unsafe {
-                std::ffi::OsStr::from_encoded_bytes_unchecked(&raw[..end])
-            });
-            trimmed.as_path()
-        } else {
-            path
-        }
-    };
+    // the spelling. Rebuilding from components drops it (and repeated `/`
+    // and interior `.`, which the comparison ignores anyway).
+    let normalized: PathBuf = path.components().collect();
+    let path = normalized.as_path();
     match std::fs::canonicalize(path) {
         Ok(real) if real == path => Resolved::Unchanged(real),
         Ok(real) => Resolved::Rewritten {
@@ -541,6 +529,11 @@ mod tests {
         assert_eq!(
             outcome.into_path(),
             std::fs::canonicalize(&f).expect("canon")
+        );
+        // A missing path is kept in its component form.
+        assert_eq!(
+            resolve(Path::new("/nonexistent-77c1//./curl/")),
+            Resolved::Missing(PathBuf::from("/nonexistent-77c1/curl"))
         );
     }
 
