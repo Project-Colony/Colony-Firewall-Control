@@ -1342,7 +1342,8 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        let dated = proc_starttime(pid);
+        // The reader every consumer and the packet path share.
+        let dated = crate::process_resolve::read_starttime(pid);
         let _ = child.kill();
         let _ = child.wait();
         assert!(named, "the child never took the alias's name");
