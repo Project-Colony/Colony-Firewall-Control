@@ -58,7 +58,7 @@ use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{debug, trace, warn};
 
 /// Public packet marker, constrained by socket UID and refusal type in nftables.
@@ -186,7 +186,19 @@ pub struct Rejecter {
     warned_send_failure: AtomicBool,
     /// Budget for refusals that leave the machine. See [`Rejecter::reject`].
     inbound_budget: Budget,
+    /// The last read of [`held_addresses`] and when it was taken.
+    held: Mutex<Option<(Instant, HeldAddresses)>>,
 }
+
+/// The host's addresses, each with the IPv6 scope a refusal to or from it
+/// needs: the interface index for a link-local address, else 0.
+type HeldAddresses = Vec<(IpAddr, u32)>;
+
+/// How long one read of the host's addresses is reused. getifaddrs is a
+/// netlink dump, and refusals run on the packet thread. An address added in
+/// that window answers with a drop; outbound, one removed in it cannot carry a
+/// refusal off the host, because nftables keeps that mark on `lo`.
+const HELD_ADDRESSES_TTL: Duration = Duration::from_secs(1);
 
 impl Rejecter {
     /// Opens the injection sockets. Never fails: whatever could not be
@@ -215,6 +227,7 @@ impl Rejecter {
             outbound,
             warned_send_failure: AtomicBool::new(false),
             inbound_budget: Budget::new(INBOUND_REJECTS_PER_SEC, INBOUND_REJECT_BURST),
+            held: Mutex::new(None),
         }
     }
 
@@ -227,6 +240,7 @@ impl Rejecter {
             outbound: Sockets::none(),
             warned_send_failure: AtomicBool::new(false),
             inbound_budget: Budget::new(INBOUND_REJECTS_PER_SEC, INBOUND_REJECT_BURST),
+            held: Mutex::new(None),
         }
     }
 
@@ -236,16 +250,36 @@ impl Rejecter {
     /// `original` is the exact packet NFQUEUE handed us, needed for the
     /// TCP sequence arithmetic and the ICMP quotation.
     pub fn reject(&self, conn: &Connection, original: &[u8]) -> RejectOutcome {
-        self.reject_with(conn, original, held_addresses)
+        self.reject_with(conn, original, || {
+            self.held_at(Instant::now(), held_addresses)
+        })
     }
 
-    /// [`Rejecter::reject`] with the host's addresses supplied by `held`,
-    /// which is called only once the cheaper checks have passed.
+    /// The host's addresses, from `read` when the copy taken at most
+    /// [`HELD_ADDRESSES_TTL`] before `now` is missing or stale.
+    fn held_at(&self, now: Instant, read: impl FnOnce() -> HeldAddresses) -> HeldAddresses {
+        let mut held = self.held.lock();
+        match &*held {
+            Some((at, list)) if now.saturating_duration_since(*at) < HELD_ADDRESSES_TTL => {
+                list.clone()
+            }
+            _ => {
+                let list = read();
+                *held = Some((now, list.clone()));
+                list
+            }
+        }
+    }
+
+    /// [`Rejecter::reject`] with the host's addresses supplied by `held`.
+    /// It is called after the unicast and protocol checks, and before the
+    /// inbound budget, so that refusals which will never be sent (to a
+    /// subnet broadcast, for one) do not spend it.
     fn reject_with(
         &self,
         conn: &Connection,
         original: &[u8],
-        held: impl FnOnce() -> Vec<(IpAddr, u32)>,
+        held: impl FnOnce() -> HeldAddresses,
     ) -> RejectOutcome {
         // Both endpoints have to be ordinary unicast addresses before a single
         // byte is forged. The destination because it is where the refusal
@@ -270,6 +304,15 @@ impl Rejecter {
             return RejectOutcome::Unsupported;
         }
 
+        let answer = match conn.protocol {
+            Protocol::Tcp => Self::reject_tcp,
+            Protocol::Udp => Self::reject_udp,
+            other => {
+                trace!(protocol = ?other, "no reject response defined; dropping only");
+                return RejectOutcome::Unsupported;
+            }
+        };
+
         let Some(scope) = refusal_scope(conn, held) else {
             trace!(
                 src = %conn.src_ip, dst = %conn.dst_ip,
@@ -282,13 +325,12 @@ impl Rejecter {
         //
         // Outbound, the refusal goes to the local application that dialled,
         // over loopback (checked above, and enforced again by nftables on
-        // `LOOPBACK_REJECT_MARK`), and throttling it would turn the
-        // immediate refusal this feature exists for back into the timeout it
-        // replaces. Inbound,
-        // the refusal goes to whoever sent the packet - an address taken from
-        // the packet - so an attacker spoofing a victim's source address turns
-        // this daemon into a reflector. `nft reject` cannot be used that way
-        // because the kernel's `icmp_send` is governed by
+        // `LOOPBACK_REJECT_MARK`), and throttling it would turn the immediate
+        // refusal this feature exists for back into the timeout it replaces.
+        // Inbound, the refusal goes to whoever sent the packet - an address
+        // taken from the packet - so an attacker spoofing a victim's source
+        // address turns this daemon into a reflector. `nft reject` cannot be
+        // used that way because the kernel's `icmp_send` is governed by
         // `net.ipv4.icmp_ratelimit`; a raw socket with `IP_HDRINCL` is not
         // governed by anything, so the budget has to be here.
         if conn.direction == Direction::Inbound && !self.inbound_budget.take() {
@@ -300,14 +342,7 @@ impl Rejecter {
             Direction::Outbound => &self.outbound,
             Direction::Inbound => &self.inbound,
         };
-        match conn.protocol {
-            Protocol::Tcp => self.reject_tcp(sockets, scope, conn, original),
-            Protocol::Udp => self.reject_udp(sockets, scope, conn, original),
-            other => {
-                trace!(protocol = ?other, "no reject response defined; dropping only");
-                RejectOutcome::Unsupported
-            }
-        }
+        answer(self, sockets, scope, conn, original)
     }
 
     fn reject_tcp(
@@ -789,7 +824,7 @@ fn unicast_addressable(ip: IpAddr) -> bool {
 /// (`192.0.2.255` on a /24) is no address of ours, and answering it would put
 /// a martian source on the wire. `held` lists the host's addresses with their
 /// scope, and is called only when `ours` is not loopback.
-fn refusal_scope(conn: &Connection, held: impl FnOnce() -> Vec<(IpAddr, u32)>) -> Option<u32> {
+fn refusal_scope(conn: &Connection, held: impl FnOnce() -> HeldAddresses) -> Option<u32> {
     let ours = match conn.direction {
         Direction::Outbound => conn.src_ip,
         Direction::Inbound => conn.dst_ip,
@@ -824,7 +859,7 @@ fn refusal_scope(conn: &Connection, held: impl FnOnce() -> Vec<(IpAddr, u32)>) -
 ///
 /// A failure is logged and yields an empty list, so only loopback counts as
 /// ours and every other refusal degrades to a drop.
-fn held_addresses() -> Vec<(IpAddr, u32)> {
+fn held_addresses() -> HeldAddresses {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs stores a list head in `head`, freed below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
@@ -1504,6 +1539,44 @@ mod tests {
             RejectOutcome::RateLimited,
             "past the burst the refusal is dropped, not sent"
         );
+    }
+
+    #[test]
+    fn a_reject_flood_reads_the_host_addresses_once_per_interval() {
+        // getifaddrs is a netlink dump on the packet thread. Run per refusal,
+        // a ping flood or a SYN scan judged Reject capped the whole queue.
+        let r = Rejecter::disabled();
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            vec![(IpAddr::from(US), 0)]
+        };
+        let t0 = Instant::now();
+        let peer: IpAddr = "192.0.2.50".parse().unwrap();
+
+        // No refusal exists for ICMP, and that is known without the list.
+        let echo = ipv4_packet(IPPROTO_ICMP, &[8, 0, 0, 0, 0, 0, 0, 0]);
+        let ping = inbound(Protocol::Icmp, peer, US.into());
+        assert_eq!(
+            r.reject_with(&ping, &echo, || r.held_at(t0, read)),
+            RejectOutcome::Unsupported
+        );
+        assert_eq!(reads.get(), 0);
+
+        // A flood well past the inbound budget, within one interval, reads
+        // the list once.
+        let udp = ipv4_packet(17, &udp_header(0));
+        let flood = inbound(Protocol::Udp, peer, US.into());
+        let outcomes: Vec<RejectOutcome> = (0..INBOUND_REJECT_BURST * 3)
+            .map(|_| r.reject_with(&flood, &udp, || r.held_at(t0, read)))
+            .collect();
+        assert!(outcomes.contains(&RejectOutcome::Unavailable));
+        assert!(outcomes.contains(&RejectOutcome::RateLimited));
+        assert_eq!(reads.get(), 1);
+
+        // The next interval reads it again.
+        r.reject_with(&flood, &udp, || r.held_at(t0 + HELD_ADDRESSES_TTL, read));
+        assert_eq!(reads.get(), 2);
     }
 
     // ---- checksum helper ----
