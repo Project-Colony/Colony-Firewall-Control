@@ -388,10 +388,9 @@ pub(super) async fn run(command: ApplicationsCmd, format: OutputFormat) -> Resul
                 )));
             }
             // Before the start job, so the identity is known even if this
-            // process is killed outright while the tree runs.
-            if matches!(format, OutputFormat::Human) {
-                eprintln!("Confined application: {}", manifest.id);
-            }
+            // process is killed outright while the tree runs. stderr in both
+            // formats, so JSON stdout stays a single document.
+            eprintln!("Confined application: {}", manifest.id);
             let application = unit(&manifest.id);
             let started =
                 manager(&["daemon-reload"]).and_then(|_| manager(&["start", &application]));
