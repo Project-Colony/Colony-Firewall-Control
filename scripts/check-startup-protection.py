@@ -124,7 +124,7 @@ with tempfile.TemporaryDirectory(prefix="cfc-startup-check-") as directory:
     config = stage / "daemon.toml"
     config.write_text('[storage]\npath = ' + json.dumps(str(db)) + '\n')
     environment = dict(os.environ, PATH=str(binaries) + ":" + os.environ["PATH"],
-                       CFC_CONFIG=str(config), CFC_BIN="/no/live/daemon/client")
+                       CFC_CONFIG=str(config))
     environment.pop("CFC_INBOUND_FORCE", None)
     environment.pop("CFC_RULES_DB", None)
 

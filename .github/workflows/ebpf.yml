@@ -1,8 +1,3 @@
-# FIRST-RUN NOTE. Every job below is written but has never executed - a
-# workflow cannot be validated from a working tree. Treat the first push as the
-# real test, and expect the items marked `VERIFY` to need one round of
-# correction against real output.
-
 name: ebpf
 
 # The ring-0 layer's own gate. Split out of check.yml because it needs a
