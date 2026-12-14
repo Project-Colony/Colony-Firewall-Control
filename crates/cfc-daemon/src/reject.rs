@@ -55,8 +55,9 @@
 
 use cfc_core::{Connection, Direction, Protocol};
 use parking_lot::Mutex;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use socket2::{Domain, SockAddr, SockFilter, Socket, Type};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, trace, warn};
@@ -126,20 +127,21 @@ pub enum RejectOutcome {
 /// is the normal state in an unprivileged environment.
 struct Sockets {
     /// AF_INET / IPPROTO_TCP with `IP_HDRINCL` - TCP RSTs.
-    v4: Option<OwnedFd>,
+    v4: Option<Socket>,
     /// AF_INET6 / IPPROTO_TCP with `IPV6_HDRINCL` - TCP RSTs.
-    v6: Option<OwnedFd>,
+    v6: Option<Socket>,
     /// AF_INET / IPPROTO_ICMP with `IP_HDRINCL` - port unreachable.
-    icmp4: Option<OwnedFd>,
+    icmp4: Option<Socket>,
     /// AF_INET6 / IPPROTO_ICMPV6 with `IPV6_HDRINCL` - port unreachable.
-    icmp6: Option<OwnedFd>,
+    icmp6: Option<Socket>,
 }
 
 impl Sockets {
     /// Opens the four sockets with `mark`, recording each failure in
     /// `missing`.
     fn open(mark: u32, label: &str, missing: &mut Vec<String>) -> Self {
-        let mut track = |what: &str, result: std::io::Result<OwnedFd>| match result {
+        use socket2::Protocol as P;
+        let mut track = |what: &str, result: std::io::Result<Socket>| match result {
             Ok(fd) => Some(fd),
             Err(e) => {
                 missing.push(format!("{label} {what}: {e}"));
@@ -147,10 +149,10 @@ impl Sockets {
             }
         };
         Self {
-            v4: track("ipv4 tcp", open_raw_v4(libc::IPPROTO_TCP, mark)),
-            v6: track("ipv6 tcp", open_raw_v6(libc::IPPROTO_TCP, mark)),
-            icmp4: track("ipv4 icmp", open_raw_v4(libc::IPPROTO_ICMP, mark)),
-            icmp6: track("ipv6 icmpv6", open_raw_v6(libc::IPPROTO_ICMPV6, mark)),
+            v4: track("ipv4 tcp", open_raw(Domain::IPV4, P::TCP, mark)),
+            v6: track("ipv6 tcp", open_raw(Domain::IPV6, P::TCP, mark)),
+            icmp4: track("ipv4 icmp", open_raw(Domain::IPV4, P::ICMPV4, mark)),
+            icmp6: track("ipv6 icmpv6", open_raw(Domain::IPV6, P::ICMPV6, mark)),
         }
     }
 
@@ -388,15 +390,15 @@ impl Rejecter {
 
     fn emit(
         &self,
-        socket: &Option<OwnedFd>,
+        socket: &Option<Socket>,
         dst: IpAddr,
         scope: u32,
         bytes: &[u8],
     ) -> RejectOutcome {
-        let Some(fd) = socket.as_ref() else {
+        let Some(socket) = socket.as_ref() else {
             return RejectOutcome::Unavailable;
         };
-        match send_raw(fd, dst, scope, bytes) {
+        match send_raw(socket, dst, scope, bytes) {
             Ok(()) => {
                 trace!(%dst, len = bytes.len(), "reject response injected");
                 RejectOutcome::Sent
@@ -697,46 +699,22 @@ fn l4_offset(packet: &[u8]) -> Option<usize> {
 // Socket layer: the only code here that talks to the kernel.
 // ---------------------------------------------------------------------
 
-/// AF_INET raw socket with `IP_HDRINCL`, so the source address we write is
-/// the one that goes on the wire.
-fn open_raw_v4(protocol: libc::c_int, mark: u32) -> std::io::Result<OwnedFd> {
-    // SAFETY: plain socket(2); the return value is checked before use and
-    // ownership is transferred to OwnedFd exactly once.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, protocol) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
+/// Raw socket with `IP_HDRINCL` (IPv4) or `IPV6_HDRINCL` (IPv6, Linux >= 4.5),
+/// so the source address we write is the one that goes on the wire. Without
+/// `IPV6_HDRINCL` the kernel would build the IPv6 header and pick the source
+/// address by routing, defeating the impersonation the refusal depends on; on
+/// an older kernel the setsockopt fails and this family degrades to
+/// drop-only, which is the honest outcome. `Socket::new` sets `SOCK_CLOEXEC`.
+fn open_raw(domain: Domain, protocol: socket2::Protocol, mark: u32) -> std::io::Result<Socket> {
+    let socket = Socket::new(domain, Type::RAW, Some(protocol))?;
+    if domain == Domain::IPV6 {
+        socket.set_header_included_v6(true)?;
+    } else {
+        socket.set_header_included_v4(true)?;
     }
-    // SAFETY: fd is a freshly created, valid descriptor we own.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    set_flag(&fd, libc::IPPROTO_IP, libc::IP_HDRINCL)?;
-    set_socket_option(&fd, libc::SOL_SOCKET, libc::SO_MARK, mark as libc::c_int)?;
-    make_send_only(&fd, protocol);
-    Ok(fd)
-}
-
-/// AF_INET6 raw socket with `IPV6_HDRINCL` (Linux >= 4.5). Without it the
-/// kernel would build the IPv6 header and pick the source address by
-/// routing, defeating the impersonation the refusal depends on; on an
-/// older kernel the setsockopt fails and this family degrades to
-/// drop-only, which is the honest outcome.
-fn open_raw_v6(protocol: libc::c_int, mark: u32) -> std::io::Result<OwnedFd> {
-    // SAFETY: plain socket(2); see open_raw_v4.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_INET6,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            protocol,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: fd is a freshly created, valid descriptor we own.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    set_flag(&fd, libc::IPPROTO_IPV6, libc::IPV6_HDRINCL)?;
-    set_socket_option(&fd, libc::SOL_SOCKET, libc::SO_MARK, mark as libc::c_int)?;
-    make_send_only(&fd, protocol);
-    Ok(fd)
+    socket.set_mark(mark)?;
+    make_send_only(&socket, protocol);
+    Ok(socket)
 }
 
 /// Whether an address may appear as either end of a forged refusal.
@@ -913,16 +891,16 @@ const INBOUND_REJECT_BURST: u32 = 20;
 
 /// Best effort: a kernel that refuses a filter still sends correctly, it just
 /// keeps paying for receives nobody reads.
-fn make_send_only(fd: &OwnedFd, protocol: libc::c_int) {
-    if let Err(e) = drop_all_incoming(fd) {
+fn make_send_only(socket: &Socket, protocol: socket2::Protocol) {
+    if let Err(e) = drop_all_incoming(socket) {
         debug!("could not make the raw socket send-only: {e}");
     }
     let icmp_level = match protocol {
-        libc::IPPROTO_ICMP => libc::SOL_RAW,
-        libc::IPPROTO_ICMPV6 => libc::SOL_ICMPV6,
+        socket2::Protocol::ICMPV4 => libc::SOL_RAW,
+        socket2::Protocol::ICMPV6 => libc::SOL_ICMPV6,
         _ => return,
     };
-    if let Err(e) = block_every_icmp_type(fd, icmp_level) {
+    if let Err(e) = block_every_icmp_type(socket, icmp_level) {
         debug!("could not set the ICMP type filter on the raw socket: {e}");
     }
 }
@@ -941,34 +919,10 @@ fn make_send_only(fd: &OwnedFd, protocol: libc::c_int) {
 /// `skb_clone` per TCP raw socket of its family, two with both marks; ICMP is
 /// spared by [`block_every_icmp_type`]. `SO_RCVBUF` would only shrink the
 /// waste, and `shutdown(SHUT_RD)` is not honoured for raw sockets.
-fn drop_all_incoming(fd: &OwnedFd) -> std::io::Result<()> {
+fn drop_all_incoming(socket: &Socket) -> std::io::Result<()> {
     // BPF_RET | BPF_K with k = 0: "accept 0 bytes of this packet", i.e. drop.
-    let mut insns = [libc::sock_filter {
-        code: (libc::BPF_RET | libc::BPF_K) as u16,
-        jt: 0,
-        jf: 0,
-        k: 0,
-    }];
-    let prog = libc::sock_fprog {
-        len: 1,
-        filter: insns.as_mut_ptr(),
-    };
-    // SAFETY: fd is valid and owned; `prog` and the instruction array it
-    // points at both live until setsockopt returns, and the length passed is
-    // the size of the struct the kernel expects.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_ATTACH_FILTER,
-            (&prog as *const libc::sock_fprog).cast(),
-            std::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
-        )
-    };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    let drop = SockFilter::new((libc::BPF_RET | libc::BPF_K) as u16, 0, 0, 0);
+    socket.attach_filter(&[drop])
 }
 
 /// Blocks every ICMP type on an ICMP raw socket: `ICMP_FILTER` at `SOL_RAW`
@@ -976,17 +930,17 @@ fn drop_all_incoming(fd: &OwnedFd) -> std::io::Result<()> {
 /// filter before it clones the packet for the socket. IPv4 filters only types
 /// below 32; the rarer others are still cloned and then dropped by the BPF
 /// filter.
-fn block_every_icmp_type(fd: &OwnedFd, level: libc::c_int) -> std::io::Result<()> {
+fn block_every_icmp_type(socket: &Socket, level: libc::c_int) -> std::io::Result<()> {
     /// `ICMP_FILTER` (linux/icmp.h) and `ICMPV6_FILTER` (linux/icmpv6.h).
     const FILTER: libc::c_int = 1;
     // Bit set = type blocked. Eight words cover the 256 ICMPv6 types; the
     // kernel copies no more than its filter struct holds, one word for IPv4.
     let blocked = [u32::MAX; 8];
-    // SAFETY: fd is valid and owned; `blocked` outlives the call and the
-    // length passed is its size.
+    // SAFETY: the socket is valid and owned; `blocked` outlives the call and
+    // the length passed is its size. socket2 has no setter for this option.
     let rc = unsafe {
         libc::setsockopt(
-            fd.as_raw_fd(),
+            socket.as_raw_fd(),
             level,
             FILTER,
             blocked.as_ptr().cast(),
@@ -999,87 +953,18 @@ fn block_every_icmp_type(fd: &OwnedFd, level: libc::c_int) -> std::io::Result<()
     Ok(())
 }
 
-fn set_flag(fd: &OwnedFd, level: libc::c_int, name: libc::c_int) -> std::io::Result<()> {
-    set_socket_option(fd, level, name, 1)
-}
-
-fn set_socket_option(
-    fd: &OwnedFd,
-    level: libc::c_int,
-    name: libc::c_int,
-    value: libc::c_int,
-) -> std::io::Result<()> {
-    // SAFETY: fd is valid and owned; the option value points at a properly
-    // sized c_int that outlives the call.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd.as_raw_fd(),
-            level,
-            name,
-            (&value as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Hands a fully built IP packet to the kernel for routing. `dst` and, for
 /// IPv6, `scope` only select the route - the addresses that go on the wire
 /// are the ones inside `bytes`.
-fn send_raw(fd: &OwnedFd, dst: IpAddr, scope: u32, bytes: &[u8]) -> std::io::Result<()> {
-    let sent = match dst {
-        IpAddr::V4(v4) => {
-            // SAFETY: an all-zero sockaddr_in is valid; every field we
-            // care about is set below.
-            let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            addr.sin_family = libc::AF_INET as libc::sa_family_t;
-            // s_addr is __be32 and octets() is already network order.
-            addr.sin_addr.s_addr = u32::from_ne_bytes(v4.octets());
-            // SAFETY: bytes is a valid initialized buffer of the stated
-            // length and addr outlives the call.
-            unsafe {
-                libc::sendto(
-                    fd.as_raw_fd(),
-                    bytes.as_ptr().cast(),
-                    bytes.len(),
-                    0,
-                    (&addr as *const libc::sockaddr_in).cast(),
-                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                )
-            }
-        }
-        IpAddr::V6(v6) => {
-            // SAFETY: an all-zero sockaddr_in6 is valid; see above.
-            let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-            addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            addr.sin6_addr = libc::in6_addr {
-                s6_addr: v6.octets(),
-            };
-            // A link-local destination needs its interface: with scope 0
-            // the kernel does not fail, it takes the first fe80::/64 route.
-            // `refusal_scope` supplies it, or refuses to send.
-            addr.sin6_scope_id = scope;
-            // SAFETY: bytes is a valid initialized buffer of the stated
-            // length and addr outlives the call.
-            unsafe {
-                libc::sendto(
-                    fd.as_raw_fd(),
-                    bytes.as_ptr().cast(),
-                    bytes.len(),
-                    0,
-                    (&addr as *const libc::sockaddr_in6).cast(),
-                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-                )
-            }
-        }
+fn send_raw(socket: &Socket, dst: IpAddr, scope: u32, bytes: &[u8]) -> std::io::Result<()> {
+    let addr = match dst {
+        IpAddr::V4(_) => SocketAddr::new(dst, 0),
+        // A link-local destination needs its interface: with scope 0 the
+        // kernel does not fail, it takes the first fe80::/64 route.
+        // `refusal_scope` supplies it, or refuses to send.
+        IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, 0, 0, scope)),
     };
-    if sent < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    socket.send_to(bytes, &SockAddr::from(addr)).map(drop)
 }
 
 #[cfg(test)]
@@ -1421,9 +1306,9 @@ mod tests {
         // Raw sockets need CAP_NET_RAW, so a UDP socket stands in for one: a
         // sendto to port 0 fails with EINVAL, which shows that this socket was
         // picked without anything being sent.
-        fn stand_in() -> Option<OwnedFd> {
+        fn stand_in() -> Option<Socket> {
             let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
-            Some(OwnedFd::from(s))
+            Some(Socket::from(s))
         }
         let syn = ipv4_packet(6, &tcp_header(7, 0, TCP_FLAG_SYN));
         let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -1451,7 +1336,6 @@ mod tests {
         // socket answers the same question - is this filter well formed, and
         // does the kernel really drop on a zero return?
         use std::net::UdpSocket;
-        use std::os::fd::AsFd;
 
         let listener = UdpSocket::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -1469,10 +1353,10 @@ mod tests {
             .expect("the control datagram arrives");
         assert_eq!(&buf[..n], b"before");
 
-        // SAFETY-adjacent: `drop_all_incoming` takes a borrowed fd and only
-        // calls setsockopt on it.
-        let owned = listener.as_fd().try_clone_to_owned().expect("dup");
-        drop_all_incoming(&owned).expect("the kernel accepts the filter");
+        // A duplicate descriptor names the same socket, so the filter lands
+        // on `listener`.
+        let dup = Socket::from(listener.try_clone().expect("dup"));
+        drop_all_incoming(&dup).expect("the kernel accepts the filter");
 
         sender.send_to(b"after", addr).expect("send");
         assert!(

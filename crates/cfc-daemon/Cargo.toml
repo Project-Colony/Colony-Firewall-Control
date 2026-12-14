@@ -73,6 +73,7 @@ nfq = { workspace = true }
 procfs = { workspace = true }
 nix = { workspace = true }
 libc = { workspace = true }
+socket2 = { workspace = true }
 sha2 = { workspace = true }
 dns-lookup = { workspace = true }
 # Package provenance: pacman stores its per-file sha256 digests in a gzipped
