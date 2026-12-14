@@ -1193,6 +1193,30 @@ fn an_unattributed_tree_flow_is_judged_by_its_manifest() {
     assert_eq!(env.resolver.tree_lookups.load(Ordering::Relaxed), 1);
 }
 
+/// An undecided Allow cannot refuse a flow, and a rule's Allow reaches only
+/// an approved peer, so it leaves an unidentified tree program to its
+/// manifest. Before, an exe-only Allow (a tray "Always allow app" rule)
+/// refused every flow of such a tree.
+#[test]
+fn an_undecided_allow_leaves_a_tree_to_its_manifest() {
+    let rule = exe_rule(Action::Allow, "/usr/bin/pacman");
+    let mut env = confined_env(vec![rule.clone()], dp_deny(), &["5.6.7.8"]);
+    unattributed(&mut env);
+    match env.handle(&tcp_packet(443), &TREE_META) {
+        PacketOutcome::Deliver {
+            verdict, undecided, ..
+        } => {
+            assert_eq!(verdict, Verdict::from_policy(Action::Allow));
+            assert_eq!(undecided, None);
+        }
+        other => panic!("a confined flow is never prompted, got {other:?}"),
+    }
+    let mut env = confined_env(vec![rule], dp_allow(), &["203.0.113.7"]);
+    unattributed(&mut env);
+    let verdict = delivered(env.handle(&tcp_packet(443), &TREE_META));
+    assert_eq!(verdict, Verdict::from_policy(Action::Deny));
+}
+
 /// Only a DynamicUser uid makes the cgroup read happen.
 #[test]
 fn an_ordinary_uid_is_never_looked_up_as_a_tree() {

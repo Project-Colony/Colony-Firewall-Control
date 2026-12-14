@@ -1505,6 +1505,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
         Decision::NeedsPrompt {
             fallback,
             undecided,
+            ..
         } => {
             // Inbound never asks.
             //
@@ -1576,9 +1577,11 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
 /// prompt about a DynamicUser uid, so a prompt resolved to `no_ui_action`,
 /// which refused the approved peers too; and pause does not widen a tree. A
 /// route over lo is refused even to an approved address, as the unit's
-/// `RestrictNetworkInterfaces=~lo` refuses it. A rule that may apply but
-/// cannot be decided (a hash-pinned Deny over an unhashed image) may be a
-/// refusal, and a tree cannot be asked, so the flow is refused.
+/// `RestrictNetworkInterfaces=~lo` refuses it. Rules that may apply but
+/// cannot be decided refuse the flow when they could end on a refusal (a
+/// hash-pinned Deny over an unhashed image), since a tree cannot be asked.
+/// When they could not, the manifest decides: a rule's Allow reaches no peer
+/// the manifest does not already allow.
 fn confined_verdict(
     tree: &confinement::Tree,
     conn: &Connection,
@@ -1591,6 +1594,7 @@ fn confined_verdict(
         Decision::Resolved(rule) if rule.action != Action::Allow || approved => (rule, None),
         Decision::NeedsPrompt {
             undecided: Some(id),
+            may_refuse: true,
             ..
         } => (Verdict::from_policy(Action::Deny), Some(id)),
         _ => (
