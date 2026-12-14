@@ -512,17 +512,21 @@ fn record_resolved_pid(pid: u32) {
     q.truncate(RESOLVED_PIDS_CAP);
 }
 
-/// Longest one process's descriptor table is walked for. A process can hold
-/// enough descriptors (RLIMIT_NOFILE allows hundreds of thousands) for one
-/// walk to cost the whole [`RESOLVE_BUDGET`]; capped, it cannot spend the
-/// budget of flows other processes own. About 6000 descriptors fit.
-const PID_WALK_SLICE: Duration = Duration::from_millis(20);
+/// Most descriptors one walk of a process's table reads. A process can hold
+/// enough of them (RLIMIT_NOFILE allows hundreds of thousands) for one walk
+/// to cost the whole [`RESOLVE_BUDGET`]. Counted rather than timed, so a walk
+/// slowed by load or preemption is not taken for a long table. About 20 ms
+/// of work at 3 us per entry.
+///
+/// Known limit: a socket whose descriptor lies past the cap is not found, so
+/// its flow is prompted as an unknown process.
+const PID_WALK_CAP: usize = 6000;
 
-/// How long a process whose walk overran [`PID_WALK_SLICE`] is not walked
-/// again.
+/// How long a process whose walk passed [`PID_WALK_CAP`] is skipped by walks
+/// for other processes' sockets.
 const OVERRUN_TTL: Duration = Duration::from_secs(10);
 
-/// `(pid, starttime)` of processes whose walk overran its slice.
+/// `(pid, starttime)` of processes whose walk passed [`PID_WALK_CAP`].
 static OVERRUN_PIDS: LazyLock<Mutex<TtlCache<(u32, u64), ()>>> =
     LazyLock::new(|| Mutex::new(TtlCache::new(OVERRUN_TTL, CACHE_CAP)));
 
@@ -531,22 +535,32 @@ static OVERRUN_PIDS: LazyLock<Mutex<TtlCache<(u32, u64), ()>>> =
 enum Probe {
     Found(SocketOwner),
     Absent,
-    /// The walk used up its slice, now or within [`OVERRUN_TTL`].
+    /// The walk passed its cap, now or within [`OVERRUN_TTL`].
     Overran,
 }
 
-/// Does `/proc/<pid>/fd` contain a socket with this inode?
+/// Does `/proc/<pid>/fd` contain a socket with this inode? A process that
+/// overran its cap recently is not walked.
 ///
 /// The unit of work the probe lists reuse: one process's fd table instead of
 /// every process's.
+fn pid_has_socket_inode(pid: u32, inode: u64, deadline: Instant) -> Probe {
+    walk_for_socket(pid, inode, deadline, PID_WALK_CAP, true)
+}
+
+/// One walk of `pid`'s descriptors, at most `cap` of them. Passing the cap
+/// records the process in [`OVERRUN_PIDS`]; the deadline expiring does not.
+/// With `skip_overran`, a recorded process is not walked.
 ///
 /// The start time is read once, before the walk. A pid recycled during the
 /// walk is caught by [`SocketOwner::resolve`], which checks it again.
-fn pid_has_socket_inode(pid: u32, inode: u64, deadline: Instant) -> Probe {
-    walk_for_socket(pid, inode, deadline, PID_WALK_SLICE)
-}
-
-fn walk_for_socket(pid: u32, inode: u64, deadline: Instant, slice: Duration) -> Probe {
+fn walk_for_socket(
+    pid: u32,
+    inode: u64,
+    deadline: Instant,
+    cap: usize,
+    skip_overran: bool,
+) -> Probe {
     if inode == 0 || Instant::now() >= deadline {
         return Probe::Absent;
     }
@@ -556,25 +570,28 @@ fn walk_for_socket(pid: u32, inode: u64, deadline: Instant, slice: Duration) -> 
     let Some(starttime) = read_starttime(pid) else {
         return Probe::Absent;
     };
-    let start = Instant::now();
-    if OVERRUN_PIDS.lock().get(&(pid, starttime), start).is_some() {
+    if skip_overran
+        && OVERRUN_PIDS
+            .lock()
+            .get(&(pid, starttime), Instant::now())
+            .is_some()
+    {
         return Probe::Overran;
     }
     let Ok(fds) = p.fd() else {
         return Probe::Absent;
     };
-    let slice_end = start + slice;
     // Not `flatten()`: it would skip a run of failed entries (descriptors
     // closing under the walk) inside one `next()`, past the deadline check.
-    for fd in fds {
+    for (visited, fd) in fds.enumerate() {
         let now = Instant::now();
-        if now >= slice_end && slice_end <= deadline {
-            debug!(pid, "descriptor walk overran its slice");
-            OVERRUN_PIDS.lock().insert((pid, starttime), (), now);
-            return Probe::Overran;
-        }
         if now >= deadline {
             return Probe::Absent;
+        }
+        if visited >= cap {
+            debug!(pid, "descriptor walk passed its cap");
+            OVERRUN_PIDS.lock().insert((pid, starttime), (), now);
+            return Probe::Overran;
         }
         let Ok(fd) = fd else { continue };
         if matches!(fd.target, FDTarget::Socket(i) if i == inode) {
@@ -590,15 +607,14 @@ fn walk_for_socket(pid: u32, inode: u64, deadline: Instant, slice: Duration) -> 
     Probe::Absent
 }
 
-/// Whether `pid` holds every socket in `inodes`, read in one walk of its
-/// descriptor table.
+/// Whether `pid` holds every socket in `inodes`, read in one walk of at most
+/// [`PID_WALK_CAP`] of its descriptors.
 fn pid_holds_sockets(pid: u32, inodes: &[u64], deadline: Instant) -> bool {
     let Ok(fds) = ProcFsProcess::new(pid as i32).and_then(|p| p.fd()) else {
         return false;
     };
-    let deadline = deadline.min(Instant::now() + PID_WALK_SLICE);
     let mut missing: Vec<u64> = inodes.to_vec();
-    for fd in fds {
+    for fd in fds.take(PID_WALK_CAP) {
         if missing.is_empty() || Instant::now() >= deadline {
             break;
         }
@@ -845,10 +861,11 @@ fn format_addr_port(ip: IpAddr, port: u16) -> String {
 /// cache goes first because its check is one readlink, where the cookie
 /// hint costs a walk of the hinted process's descriptors.
 ///
-/// Every process walk is capped at [`PID_WALK_SLICE`]. A process that
-/// overran its slice is skipped for [`OVERRUN_TTL`]; when it is the
-/// connecting process the cookie names, attribution gives up rather than
-/// walking every other process for a socket it most likely holds.
+/// Every process walk reads at most [`PID_WALK_CAP`] descriptors. A process
+/// that passed the cap is skipped for [`OVERRUN_TTL`] by the walks below,
+/// except as the connecting process the cookie names: that one is walked up
+/// to the cap, and if the socket is not found within it, attribution gives up
+/// rather than walking every other process for a socket it most likely holds.
 fn pid_owning_inode(inode: u64, cookie_pid: Option<u32>, deadline: Instant) -> Option<SocketOwner> {
     if inode == 0 || Instant::now() >= deadline {
         return None;
@@ -873,7 +890,7 @@ fn pid_owning_inode(inode: u64, cookie_pid: Option<u32>, deadline: Instant) -> O
     // The connect-time cookie records a numeric PID, not its lifetime or
     // current descriptor ownership. It is only a hint for the verified walk.
     if let Some(pid) = cookie_pid {
-        match pid_has_socket_inode(pid, inode, deadline) {
+        match walk_for_socket(pid, inode, deadline, PID_WALK_CAP, false) {
             Probe::Found(found) => {
                 record_resolved_pid(found.pid);
                 return Some(found);
@@ -1984,25 +2001,14 @@ mod tests {
     }
 
     #[test]
-    fn a_process_that_overruns_its_walk_is_not_walked_again() {
+    fn only_a_walk_past_its_cap_is_remembered() {
         use std::os::fd::AsRawFd;
         use std::os::unix::net::UnixDatagram;
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let deadline = || Instant::now() + Duration::from_secs(5);
-        while read_starttime(pid).is_none() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // A zero slice stands in for a descriptor table too long to walk.
-        let first = walk_for_socket(pid, u64::MAX, deadline(), Duration::ZERO);
-        let again = pid_has_socket_inode(pid, u64::MAX, deadline());
-
-        // Ours, and never resolved, so only a walk can find it.
+        use std::os::unix::process::CommandExt as _;
+        // A child holds a socket no cache knows, so only a walk finds it.
         let socket = UnixDatagram::unbound().unwrap();
-        let link = fs::read_link(format!("/proc/self/fd/{}", socket.as_raw_fd())).unwrap();
+        let raw = socket.as_raw_fd();
+        let link = fs::read_link(format!("/proc/self/fd/{raw}")).unwrap();
         let inode: u64 = link
             .to_str()
             .and_then(|l| l.strip_prefix("socket:["))
@@ -2010,18 +2016,50 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let hinted = pid_owning_inode(inode, Some(pid), deadline());
-        let unhinted = pid_owning_inode(inode, None, deadline()).map(|o| o.pid());
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        // SAFETY: fcntl is async-signal-safe and touches only the child's
+        // copy of the descriptor table.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(raw, libc::F_SETFD, 0) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        drop(socket);
+        let pid = child.id();
+        let held = format!("/proc/{pid}/fd/{raw}");
+        let far = || Instant::now() + Duration::from_secs(5);
+        let wait = far();
+        while !fs::read_link(&held).is_ok_and(|t| t == link) && Instant::now() < wait {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // An expired deadline, as under load, says nothing about the table.
+        let expired = walk_for_socket(pid, u64::MAX, Instant::now(), 0, true);
+        let after_expiry = pid_has_socket_inode(pid, inode, far());
+        INODE_PID_CACHE.lock().remove(&inode);
+        // A zero cap stands in for a descriptor table too long to walk.
+        let first = walk_for_socket(pid, u64::MAX, far(), 0, true);
+        let again = pid_has_socket_inode(pid, inode, far());
+        let unhinted = pid_owning_inode(inode, None, far()).map(|o| o.pid());
+        let hinted = pid_owning_inode(inode, Some(pid), far()).map(|o| o.pid());
         let _ = child.kill();
         let _ = child.wait();
 
+        assert_eq!(expired, Probe::Absent);
+        assert!(
+            matches!(after_expiry, Probe::Found(o) if o.pid() == pid),
+            "not remembered, so walked and found"
+        );
         assert_eq!(first, Probe::Overran);
         assert_eq!(again, Probe::Overran, "remembered, not walked again");
-        assert_eq!(
-            hinted, None,
-            "the hinted process overran, so the search stops there"
-        );
-        assert_eq!(unhinted, Some(std::process::id()));
+        assert_eq!(unhinted, None, "other searches skip it");
+        assert_eq!(hinted, Some(pid), "its own connection still walks it");
     }
 
     #[test]
