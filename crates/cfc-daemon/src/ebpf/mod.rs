@@ -590,8 +590,24 @@ pub fn flush_legacy_fast_allow_set() {
 /// `dry_run` touches nothing: a real daemon may be steering those pins. The
 /// report then says they are attached and unsteered rather than `off`, as it
 /// does when the removal fails.
+///
+/// Only a link pin refuses anything. A tree without one (the empty version
+/// directory a failed load just made, say) is removed quietly and the
+/// report stays `off`; a tree that cannot be read counts as pinned.
 fn release_stale_pins(root: &std::path::Path, dry_run: bool, report: &mut Report) {
-    if !root.exists() {
+    let pinned = holds_link_pins(root).unwrap_or_else(|e| {
+        tracing::debug!(path = %root.display(), "cannot read the pin directory: {e}");
+        true
+    });
+    if !pinned {
+        if !dry_run {
+            match std::fs::remove_dir_all(root) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::debug!(path = %root.display(), "cannot remove: {e}");
+                }
+                _ => {}
+            }
+        }
         return;
     }
     if dry_run {
@@ -620,6 +636,25 @@ fn release_stale_pins(root: &std::path::Path, dry_run: bool, report: &mut Report
             report.enforcement = Enforcement::Unsteered;
         }
     }
+}
+
+/// Whether any version directory under `root` holds a link pin. A missing
+/// `root` holds none.
+fn holds_link_pins(root: &std::path::Path) -> std::io::Result<bool> {
+    let versions = match std::fs::read_dir(root) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for version in versions {
+        let dir = version?.path();
+        for link in ["connect4", "connect6", "exec", "exit"] {
+            if dir.join(link).try_exists()? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Brings the eBPF layer up, as far as it will come up on this host.
@@ -654,12 +689,8 @@ pub fn start(
         let mut report = Report::inert(
             cfg.enabled,
             cfg!(feature = "ebpf"),
-            // Deliberately does not name a cause. `start` is handed an
-            // already-resolved mode and cannot tell `[ebpf] enabled = false`
-            // from `--dry-run` forcing it off, and a note that guesses is
-            // worse than one that does not: it would send someone to edit a
-            // config file that says nothing of the sort. Whoever forced it
-            // says so themselves - see main.rs.
+            // Deliberately does not name a cause: `main` logs the `--dry-run`
+            // override itself, and `dry_run` here only governs pin removal.
             "switched off; using sock_diag + /proc only",
         );
         release_stale_pins(pins, dry_run, &mut report);
@@ -1023,6 +1054,18 @@ mod tests {
         // Nothing left: nothing to report.
         let mut report = Report::default();
         release_stale_pins(&root, true, &mut report);
+        assert_eq!(report.enforcement, Enforcement::Off);
+
+        // A version directory with no link pin refuses nothing: it goes
+        // without a word, and the report stays off.
+        let empty = root.join("v5");
+        std::fs::create_dir_all(&empty).expect("mkdir");
+        let mut report = Report::default();
+        release_stale_pins(&root, true, &mut report);
+        assert!(empty.exists(), "--dry-run must leave it alone");
+        assert_eq!(report.enforcement, Enforcement::Off);
+        release_stale_pins(&root, false, &mut report);
+        assert!(!root.exists());
         assert_eq!(report.enforcement, Enforcement::Off);
     }
 
