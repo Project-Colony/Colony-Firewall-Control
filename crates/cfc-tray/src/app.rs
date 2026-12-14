@@ -423,10 +423,10 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                         break;
                     }
                 }
-                Some(Cmd::PromptResult { prompt_id, exe, answer }) => {
-                    // Slot freed regardless of outcome. After a stream
-                    // drop the id is already gone; remove is a no-op.
-                    let current = notifier.active.remove(&prompt_id).is_some();
+                Some(Cmd::PromptResult { prompt_id, serial, exe, answer }) => {
+                    // Slot freed regardless of outcome, unless it is gone
+                    // already or held by a newer bubble of this prompt.
+                    let current = model::take_slot(&mut notifier.active, &prompt_id, serial);
                     if answer.key == model::KEY_DEFAULT {
                         open_gui();
                     } else if current {
@@ -437,7 +437,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                     // KEY_CLOSED / anything else: dismissed or expired -
                     // the daemon's timeout_action covers it.
                 }
-                Some(Cmd::PromptShown { prompt_id, id }) => notifier.on_prompt_shown(&prompt_id, id),
+                Some(Cmd::PromptShown { prompt_id, serial, id }) => notifier.on_prompt_shown(&prompt_id, serial, id),
                 Some(Cmd::OverflowShown { id }) => notifier.on_overflow_shown(id),
                 Some(Cmd::OverflowResult { key }) => {
                     notifier.on_overflow_result();

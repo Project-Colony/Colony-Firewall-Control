@@ -186,8 +186,10 @@ fn answer(message: &Message, owner: &UniqueName<'_>, id: u32) -> Option<String> 
     }
 }
 
+/// A private session bus and a fake notification server, for the tests here
+/// and in [`crate::notify`].
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
     use std::io::BufRead as _;
     use std::process::{Child, Command, Stdio};
@@ -197,9 +199,9 @@ mod tests {
     use zbus::OwnedVariant;
 
     /// A private session bus, killed on drop.
-    struct Bus {
+    pub(crate) struct Bus {
         child: Child,
-        address: String,
+        pub(crate) address: String,
         _dir: tempfile::TempDir,
     }
 
@@ -210,7 +212,7 @@ mod tests {
         }
     }
 
-    fn private_bus() -> Option<Bus> {
+    pub(crate) fn private_bus() -> Option<Bus> {
         let dir = tempfile::tempdir().ok()?;
         let mut child = Command::new("dbus-daemon")
             .arg("--session")
@@ -237,26 +239,15 @@ mod tests {
         (!bus.address.is_empty()).then_some(bus)
     }
 
-    async fn connect(bus: &Bus) -> zbus::Connection {
+    pub(crate) async fn connect(bus: &Bus) -> zbus::Connection {
         Builder::address(bus.address.as_str())
             .build()
             .await
             .unwrap()
     }
 
-    async fn emit(
-        from: &zbus::Connection,
-        to: Option<BusName<'_>>,
-        member: &str,
-        body: &(u32, &str),
-    ) {
-        from.emit_signal(to, PATH, SERVER, member, body)
-            .await
-            .unwrap();
-    }
-
     /// The body of a `Notify` call.
-    type NotifyArgs = (
+    pub(crate) type NotifyArgs = (
         String,
         u32,
         String,
@@ -271,7 +262,7 @@ mod tests {
     /// method call it gets. Like dunst, it sends `ActionInvoked` and
     /// `NotificationClosed` only to the client that called `Notify` for that
     /// bubble. `click` is the key it sends right after showing a bubble.
-    async fn fake_server(
+    pub(crate) async fn fake_server(
         bus: &Bus,
         click: Option<&'static str>,
     ) -> (zbus::Connection, mpsc::UnboundedReceiver<Message>) {
@@ -333,6 +324,25 @@ mod tests {
             }
         });
         (server, calls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use zbus::connection::Builder;
+    use zbus::names::BusName;
+
+    async fn emit(
+        from: &zbus::Connection,
+        to: Option<BusName<'_>>,
+        member: &str,
+        body: &(u32, &str),
+    ) {
+        from.emit_signal(to, PATH, SERVER, member, body)
+            .await
+            .unwrap();
     }
 
     fn prompt_bubble() -> Bubble {

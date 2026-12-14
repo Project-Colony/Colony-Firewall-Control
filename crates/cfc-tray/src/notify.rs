@@ -155,6 +155,8 @@ pub struct PromptNotifier {
     bus: zbus::Connection,
     /// Prompts with an actionable notification currently on screen.
     pub active: HashMap<String, model::Slot>,
+    /// The [`model::Slot::serial`] of the next bubble.
+    next_serial: u64,
     /// Prompts folded into the overflow bubble since it appeared.
     overflow_count: u64,
     bubble: OverflowBubble,
@@ -166,6 +168,7 @@ impl PromptNotifier {
             tx,
             bus,
             active: HashMap::new(),
+            next_serial: 0,
             overflow_count: 0,
             bubble: OverflowBubble::Down,
         }
@@ -175,6 +178,12 @@ impl PromptNotifier {
     /// is free, otherwise folded into the single overflow bubble.
     pub fn on_prompt(&mut self, ev: &proto::PromptEvent) {
         self.reclaim_expired();
+        // Already on screen: a second bubble would leave the first with
+        // buttons nothing listens to.
+        if self.active.contains_key(&ev.prompt_id) {
+            debug!(prompt_id = ev.prompt_id, "prompt already shown");
+            return;
+        }
         match model::present_prompt(self.active.len(), self.overflow_count) {
             PromptPresentation::Actionable => self.show_actionable(ev),
             PromptPresentation::Overflow { count } => {
@@ -187,11 +196,14 @@ impl PromptNotifier {
     fn show_actionable(&mut self, ev: &proto::PromptEvent) {
         let n = model::prompt_notification(ev, now_unix_ms());
         let prompt_id = ev.prompt_id.clone();
+        let serial = self.next_serial;
+        self.next_serial += 1;
         self.active.insert(
             prompt_id.clone(),
             model::Slot {
                 deadline_unix_ms: ev.deadline_unix_ms,
                 server_id: None,
+                serial,
             },
         );
         let exe = ev
@@ -228,7 +240,7 @@ impl PromptNotifier {
             u64::try_from(ev.deadline_unix_ms.saturating_sub(now_unix_ms())).unwrap_or(0),
         ) + ANSWER_GRACE;
         tokio::spawn(async move {
-            let answer = match await_answer(&bus, &bubble, &prompt_id, &tx, wait).await {
+            let answer = match await_answer(&bus, &bubble, &prompt_id, serial, &tx, wait).await {
                 Ok(answer) => answer,
                 Err(e) => {
                     // The daemon's timeout_action covers the prompt itself.
@@ -240,6 +252,7 @@ impl PromptNotifier {
             // its way out.
             let _ = tx.send(Cmd::PromptResult {
                 prompt_id,
+                serial,
                 exe,
                 answer,
             });
@@ -304,12 +317,13 @@ impl PromptNotifier {
         self.overflow_count = 0;
     }
 
-    /// The prompt stream dropped: every pending prompt died with it.
-    /// Forget them so post-reconnect prompts get fresh slots; bubbles
-    /// still on screen resolve through their own wait tasks (a late
-    /// click just gets accepted=false from the daemon).
+    /// The prompt stream dropped. A restarted daemon has lost its prompts,
+    /// and a running one sends those still pending again to the next
+    /// subscription, which shows them anew. Either way the bubbles on
+    /// screen are closed now: nothing would submit a click on them.
     pub fn on_disconnect(&mut self) {
-        self.active.clear();
+        let shown = self.active.drain().filter_map(|(_, slot)| slot.server_id);
+        close_notifications(&self.bus, shown.collect());
         self.overflow_count = 0;
     }
 
@@ -322,12 +336,12 @@ impl PromptNotifier {
         );
     }
 
-    /// The bubble for `prompt_id` is on screen as `id`. If its slot was
-    /// already reclaimed, the prompt is over and the bubble goes too.
-    pub fn on_prompt_shown(&mut self, prompt_id: &str, id: u32) {
+    /// Bubble `serial` of `prompt_id` is on screen as `id`. If its slot was
+    /// already reclaimed or dropped, the bubble goes too.
+    pub fn on_prompt_shown(&mut self, prompt_id: &str, serial: u64, id: u32) {
         match self.active.get_mut(prompt_id) {
-            Some(slot) => slot.server_id = Some(id),
-            None => close_notifications(&self.bus, vec![id]),
+            Some(slot) if slot.serial == serial => slot.server_id = Some(id),
+            _ => close_notifications(&self.bus, vec![id]),
         }
     }
 }
@@ -342,6 +356,7 @@ async fn await_answer(
     bus: &zbus::Connection,
     bubble: &answers::Bubble,
     prompt_id: &str,
+    serial: u64,
     tx: &mpsc::UnboundedSender<Cmd>,
     wait: Duration,
 ) -> anyhow::Result<answers::Answer> {
@@ -352,6 +367,7 @@ async fn await_answer(
         .context("showing the notification")?;
     let _ = tx.send(Cmd::PromptShown {
         prompt_id: prompt_id.to_string(),
+        serial,
         id,
     });
     Ok(tokio::time::timeout(wait, answers.next_for(id))
@@ -488,4 +504,77 @@ pub async fn probe_actions_supported(conn: &zbus::Connection) -> bool {
 /// which is the right way to find out.
 pub fn warm_notification_spec_version() {
     let _ = *notify_rust::SPEC_VERSION;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::answers::test_support::{connect, fake_server, private_bus};
+
+    fn prompt(prompt_id: &str) -> proto::PromptEvent {
+        proto::PromptEvent {
+            prompt_id: prompt_id.into(),
+            process: Some(proto::ProcessInfo {
+                exe: "/usr/bin/curl".into(),
+                ..Default::default()
+            }),
+            deadline_unix_ms: now_unix_ms() + 60_000,
+            ..Default::default()
+        }
+    }
+
+    /// The bubbles of a dropped prompt stream used to stay on screen with
+    /// live-looking buttons, and a click on them was dropped without a word.
+    #[tokio::test]
+    async fn a_dropped_prompt_stream_closes_the_bubbles_on_screen() {
+        let Some(bus) = private_bus() else {
+            eprintln!("skipped: dbus-daemon is not available");
+            return;
+        };
+        let (_server, mut calls) = fake_server(&bus, None).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut notifier = PromptNotifier::new(tx, connect(&bus).await);
+
+        notifier.on_prompt(&prompt("1"));
+        let Some(Cmd::PromptShown {
+            prompt_id,
+            serial,
+            id,
+        }) = rx.recv().await
+        else {
+            panic!("no bubble shown");
+        };
+        notifier.on_prompt_shown(&prompt_id, serial, id);
+        notifier.on_disconnect();
+        assert!(notifier.active.is_empty());
+
+        let closed = async {
+            loop {
+                let call = calls.recv().await.unwrap();
+                if call
+                    .header()
+                    .member()
+                    .is_some_and(|m| m == "CloseNotification")
+                {
+                    break call.body().deserialize::<u32>().unwrap();
+                }
+            }
+        };
+        let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
+        assert_eq!(closed.ok(), Some(id), "the bubble must be closed");
+        let Some(Cmd::PromptResult {
+            answer,
+            serial: done,
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("the wait did not end");
+        };
+        assert_eq!((answer.key.as_str(), done), (model::KEY_CLOSED, serial));
+
+        // Sent again after the reconnect: a fresh bubble, which the old one's
+        // late answer above could not have freed.
+        notifier.on_prompt(&prompt("1"));
+        assert_eq!(notifier.active["1"].serial, serial + 1);
+    }
 }

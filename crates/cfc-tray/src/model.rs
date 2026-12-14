@@ -515,6 +515,23 @@ pub struct Slot {
     pub deadline_unix_ms: i64,
     /// The notification server's id for the bubble, once it is shown.
     pub server_id: Option<u32>,
+    /// Which bubble holds the slot. The daemon sends a still-pending prompt
+    /// again after a reconnect, and the old bubble's late answer must not
+    /// free the slot of the new one.
+    pub serial: u64,
+}
+
+/// Frees `prompt_id`'s slot when bubble `serial` holds it. False when the
+/// slot is gone (expired, or dropped with the prompt stream) or belongs to a
+/// newer bubble of the same prompt; that answer is then not submitted.
+pub fn take_slot(active: &mut HashMap<String, Slot>, prompt_id: &str, serial: u64) -> bool {
+    let held = active
+        .get(prompt_id)
+        .is_some_and(|slot| slot.serial == serial);
+    if held {
+        active.remove(prompt_id);
+    }
+    held
 }
 
 /// Frees the slots of prompts the daemon has already decided, and returns
@@ -956,6 +973,7 @@ mod tests {
         let slot = |deadline_unix_ms, server_id| Slot {
             deadline_unix_ms,
             server_id,
+            serial: 0,
         };
         let mut active = HashMap::from([
             ("expired".to_string(), slot(1_000, Some(7))),
@@ -973,6 +991,22 @@ mod tests {
             PromptPresentation::Actionable,
             "a freed slot takes the next prompt"
         );
+    }
+
+    #[test]
+    fn a_late_answer_frees_only_its_own_bubble_slot() {
+        let slot = |serial| Slot {
+            deadline_unix_ms: 0,
+            server_id: Some(1),
+            serial,
+        };
+        // The prompt came back after a reconnect and has a new bubble (2).
+        let mut active = HashMap::from([("p".to_string(), slot(2))]);
+        assert!(!take_slot(&mut active, "p", 1), "the old bubble's answer");
+        assert!(active.contains_key("p"), "the new bubble keeps its slot");
+        assert!(!take_slot(&mut active, "gone", 2));
+        assert!(take_slot(&mut active, "p", 2));
+        assert!(active.is_empty());
     }
 
     #[test]

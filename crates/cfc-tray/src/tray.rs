@@ -26,6 +26,8 @@ pub enum Cmd {
     /// (the `default` action), or dismissed/expired (`__closed`).
     PromptResult {
         prompt_id: String,
+        /// The bubble's [`crate::model::Slot::serial`].
+        serial: u64,
         exe: String,
         answer: crate::answers::Answer,
     },
@@ -33,6 +35,7 @@ pub enum Cmd {
     /// needed to close it once its prompt is over.
     PromptShown {
         prompt_id: String,
+        serial: u64,
         id: u32,
     },
     /// The collapsed overflow notification was shown; `id` is the server
