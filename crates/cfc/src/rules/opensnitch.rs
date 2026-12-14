@@ -42,9 +42,6 @@ struct OsnSimple {
 #[derive(Debug, serde::Deserialize)]
 struct OsnList {
     #[serde(default)]
-    #[allow(dead_code)]
-    operand: String,
-    #[serde(default)]
     list: Vec<OsnOperator>,
 }
 

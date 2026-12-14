@@ -192,28 +192,17 @@ pub struct ExportedRule {
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportedScope {
-    #[serde(default)]
     pub exe_path: Option<String>,
-    #[serde(default)]
     pub exe_sha256: Option<String>,
-    #[serde(default)]
     pub parent_exe: Option<String>,
-    #[serde(default)]
     pub uid: Option<u32>,
-    #[serde(default)]
     pub dst_host: Option<String>,
-    #[serde(default)]
     pub dst_net: Option<String>,
-    #[serde(default)]
     pub dst_port: Option<u16>,
-    #[serde(default)]
     pub protocol: Option<String>,
     /// "in" or "out". Absent retains the historical outbound meaning.
-    #[serde(default)]
     pub direction: Option<String>,
-    #[serde(default)]
     pub src_net: Option<String>,
-    #[serde(default)]
     pub src_port: Option<u16>,
 }
 
