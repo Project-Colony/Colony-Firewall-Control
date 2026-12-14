@@ -223,6 +223,16 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("editor_duration", "Duration"),
     ("editor_protocol", "Protocol"),
     (
+        "editor_answers_prompt",
+        "Save also answers the waiting connection with this action, if this rule covers it. \
+         If it does not, the connection stays on its card.",
+    ),
+    (
+        "editor_rule_misses_prompt",
+        "this rule does not cover the waiting connection ({prompt}), so Save will not answer \
+         it: answer it on its card, then Save again to store this rule",
+    ),
+    (
         "editor_scope_intro",
         "At least one match below is required:",
     ),

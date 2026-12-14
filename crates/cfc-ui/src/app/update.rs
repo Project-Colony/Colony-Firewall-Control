@@ -5,11 +5,12 @@ use iced::{keyboard, Task};
 use tracing::info;
 
 use super::{
-    delete_rule, fetch_rules, fetch_status, now_ms, prompt_attention, raise_window, set_paused,
-    submit_verdict, upsert_rule, App, Attention, DaemonState, KeyPress, Message, PromptCard, Tab,
-    DELETE_CONFIRM_MS, LIVE_CAP, RULES_REFRESH_EVERY_TICKS, STATUS_FAILURES_BEFORE_DEAD,
+    delete_rule, fetch_rules, fetch_status, now_ms, prompt_attention, prompt_label, raise_window,
+    set_paused, submit_verdict, upsert_rule, App, Attention, DaemonState, KeyPress, Message,
+    PromptCard, Tab, DELETE_CONFIRM_MS, LIVE_CAP, RULES_REFRESH_EVERY_TICKS,
+    STATUS_FAILURES_BEFORE_DEAD,
 };
-use crate::editor::{build_rule_from_editor, toggled_rule, RuleEditor};
+use crate::editor::{build_rule_from_editor, scope_covers_prompt, toggled_rule, RuleEditor};
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::views::{self, prompts::PromptAction};
@@ -462,6 +463,24 @@ impl App {
                             else {
                                 return Task::none();
                             };
+                            // Save answers the waiting flow with the editor's
+                            // action, which is only what the user asked for
+                            // when the rule covers that flow. An Allow
+                            // narrowed to the LAN must not let the prompted
+                            // connection to the internet out.
+                            if !scope
+                                .as_ref()
+                                .is_some_and(|s| scope_covers_prompt(s, &card.event))
+                            {
+                                editor.prompt_id = None;
+                                let line = t_fmt(
+                                    "editor_rule_misses_prompt",
+                                    &[("prompt", &prompt_label(&card.event))],
+                                );
+                                editor.validation = Some(line.clone());
+                                self.log.warn(line, self.now_ms);
+                                return Task::none();
+                            }
                             card.submitting = true;
                             self.sync_key_target();
                             Task::perform(

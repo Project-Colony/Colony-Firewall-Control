@@ -167,6 +167,44 @@ fn an_expired_prompt_keeps_its_customization_as_a_new_rule() {
     assert_eq!(app.update(Message::SaveRule).units(), 1);
 }
 
+/// "curl may reach the LAN only" must not let the prompted connection to
+/// the internet out.
+#[test]
+fn a_narrowed_customization_leaves_the_flow_it_excludes_to_its_card() {
+    let (mut app, _) = App::new(Startup::default());
+    let event = prompt_event();
+    app.prompts.push(PromptCard::new(event.clone(), 0));
+    let _ = app.update(Message::CustomizePromptRule(event.prompt_id.clone()));
+    let _ = app.update(Message::EditorDstNet("10.0.0.0/8".into()));
+
+    assert_eq!(app.update(Message::SaveRule).units(), 0, "no verdict sent");
+    assert!(!app.prompts[0].submitting, "the card waits for its answer");
+    let ed = app.editor.as_ref().unwrap();
+    assert!(ed.prompt_id.is_none(), "the editor is a plain new rule now");
+    assert!(
+        ed.validation
+            .as_deref()
+            .is_some_and(|v| v.contains("does not cover")),
+        "{:?}",
+        ed.validation
+    );
+
+    // A second Save stores the rule and still leaves the flow alone.
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+    assert!(!app.prompts[0].submitting);
+}
+
+#[test]
+fn a_customization_that_covers_the_flow_answers_it() {
+    let (mut app, _) = App::new(Startup::default());
+    let event = prompt_event();
+    app.prompts.push(PromptCard::new(event.clone(), 0));
+    let _ = app.update(Message::CustomizePromptRule(event.prompt_id.clone()));
+    let _ = app.update(Message::EditorDstNet("93.184.216.0/24".into()));
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+    assert!(app.prompts[0].submitting, "the verdict answers the card");
+}
+
 #[test]
 fn a_verdict_that_was_not_applied_leaves_the_prompt_answerable() {
     let (mut app, _) = App::new(Startup::default());

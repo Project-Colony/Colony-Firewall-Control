@@ -394,6 +394,13 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
     ]
     .spacing(12);
 
+    // Save on a customized prompt also answers the waiting connection; say
+    // so, since the title reads like a plain new rule.
+    let answers_prompt: Element<'_, Message> = if ed.prompt_id.is_some() {
+        ui_text(t("editor_answers_prompt")).size(sz(11)).into()
+    } else {
+        Space::new().into()
+    };
     let scope_intro = ui_text(t("editor_scope_intro")).size(sz(11));
     let exe_field = labeled_input(
         t("editor_exe"),
@@ -458,6 +465,7 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
     container(scrollable(
         column![
             title,
+            answers_prompt,
             name_field,
             policy_row,
             scope_intro,

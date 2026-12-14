@@ -252,6 +252,17 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("editor_duration", "Durée"),
     ("editor_protocol", "Protocole"),
     (
+        "editor_answers_prompt",
+        "Enregistrer répond aussi à la connexion en attente avec cette action, si cette règle \
+         la couvre. Sinon, la connexion reste sur sa carte.",
+    ),
+    (
+        "editor_rule_misses_prompt",
+        "cette règle ne couvre pas la connexion en attente ({prompt}), donc Enregistrer n'y \
+         répondra pas : répondez-y sur sa carte, puis enregistrez à nouveau pour créer cette \
+         règle",
+    ),
+    (
         "editor_scope_intro",
         "Au moins un critère ci-dessous est requis :",
     ),

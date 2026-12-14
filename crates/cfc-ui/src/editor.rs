@@ -154,6 +154,9 @@ impl RuleEditor {
     /// The connection remains pending until Save submits an explicit verdict,
     /// or the daemon applies its timeout policy. In that second case the
     /// editor stays open as a new rule (see `App::detach_orphaned_editor`).
+    /// Save answers the connection only when the rule covers it (see
+    /// `scope_covers_prompt`); otherwise the editor also becomes a new rule
+    /// and the card keeps waiting for its own answer.
     pub fn from_prompt(ev: &proto::PromptEvent) -> Self {
         let exe = ev
             .process
@@ -386,6 +389,54 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
         created_at_unix_ms: ed.created_at_unix_ms,
         hit_count: ed.hit_count,
     })
+}
+
+/// Whether a rule with `scope` certainly matches the flow `ev` holds open.
+///
+/// Mirrors `cfc_core::RuleScope::matches`, including "no direction means
+/// outbound". A predicate the prompt cannot decide (a parent program, a
+/// legacy host name, a uid the daemon could not attribute, an address that
+/// does not parse) counts as not covered, so the answer errs towards leaving
+/// the flow to its card.
+pub fn scope_covers_prompt(scope: &proto::RuleScope, ev: &proto::PromptEvent) -> bool {
+    let Some(conn) = ev.connection.as_ref() else {
+        return false;
+    };
+    let unknown = proto::ProcessInfo::default();
+    let process = ev.process.as_ref().unwrap_or(&unknown);
+    let in_net = |net: &str, ip: &str| {
+        net.is_empty()
+            || matches!(
+                (net.parse::<ipnet::IpNet>(), ip.parse::<std::net::IpAddr>()),
+                (Ok(net), Ok(ip)) if net.contains(&ip)
+            )
+    };
+    let outbound = proto::Direction::Outbound as i32;
+    let inbound = proto::Direction::Inbound as i32;
+    // The cards read anything but Inbound as outgoing; so does this.
+    let flow_direction = if conn.direction == inbound {
+        inbound
+    } else {
+        outbound
+    };
+    let rule_direction = if scope.has_direction {
+        scope.direction
+    } else {
+        outbound
+    };
+    (scope.exe_path.is_empty()
+        || (cfc_client::convert::exe_is_rule_scopable(&process.exe)
+            && scope.exe_path == process.exe))
+        && (scope.exe_sha256.is_empty() || scope.exe_sha256 == process.sha256)
+        && scope.parent_exe.is_empty()
+        && (!scope.has_uid || process.uid == Some(scope.uid))
+        && scope.dst_host.is_empty()
+        && rule_direction == flow_direction
+        && in_net(&scope.src_net, &conn.src_ip)
+        && (!scope.has_src_port || scope.src_port == conn.src_port)
+        && in_net(&scope.dst_net, &conn.dst_ip)
+        && (!scope.has_dst_port || scope.dst_port == conn.dst_port)
+        && (!scope.has_protocol || scope.protocol == conn.protocol)
 }
 
 /// The rule to send for an enable/disable toggle: exactly what the daemon
@@ -766,5 +817,68 @@ pub(crate) mod tests {
         // Nothing to scope on, so saving is refused rather than silently
         // writing a rule that matches every program.
         assert!(build_rule_from_editor(&ed).is_err());
+    }
+
+    #[test]
+    fn coverage_needs_every_predicate_of_the_rule_to_hold() {
+        let ev = prompt_event();
+        let base = proto::RuleScope {
+            exe_path: "/usr/bin/curl".into(),
+            dst_port: 443,
+            has_dst_port: true,
+            protocol: proto::Protocol::Tcp as i32,
+            has_protocol: true,
+            ..Default::default()
+        };
+        let covers = |edit: fn(&mut proto::RuleScope)| {
+            let mut scope = base.clone();
+            edit(&mut scope);
+            scope_covers_prompt(&scope, &ev)
+        };
+        assert!(covers(|_| {}));
+        assert!(covers(|s| s.exe_path.clear()));
+        assert!(covers(|s| s.dst_net = "93.184.216.34/32".into()));
+        assert!(!covers(|s| s.dst_net = "10.0.0.0/8".into()));
+        assert!(!covers(|s| s.dst_net = "not a net".into()));
+        assert!(!covers(|s| s.dst_port = 80));
+        assert!(!covers(|s| s.protocol = proto::Protocol::Udp as i32));
+        assert!(!covers(|s| s.exe_path = "/usr/bin/wget".into()));
+        assert!(!covers(|s| {
+            s.has_direction = true;
+            s.direction = proto::Direction::Inbound as i32;
+        }));
+        assert!(!covers(|s| {
+            s.has_src_port = true;
+            s.src_port = 1;
+        }));
+        // Predicates the prompt cannot decide.
+        assert!(!covers(|s| s.parent_exe = "/usr/bin/bash".into()));
+        assert!(!covers(|s| s.dst_host = "example.com".into()));
+        assert!(!covers(|s| {
+            s.has_uid = true;
+            s.uid = 1000;
+        }));
+        assert!(!covers(|s| s.exe_sha256 = "a".repeat(64)));
+
+        let mut attributed = ev.clone();
+        let process = attributed.process.as_mut().unwrap();
+        process.uid = Some(1000);
+        process.sha256 = "a".repeat(64);
+        let mut scope = base.clone();
+        scope.has_uid = true;
+        scope.uid = 1000;
+        scope.exe_sha256 = "a".repeat(64);
+        assert!(scope_covers_prompt(&scope, &attributed));
+
+        // An unidentified process satisfies no program rule.
+        attributed.process.as_mut().unwrap().exe = cfc_client::convert::UNKNOWN_EXE.into();
+        assert!(!scope_covers_prompt(&base, &attributed));
+        assert!(!scope_covers_prompt(
+            &base,
+            &proto::PromptEvent {
+                connection: None,
+                ..ev
+            }
+        ));
     }
 }
