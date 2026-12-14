@@ -87,13 +87,13 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("overflow_title", "Plusieurs connexions sont en attente"),
     (
         "overflow_one",
-        "{count} autre connexion en attente. Une fenêtre Colony Firewall ouverte peut y \
-         répondre ; sinon, le choix par défaut s'applique à son expiration.",
+        "{count} autre connexion en attente. Ouvrez Colony Firewall pour y répondre ; sinon, \
+         le choix par défaut s'applique à son expiration.",
     ),
     (
         "overflow_many",
-        "{count} autres connexions en attente. Une fenêtre Colony Firewall ouverte peut y \
-         répondre ; sinon, le choix par défaut s'applique à leur expiration.",
+        "{count} autres connexions en attente. Ouvrez Colony Firewall pour y répondre ; \
+         sinon, le choix par défaut s'applique à leur expiration.",
     ),
     // Follow-ups
     (
@@ -114,14 +114,16 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          ({reason})",
     ),
     (
-        "fallback_allowed",
-        "Autorisé cette fois : aucune règle ne peut être liée à {name}, la question pourra \
-         donc revenir",
+        "answered_once_allow",
+        "Autorisé une fois, pas toujours : ce serveur de notifications envoie les clics sur les \
+         boutons à toutes les applications, une règle venant de lui pourrait donc être \
+         falsifiée. Pour toujours autoriser {name}, ajoutez la règle dans Colony Firewall.",
     ),
     (
-        "fallback_denied",
-        "Refusé cette fois : aucune règle ne peut être liée à {name}, la question pourra donc \
-         revenir",
+        "answered_once_block",
+        "Refusé une fois, pas toujours : ce serveur de notifications envoie les clics sur les \
+         boutons à toutes les applications, une règle venant de lui pourrait donc être \
+         falsifiée. Pour toujours bloquer {name}, ajoutez la règle dans Colony Firewall.",
     ),
     (
         "verdict_refused",

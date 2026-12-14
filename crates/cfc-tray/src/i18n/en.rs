@@ -82,13 +82,13 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("overflow_title", "Several connections are waiting"),
     (
         "overflow_one",
-        "{count} more connection waiting. An open Colony Firewall window can answer it; \
-         otherwise the default applies when it times out.",
+        "{count} more connection waiting. Open Colony Firewall to answer it; otherwise the \
+         default applies when it times out.",
     ),
     (
         "overflow_many",
-        "{count} more connections waiting. An open Colony Firewall window can answer them; \
-         otherwise the default applies when they time out.",
+        "{count} more connections waiting. Open Colony Firewall to answer them; otherwise the \
+         default applies when they time out.",
     ),
     // Follow-ups
     ("confirm_allow_always", "Rule created: allow {name} always"),
@@ -102,12 +102,16 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "{name}: the answer applied, but no lasting rule was saved ({reason})",
     ),
     (
-        "fallback_allowed",
-        "Allowed this time - no rule can be pinned to {name}, so you may be asked again",
+        "answered_once_allow",
+        "Allowed once, not always: this notification server sends button clicks to every app, \
+         so a rule from it could be forged. To allow {name} always, add the rule in Colony \
+         Firewall.",
     ),
     (
-        "fallback_denied",
-        "Denied this time - no rule can be pinned to {name}, so you may be asked again",
+        "answered_once_block",
+        "Denied once, not always: this notification server sends button clicks to every app, \
+         so a rule from it could be forged. To block {name} always, add the rule in Colony \
+         Firewall.",
     ),
     ("verdict_refused", "Your answer was not accepted: {reason}"),
     (

@@ -26,7 +26,6 @@ use crate::views::live::VerdictFilter;
 use crate::views::rules::RuleSort;
 use crate::{format, streams, theme, views};
 
-const SOCKET_PATH: &str = "/run/colony-firewall/cfc.sock";
 const LIVE_CAP: usize = 500;
 
 /// Consecutive failed status polls before the daemon is declared gone. One
@@ -327,21 +326,10 @@ pub fn backoff_secs(attempt: u32) -> i64 {
     (3 + i64::from(attempt)).min(5)
 }
 
-/// Control socket to connect to: `$CFC_SOCKET` when set, else the
-/// packaged default. The CLI has `--socket` for the same reason - pointing
-/// a client at a daemon running somewhere else (a `--dry-run` instance, a
-/// test socket in a temp dir) shouldn't require a rebuild.
-fn socket_path_from_env() -> PathBuf {
-    match std::env::var_os("CFC_SOCKET") {
-        Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => PathBuf::from(SOCKET_PATH),
-    }
-}
-
 impl App {
     pub fn new(startup: Startup) -> (Self, Task<Message>) {
         let app = Self {
-            socket_path: socket_path_from_env(),
+            socket_path: cfc_client::socket_path_from_env(),
             config: startup.config,
             prefs_file: startup.prefs_file,
             official: startup.official,
