@@ -83,7 +83,9 @@ const INODE_CACHE_TTL: Duration = Duration::from_secs(2);
 /// reread and rehashed up to 64 MiB on the single packet thread, so one
 /// program in a connect loop stalled every new flow on the machine. An image
 /// that has not settled cannot be cached, so the packet thread does not hash
-/// it at all (`MappedImage::finish`).
+/// it at all (`MappedImage::finish`). A settled image with no cached digest
+/// is charged to [`HASH_BUDGETS`] there, so an owner who changes files and
+/// waits for them to settle cannot make it hash without limit.
 ///
 /// Known limit: a store through a shared writable mapping moves ctime only
 /// when the page is first dirtied, so bytes changed that way before writeback
@@ -94,6 +96,18 @@ const SHA_CACHE_TTL: Duration = Duration::from_secs(u64::MAX / 2);
 /// How old an image's ctime must be before its digest is cached. Far above
 /// any filesystem's timestamp granularity.
 const DIGEST_SETTLE: Duration = Duration::from_secs(2);
+
+/// Bytes per second of images with no cached digest the packet thread
+/// hashes for one owner class (see [`HASH_BUDGETS`]). SHA-256 without SHA-NI
+/// runs at about 400 MB/s, so a class can take about 8% of the thread.
+const HASH_RATE: u64 = 32 << 20;
+
+/// Bytes an owner class can hash at once after a quiet spell.
+const HASH_BURST: u64 = 256 << 20;
+
+/// Least one hash is charged, so a stream of small files cannot evict
+/// [`SHA_CACHE`] faster than 32 entries per second.
+const HASH_MIN_CHARGE: u64 = 1 << 20;
 
 /// Don't hash executables larger than this. Shared with the CLI's
 /// `--pin-hash` (`cfc_core::rule`), which must refuse to create what this
@@ -114,6 +128,12 @@ type ImageKey = (u64, u64, u64, i64, i64, i64, i64);
 
 static SHA_CACHE: LazyLock<Mutex<TtlCache<ImageKey, String>>> =
     LazyLock::new(|| Mutex::new(TtlCache::new(SHA_CACHE_TTL, CACHE_CAP)));
+
+/// Hash budgets of the packet thread: root-owned images, then all others.
+/// Two classes, not one per uid: subordinate uids (`newuidmap`) let one user
+/// own files under 65536 uids, and so take 65536 budgets.
+static HASH_BUDGETS: LazyLock<Mutex<[HashBudget; 2]>> =
+    LazyLock::new(|| Mutex::new([HashBudget::new(Instant::now()); 2]));
 
 /// How long [`SocketOwner::resolve`] reuses a resolved identity.
 ///
@@ -1061,10 +1081,12 @@ impl MappedImage {
         // make every flow re-read up to 64 MiB on the packet thread just by
         // touching the file. There it gets no digest until it settles: a
         // rule pinned to a digest then asks instead of deciding.
-        let sha256 = if crate::provenance::is_datapath_thread()
-            && !settled(&meta, SystemTime::now())
-        {
+        let packet_thread = crate::provenance::is_datapath_thread();
+        let sha256 = if packet_thread && !settled(&meta, SystemTime::now()) {
             trace!("exe changed in the last {DIGEST_SETTLE:?}; not hashed on the packet thread");
+            None
+        } else if packet_thread && !hash_admitted(&meta, &HASH_BUDGETS, Instant::now()) {
+            trace!("hash budget of the exe's owner spent; not hashed on the packet thread");
             None
         } else {
             sha256_open_file(self.file, SHA256_MAX_LEN)
@@ -1182,6 +1204,48 @@ fn settled(meta: &fs::Metadata, now: SystemTime) -> bool {
     let ctime = UNIX_EPOCH + Duration::new(secs, nanos);
     now.duration_since(ctime)
         .is_ok_and(|age| age >= DIGEST_SETTLE)
+}
+
+/// Whether the packet thread may hash the image `meta` describes. A cached
+/// digest or an image too large to hash costs nothing; anything else is
+/// charged to its owner class's budget, and refused when that is spent.
+fn hash_admitted(meta: &fs::Metadata, budgets: &Mutex<[HashBudget; 2]>, now: Instant) -> bool {
+    if meta.len() > SHA256_MAX_LEN || SHA_CACHE.lock().get(&image_key(meta), now).is_some() {
+        return true;
+    }
+    budgets.lock()[usize::from(meta.uid() != 0)].take(meta.len(), now)
+}
+
+/// A token bucket of bytes, refilled at [`HASH_RATE`] up to [`HASH_BURST`].
+#[derive(Debug, Clone, Copy)]
+struct HashBudget {
+    bytes: u64,
+    at: Instant,
+}
+
+impl HashBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            bytes: HASH_BURST,
+            at: now,
+        }
+    }
+
+    /// Charges a hash of `len` bytes, at least [`HASH_MIN_CHARGE`]. False,
+    /// and nothing charged, when the budget does not cover it.
+    fn take(&mut self, len: u64, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.at).as_nanos();
+        let refill =
+            u64::try_from(elapsed * u128::from(HASH_RATE) / 1_000_000_000).unwrap_or(u64::MAX);
+        self.bytes = self.bytes.saturating_add(refill).min(HASH_BURST);
+        self.at = self.at.max(now);
+        let cost = len.max(HASH_MIN_CHARGE);
+        let covered = self.bytes >= cost;
+        if covered {
+            self.bytes -= cost;
+        }
+        covered
+    }
 }
 
 fn sha256_open_file(mut f: fs::File, max_len: u64) -> Option<String> {
@@ -1997,6 +2061,50 @@ mod tests {
             digest(&fresh_link).as_deref(),
             Some("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"),
             "off the packet thread it is"
+        );
+    }
+
+    #[test]
+    fn a_hash_budget_refills_at_its_rate() {
+        let t0 = Instant::now();
+        let mut budget = HashBudget::new(t0);
+        let image = SHA256_MAX_LEN;
+        assert!((0..HASH_BURST / image).all(|_| budget.take(image, t0)));
+        assert!(!budget.take(image, t0), "spent");
+        assert!(!budget.take(1, t0), "a small file costs the minimum charge");
+        let later = t0 + Duration::from_secs(2);
+        assert!(budget.take(image, later), "2 s refill 64 MiB");
+        assert!(!budget.take(HASH_MIN_CHARGE, later));
+        assert!(
+            !budget.take(HASH_MIN_CHARGE, t0),
+            "an earlier instant refills nothing"
+        );
+    }
+
+    #[test]
+    fn the_packet_thread_hashes_within_its_owner_class_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        fs::write(&path, b"owned image").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let class = usize::from(meta.uid() != 0);
+        let now = Instant::now();
+        let budgets = Mutex::new([HashBudget::new(now); 2]);
+        budgets.lock()[class].bytes = HASH_MIN_CHARGE;
+
+        assert!(hash_admitted(&meta, &budgets, now), "the first hash fits");
+        assert!(!hash_admitted(&meta, &budgets, now), "the second does not");
+        assert_eq!(
+            budgets.lock()[1 - class].bytes,
+            HASH_BURST,
+            "the other owner class is untouched"
+        );
+        SHA_CACHE
+            .lock()
+            .insert(image_key(&meta), "cached".into(), now);
+        assert!(
+            hash_admitted(&meta, &budgets, now),
+            "a cached digest costs nothing"
         );
     }
 
