@@ -2656,8 +2656,9 @@ mod tests {
 
     #[test]
     fn live_credentials_win_over_the_exec_record() {
-        // A process can setuid() after exec. Resync judges it by the live
-        // uid, so the packet path must too while /proc can be read.
+        // A process can setuid() after exec. While /proc can be read, the
+        // packet path's fallback takes the live real uid, not the exec
+        // record's. Resync reads the live fsuid, the uid NFQA_UID carries.
         let me = std::process::id();
         let table = kernel_table(me, "/nonexistent/from-the-exec-event", 4242, 77);
         let st = read_starttime(me);

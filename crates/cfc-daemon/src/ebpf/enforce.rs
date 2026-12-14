@@ -759,17 +759,24 @@ fn still_owned(pid: u32, judged_at: Option<u64>) -> bool {
 /// Filesystem uid of a live process, from `/proc/<pid>/status`: the uid
 /// NFQA_UID reports for a socket the process opens (nfnetlink_queue reads the
 /// socket file's `f_cred->fsuid`), so the kernel writers judge uid-scoped
-/// rules as the packet path does. A socket opened before a later uid change
-/// keeps its creator's fsuid in NFQA_UID, and for that socket the kernel
-/// writers and the packet path can still disagree.
+/// rules as the packet path does. A socket keeps the fsuid of the process that
+/// opened it, so the two can still disagree when the process calling
+/// `connect()` now has another fsuid (a uid change after the open, or a socket
+/// inherited or passed from another process). The kernel only writes denies,
+/// so that can refuse a `connect()` the packet path would allow, never let one
+/// through.
 ///
 /// `None` when the process is gone or the line is missing, and the caller must
 /// treat that as "cannot decide" rather than "no uid": a uid-scoped allow does
 /// not match a process with no uid, so guessing turns an exemption into a
 /// refusal that stands.
 fn proc_uid(pid: u32) -> Option<u32> {
-    let p = procfs::process::Process::new(pid as i32).ok()?;
-    crate::process_resolve::live_ids(&p).map(|(_, _, _, fsuid)| fsuid)
+    fsuid_of(&procfs::process::Process::new(pid as i32).ok()?)
+}
+
+/// [`proc_uid`] of an opened /proc entry.
+fn fsuid_of(p: &procfs::process::Process) -> Option<u32> {
+    crate::process_resolve::live_ids(p).map(|(_, _, _, fsuid)| fsuid)
 }
 
 /// Start time of a live process, or `None` when it is gone: the one property
@@ -1139,8 +1146,9 @@ mod tests {
              property the live loop lacked, which made it skip such a process"
         );
 
-        // SAFETY: getuid(2) cannot fail and touches no memory.
-        assert_eq!(proc.uid, Some(unsafe { libc::getuid() }));
+        // SAFETY: geteuid(2) cannot fail and touches no memory. A test process
+        // has its fsuid equal to its euid.
+        assert_eq!(proc.uid, Some(unsafe { libc::geteuid() }));
         assert_eq!(
             proc.sha256, None,
             "the hash stays unread here on purpose: a hash-scoped rule \
@@ -1514,6 +1522,23 @@ mod tests {
             !still,
             "the deny judged for the shell must not land on sleep"
         );
+    }
+
+    /// The kernel writers judge the fourth `Uid:` field, the fsuid NFQA_UID
+    /// carries. A test process cannot make it differ from its real uid
+    /// without privileges, so this reads a status file written for it.
+    #[test]
+    fn proc_uid_reads_the_filesystem_uid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entry = dir.path().join("77");
+        std::fs::create_dir(&entry).unwrap();
+        std::fs::write(
+            entry.join("status"),
+            "PPid:\t1\nUid:\t1000\t0\t0\t33\nGid:\t1000\t1000\t1000\t1000\n",
+        )
+        .unwrap();
+        let p = procfs::process::Process::new_with_root(entry).unwrap();
+        assert_eq!(fsuid_of(&p), Some(33));
     }
 
     /// `on_exec` judges the uid /proc reports now, not the exec record's, and
