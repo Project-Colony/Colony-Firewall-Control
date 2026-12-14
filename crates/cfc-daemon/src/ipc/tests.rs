@@ -142,7 +142,6 @@ fn service_with(require_group: bool, polkit: PolkitCheck) -> FirewallService {
             auth: SocketAuth {
                 group: "cfc-test".into(),
                 group_gid: Some(GROUP_GID),
-                group_gated: true,
                 require_group,
             },
             own_uid: OWN_UID,

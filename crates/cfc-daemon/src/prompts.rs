@@ -275,14 +275,11 @@ impl PromptRouter {
             return;
         }
 
-        let mut process = convert::process_to_pb(&req.process);
-        if let Some(sha256) = &binding.sha256 {
-            process.sha256 = sha256.clone();
-        }
         let event = pb::PromptEvent {
             prompt_id: prompt_id.to_string(),
             connection: Some(convert::connection_to_pb(&req.connection)),
-            process: Some(process),
+            // The binding's digest, when there is one, is this process's own.
+            process: Some(convert::process_to_pb(&req.process)),
             deadline_unix_ms: chrono::Utc::now().timestamp_millis() + timeout.as_millis() as i64,
             // Said before the user answers, because "your allow will follow
             // the hash, not the path" changes what clicking Allow means.

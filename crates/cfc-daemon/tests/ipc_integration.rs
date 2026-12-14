@@ -17,8 +17,8 @@
 //! # Socket access control in tests
 //!
 //! The tests run unprivileged, so the socket in the temp dir can be neither
-//! `root:colony-firewall` nor mode 0660: `secure_socket` leaves it 0600 and
-//! reports `group_gated = false`. Fixtures therefore set `require_group =
+//! `root:colony-firewall` nor mode 0660: `secure_socket` leaves it 0600, so
+//! the kernel gates nothing by group. Fixtures therefore set `require_group =
 //! false` (exactly what `scripts/smoke-test.sh` does) so mutating RPCs are
 //! reachable. [`require_group_refuses_non_root_mutation`] covers the
 //! opposite, production-shaped case.
@@ -117,7 +117,7 @@ impl TestDaemonBuilder {
                 socket_path: socket.clone(),
                 ipc: IpcConfig {
                     // A group that cannot exist: `secure_socket` then never
-                    // chowns, so `group_gated` is false whether or not these
+                    // chowns, so the socket is ungated whether or not these
                     // tests happen to run as root. That keeps the
                     // authorization assertions deterministic.
                     group: format!("cfc-absent-{}", uuid::Uuid::new_v4()),

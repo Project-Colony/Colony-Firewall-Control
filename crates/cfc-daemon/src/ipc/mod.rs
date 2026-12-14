@@ -431,9 +431,6 @@ type PolkitCheck =
 struct SocketAuth {
     group: String,
     group_gid: Option<u32>,
-    /// True only when the socket really is `root:<group>` mode 0660, i.e.
-    /// the kernel is enforcing group membership on `connect(2)`.
-    group_gated: bool,
     require_group: bool,
 }
 
@@ -1749,9 +1746,11 @@ fn secure_socket(path: &Path, ipc: &IpcConfig) -> SocketAuth {
     let mut auth = SocketAuth {
         group: ipc.group.clone(),
         group_gid: None,
-        group_gated: false,
         require_group: ipc.require_group,
     };
+    // True only when the socket really is `root:<group>` mode 0660, i.e. the
+    // kernel is enforcing group membership on `connect(2)`.
+    let mut group_gated = false;
 
     let gid = match resolve_group_gid(&ipc.group) {
         Ok(Some(gid)) => Some(gid),
@@ -1781,7 +1780,7 @@ fn secure_socket(path: &Path, ipc: &IpcConfig) -> SocketAuth {
     auth.group_gid = gid;
     if let Some(gid) = gid {
         match std::os::unix::fs::chown(path, Some(0), Some(gid)) {
-            Ok(()) => auth.group_gated = true,
+            Ok(()) => group_gated = true,
             Err(e) => warn!(
                 group = %ipc.group,
                 gid,
@@ -1792,17 +1791,17 @@ fn secure_socket(path: &Path, ipc: &IpcConfig) -> SocketAuth {
 
     // chmod after chown so the socket is never group-readable by the wrong
     // group, not even briefly.
-    let mode = if auth.group_gated { 0o660 } else { 0o600 };
+    let mode = if group_gated { 0o660 } else { 0o600 };
     if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
         warn!(
             socket = %path.display(),
             "chmod {mode:o} of the control socket failed: {e}"
         );
         // The mode is unknown now; do not claim the kernel is gating access.
-        auth.group_gated = false;
+        group_gated = false;
     }
 
-    if auth.group_gated {
+    if group_gated {
         info!(
             socket = %path.display(),
             group = %ipc.group,
