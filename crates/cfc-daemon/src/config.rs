@@ -1024,9 +1024,10 @@ enabled = " Auto ""#
     #[test]
     fn loading_publishes_the_provenance_switch() {
         // The sample documents [provenance] as reloading on SIGHUP, which
-        // is only true because load_or_default (the function SIGHUP
-        // re-enters via reload_policy) re-applies it every time. Assert the
-        // wiring rather than trusting the comment.
+        // is only true because Config::load (the function SIGHUP re-enters
+        // via reload_policy) re-applies it every time. load_or_default, the
+        // startup path, does the same. Assert the wiring rather than
+        // trusting the comment.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.toml");
 
@@ -1035,7 +1036,7 @@ enabled = " Auto ""#
         assert!(!crate::provenance::enabled());
 
         std::fs::write(&path, "[provenance]\nenabled = true\n").unwrap();
-        Config::load_or_default(&path).unwrap();
+        Config::load(&path).unwrap();
         assert!(crate::provenance::enabled());
     }
 }

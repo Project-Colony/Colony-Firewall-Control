@@ -260,8 +260,8 @@ const EVENT_PRUNE_INTERVAL_SECS: u64 = 60;
 const EVENT_DROP_LOG_EVERY: u64 = 1000;
 
 /// Bound on remembered prompt audiences. An answer drops its prompt's entry;
-/// a prompt that timed out or took `no_ui_action` keeps it until this FIFO
-/// cap evicts it. That is on purpose: the owner's late click on an expired
+/// a prompt that timed out keeps it until this FIFO cap evicts it (one that
+/// took `no_ui_action` was never shown, so it has none). That is on purpose: the owner's late click on an expired
 /// card then reads as "too late" (`accepted = false`), while a session that
 /// was never told the id still gets PERMISSION_DENIED and so cannot tell a
 /// pending id from a resolved one.
@@ -306,9 +306,12 @@ const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100
 /// capped per uid and in total. Callers do not take a slot for root or the
 /// daemon's own uid (see [`privileged`]), so the root CLI always gets in.
 ///
-/// A hostile program can still use up its own uid's share and lock that
-/// user's app out. It can no longer exhaust the daemon's descriptors or
-/// memory, or lock out root and other users.
+/// The caps bound the daemon's descriptors and memory. The per-uid share
+/// keeps one uid from locking other users out, but that uid can still use
+/// up its own share and lock its user's app out. Someone who controls
+/// several uids (rootless containers whose subuids keep the socket group,
+/// for example) can use up the totals and lock out every other non-root
+/// user; root stays reachable.
 struct Quota {
     what: &'static str,
     per_uid: usize,
@@ -1622,7 +1625,8 @@ impl Firewall for FirewallService {
         } else {
             Some(self.event_queries.acquire(peer.uid).ok_or_else(|| {
                 Status::resource_exhausted(format!(
-                    "uid {} already has {MAX_EVENT_QUERIES_PER_UID} event queries in flight",
+                    "uid {} already has {MAX_EVENT_QUERIES_PER_UID} event queries in flight \
+                     (or the daemon has {MAX_EVENT_QUERIES}); retry when one returns",
                     peer.uid
                 ))
             })?)

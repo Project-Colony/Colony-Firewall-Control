@@ -17,9 +17,14 @@ package cfc.v1;
 // up to 120 s.
 //
 // Limits: a non-root uid may hold 32 connections, 16 subscriptions (the two
-// streams together) and 2 ListEvents calls in flight. Past them a
-// subscription or ListEvents call gets RESOURCE_EXHAUSTED and an extra
-// connection is closed. Root is not limited per uid.
+// streams together) and 2 ListEvents calls in flight; all non-root uids
+// together 256 connections, 256 subscriptions and 32 ListEvents calls. Past
+// a limit a subscription or ListEvents call gets RESOURCE_EXHAUSTED and an
+// extra connection is closed. Root and the daemon's own uid take no share.
+// The per-uid share protects other users from one uid only: a user who
+// controls several uids can use up the totals. Every connection carries at
+// most 32 concurrent streams and is closed if it sends no HTTP/2 preface
+// within 10 s.
 
 service Firewall {
   // The UI subscribes once and receives a streaming feed of new connections
