@@ -350,25 +350,7 @@ impl VerdictSink {
         // Dated first, so the write below can tell this process from a later
         // owner of the pid.
         let judged_at = proc_starttime(pid);
-        let resolved = proc_exe(pid);
-        // The uid here stays the event's, not a fresh read: at the moment of an
-        // execve that *is* the process's uid, and a drop of privileges between
-        // the kernel's tracepoint and this consumer is both vanishingly narrow
-        // and re-decided by the next resync, which reads /proc for both.
-        // Mixing a live path with an event-time uid is worth naming rather
-        // than leaving for a reader to find.
-        // When /proc is unreadable, retain the unknown executable supplied by
-        // the event consumer. The execve argument cannot attest a mapped image,
-        // so missing identity leaves packet policy to NFQUEUE; it must not
-        // satisfy an executable-scoped rule.
-        let corrected = match resolved {
-            Some(exe) if exe != proc.exe => Some(Process {
-                exe,
-                ..proc.clone()
-            }),
-            _ => None,
-        };
-        let as_process = corrected.as_ref().unwrap_or(proc);
+        let as_process = &exec_view(pid, proc);
         let deny = self
             .exits_evicted
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -746,6 +728,25 @@ fn proc_view(pid: u32) -> Option<(Process, Option<u64>)> {
     ))
 }
 
+/// The process `on_exec` judges: the exec record, with the image and the uid
+/// /proc reports now.
+///
+/// The uid is the filesystem uid, as in [`proc_view`]. The record's uid is the
+/// real uid at exec (`bpf_get_current_uid_gid`): a setuid-root program run by
+/// uid 1000 carries 1000 there, while the packet path matches its sockets on
+/// NFQA_UID, which reads 0. The record stands in only once /proc is gone.
+fn exec_view(pid: u32, event: &Process) -> Process {
+    Process {
+        // When /proc is unreadable, retain the unknown executable supplied by
+        // the event consumer. The execve argument cannot attest a mapped
+        // image, so missing identity leaves packet policy to NFQUEUE; it must
+        // not satisfy an executable-scoped rule.
+        exe: proc_exe(pid).unwrap_or_else(|| event.exe.clone()),
+        uid: proc_uid(pid).or(event.uid),
+        ..event.clone()
+    }
+}
+
 /// Whether `pid` still holds the process judged at `judged_at`: the same
 /// start time, and a thread group not yet gone (a zombie leader alone is
 /// gone).
@@ -755,7 +756,12 @@ fn still_owned(pid: u32, judged_at: Option<u64>) -> bool {
         && !super::loader::process_group_is_gone(pid)
 }
 
-/// Real uid of a live process, from `/proc/<pid>/status`.
+/// Filesystem uid of a live process, from `/proc/<pid>/status`: the uid
+/// NFQA_UID reports for a socket the process opens (nfnetlink_queue reads the
+/// socket file's `f_cred->fsuid`), so the kernel writers judge uid-scoped
+/// rules as the packet path does. A socket opened before a later uid change
+/// keeps its creator's fsuid in NFQA_UID, and for that socket the kernel
+/// writers and the packet path can still disagree.
 ///
 /// `None` when the process is gone or the line is missing, and the caller must
 /// treat that as "cannot decide" rather than "no uid": a uid-scoped allow does
@@ -763,7 +769,7 @@ fn still_owned(pid: u32, judged_at: Option<u64>) -> bool {
 /// refusal that stands.
 fn proc_uid(pid: u32) -> Option<u32> {
     let p = procfs::process::Process::new(pid as i32).ok()?;
-    crate::process_resolve::live_ids(&p).map(|(_, uid, _)| uid)
+    crate::process_resolve::live_ids(&p).map(|(_, _, _, fsuid)| fsuid)
 }
 
 /// Start time of a live process, or `None` when it is gone: the one property
@@ -1508,6 +1514,26 @@ mod tests {
             !still,
             "the deny judged for the shell must not land on sleep"
         );
+    }
+
+    /// `on_exec` judges the uid /proc reports now, not the exec record's, and
+    /// falls back to the record only once /proc is gone.
+    #[test]
+    fn exec_view_prefers_the_live_uid_to_the_exec_record() {
+        let me = std::process::id();
+        let record = |pid| Process {
+            uid: Some(4242),
+            ..Process::unknown(pid)
+        };
+        let live = exec_view(me, &record(me));
+        // SAFETY: geteuid(2) cannot fail and touches no memory. A test process
+        // has its fsuid equal to its euid.
+        assert_eq!(live.uid, Some(unsafe { libc::geteuid() }));
+        assert_eq!(live.exe, std::fs::read_link("/proc/self/exe").unwrap());
+
+        let gone = exec_view(u32::MAX, &record(u32::MAX));
+        assert_eq!(gone.uid, Some(4242));
+        assert!(!gone.exe_is_known());
     }
 
     /// A view that cannot be read must not become a guess: both callers turn
