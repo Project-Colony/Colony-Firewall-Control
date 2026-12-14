@@ -29,6 +29,14 @@ assert "colony-firewall-nft.service" in daemon["Unit"].get("After", "").split()
 assert "colony-firewalld.service" not in outbound["Unit"].get("After", "").split()
 assert "colony-firewalld.service" not in outbound["Unit"].get("Requires", "").split()
 
+# A missing path without "-" fails the daemon at 226/NAMESPACE, with the
+# fail-closed table already loaded and nothing listening on its queue.
+for line in (ROOT / "packaging/systemd/colony-firewalld.service").read_text().splitlines():
+    key, _, paths = line.partition("=")
+    if key in ("ReadWritePaths", "ReadOnlyPaths"):
+        for path in paths.split():
+            assert path.startswith("-"), f"{key} {path} must be optional ('-')"
+
 # %systemd_preun stops with --no-reload, under the managers' loaded Requires=,
 # which would stop NetworkManager on erase. A reload-first disable must run
 # before it.
