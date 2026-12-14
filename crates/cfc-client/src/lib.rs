@@ -478,12 +478,7 @@ pub enum StreamItem<T> {
 
 /// Next backoff delay: doubling, capped at [`RECONNECT_MAX`].
 pub fn next_backoff(current: Duration) -> Duration {
-    let doubled = current.saturating_mul(2);
-    if doubled > RECONNECT_MAX {
-        RECONNECT_MAX
-    } else {
-        doubled
-    }
+    current.saturating_mul(2).min(RECONNECT_MAX)
 }
 
 /// A server-streaming subscription that [`stream_resilient`] can re-establish.
