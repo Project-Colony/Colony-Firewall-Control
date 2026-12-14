@@ -13,8 +13,8 @@
 //! verdicting, so a single unanswered prompt no longer stalls every flow
 //! behind it. Repeat SYNs and parallel connections of the same flow attach
 //! to the already-outstanding prompt instead of re-prompting -- up to
-//! [`MAX_PACKETS_PER_PROMPT`] of them; past that, extra packets take the
-//! prompt's fallback verdict rather than a kernel queue slot.
+//! [`MAX_PACKETS_PER_PROMPT`] of them; past that, extra packets are refused
+//! rather than given a kernel queue slot (see [`overflow_refusal`]).
 //!
 //! Channel topology:
 //!
@@ -130,10 +130,34 @@ const MAX_PARKED_PROMPTS: usize = 512;
 /// or a couple of parallel connections - and it is chosen against the
 /// queue: one prompt pins at most 4 of 4096 slots, and even all 512
 /// prompts at this cap pin 2048, half the default queue, so parked packets
-/// can never starve live ones. Overflow takes the prompt's fallback
-/// instead of a slot; a dropped SYN is retransmitted, and the retry lands
-/// on whatever the answer produced.
+/// can never starve live ones. Overflow is refused instead of given a slot
+/// ([`overflow_refusal`]); a dropped SYN is retransmitted, and the retry
+/// lands on whatever the answer produced.
 const MAX_PACKETS_PER_PROMPT: usize = 4;
+
+/// How many of the [`MAX_PARKED_PROMPTS`] one owner uid may hold.
+///
+/// Without a share, one user's flood (a scan, a torrent client, a loop over
+/// distinct ports) filled the whole backlog, and every other user's new
+/// flows were refused without a prompt until those prompts timed out. A
+/// quarter keeps one uid from silencing the others while leaving a single
+/// desktop user far more open prompts than anyone answers. Flows with no
+/// known uid share one bucket.
+const MAX_PARKED_PROMPTS_PER_UID: usize = MAX_PARKED_PROMPTS / 4;
+
+/// The verdict for a packet that cannot park while a prompt may be on
+/// screen: a prompt at its packet cap, the backlog at its cap, an owner at
+/// its share, or a router whose channel is full.
+///
+/// Always Deny, never the configured policy. `no_ui_action` answers "nobody
+/// can be asked" and `timeout_action` answers "nobody answered", and an
+/// operator may set either to Allow. Neither is true here: a user may be
+/// looking at the prompt for this very flow, and an Allow here would let a
+/// program's fifth parallel connection through before the user answered for
+/// the first four.
+fn overflow_refusal() -> Verdict {
+    Verdict::from_policy(Action::Deny)
+}
 
 /// `NF_INET_LOCAL_IN` - a packet addressed to this machine.
 const NF_INET_LOCAL_IN: u8 = 1;
@@ -886,8 +910,9 @@ impl<Q: PacketQueue> Worker<Q> {
 
     /// Parks a packet awaiting a user verdict. If the flow already has an
     /// outstanding prompt the packet rides it; otherwise a new prompt is
-    /// dispatched to the router. If the router can't take it (channel full
-    /// or closed), the fallback applies immediately.
+    /// dispatched to the router. A packet that cannot park is answered now:
+    /// with [`overflow_refusal`] while a prompt may be on screen, or with
+    /// `fallback` (`no_ui_action`) when the router is gone.
     fn park_for_prompt(
         &mut self,
         msg: Q::Msg,
@@ -906,15 +931,20 @@ impl<Q: PacketQueue> Worker<Q> {
                 // parked here keeps a kernel queue slot until the verdict,
                 // so an unbounded ride let one unanswered prompt fill the
                 // queue and blackhole every new flow on the machine. Past
-                // the cap, overflow takes the same path as every other
-                // packet that cannot park.
+                // the cap, overflow is refused.
                 if pending.packets.len() >= MAX_PACKETS_PER_PROMPT {
                     trace!(
                         prompt_id,
                         parked = pending.packets.len(),
-                        "prompt already holds its packet cap; applying the fallback"
+                        "prompt already holds its packet cap; refusing the overflow"
                     );
-                    return self.deliver_fallback(msg, connection, process, fallback, undecided);
+                    return self.deliver_unparked(
+                        msg,
+                        connection,
+                        process,
+                        overflow_refusal(),
+                        undecided,
+                    );
                 }
                 trace!(
                     prompt_id,
@@ -947,16 +977,29 @@ impl<Q: PacketQueue> Worker<Q> {
         // answers bubbles - a torrent client reaching for peers, a scan -
         // reaches that in seconds.
         //
-        // Over the cap, take the same branch as a saturated router below:
-        // apply `fallback`, which is the configured `no_ui_action`. That is
-        // fail-closed on every shipped profile, and it replaces an
-        // out-of-memory path with a verdict.
+        // Over the cap, refuse, like a saturated router below. That
+        // replaces an out-of-memory path with a verdict.
         if self.waiters.len() >= MAX_PARKED_PROMPTS {
             trace!(
                 parked = self.waiters.len(),
-                "prompt backlog at its cap; applying the fallback rather than parking"
+                "prompt backlog at its cap; refusing rather than parking"
             );
-            return self.deliver_fallback(msg, connection, process, fallback, undecided);
+            return self.deliver_unparked(msg, connection, process, overflow_refusal(), undecided);
+        }
+        // A linear count: at most 512 entries, and only when a new prompt
+        // would open.
+        let owned = self
+            .waiters
+            .values()
+            .filter(|p| p.flow.uid == flow.uid)
+            .count();
+        if owned >= MAX_PARKED_PROMPTS_PER_UID {
+            trace!(
+                uid = ?flow.uid,
+                parked = owned,
+                "this owner holds its share of the prompt backlog; refusing rather than parking"
+            );
+            return self.deliver_unparked(msg, connection, process, overflow_refusal(), undecided);
         }
 
         let prompt_id = self.next_prompt_id;
@@ -986,30 +1029,40 @@ impl<Q: PacketQueue> Worker<Q> {
                     },
                 );
             }
-            Err(e) => {
-                // Router saturated or gone: apply the default policy now
-                // rather than stranding the packet.
-                trace!("prompt channel unavailable ({e}); applying fallback");
-                return self.deliver_fallback(msg, connection, process, fallback, undecided);
+            // Saturated: the router is alive and a UI may be answering.
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                trace!("prompt channel full; refusing rather than parking");
+                return self.deliver_unparked(
+                    msg,
+                    connection,
+                    process,
+                    overflow_refusal(),
+                    undecided,
+                );
+            }
+            // Gone: nobody can be asked, which is what `no_ui_action` is for.
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                trace!("prompt router gone; applying no_ui_action");
+                return self.deliver_unparked(msg, connection, process, fallback, undecided);
             }
         }
         Ok(())
     }
 
-    /// Answers a packet with the prompt fallback right now, with everything
-    /// a resolved prompt would have produced: the verdict, the stats count
+    /// Answers a packet that cannot park right now, with everything a
+    /// resolved prompt would have produced: the verdict, the stats count
     /// and the feed entry. Every path that cannot park - a prompt at its
-    /// packet cap, the prompt backlog at its cap, a saturated or vanished
-    /// router - comes through here, because the backlog-cap branch once
-    /// applied only the verdict: the flood it existed for was denied with
-    /// nothing in the stats, nothing in the feed, and only a trace line to
-    /// say so.
-    fn deliver_fallback(
+    /// packet cap, the prompt backlog or an owner's share of it at its cap,
+    /// a saturated or vanished router - comes through here, because the
+    /// backlog-cap branch once applied only the verdict: the flood it
+    /// existed for was denied with nothing in the stats, nothing in the
+    /// feed, and only a trace line to say so.
+    fn deliver_unparked(
         &mut self,
         msg: Q::Msg,
         connection: Connection,
         process: Process,
-        fallback: Verdict,
+        verdict: Verdict,
         undecided: Option<uuid::Uuid>,
     ) -> anyhow::Result<()> {
         self.deliver(
@@ -1017,7 +1070,7 @@ impl<Q: PacketQueue> Worker<Q> {
             ObservedConnection {
                 connection,
                 process,
-                verdict: fallback,
+                verdict,
                 undecided,
             },
         )
@@ -1187,7 +1240,8 @@ enum PacketOutcome {
         verdict: Verdict,
     },
     /// No rule answered and prompting is enabled: ask the user, applying
-    /// `fallback` if no prompt can be delivered. Stats are recorded when
+    /// `fallback` if the prompt router is gone (a packet that cannot park
+    /// for any other reason is refused). Stats are recorded when
     /// the prompt resolves. `undecided` names the rule that may apply but
     /// could not be decided, if that is why.
     Prompt {

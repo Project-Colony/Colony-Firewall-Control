@@ -364,7 +364,7 @@ impl Engine {
     }
 
     /// The verdict applied when no rule matches and prompting is
-    /// impossible (no UI connected, prompt channel saturated, unparseable
+    /// impossible (no UI connected, prompt router gone, unparseable
     /// packet): the configured `no_ui_action`.
     pub fn fallback_verdict(&self) -> Verdict {
         // A poisoned lock can only mean a writer panicked mid-store of a

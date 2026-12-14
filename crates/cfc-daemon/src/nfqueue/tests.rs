@@ -193,25 +193,27 @@ impl TestEnv {
 // in without having been authorised. These pin the three ways that could
 // silently stop being true.
 
-/// Past the cap, a flow takes the configured fallback instead of being
-/// parked.
+/// Past the cap, a flow is refused instead of being parked.
 ///
 /// Every parked packet holds the nfq message it arrived in, and that owns
 /// the 68 KiB netlink buffer the kernel copied it into. Nothing bounded
 /// the count, so a process opening flows faster than a human answers
 /// bubbles - a torrent client reaching for peers, a scan - grew it until
 /// the worker ran out of memory. Overflow now takes the same branch a
-/// saturated prompt router already took, which is fail-closed - and it
-/// is the whole branch: the denial is counted and published, not just
+/// saturated prompt router takes, a refusal - and it is the whole
+/// branch: the denial is counted and published, not just
 /// verdicted. It used to be verdict-only, so the flood this cap exists
 /// for was denied with nothing in the stats and nothing in the feed.
 #[test]
-fn a_prompt_backlog_at_its_cap_falls_back_instead_of_parking() {
+fn a_prompt_backlog_at_its_cap_refuses_instead_of_parking() {
     let mut h = LoopHarness::new(vec![], vec![], dp_deny());
 
     // Fill to the cap through the real path, so the state is exactly what
-    // production would hold.
+    // production would hold. Spread over enough owners that no owner's
+    // share runs out first.
     for i in 0..MAX_PARKED_PROMPTS {
+        let mut process = test_process(4242, "/usr/bin/curl");
+        process.uid = Some(1000 + (i % 8) as u32);
         h.worker()
             .park_for_prompt(
                 FakeMsg::new(i as u32, tcp_packet(443)),
@@ -219,26 +221,29 @@ fn a_prompt_backlog_at_its_cap_falls_back_instead_of_parking() {
                 // the same flow onto one prompt, which is the behaviour under
                 // test elsewhere and would collapse this to a single waiter.
                 conn_to(1024 + i as u16, 1111),
-                test_process(4242, "/usr/bin/curl"),
+                process,
                 Verdict::default_deny(),
                 None,
             )
             .unwrap();
         // Drain as we go: the harness channel holds 16, and a full channel
         // takes the saturation branch instead of parking - which is the
-        // *other* fallback path and would hide what this test is about.
+        // *other* refusal path and would hide what this test is about.
         while h.prompt_rx.try_recv().is_ok() {}
     }
     assert_eq!(h.worker().waiters.len(), MAX_PARKED_PROMPTS);
     let parked_verdicts = h.verdicts().len();
 
-    // One more. It must be answered, not parked.
+    // One more, from an owner with no prompt yet. It must be answered,
+    // not parked.
     let overflow_id = MAX_PARKED_PROMPTS as u32 + 1;
+    let mut newcomer = test_process(4242, "/usr/bin/curl");
+    newcomer.uid = Some(2000);
     h.worker()
         .park_for_prompt(
             FakeMsg::new(overflow_id, tcp_packet(443)),
             conn_to(9000, 1111),
-            test_process(4242, "/usr/bin/curl"),
+            newcomer,
             Verdict::default_deny(),
             None,
         )
@@ -253,19 +258,19 @@ fn a_prompt_backlog_at_its_cap_falls_back_instead_of_parking() {
     assert_eq!(
         new_verdicts,
         vec![(overflow_id, NfqVerdict::Drop)],
-        "overflow must take the fallback verdict, and dp_deny() means Drop"
+        "overflow is refused"
     );
     // The saturated-router branch counts and publishes what it denies;
     // this branch claims to be the same branch, so it must too.
     assert_eq!(
         h.stats.connections_denied(),
         1,
-        "the fallback denial is counted"
+        "the overflow denial is counted"
     );
     let observed = h
         .observed_rx
         .try_recv()
-        .expect("the fallback denial reaches the feed");
+        .expect("the overflow denial reaches the feed");
     assert_eq!(observed.verdict.action, Action::Deny);
 }
 
@@ -278,10 +283,10 @@ fn a_prompt_backlog_at_its_cap_falls_back_instead_of_parking() {
 /// Unbounded riding let one chatty flow (unreplied UDP, a SYN spray
 /// across source ports) fill the whole queue within a prompt timeout
 /// and blackhole every new flow on the machine. Past the per-prompt
-/// cap, overflow is answered with the fallback, counted and published
-/// like any other denial, while the prompt itself stays intact.
+/// cap, overflow is refused, counted and published like any other
+/// denial, while the prompt itself stays intact.
 #[test]
-fn a_full_prompt_answers_overflow_with_the_fallback_instead_of_parking() {
+fn a_full_prompt_refuses_overflow_instead_of_parking() {
     let mut h = LoopHarness::new(vec![], vec![], dp_deny());
 
     // One flow throughout: the destination stays fixed and the source
@@ -316,7 +321,7 @@ fn a_full_prompt_answers_overflow_with_the_fallback_instead_of_parking() {
     assert_eq!(
         h.verdicts(),
         vec![(overflow_id, NfqVerdict::Drop)],
-        "overflow must take the fallback verdict, and dp_deny() means Drop"
+        "overflow is refused"
     );
     assert_eq!(
         h.stats.connections_denied(),
@@ -879,6 +884,118 @@ fn legacy_hostname_policy_refuses_independently_of_diagnostic_dns() {
             }
         }
     }
+}
+
+/// Overflow while a prompt may be on screen is refused even when the
+/// operator set `no_ui_action` and `timeout_action` to Allow. Before,
+/// the fifth parallel connection of a program took `no_ui_action` and
+/// was accepted while the user was still looking at the first four.
+#[test]
+fn overflow_is_refused_even_when_the_policy_allows() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_allow());
+    let fallback = h.worker().engine.fallback_verdict();
+    assert_eq!(fallback.action, Action::Allow);
+    for i in 0..=MAX_PACKETS_PER_PROMPT {
+        h.worker()
+            .park_for_prompt(
+                FakeMsg::new(i as u32, tcp_packet(443)),
+                conn_to(443, 1111 + i as u16),
+                test_process(4242, "/usr/bin/curl"),
+                fallback,
+                None,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        h.verdicts(),
+        vec![(MAX_PACKETS_PER_PROMPT as u32, NfqVerdict::Drop)],
+        "the packet past the per-prompt cap is refused"
+    );
+
+    // A full router channel is the same situation: refused.
+    while h.prompt_rx.try_recv().is_ok() {}
+    for port in 0..16 {
+        h.worker()
+            .park_for_prompt(
+                FakeMsg::new(100 + port, tcp_packet(443)),
+                conn_to(2000 + port as u16, 1111),
+                test_process(4242, "/usr/bin/curl"),
+                fallback,
+                None,
+            )
+            .unwrap();
+    }
+    h.worker()
+        .park_for_prompt(
+            FakeMsg::new(200, tcp_packet(443)),
+            conn_to(3000, 1111),
+            test_process(4242, "/usr/bin/curl"),
+            fallback,
+            None,
+        )
+        .unwrap();
+    assert_eq!(h.verdicts().last(), Some(&(200, NfqVerdict::Drop)));
+
+    // A router that is gone cannot show anything: no_ui_action applies.
+    h.prompt_rx.close();
+    while h.prompt_rx.try_recv().is_ok() {}
+    h.worker()
+        .park_for_prompt(
+            FakeMsg::new(300, tcp_packet(443)),
+            conn_to(4000, 1111),
+            test_process(4242, "/usr/bin/curl"),
+            fallback,
+            None,
+        )
+        .unwrap();
+    assert_eq!(h.verdicts().last(), Some(&(300, NfqVerdict::Accept)));
+}
+
+/// One owner cannot hold the whole prompt backlog: past its share, its
+/// own new flows are refused while another user's flow still prompts.
+#[test]
+fn one_owner_cannot_fill_the_prompt_backlog_for_everyone() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    for i in 0..MAX_PARKED_PROMPTS_PER_UID {
+        h.worker()
+            .park_for_prompt(
+                FakeMsg::new(i as u32, tcp_packet(443)),
+                conn_to(1024 + i as u16, 1111),
+                test_process(4242, "/usr/bin/curl"),
+                Verdict::default_deny(),
+                None,
+            )
+            .unwrap();
+        while h.prompt_rx.try_recv().is_ok() {}
+    }
+    assert!(h.verdicts().is_empty());
+
+    let flooder = MAX_PARKED_PROMPTS_PER_UID as u32;
+    h.worker()
+        .park_for_prompt(
+            FakeMsg::new(flooder, tcp_packet(443)),
+            conn_to(9000, 1111),
+            test_process(4242, "/usr/bin/curl"),
+            Verdict::default_deny(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(h.verdicts(), vec![(flooder, NfqVerdict::Drop)]);
+
+    let mut other = test_process(5151, "/usr/bin/firefox");
+    other.uid = Some(1001);
+    h.worker()
+        .park_for_prompt(
+            FakeMsg::new(flooder + 1, tcp_packet(443)),
+            conn_to(9000, 1111),
+            other,
+            Verdict::default_deny(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(h.verdicts().len(), 1, "the other user's flow parks");
+    let req = h.prompt_rx.try_recv().expect("and is prompted");
+    assert_eq!(req.process.uid, Some(1001));
 }
 
 // ---- FlowKey dedup ----
@@ -1619,19 +1736,19 @@ fn resolve_prompt_applies_the_users_allow_to_an_undecided_flow() {
 }
 
 #[test]
-fn an_undecided_prompt_past_the_cap_takes_no_ui_action() {
+fn an_undecided_prompt_past_the_cap_is_refused_and_keeps_its_rule() {
     let rule = exe_rule(Action::Deny, "/usr/bin/curl");
     let mut h = unattributed_harness(vec![rule.clone()], dp_deny());
     // Unknown identities never share a prompt, so every packet parks its
-    // own until the backlog cap.
-    for i in 0..MAX_PARKED_PROMPTS {
+    // own until the cap for packets with no known owner.
+    for i in 0..MAX_PARKED_PROMPTS_PER_UID {
         h.worker()
             .handle_message(FakeMsg::new(i as u32, tcp_packet(443)))
             .unwrap();
         while h.prompt_rx.try_recv().is_ok() {}
     }
     assert!(h.verdicts().is_empty());
-    let overflow = MAX_PARKED_PROMPTS as u32;
+    let overflow = MAX_PARKED_PROMPTS_PER_UID as u32;
     h.worker()
         .handle_message(FakeMsg::new(overflow, tcp_packet(443)))
         .unwrap();
