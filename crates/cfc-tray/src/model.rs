@@ -92,7 +92,7 @@ pub fn unreachable_hint(err: &ClientError) -> String {
         ClientError::SocketMissing { .. } => "hint_socket_missing",
         ClientError::PermissionDenied { .. } => "hint_permission_denied",
         ClientError::StaleSocket { .. } => "hint_stale_socket",
-        ClientError::Connect { .. } | ClientError::Transport(_) => "hint_connect_failed",
+        ClientError::Connect { .. } => "hint_connect_failed",
         ClientError::Denied(_) => "hint_read_only",
         ClientError::Rpc(_) | ClientError::StreamClosed => "hint_rpc_error",
     })

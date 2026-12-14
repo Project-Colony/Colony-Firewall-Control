@@ -68,9 +68,6 @@ pub enum ClientError {
     #[error("rpc: {0}")]
     Rpc(tonic::Status),
 
-    #[error("transport: {0}")]
-    Transport(#[from] tonic::transport::Error),
-
     /// The daemon closed a subscription stream without an error. Normal
     /// during a restart, fatal for a one-shot (non-following) consumer.
     #[error("stream closed by the daemon")]
@@ -96,8 +93,7 @@ impl ClientError {
             ClientError::SocketMissing { .. }
             | ClientError::PermissionDenied { .. }
             | ClientError::StaleSocket { .. }
-            | ClientError::Connect { .. }
-            | ClientError::Transport(_) => true,
+            | ClientError::Connect { .. } => true,
             ClientError::Rpc(status) => status.code() == tonic::Code::Unavailable,
             ClientError::StreamClosed | ClientError::Denied(_) => false,
         }
