@@ -4,7 +4,6 @@ use cfc_core::{Rule, RuleScope, RuleSet};
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
-use std::time::Instant;
 
 const IPPROTO_TCP: u8 = 6;
 
@@ -998,6 +997,39 @@ fn one_owner_cannot_fill_the_prompt_backlog_for_everyone() {
     assert_eq!(req.process.uid, Some(1001));
 }
 
+/// A refusal flood writes at most the budget of journal lines per
+/// window plus one summary, and the count of the rest is not lost.
+#[test]
+fn refusal_lines_are_budgeted_and_the_rest_counted() {
+    let t0 = Instant::now();
+    let mut log = RefusalLog::new(t0);
+    let admitted = (0..REFUSAL_LINES_PER_WINDOW + 30)
+        .filter(|_| log.admit(t0))
+        .count();
+    assert_eq!(admitted, REFUSAL_LINES_PER_WINDOW as usize);
+    // Still inside the window: nothing is summarised yet.
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW / 2), 0);
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW), 30);
+    // A new window has a fresh budget, and an empty one says nothing.
+    assert!(log.admit(t0 + REFUSAL_LOG_WINDOW));
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW * 3), 0);
+}
+
+/// Every refusal still gets its audit row when the journal budget is
+/// spent.
+#[test]
+fn a_spent_journal_budget_costs_no_audit_row() {
+    let mut h = LoopHarness::new(vec![], vec![deny_port_rule(443)], dp_deny());
+    let n = REFUSAL_LINES_PER_WINDOW * 3;
+    for id in 0..n {
+        h.worker()
+            .handle_message(FakeMsg::new(id, tcp_packet(443)))
+            .unwrap();
+    }
+    assert_eq!(h.audited().len(), n as usize);
+    assert_eq!(h.stats.connections_denied(), u64::from(n));
+}
+
 // ---- FlowKey dedup ----
 
 fn conn_to(dst_port: u16, src_port: u16) -> Connection {
@@ -1398,6 +1430,7 @@ impl LoopHarness {
             verdict_channel_open: true,
             tuning: test_tuning(),
             stale_verdicts: 0,
+            refusal_log: RefusalLog::new(Instant::now()),
             stop: stop.clone(),
             last_activity: Arc::new(AtomicI64::new(unix_ms())),
         };

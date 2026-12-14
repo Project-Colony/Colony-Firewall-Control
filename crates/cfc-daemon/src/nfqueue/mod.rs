@@ -78,7 +78,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, trace, warn};
@@ -250,22 +250,83 @@ impl ObservedConnection {
     }
 }
 
-/// Logs a refusal to the journal, then publishes to the bounded, lossy live
-/// feed.
-pub fn publish_observation(tx: &broadcast::Sender<ObservedConnection>, obs: ObservedConnection) {
-    if obs.verdict.action != Action::Allow {
-        info!(
-            action = ?obs.verdict.action,
-            source = crate::convert::verdict_source_db_str(&obs.verdict.source),
-            exe = ?obs.process.exe,
-            pid = obs.process.pid,
-            uid = ?obs.process.uid,
-            dst = %format_args!("{}:{}", obs.connection.dst_ip, obs.connection.dst_port),
-            undecided_rule = ?obs.undecided,
+/// The "connection blocked" journal line for one refusal, at `$level`.
+macro_rules! refusal_line {
+    ($level:ident, $obs:expr) => {
+        $level!(
+            action = ?$obs.verdict.action,
+            source = crate::convert::verdict_source_db_str(&$obs.verdict.source),
+            exe = ?$obs.process.exe,
+            pid = $obs.process.pid,
+            uid = ?$obs.process.uid,
+            dst = %format_args!("{}:{}", $obs.connection.dst_ip, $obs.connection.dst_port),
+            undecided_rule = ?$obs.undecided,
             "connection blocked"
-        );
+        )
+    };
+}
+
+/// "connection blocked" lines written at info per [`REFUSAL_LOG_WINDOW`].
+///
+/// Each line is a synchronous write to journald from the only datapath
+/// thread, and a remote scan against the inbound chain or a local loop
+/// against a Deny rule chooses how many there are. Past the budget a
+/// refusal is logged at debug and counted, and one summary line per window
+/// says how many. 20 a second is about 600 per 30 s, far under journald's
+/// default per-unit limit of 10000, so a flood can no longer push the
+/// control-plane audit lines ("rule upserted", "authorized") out of the
+/// journal. The event log still gets a row for every refusal.
+const REFUSAL_LINES_PER_WINDOW: u32 = 20;
+const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(1);
+
+/// The worker's budget for "connection blocked" lines; see
+/// [`REFUSAL_LINES_PER_WINDOW`]. Owned by the worker thread, so no lock.
+#[derive(Debug)]
+struct RefusalLog {
+    window_start: Instant,
+    logged: u32,
+    suppressed: u64,
+}
+
+impl RefusalLog {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            logged: 0,
+            suppressed: 0,
+        }
     }
-    let _ = tx.send(obs);
+
+    /// Whether this refusal gets its own info line.
+    fn admit(&mut self, now: Instant) -> bool {
+        self.roll(now);
+        if self.logged < REFUSAL_LINES_PER_WINDOW {
+            self.logged += 1;
+            true
+        } else {
+            self.suppressed += 1;
+            false
+        }
+    }
+
+    /// Closes the window once it has run its length, writing the summary
+    /// line if anything was held back. Returns how many were. Called on
+    /// every loop turn too, so the summary comes out when a flood stops.
+    fn roll(&mut self, now: Instant) -> u64 {
+        if now.saturating_duration_since(self.window_start) < REFUSAL_LOG_WINDOW {
+            return 0;
+        }
+        let suppressed = std::mem::take(&mut self.suppressed);
+        if suppressed > 0 {
+            info!(
+                suppressed,
+                "connection blocked: {suppressed} more refused packets were counted but not logged one by one (journal budget); the event log has a row for each"
+            );
+        }
+        self.window_start = now;
+        self.logged = 0;
+        suppressed
+    }
 }
 
 fn prompt_session_seed() -> u64 {
@@ -495,6 +556,7 @@ pub fn spawn(
         verdict_channel_open: true,
         tuning: Tuning::default(),
         stale_verdicts: 0,
+        refusal_log: RefusalLog::new(Instant::now()),
         stop: stop.clone(),
         last_activity: last_activity.clone(),
     };
@@ -654,6 +716,7 @@ struct Worker<Q: PacketQueue> {
     /// Verdicts the kernel answered with ENOENT; see
     /// [`Worker::note_stale_verdict`].
     stale_verdicts: u64,
+    refusal_log: RefusalLog,
     /// Set by main's shutdown path; observed at the top of every iteration.
     stop: Arc<AtomicBool>,
     /// Watchdog liveness cell shared with main's heartbeat task: the
@@ -689,6 +752,7 @@ impl<Q: PacketQueue> Worker<Q> {
             // Watchdog heartbeat source: one stamp per iteration. main's
             // heartbeat task withholds WATCHDOG=1 once this goes stale.
             self.stamp_activity();
+            self.refusal_log.roll(Instant::now());
             self.drain_verdicts()?;
 
             match self.queue.recv() {
@@ -1082,8 +1146,9 @@ impl<Q: PacketQueue> Worker<Q> {
     /// this single thread let a deny flood stall every new flow on the
     /// machine, and a failed commit used to end the worker, which took all
     /// networking down until systemd restarted the daemon. A row the queue
-    /// cannot take is counted and logged by [`EventSink`]; the journal line
-    /// from [`publish_observation`] still names the refusal.
+    /// cannot take is counted and logged by [`EventSink`]. The refusal is
+    /// also written to the journal as "connection blocked", within the
+    /// budget of [`RefusalLog`], then published to the lossy live feed.
     fn deliver(&mut self, msg: Q::Msg, obs: ObservedConnection) -> anyhow::Result<()> {
         self.apply_action(msg, obs.verdict.action)?;
         if obs.verdict.action == Action::Allow {
@@ -1091,9 +1156,14 @@ impl<Q: PacketQueue> Worker<Q> {
         } else {
             self.events
                 .push(crate::convert::event_row_from_observed(&obs));
+            if self.refusal_log.admit(Instant::now()) {
+                refusal_line!(info, obs);
+            } else {
+                refusal_line!(debug, obs);
+            }
         }
         record(&self.stats, obs.verdict.action);
-        publish_observation(&self.observed_tx, obs);
+        let _ = self.observed_tx.send(obs);
         Ok(())
     }
 

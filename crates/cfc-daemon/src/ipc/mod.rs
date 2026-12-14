@@ -1439,8 +1439,9 @@ fn secure_socket(path: &Path, ipc: &IpcConfig) -> SocketAuth {
 /// `push` never waits. The packet worker delivers its verdict first and
 /// records it second, so a slow fsync, a long `ListEvents` holding the store
 /// mutex or a full disk costs audit rows - counted and logged - and never
-/// stalls or ends the datapath. Every refusal is also logged to the journal
-/// as "connection blocked" before it is queued.
+/// stalls or ends the datapath. Refusals are also logged to the journal as
+/// "connection blocked", one line each up to a per-second budget and counted
+/// past it (see `nfqueue::REFUSAL_LINES_PER_WINDOW`).
 #[derive(Clone)]
 pub struct EventSink {
     tx: mpsc::Sender<EventRow>,
