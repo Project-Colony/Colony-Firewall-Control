@@ -16,23 +16,39 @@
 #   ALT_DAEMON  a second colony-firewalld to carry into the image, measured
 #               beside the first. Used to attribute a cost to one constant:
 #               build it, point at it, and the plan runs both.
+#   PLAN        `bench` (the default) or `smoke`, the armed regression run in
+#               smoke.sh. The smoke run exits non-zero when a check fails.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="${OUT:-$REPO/target/vm-bench}"
 KERNEL="${KERNEL:-/boot/vmlinuz-$(uname -r)}"
 [ -e "$KERNEL" ] || KERNEL=/boot/vmlinuz-linux
+# Arch also installs a world-readable copy beside the modules; prefer it when
+# /boot cannot be read, so no sudo is needed.
+[ -r "$KERNEL" ] || { [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ] && KERNEL="/usr/lib/modules/$(uname -r)/vmlinuz"; }
+PLAN="${PLAN:-bench}"
+case "$PLAN" in bench|smoke) ;; *) echo "PLAN must be bench or smoke" >&2; exit 2 ;; esac
 mkdir -p "$OUT"
 export REPO OUT
 
-for f in build-guest.sh init plan.sh; do
+for f in build-guest.sh init; do
     install -m0755 "$REPO/scripts/vm-bench/$f" "$OUT/$f"
 done
+if [ "$PLAN" = smoke ]; then
+    install -m0755 "$REPO/scripts/vm-bench/smoke.sh" "$OUT/plan.sh"
+else
+    install -m0755 "$REPO/scripts/vm-bench/plan.sh" "$OUT/plan.sh"
+fi
 
 if [ ! -r "$OUT/vmlinuz" ]; then
     echo "==> kernel ($KERNEL)"
-    # Arch ships /boot/vmlinuz-linux mode 0600 root:root; one sudo, once.
-    sudo install -m0644 -o "$(id -u)" -g "$(id -g)" "$KERNEL" "$OUT/vmlinuz"
+    if [ -r "$KERNEL" ]; then
+        install -m0644 "$KERNEL" "$OUT/vmlinuz"
+    else
+        # Arch ships /boot/vmlinuz-linux mode 0600 root:root; one sudo, once.
+        sudo install -m0644 -o "$(id -u)" -g "$(id -g)" "$KERNEL" "$OUT/vmlinuz"
+    fi
 fi
 
 "$OUT/build-guest.sh"
@@ -52,6 +68,13 @@ echo "==> qemu exit ${RC} (informational), $(( $(date +%s) - START ))s wall cloc
 if ! grep -q 'CFC_DONE=' "$OUT/guest.log"; then
     echo "the guest never reached the end of the plan; see $OUT/guest.log" >&2
     exit 1
+fi
+if [ "$PLAN" = smoke ]; then
+    grep -a '^CHECK ' "$OUT/guest.log" | tr -d '\r' | tee "$OUT/report.txt"
+    echo
+    echo "full guest console: $OUT/guest.log"
+    ! grep -q ' FAIL$' "$OUT/report.txt" && grep -q ' PASS$' "$OUT/report.txt"
+    exit
 fi
 python3 "$REPO/scripts/vm-bench/report.py" "$OUT/guest.log" | tee "$OUT/report.txt"
 echo
