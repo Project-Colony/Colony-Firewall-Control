@@ -216,19 +216,22 @@ fn resolve_inner(
     };
 
     // Read before the start time check, so a recycled pid cannot answer.
-    let image = image
-        .and_then(|image| image.finish(&proc_exe_path))
-        .map(|(exe, sha256, unlinked)| (exe, sha256, unlinked && in_our_user_namespace(pid)));
+    let image = image.and_then(|image| image.finish(&proc_exe_path, HOST_MOUNT_NS));
     let image = image.filter(|_| read_starttime(pid) == starttime);
-    let (exe, sha256, unlinked) = match image {
-        Some(identity) => identity,
+    let (exe, sha256, unlinked, exe_confirmed) = match image {
+        Some(i) => (
+            i.path,
+            i.sha256,
+            i.unlinked && in_our_user_namespace(pid),
+            i.confirmed,
+        ),
         None => {
             // The event filename is an exec argument, including aliases.
             // It cannot substitute for the mapped path when /proc is gone
             // or changed during resolution. Kernel credentials remain useful.
             cmdline.clear();
             cwd = None;
-            (PathBuf::from(cfc_core::UNKNOWN_EXE), None, false)
+            (PathBuf::from(cfc_core::UNKNOWN_EXE), None, false, false)
         }
     };
 
@@ -262,7 +265,7 @@ fn resolve_inner(
     // image on a mount outside the process's own namespace (`finish`). A user
     // can mount their own bytes at /usr/bin/curl in a namespace of their own,
     // run them from there and remove them; the former path then names no file
-    // to compare the image with (`path_names_image`), and stripping would hand
+    // to compare the image with (`path_view`), and stripping would hand
     // it the host curl's rules. In our user namespace only root, or a setuid
     // helper root installed, sets up mounts.
     let exe_for_provenance = exe.clone();
@@ -287,9 +290,6 @@ fn resolve_inner(
         crate::provenance::describe(&exe_for_provenance, sha256.as_deref())
     };
 
-    // Confirmed exactly when `finish` checked the path against the image.
-    // Narrowed for other mount namespaces by the identity checks above.
-    let exe_confirmed = exe.as_os_str() != cfc_core::UNKNOWN_EXE;
     Ok(Process {
         pid,
         ppid,
@@ -881,17 +881,27 @@ impl MappedImage {
         Some(Self { file, path, key })
     }
 
-    /// The image's path as `/proc` renders it, its digest, and whether it has
-    /// no link left. `link` is `/proc/<pid>/exe`.
-    fn finish(self, link: &Path) -> Option<(PathBuf, Option<String>, bool)> {
+    /// The image's path as `/proc` renders it, its digest, whether it has no
+    /// link left, and whether the path is confirmed to name it on the host
+    /// (`Process::exe_confirmed`). `link` is `/proc/<pid>/exe`; `host_mount_ns`
+    /// is [`HOST_MOUNT_NS`] outside tests.
+    fn finish(self, link: &Path, host_mount_ns: &str) -> Option<MappedIdentity> {
         let meta = self.file.metadata().ok()?;
         if image_key(&meta) != self.key {
             return None;
         }
-        if !path_names_image(&self.path, &self.key) {
-            trace!(path = %self.path.display(), "exe path names another file here");
-            return None;
-        }
+        let confirmed = match path_view(&self.path, &self.key) {
+            PathView::Image => true,
+            // The path cannot be judged here. It describes the host only when
+            // the process renders it in the host's mount namespace.
+            PathView::Hidden => {
+                same_namespace(&link.with_file_name("ns/mnt"), Path::new(host_mount_ns))
+            }
+            PathView::OtherFile => {
+                trace!(path = %self.path.display(), "exe path names another file here");
+                return None;
+            }
+        };
         // A process can run an image from another namespace's mount (through
         // /proc/<pid>/root or a passed descriptor), and the link then reads
         // that mount's path. So only an image on a mount of the process's own
@@ -907,8 +917,22 @@ impl MappedImage {
         {
             return None;
         }
-        Some((self.path, sha256, unlinked))
+        Some(MappedIdentity {
+            path: self.path,
+            sha256,
+            unlinked,
+            confirmed,
+        })
     }
+}
+
+/// What [`MappedImage::finish`] established about a mapped image.
+#[derive(Debug, PartialEq, Eq)]
+struct MappedIdentity {
+    path: PathBuf,
+    sha256: Option<String>,
+    unlinked: bool,
+    confirmed: bool,
 }
 
 /// Whether `file` was opened through a mount of the namespace whose
@@ -927,31 +951,54 @@ fn mounted_in(file: &fs::File, mountinfo: &Path) -> bool {
         .is_ok_and(|mounts| mounts.lines().any(|l| l.split(' ').next() == Some(&id)))
 }
 
-/// Whether `path`, read in the daemon's own mount namespace, can stand for
-/// the mapped image `key` describes.
-///
+/// What `path`, read in the daemon's own mount namespace, says about the
+/// mapped image `key` describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathView {
+    /// The path names this image.
+    Image,
+    /// The path names a different file here.
+    OtherFile,
+    /// The daemon cannot stat the path at all.
+    Hidden,
+}
+
 /// The kernel renders `/proc/<pid>/exe` relative to the process's own mount
 /// namespace. Any user who can create one (`unshare -rm`, a container) can
 /// mount their own bytes at `/usr/bin/curl` and present that path, which then
 /// matched every path-only rule for the host's curl and passed as root-sealed
 /// in prompt binding. So a path that names a different file here is not this
-/// image's identity. A path the daemon cannot stat at all (a Flatpak `/app`
-/// path, a home directory behind `ProtectHome`, a replaced image's
-/// " (deleted)" name) names nothing here and is left as is.
-fn path_names_image(path: &Path, key: &ImageKey) -> bool {
-    fs::metadata(path).map_or(true, |m| (m.dev(), m.ino()) == (key.0, key.1))
+/// image's identity. A path the daemon cannot stat (a Flatpak `/app` path, a
+/// home directory behind `ProtectHome`, a replaced image's " (deleted)" name,
+/// a file absent from the host) is [`PathView::Hidden`]: kept for display and
+/// for rules that do not need it confirmed.
+fn path_view(path: &Path, key: &ImageKey) -> PathView {
+    match fs::metadata(path) {
+        Ok(m) if (m.dev(), m.ino()) == (key.0, key.1) => PathView::Image,
+        Ok(_) => PathView::OtherFile,
+        Err(_) => PathView::Hidden,
+    }
+}
+
+/// The host's mount namespace: pid 1's.
+const HOST_MOUNT_NS: &str = "/proc/1/ns/mnt";
+
+/// Whether two `/proc/<pid>/ns/*` links name the same namespace. False when
+/// either cannot be read.
+fn same_namespace(a: &Path, b: &Path) -> bool {
+    match (fs::read_link(a), fs::read_link(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Whether `pid` runs in the daemon's user namespace. False when either link
 /// cannot be read.
 fn in_our_user_namespace(pid: u32) -> bool {
-    match (
-        fs::read_link(format!("/proc/{pid}/ns/user")),
-        fs::read_link("/proc/self/ns/user"),
-    ) {
-        (Ok(theirs), Ok(ours)) => theirs == ours,
-        _ => false,
-    }
+    same_namespace(
+        Path::new(&format!("/proc/{pid}/ns/user")),
+        Path::new("/proc/self/ns/user"),
+    )
 }
 
 fn image_key(meta: &fs::Metadata) -> ImageKey {
@@ -1640,18 +1687,26 @@ mod tests {
         fs::write(&second, b"another image").unwrap();
         symlink(&first, &link).unwrap();
 
-        let (path, digest, unlinked) = MappedImage::open(&link).unwrap().finish(&link).unwrap();
-        assert_eq!(path, first);
-        assert!(!unlinked);
+        let identity = MappedImage::open(&link)
+            .unwrap()
+            .finish(&link, HOST_MOUNT_NS)
+            .unwrap();
+        assert_eq!(identity.path, first);
+        assert!(!identity.unlinked);
+        assert!(identity.confirmed, "the path names the image here");
         assert_eq!(
-            digest.as_deref(),
+            identity.sha256.as_deref(),
             Some("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
         );
 
         let image = MappedImage::open(&link).unwrap();
         fs::remove_file(&link).unwrap();
         symlink(&second, &link).unwrap();
-        assert_eq!(image.finish(&link), None, "mixed image identity is unknown");
+        assert_eq!(
+            image.finish(&link, HOST_MOUNT_NS),
+            None,
+            "mixed image identity is unknown"
+        );
     }
 
     #[test]
@@ -1822,12 +1877,94 @@ mod tests {
         fs::write(&host, b"host image").unwrap();
         fs::write(&mounted, b"namespace image").unwrap();
         let mounted_key = image_key(&fs::metadata(&mounted).unwrap());
-        assert!(!path_names_image(&host, &mounted_key));
-        assert!(path_names_image(&mounted, &mounted_key));
-        assert!(
-            path_names_image(&dir.path().join("absent"), &mounted_key),
+        assert_eq!(path_view(&host, &mounted_key), PathView::OtherFile);
+        assert_eq!(path_view(&mounted, &mounted_key), PathView::Image);
+        assert_eq!(
+            path_view(&dir.path().join("absent"), &mounted_key),
+            PathView::Hidden,
             "a path invisible here cannot be judged"
         );
+    }
+
+    #[test]
+    fn an_absent_path_is_confirmed_only_in_the_host_mount_namespace() {
+        // A user mounts a tmpfs over a directory in a mount namespace of their
+        // own and runs a copy of sleep from it. The path reads like a host
+        // path, but nothing is there on the host. Our own mount namespace
+        // stands in for the host's, which tests cannot read.
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Command, Stdio};
+        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let ours = "/proc/self/ns/mnt";
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("sleep");
+        let mut child = Command::new("unshare")
+            .args(["-rm", "sh", "-c"])
+            .arg(r#"mount -t tmpfs tmpfs "$0" && cp "$1" "$0/sleep" && echo ready && exec "$0/sleep" 30"#)
+            .arg(dir.path())
+            .arg(sleep)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        let _ = BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready);
+        if ready.trim() != "ready" {
+            let _ = child.wait();
+            return; // no unprivileged user namespaces here
+        }
+        let link = PathBuf::from(format!("/proc/{}/exe", child.id()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_link(&link).ok().as_deref() != Some(&image) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let foreign = MappedImage::open(&link).and_then(|i| i.finish(&link, ours));
+        let resolved = resolve(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            !image.exists(),
+            "the copy exists only in the child's namespace"
+        );
+        let foreign = foreign.expect("the image is readable through /proc");
+        assert_eq!(foreign.path, image, "the path is kept for display");
+        assert!(!foreign.confirmed);
+        assert_eq!(resolved.exe, image);
+        assert!(!resolved.exe_confirmed);
+
+        // The same kind of path in our own namespace is confirmed: here the
+        // upgraded image of a running program, which no longer has a name.
+        let copy = dir.path().join("upgraded");
+        fs::copy(sleep, &copy).unwrap();
+        let mut child = (0..20)
+            .find_map(|_| match Command::new(&copy).arg("30").spawn() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    None
+                }
+                other => Some(other),
+            })
+            .unwrap()
+            .unwrap();
+        let link = PathBuf::from(format!("/proc/{}/exe", child.id()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_link(&link).ok().as_deref() != Some(&copy) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_file(&copy).unwrap();
+        let own = MappedImage::open(&link).and_then(|i| i.finish(&link, ours));
+        let _ = child.kill();
+        let _ = child.wait();
+        let own = own.expect("the image is readable through /proc");
+        assert!(own.unlinked);
+        assert!(own.confirmed);
     }
 
     #[test]
