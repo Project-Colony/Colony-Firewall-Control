@@ -1,8 +1,11 @@
 # Keep the fail-closed NFQUEUE table installed across daemon restarts and stops.
 # Load before the daemon, including when its initialization fails.
 #
-# To remove filtering, `systemctl disable --now colony-firewall-nft` (add
-# colony-firewalld to keep it off: starting the daemon loads the table again).
+# To remove filtering, `systemctl disable --now colony-firewall-nft
+# colony-firewalld` (starting the daemon loads the table again), plus
+# colony-firewall-nft-inbound if inbound filtering was enabled: that unit
+# starts the daemon at boot, and its table drops new inbound flows while no
+# daemon listens.
 # disable drops the network managers' Requires= before the stop. A plain stop
 # or restart propagates through that Requires= to NetworkManager and
 # systemd-networkd, and restart also leaves a moment without the table:
