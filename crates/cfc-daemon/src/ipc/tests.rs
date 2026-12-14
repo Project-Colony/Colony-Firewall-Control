@@ -832,19 +832,23 @@ async fn a_prompt_answer_customized_to_every_program_needs_polkit() {
     assert_eq!(svc.engine.rule_count(), 0);
 }
 
-/// Journal lines written while `body` runs on this thread.
-///
-/// One process-wide subscriber writes to a per-thread buffer. A
-/// thread-local subscriber would race the other tests: tracing caches
-/// whether a call site is enabled when another thread hits it first.
-async fn journal_of<F: std::future::Future>(body: F) -> (F::Output, String) {
-    thread_local! {
-        static CAPTURE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    struct ThisThread;
-    impl std::io::Write for ThisThread {
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Every journal line of every thread, for writes logged on the blocking
+/// pool. Tests pick their own lines by a unique id.
+static EVERY_THREAD: parking_lot::Mutex<Vec<u8>> = parking_lot::Mutex::new(Vec::new());
+
+/// One process-wide subscriber writing to a per-thread buffer and to
+/// [`EVERY_THREAD`]. A thread-local subscriber would race the other
+/// tests: tracing caches whether a call site is enabled when another
+/// thread hits it first.
+fn capture_journal() {
+    struct Capture;
+    impl std::io::Write for Capture {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             CAPTURE.with(|capture| capture.borrow_mut().extend_from_slice(bytes));
+            EVERY_THREAD.lock().extend_from_slice(bytes);
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -855,14 +859,63 @@ async fn journal_of<F: std::future::Future>(body: F) -> (F::Output, String) {
     INSTALL.call_once(|| {
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
-            .with_writer(|| ThisThread)
+            .with_writer(|| Capture)
             .finish();
         tracing::subscriber::set_global_default(subscriber).expect("no other subscriber");
     });
+}
+
+/// Journal lines written while `body` runs on this thread.
+async fn journal_of<F: std::future::Future>(body: F) -> (F::Output, String) {
+    capture_journal();
     CAPTURE.with(|capture| capture.borrow_mut().clear());
     let output = body.await;
     let text = CAPTURE.with(|capture| String::from_utf8(capture.take()).unwrap());
     (output, text)
+}
+
+#[tokio::test]
+async fn a_delete_is_logged_when_the_client_hangs_up_during_the_write() {
+    use std::future::Future as _;
+    capture_journal();
+    let svc = service(true);
+    let root = peer(0, 0, 1);
+    let id = svc
+        .upsert_rule(request(
+            UpsertRuleRequest {
+                rule: Some(rule_pb()),
+            },
+            root,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    // Held here, the mutation lock parks the write on the blocking pool.
+    let lock = svc.engine.lock_mutations();
+    let mut call = Box::pin(svc.delete_rule(request(DeleteRuleRequest { id: id.clone() }, root)));
+    // Polled once by hand: an await here would hold the lock across it.
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(
+        call.as_mut().poll(&mut cx).is_pending(),
+        "the write waits for the lock"
+    );
+    drop(call); // the client hung up
+    drop(lock);
+    for _ in 0..400 {
+        if svc.engine.rule_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(svc.engine.rule_count(), 0, "the write ran to its end");
+    let journal = String::from_utf8_lossy(&EVERY_THREAD.lock()).into_owned();
+    assert!(
+        journal
+            .lines()
+            .any(|line| line.contains("rule delete") && line.contains(&id)),
+        "no audit line for {id}"
+    );
 }
 
 #[tokio::test]
@@ -874,13 +927,19 @@ async fn an_applied_answer_is_logged_even_when_its_rule_is_refused() {
     req.get_mut().persist_scope = allow_pb(None, true).scope;
     let (reply, journal) = journal_of(svc.submit_verdict(req)).await;
     assert!(reply.unwrap().into_inner().accepted);
-    let line = journal
-        .lines()
-        .find(|line| line.contains("verdict submitted"))
-        .unwrap_or_else(|| panic!("no audit line in:\n{journal}"));
-    assert!(line.contains("prompt_id=5"), "{line}");
-    assert!(line.contains("action=Allow"), "{line}");
-    assert!(line.contains(crate::polkit::GENERIC_ALLOW), "{line}");
+    let line = |message: &str| {
+        journal
+            .lines()
+            .find(|line| line.contains(message))
+            .unwrap_or_else(|| panic!("no {message:?} line in:\n{journal}"))
+    };
+    let applied = line("verdict submitted");
+    assert!(applied.contains("prompt_id=5"), "{applied}");
+    assert!(applied.contains("action=Allow"), "{applied}");
+    assert!(applied.contains("outcome=\"accepted\""), "{applied}");
+    let refused = line("prompt rule not stored");
+    assert!(refused.contains("prompt_id=5"), "{refused}");
+    assert!(refused.contains(crate::polkit::GENERIC_ALLOW), "{refused}");
 }
 
 #[tokio::test]

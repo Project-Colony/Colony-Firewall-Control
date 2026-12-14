@@ -1126,10 +1126,23 @@ impl FirewallService {
             String::new()
         };
         let id = rule.id;
+        let prompt_id = req.prompt_id.clone();
         self.mutate(move |engine, store| {
             store
                 .upsert(&rule)
                 .map_err(|e| Status::internal(e.to_string()))?;
+            // Logged with the write: a client that hangs up now drops the
+            // handler, not this blocking task.
+            info!(
+                rpc = "SubmitVerdict",
+                peer_uid = peer.uid,
+                peer_pid = ?peer.pid,
+                prompt_id = %prompt_id,
+                rule_id = %rule.id,
+                action = ?rule.action,
+                duration = ?rule.duration,
+                "prompt rule stored"
+            );
             engine.upsert_rule(rule);
             Ok(())
         })
@@ -1266,6 +1279,19 @@ impl Firewall for FirewallService {
         if let Some(id) = numeric_id {
             self.audience.forget(id);
         }
+        // Logged before any await: the persist below can wait minutes on a
+        // polkit dialog, and a client that hangs up meanwhile drops this
+        // handler. The standing rule gets its own line.
+        info!(
+            rpc = "SubmitVerdict",
+            peer_uid = peer.uid,
+            peer_pid = ?peer.pid,
+            prompt_id = %req.prompt_id,
+            action = ?action,
+            persist_requested = req.persist_scope.is_some(),
+            outcome = if accepted { "accepted" } else { "no-such-prompt" },
+            "verdict submitted"
+        );
 
         let persisted = match (binding, req.persist_scope.take()) {
             (Some(binding), Some(scope)) => {
@@ -1285,29 +1311,25 @@ impl Firewall for FirewallService {
         // wrong.
         let (persisted_rule, persist_note, persist_error) = match persisted {
             Some(Ok((id, note))) => (Some(id), note, String::new()),
-            Some(Err(error)) => (
-                None,
-                String::new(),
-                format!(
-                    "the verdict was applied, but the standing rule could not be saved: {error}"
-                ),
-            ),
+            Some(Err(error)) => {
+                warn!(
+                    rpc = "SubmitVerdict",
+                    peer_uid = peer.uid,
+                    peer_pid = ?peer.pid,
+                    prompt_id = %req.prompt_id,
+                    persist_error = error.as_str(),
+                    "prompt rule not stored"
+                );
+                (
+                    None,
+                    String::new(),
+                    format!(
+                        "the verdict was applied, but the standing rule could not be saved: {error}"
+                    ),
+                )
+            }
             None => (None, String::new(), String::new()),
         };
-
-        // Every answer that reached the router is logged here, whichever
-        // check stopped its standing rule.
-        info!(
-            rpc = "SubmitVerdict",
-            peer_uid = peer.uid,
-            peer_pid = ?peer.pid,
-            prompt_id = %req.prompt_id,
-            action = ?action,
-            persisted_rule = ?persisted_rule,
-            persist_error = persist_error.as_str(),
-            outcome = if accepted { "accepted" } else { "no-such-prompt" },
-            "verdict submitted"
-        );
 
         Ok(Response::new(VerdictResponse {
             accepted,
@@ -1376,17 +1398,19 @@ impl Firewall for FirewallService {
                 if deleted {
                     engine.remove_rule(id);
                 }
+                // Logged with the write: a client that hangs up now drops the
+                // handler, not this blocking task.
+                info!(
+                    rpc = "DeleteRule",
+                    peer_uid = peer.uid,
+                    peer_pid = ?peer.pid,
+                    rule_id = %id_str,
+                    outcome = if deleted { "deleted" } else { "not-found" },
+                    "rule delete"
+                );
                 Ok(deleted)
             })
             .await?;
-        info!(
-            rpc = "DeleteRule",
-            peer_uid = peer.uid,
-            peer_pid = ?peer.pid,
-            rule_id = %id_str,
-            outcome = if deleted { "deleted" } else { "not-found" },
-            "rule delete"
-        );
         Ok(Response::new(DeleteRuleResponse { deleted }))
     }
 
