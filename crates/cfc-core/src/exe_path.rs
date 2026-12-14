@@ -261,7 +261,6 @@ pub fn file_is_sealed(uid: u32, mode: u32) -> bool {
 /// user can make. Callers:
 /// * the CLI's confinement gate, for its manifests under `/run` (a `nosuid`
 ///   tmpfs) and the launcher binary;
-/// * the CLI's `--pin-hash` hint;
 /// * the daemon's flow key for an image with no digest (`nfqueue`).
 ///
 /// Errors are the caller's to interpret: a path that cannot even be stat'd
