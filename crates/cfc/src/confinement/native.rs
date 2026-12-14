@@ -418,7 +418,7 @@ mod platform {
         #[test]
         fn service_attestation_refuses_any_changed_or_missing_property() {
             let unit = "cfc-app-0123456789abcdef0123456789abcdef.service";
-            let user = "cfc_0123456789abcdef012345678";
+            let user = "cfc_0123456789abcdef0123456789a";
             let exe = fs::read_link("/proc/self/exe").unwrap();
             let exe = exe.to_str().unwrap();
             let mut fixture = Map::new();
