@@ -39,7 +39,7 @@ const READ_ONLY: &str = "read-only access: the caller did not seal itself at sta
 
 /// How the daemon refuses an answer to a prompt it no longer lists for the
 /// caller, after another UI answered it first: `submit_verdict` in ipc/mod.rs.
-const NOT_DELIVERED: &str = "this prompt was not delivered to you";
+const NOT_DELIVERED: &str = cfc_proto::PROMPT_NOT_DELIVERED_DENIAL;
 
 #[derive(Default)]
 struct FakeDaemon {

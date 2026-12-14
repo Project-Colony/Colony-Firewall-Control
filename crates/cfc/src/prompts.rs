@@ -504,11 +504,6 @@ enum Handled {
     NotDelivered,
 }
 
-/// The daemon's refusal of an answer to one prompt it has no delivery record
-/// for, usually because another UI answered it first (`submit_verdict` in
-/// cfc-daemon's ipc/mod.rs). An authorization refusal carries another reason.
-const NOT_DELIVERED_TO_YOU: &str = "this prompt was not delivered to you";
-
 /// Handles one prompt.
 #[allow(clippy::too_many_arguments)]
 async fn handle_prompt(
@@ -658,7 +653,7 @@ fn settle(
     match answer {
         Ok(accepted) => report(ev, action, accepted, format)?,
         // Refused for this prompt only; the next one may be answered.
-        Err(ClientError::Denied(reason)) if reason == NOT_DELIVERED_TO_YOU => {
+        Err(ClientError::Denied(reason)) if reason == cfc_client::PROMPT_NOT_DELIVERED_DENIAL => {
             eprintln!("  refused: {reason}");
             report(ev, action, false, format)?;
         }
