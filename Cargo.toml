@@ -82,7 +82,7 @@ procfs = "0.18.0"
 dns-lookup = "4.0.2"
 
 # Process / system
-nix = { version = "0.32.0", features = ["process", "user", "signal"] }
+nix = { version = "0.32.0", features = ["process", "user", "signal", "net"] }
 libc = "0.2.191"
 # Raw sockets for the daemon's refusals. Already in the graph through tokio,
 # hyper-util and dns-lookup; "all" is what hyper-util builds it with.

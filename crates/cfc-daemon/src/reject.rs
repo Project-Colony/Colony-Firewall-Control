@@ -787,47 +787,23 @@ fn refusal_scope(conn: &Connection, held: impl FnOnce() -> HeldAddresses) -> Opt
 /// A failure is logged and yields an empty list, so only loopback counts as
 /// ours and every other refusal degrades to a drop.
 fn held_addresses() -> HeldAddresses {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs stores a list head in `head`, freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        debug!(
-            "reject: listing local addresses failed: {}",
-            std::io::Error::last_os_error()
-        );
-        return Vec::new();
-    }
-    let mut held = Vec::new();
-    let mut node = head;
-    // SAFETY: `node` is null or an element of the list getifaddrs returned,
-    // which lives until freeifaddrs below.
-    while let Some(ifa) = unsafe { node.as_ref() } {
-        if !ifa.ifa_addr.is_null() {
-            // SAFETY: a non-null ifa_addr points at a sockaddr whose family
-            // field names the sockaddr_* behind it; read_unaligned does not
-            // assume the allocation is aligned for the larger type.
-            match i32::from(unsafe { (*ifa.ifa_addr).sa_family }) {
-                libc::AF_INET => {
-                    let sin = unsafe {
-                        std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>())
-                    };
-                    held.push((IpAddr::from(sin.sin_addr.s_addr.to_ne_bytes()), 0));
-                }
-                libc::AF_INET6 => {
-                    let sin6 = unsafe {
-                        std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>())
-                    };
-                    // glibc and musl fill the scope for link-local
-                    // addresses only.
-                    held.push((IpAddr::from(sin6.sin6_addr.s6_addr), sin6.sin6_scope_id));
-                }
-                _ => {}
-            }
+    let addrs = match nix::ifaddrs::getifaddrs() {
+        Ok(addrs) => addrs,
+        Err(e) => {
+            debug!("reject: listing local addresses failed: {e}");
+            return Vec::new();
         }
-        node = ifa.ifa_next;
-    }
-    // SAFETY: `head` came from a successful getifaddrs and is freed once.
-    unsafe { libc::freeifaddrs(head) };
-    held
+    };
+    addrs
+        .filter_map(|ifa| ifa.address)
+        .filter_map(|sa| match sa.as_sockaddr_in() {
+            Some(v4) => Some((IpAddr::V4(v4.ip()), 0)),
+            // glibc and musl fill the scope for link-local addresses only.
+            None => sa
+                .as_sockaddr_in6()
+                .map(|v6| (IpAddr::V6(v6.ip()), v6.scope_id())),
+        })
+        .collect()
 }
 
 /// A token bucket, monotonic and lock-light.
