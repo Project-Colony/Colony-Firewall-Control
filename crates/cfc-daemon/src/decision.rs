@@ -216,8 +216,14 @@ impl Engine {
     ///   match and it matches everything below it would have.
     ///
     /// A rule the caller cannot evaluate - see
-    /// [`RuleScope::undecidable_for`] - also ends the walk with `None`, for
-    /// the same reason: it might have been the one that mattered.
+    /// [`RuleScope::undecidable_for`] - is handled the way `lookup` handles
+    /// it. An undecidable Allow ends the walk with `None`: it might have
+    /// been the one that mattered. An undecidable Deny or Reject is walked
+    /// past and remembered; a refusal found below it answers, since either
+    /// way the process is refused, and anything else gives `None`. Every
+    /// kernel writer evaluates without a digest, so returning `None` on an
+    /// exe-less `deny --sha256` (a hash blocklist entry) switched off
+    /// in-kernel enforcement of every program Deny ranked below it.
     ///
     /// An Allow that names no program is walked past, because `lookup` lets a
     /// program Deny or Reject below it win anyway. The first other rule that
@@ -231,6 +237,7 @@ impl Engine {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let rules = self.inner.rules.read();
         let mut saw_generic_allow = false;
+        let mut maybe_closed = false;
         for rule in rules
             .rules
             .iter()
@@ -253,7 +260,11 @@ impl Engine {
                 continue;
             }
             if rule.scope.undecidable_for(proc) || rule.is_unconfirmed_path_allow(proc) {
-                return None;
+                if rule.action == cfc_core::Action::Allow {
+                    return None;
+                }
+                maybe_closed = true;
+                continue;
             }
             if !rule.scope.matches_process(proc) {
                 continue;
@@ -265,7 +276,10 @@ impl Engine {
             if saw_generic_allow && !is_program_refusal(rule) {
                 return None;
             }
-            return (!rule.scope.constrains_destination()).then_some(rule.action);
+            // A refusal passed above could override an Allow found here.
+            return (!rule.scope.constrains_destination())
+                .then_some(rule.action)
+                .filter(|a| *a != cfc_core::Action::Allow || !maybe_closed);
         }
         None
     }
@@ -647,6 +661,46 @@ mod tests {
             engine.peek(&conn(443), &p),
             Decision::NeedsPrompt { undecided: Some(id), .. } if id == blocklist.id
         ));
+    }
+
+    #[test]
+    fn an_older_digest_blocklist_does_not_switch_off_kernel_program_denies() {
+        // The blocklist entry was imported first, so it ranks ahead of
+        // `deny --exe slack` at equal specificity. The kernel writers never
+        // have a digest, so it is undecidable for every process.
+        let slack = "/usr/lib/slack/slack";
+        let mut digest = RuleScope::any();
+        digest.exe_sha256 = Some("bb".repeat(32));
+        let blocklist = Rule::new("blocklist".to_string(), Action::Deny, digest);
+        let mut deny_slack = exe_rule("deny-slack", slack, Action::Deny);
+        deny_slack.created_at = blocklist.created_at + chrono::Duration::seconds(1);
+        let p = proc(slack);
+        let engine = engine_with(vec![blocklist.clone(), deny_slack.clone()]);
+        assert_eq!(engine.inner.rules.read().rules[0].id, blocklist.id);
+        assert!(engine.denies_process_wide(&p));
+        // The packet path agrees.
+        assert!(matches!(
+            engine.peek(&conn(443), &p),
+            Decision::Resolved(v) if v.source == VerdictSource::Rule(deny_slack.id)
+        ));
+
+        // The same holds under a generic Allow ranked above both.
+        let engine = engine_with(vec![
+            blocklist.clone(),
+            allow_tcp_port_rule(443),
+            deny_slack.clone(),
+        ]);
+        assert!(engine.denies_process_wide(&p));
+
+        // A program Allow below the undecided refusal does not answer: if
+        // the digest matched, the process is refused.
+        let mut allow_slack = exe_rule("allow-slack", slack, Action::Allow);
+        allow_slack.created_at = deny_slack.created_at;
+        let engine = engine_with(vec![blocklist.clone(), allow_slack]);
+        assert_eq!(engine.process_wide_action(&p), None);
+
+        // Nothing below it: no answer.
+        assert_eq!(engine_with(vec![blocklist]).process_wide_action(&p), None);
     }
 
     #[test]
