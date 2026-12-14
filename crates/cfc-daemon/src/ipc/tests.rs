@@ -1039,6 +1039,57 @@ fn pause_never_resolves_to_forever() {
 }
 
 #[test]
+fn a_pause_ends_at_its_wall_clock_deadline_or_its_awake_time() {
+    let ten_min = std::time::Duration::from_secs(600);
+    let two_min = std::time::Duration::from_secs(120);
+    // Suspended for hours after two awake minutes: the deadline passed.
+    assert!(pause_is_over(50_000, 40_000, two_min, ten_min));
+    // Awake and before the deadline.
+    assert!(!pause_is_over(30_000, 40_000, two_min, ten_min));
+    // The wall clock was set back: the awake time still ends it.
+    assert!(pause_is_over(0, 40_000, ten_min, ten_min));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_whose_deadline_passed_during_suspend_ends_on_wake() {
+    let svc = service(true);
+    svc.set_paused(request(
+        SetPausedRequest {
+            paused: true,
+            duration_secs: 600,
+        },
+        peer(0, 0, 1),
+    ))
+    .await
+    .unwrap();
+    // tokio's clock does not move during suspend; the wall clock does.
+    // Stand in for that by moving the deadline into the past.
+    let now = chrono::Utc::now().timestamp_millis();
+    svc.resume_at_ms.store(now - 1, Ordering::Relaxed);
+    tokio::time::sleep(PAUSE_CHECK_EVERY * 2).await;
+    assert!(!svc.stats.is_paused(), "ended within a second of waking");
+    assert_eq!(svc.resume_at_ms.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_still_ends_after_its_awake_time() {
+    let svc = service(true);
+    svc.set_paused(request(
+        SetPausedRequest {
+            paused: true,
+            duration_secs: 30,
+        },
+        peer(0, 0, 1),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(29)).await;
+    assert!(svc.stats.is_paused());
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(!svc.stats.is_paused());
+}
+
+#[test]
 fn clamping_is_detectable_for_the_warning() {
     assert!(requested_pause_secs(u32::MAX, 600) > resolve_pause_secs(u32::MAX, 600));
     assert_eq!(requested_pause_secs(45, 600), resolve_pause_secs(45, 600));

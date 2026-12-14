@@ -210,6 +210,9 @@ use cfc_proto::v1::{
 /// is "stop filtering", so it must always end by itself.
 const MAX_PAUSE_SECS: u64 = 24 * 60 * 60;
 
+/// How often a running pause compares the wall clock with its deadline.
+const PAUSE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How long the daemon may see zero packets before `enforcing` flips false.
 const ENFORCING_GRACE_SECS: u64 = 60;
 
@@ -1549,17 +1552,35 @@ impl Firewall for FirewallService {
 
         // Safety net: a pause must always end. The generation check makes
         // this a no-op if the user toggles again before the timer fires.
+        //
+        // tokio's clock stops while the machine is suspended, so one sleep
+        // for the whole pause outlived the deadline clients were shown by
+        // the time spent asleep: a laptop closed two minutes into a ten
+        // minute pause woke up still paused. The timer wakes every second
+        // and ends the pause at the wall-clock deadline, or once the granted
+        // awake time has passed, which bounds a wall clock set back.
         let stats = self.stats.clone();
         let resume_cell = self.resume_at_ms.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-            if stats.pause_generation() == generation && stats.is_paused() {
-                stats.set_paused(false);
-                resume_cell.store(0, Ordering::Relaxed);
-                info!(
-                    after_secs = secs,
-                    generation, "auto-resumed enforcing after pause expired"
-                );
+            let started = tokio::time::Instant::now();
+            let granted = std::time::Duration::from_secs(secs);
+            loop {
+                let left = granted.saturating_sub(started.elapsed());
+                tokio::time::sleep(left.min(PAUSE_CHECK_EVERY)).await;
+                if stats.pause_generation() != generation || !stats.is_paused() {
+                    return;
+                }
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let deadline_ms = resume_cell.load(Ordering::Relaxed);
+                if pause_is_over(now_ms, deadline_ms, started.elapsed(), granted) {
+                    stats.set_paused(false);
+                    resume_cell.store(0, Ordering::Relaxed);
+                    info!(
+                        after_secs = secs,
+                        generation, "auto-resumed enforcing after pause expired"
+                    );
+                    return;
+                }
             }
         });
 
@@ -1640,6 +1661,17 @@ fn requested_pause_secs(duration_secs: u32, default_secs: u64) -> u64 {
     } else {
         duration_secs as u64
     }
+}
+
+/// Whether a pause has ended: its wall-clock deadline has passed, or it has
+/// had all the awake time it was granted.
+fn pause_is_over(
+    now_ms: i64,
+    deadline_ms: i64,
+    awake: std::time::Duration,
+    granted: std::time::Duration,
+) -> bool {
+    now_ms >= deadline_ms || awake >= granted
 }
 
 /// Effective pause length. 0 means "daemon default"; a zero or absurd
