@@ -151,10 +151,138 @@ fn service_with(require_group: bool, polkit: PolkitCheck) -> FirewallService {
         },
         polkit,
         audience: Arc::new(PromptAudience::default()),
+        streams: Quota::new("subscription", MAX_STREAMS_PER_UID, MAX_STREAMS),
         resume_at_ms: Arc::new(AtomicI64::new(0)),
         pause_default_secs: 600,
         dry_run: true,
     }
+}
+
+// -- resource caps -------------------------------------------------------
+
+#[test]
+fn a_quota_caps_each_uid_and_the_total_and_frees_on_drop() {
+    let quota = Quota::new("test slot", 2, 3);
+    let a1 = quota.acquire(1000).unwrap();
+    let _a2 = quota.acquire(1000).unwrap();
+    assert!(quota.acquire(1000).is_none(), "uid 1000's share is used");
+    let _b1 = quota.acquire(1001).unwrap();
+    assert!(quota.acquire(1002).is_none(), "the total is used");
+    drop(a1);
+    assert!(
+        quota.acquire(1002).is_some(),
+        "a dropped slot is free again"
+    );
+    assert_eq!(quota.held.lock().0.get(&1002), None, "and that one too");
+}
+
+#[tokio::test]
+async fn subscriptions_are_capped_per_uid_but_never_for_root() {
+    let svc = service(true);
+    let watcher = peer(1000, GROUP_GID, 5);
+    let mut open = Vec::new();
+    for _ in 0..MAX_STREAMS_PER_UID {
+        open.push(
+            svc.stream_connections(request(SubscribeRequest::default(), watcher))
+                .await
+                .unwrap()
+                .into_inner(),
+        );
+    }
+    for status in [
+        svc.stream_connections(request(SubscribeRequest::default(), watcher))
+            .await
+            .unwrap_err(),
+        svc.stream_prompts(request(SubscribeRequest::default(), watcher))
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    }
+    for who in [peer(0, 0, 1), peer(OWN_UID, OWN_UID, 2)] {
+        svc.stream_prompts(request(SubscribeRequest::default(), who))
+            .await
+            .unwrap();
+    }
+
+    // A client that hangs up gives its slot back without waiting for an
+    // event.
+    drop(open.pop());
+    let mut reopened = None;
+    for _ in 0..1000 {
+        if let Ok(stream) = svc
+            .stream_connections(request(SubscribeRequest::default(), watcher))
+            .await
+        {
+            reopened = Some(stream);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(reopened.is_some());
+}
+
+/// A uid that is neither root nor the test's own, so the connection cap
+/// applies to the test process.
+const CAPPED_OWN_UID: u32 = 4_000_000_000;
+
+#[tokio::test]
+async fn connections_past_the_uid_cap_are_dropped() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let connections = Quota::new("connection", 2, 8);
+    let mut clients = Vec::new();
+    let mut admitted = Vec::new();
+    for _ in 0..3 {
+        let (server, client) = tokio::net::UnixStream::pair().unwrap();
+        clients.push(client);
+        admitted.push(admit(Ok(server), &connections, CAPPED_OWN_UID).await);
+    }
+    assert!(admitted[0].as_ref().is_some_and(Result::is_ok));
+    assert!(admitted[1].as_ref().is_some_and(Result::is_ok));
+    assert!(admitted[2].is_none(), "the third connection is dropped");
+
+    // Privileged: the daemon's own uid is never counted.
+    let (server, _client) = tokio::net::UnixStream::pair().unwrap();
+    let own = nix::unistd::geteuid().as_raw();
+    assert!(admit(Ok(server), &connections, own)
+        .await
+        .is_some_and(|r| r.is_ok()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn running_out_of_descriptors_pauses_accepts() {
+    let connections = Quota::new("connection", 2, 8);
+    let started = tokio::time::Instant::now();
+    let starved = std::io::Error::from_raw_os_error(libc::EMFILE);
+    assert!(admit(Err(starved), &connections, 0).await.is_none());
+    assert!(started.elapsed() >= ACCEPT_BACKOFF);
+    let other = std::io::Error::from_raw_os_error(libc::ECONNABORTED);
+    assert!(admit(Err(other), &connections, 0)
+        .await
+        .is_some_and(|r| r.is_err()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_never_speaks_is_disconnected() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let connections = Quota::new("connection", 2, 8);
+    let own = nix::unistd::geteuid().as_raw();
+
+    let (server, _silent) = tokio::net::UnixStream::pair().unwrap();
+    let mut stream = PeerStream::new(server, &connections, own).unwrap().unwrap();
+    let error = stream.read(&mut [0; 64]).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+
+    // A client that sent its preface is never timed out.
+    let (server, mut speaking) = tokio::net::UnixStream::pair().unwrap();
+    let mut stream = PeerStream::new(server, &connections, own).unwrap().unwrap();
+    speaking.write_all(&[b'P'; GREETING_BYTES]).await.unwrap();
+    let mut preface = [0; GREETING_BYTES];
+    stream.read_exact(&mut preface).await.unwrap();
+    let idle = tokio::time::timeout(GREETING_TIMEOUT * 6, stream.read(&mut [0; 64])).await;
+    assert!(idle.is_err(), "still waiting for data, not timed out");
 }
 
 fn peer(uid: u32, gid: u32, pid: i32) -> PeerId {

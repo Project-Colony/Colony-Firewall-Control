@@ -239,6 +239,113 @@ const EVENT_DROP_LOG_EVERY: u64 = 1000;
 /// this only ever holds live entries plus a little slack.
 const AUDIENCE_CAP: usize = 4096;
 
+/// Open control connections one non-root uid may hold, and all non-root uids
+/// together. The unit runs with the default soft limit of 1024 descriptors;
+/// the total leaves most of them to the datapath, the store and `/proc`
+/// reads. An app, a tray and a few `cfc` calls need well under ten.
+const MAX_CONNECTIONS_PER_UID: usize = 32;
+const MAX_CONNECTIONS: usize = 256;
+/// Open `StreamPrompts` and `StreamConnections` subscriptions one non-root
+/// uid may hold, and all non-root uids together. Each holds a task, a queue
+/// of up to 256 events and an HTTP/2 send buffer.
+const MAX_STREAMS_PER_UID: usize = 16;
+const MAX_STREAMS: usize = 256;
+/// Concurrent HTTP/2 streams on one connection. tonic leaves it unlimited.
+const MAX_STREAMS_PER_CONNECTION: u32 = 32;
+/// A client must send the HTTP/2 connection preface (24 bytes) within this
+/// time, or its connection is closed. Otherwise a socket that connects and
+/// says nothing holds a descriptor and a slot for good.
+const GREETING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const GREETING_BYTES: usize = 24;
+/// Pause before accepting again when the daemon is out of descriptors. The
+/// listener stays readable while connections wait in the backlog, so an
+/// immediate retry fails at once and spins a worker.
+const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+// ---------------------------------------------------------------------------
+// Per-uid resource caps
+// ---------------------------------------------------------------------------
+
+/// Counts something the daemon holds for its peers (connections, streams),
+/// capped per uid and in total. Callers do not take a slot for root or the
+/// daemon's own uid (see [`privileged`]), so the root CLI always gets in.
+///
+/// A hostile program can still use up its own uid's share and lock that
+/// user's app out. It can no longer exhaust the daemon's descriptors or
+/// memory, or lock out root and other users.
+struct Quota {
+    what: &'static str,
+    per_uid: usize,
+    total: usize,
+    /// Slots held per uid, and their sum.
+    held: Mutex<(HashMap<u32, usize>, usize)>,
+    refused: AtomicU64,
+}
+
+impl Quota {
+    fn new(what: &'static str, per_uid: usize, total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            what,
+            per_uid,
+            total,
+            held: Mutex::new((HashMap::new(), 0)),
+            refused: AtomicU64::new(0),
+        })
+    }
+
+    /// A slot for `uid`, or `None` (logged) when its share or the total is
+    /// used up.
+    fn acquire(self: &Arc<Self>, uid: u32) -> Option<QuotaSlot> {
+        let mut held = self.held.lock();
+        let (by_uid, total) = &mut *held;
+        let mine = by_uid.get(&uid).copied().unwrap_or(0);
+        if mine >= self.per_uid || *total >= self.total {
+            drop(held);
+            // Every 100th, not every one: a refusal loop must not flood the
+            // journal.
+            let refused = self.refused.fetch_add(1, Ordering::Relaxed);
+            if refused.is_multiple_of(100) {
+                warn!(
+                    peer_uid = uid,
+                    held_by_uid = mine,
+                    per_uid = self.per_uid,
+                    total = self.total,
+                    refused = refused + 1,
+                    "refusing a {}: the cap is reached",
+                    self.what
+                );
+            }
+            return None;
+        }
+        by_uid.insert(uid, mine + 1);
+        *total += 1;
+        Some(QuotaSlot {
+            quota: self.clone(),
+            uid,
+        })
+    }
+}
+
+/// One slot of a [`Quota`], given back on drop.
+struct QuotaSlot {
+    quota: Arc<Quota>,
+    uid: u32,
+}
+
+impl Drop for QuotaSlot {
+    fn drop(&mut self) {
+        let mut held = self.quota.held.lock();
+        let (by_uid, total) = &mut *held;
+        if let Some(n) = by_uid.get_mut(&self.uid) {
+            *n -= 1;
+            if *n == 0 {
+                by_uid.remove(&self.uid);
+            }
+        }
+        *total -= 1;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Peer identity and authorization
 // ---------------------------------------------------------------------------
@@ -282,13 +389,18 @@ enum Gate {
 }
 
 fn gate(peer_uid: u32, own_uid: u32, group_ok: bool) -> Gate {
-    if peer_uid == 0 || peer_uid == own_uid {
+    if privileged(peer_uid, own_uid) {
         Gate::Privileged
     } else if group_ok {
         Gate::NeedOfficial
     } else {
         Gate::DenyGroup
     }
+}
+
+/// Root, or the daemon's own uid: see [`Gate::Privileged`].
+fn privileged(peer_uid: u32, own_uid: u32) -> bool {
+    peer_uid == 0 || peer_uid == own_uid
 }
 
 /// The official-client check: `official::check` in production, a stub in
@@ -338,25 +450,69 @@ fn peer_of<T>(req: &Request<T>) -> Result<PeerId, Status> {
 struct PeerStream {
     stream: tokio::net::UnixStream,
     peer: PeerId,
+    /// This connection's share of [`MAX_CONNECTIONS_PER_UID`]; `None` for a
+    /// privileged peer.
+    _slot: Option<QuotaSlot>,
+    /// Runs until the client has sent [`GREETING_BYTES`]; `None` after.
+    greeting: Option<Pin<Box<tokio::time::Sleep>>>,
+    received: usize,
 }
 
 impl PeerStream {
-    fn new(stream: tokio::net::UnixStream) -> std::io::Result<Self> {
+    /// `Ok(None)` when the peer's uid has used up its connections.
+    fn new(
+        stream: tokio::net::UnixStream,
+        connections: &Arc<Quota>,
+        own_uid: u32,
+    ) -> std::io::Result<Option<Self>> {
         let credentials = stream.peer_cred()?;
+        let uid = credentials.uid();
+        let slot = if privileged(uid, own_uid) {
+            None
+        } else {
+            match connections.acquire(uid) {
+                Some(slot) => Some(slot),
+                None => return Ok(None),
+            }
+        };
         let pid = credentials.pid();
         let starttime = pid
             .and_then(|pid| u32::try_from(pid).ok())
             .and_then(crate::process_resolve::read_starttime);
-        Ok(Self {
+        Ok(Some(Self {
             peer: PeerId {
-                uid: credentials.uid(),
+                uid,
                 gid: credentials.gid(),
                 pid,
                 starttime,
                 sock_ino: socket_inode(&stream),
             },
             stream,
-        })
+            _slot: slot,
+            greeting: Some(Box::pin(tokio::time::sleep(GREETING_TIMEOUT))),
+            received: 0,
+        }))
+    }
+}
+
+/// One accepted connection, as the server should see it: served, dropped
+/// (cap reached, or out of descriptors after a pause), or an error to skip.
+async fn admit(
+    accepted: std::io::Result<tokio::net::UnixStream>,
+    connections: &Arc<Quota>,
+    own_uid: u32,
+) -> Option<std::io::Result<PeerStream>> {
+    match accepted {
+        Ok(stream) => PeerStream::new(stream, connections, own_uid).transpose(),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+            static STARVED: AtomicU64 = AtomicU64::new(0);
+            if STARVED.fetch_add(1, Ordering::Relaxed).is_multiple_of(100) {
+                warn!("control socket accept failed ({error}); pausing accepts briefly");
+            }
+            tokio::time::sleep(ACCEPT_BACKOFF).await;
+            None
+        }
+        Err(error) => Some(Err(error)),
     }
 }
 fn socket_inode(stream: &tokio::net::UnixStream) -> Option<u64> {
@@ -379,7 +535,31 @@ impl AsyncRead for PeerStream {
         context: &mut TaskContext<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(context, buffer)
+        let this = &mut *self;
+        let before = buffer.filled().len();
+        let read = Pin::new(&mut this.stream).poll_read(context, buffer);
+        if this.greeting.is_some() {
+            match &read {
+                Poll::Ready(Ok(())) => {
+                    this.received += buffer.filled().len() - before;
+                    if this.received >= GREETING_BYTES {
+                        this.greeting = None;
+                    }
+                }
+                Poll::Pending => {
+                    if let Some(deadline) = this.greeting.as_mut() {
+                        if std::future::Future::poll(deadline.as_mut(), context).is_ready() {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "the client sent no HTTP/2 preface in time",
+                            )));
+                        }
+                    }
+                }
+                Poll::Ready(Err(_)) => {}
+            }
+        }
+        read
     }
 }
 impl AsyncWrite for PeerStream {
@@ -522,6 +702,7 @@ struct PromptStream {
     audience: Arc<PromptAudience>,
     router: PromptRouter,
     tx: mpsc::Sender<Result<PromptEvent, Status>>,
+    _slot: Option<QuotaSlot>,
 }
 
 impl PromptStream {
@@ -673,6 +854,8 @@ struct FirewallService {
     control: Control,
     polkit: PolkitCheck,
     audience: Arc<PromptAudience>,
+    /// Open subscriptions per non-root uid ([`MAX_STREAMS_PER_UID`]).
+    streams: Arc<Quota>,
     /// Wall-clock deadline of the current pause, 0 when not paused. Held
     /// here rather than in `Stats` so the pause timer and `GetStatus` agree.
     resume_at_ms: Arc<AtomicI64>,
@@ -681,6 +864,21 @@ struct FirewallService {
 }
 
 impl FirewallService {
+    /// A subscription slot for `peer`: `Ok(None)` for a privileged peer,
+    /// RESOURCE_EXHAUSTED once its uid holds [`MAX_STREAMS_PER_UID`].
+    fn stream_slot(&self, peer: PeerId) -> Result<Option<QuotaSlot>, Status> {
+        if privileged(peer.uid, self.control.own_uid) {
+            return Ok(None);
+        }
+        self.streams.acquire(peer.uid).map(Some).ok_or_else(|| {
+            Status::resource_exhausted(format!(
+                "uid {} already holds {MAX_STREAMS_PER_UID} prompt and connection \
+                 subscriptions (or the daemon holds {MAX_STREAMS}); close one first",
+                peer.uid
+            ))
+        })
+    }
+
     /// Resolves the caller of `rpc` and checks it may perform `level`.
     async fn authorize<T>(
         &self,
@@ -893,6 +1091,7 @@ impl Firewall for FirewallService {
         let peer = self
             .authorize(&req, "StreamPrompts", Access::ReadOnly)
             .await?;
+        let slot = self.stream_slot(peer)?;
         // Every peer is shown the prompts addressed to it; only one that may
         // answer them is counted as a UI and enters their audience.
         let answering = match self.control.standing(peer).await {
@@ -923,6 +1122,7 @@ impl Firewall for FirewallService {
             audience: self.audience.clone(),
             router: self.router.clone(),
             tx,
+            _slot: slot,
         };
         tokio::spawn(stream.run(sub));
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
@@ -1185,13 +1385,21 @@ impl Firewall for FirewallService {
         &self,
         req: Request<SubscribeRequest>,
     ) -> Result<Response<Self::StreamConnectionsStream>, Status> {
-        self.authorize(&req, "StreamConnections", Access::ReadOnly)
+        let peer = self
+            .authorize(&req, "StreamConnections", Access::ReadOnly)
             .await?;
+        let slot = self.stream_slot(peer)?;
         let (tx, rx) = mpsc::channel(256);
         let mut sub = self.observed_tx.subscribe();
         tokio::spawn(async move {
+            let _slot = slot;
             loop {
-                match sub.recv().await {
+                // Leave as soon as the client hangs up, which frees the slot.
+                let received = tokio::select! {
+                    () = tx.closed() => break,
+                    received = sub.recv() => received,
+                };
+                match received {
                     Ok(obs) => {
                         let ev = ConnectionEvent {
                             connection: Some(convert::connection_to_pb(&obs.connection)),
@@ -1732,8 +1940,13 @@ pub async fn spawn(
             warn!("{warning}");
         }
     }
-    let incoming = tokio_stream::wrappers::UnixListenerStream::new(uds)
-        .map(|stream| stream.and_then(PeerStream::new));
+    let own_uid = nix::unistd::geteuid().as_raw();
+    let connections = Quota::new("connection", MAX_CONNECTIONS_PER_UID, MAX_CONNECTIONS);
+    let incoming =
+        tokio_stream::wrappers::UnixListenerStream::new(uds).filter_map(move |accepted| {
+            let connections = connections.clone();
+            async move { admit(accepted, &connections, own_uid).await }
+        });
 
     let service = FirewallService {
         engine,
@@ -1744,12 +1957,13 @@ pub async fn spawn(
         policy,
         control: Control {
             auth,
-            own_uid: nix::unistd::geteuid().as_raw(),
+            own_uid,
             official_clients: opts.ipc.official_clients.clone().into(),
             official: crate::official::check,
         },
         polkit: |peer, action| Box::pin(crate::polkit::check(peer, action)),
         audience: Arc::new(PromptAudience::default()),
+        streams: Quota::new("subscription", MAX_STREAMS_PER_UID, MAX_STREAMS),
         resume_at_ms: Arc::new(AtomicI64::new(0)),
         pause_default_secs: opts.pause_default_secs,
         dry_run: opts.dry_run,
@@ -1759,6 +1973,7 @@ pub async fn spawn(
 
     let handle = tokio::spawn(async move {
         let result = tonic::transport::Server::builder()
+            .max_concurrent_streams(MAX_STREAMS_PER_CONNECTION)
             .add_service(FirewallServer::new(service))
             .serve_with_incoming(incoming)
             .await;
