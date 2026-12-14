@@ -327,6 +327,42 @@ fn stop(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Time between two looks at a running tree. Signals end the wait at once.
+const POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Consecutive failed checks after which the launcher stops the tree.
+/// `systemctl daemon-reexec`, run by systemd upgrades, drops the manager
+/// connection for a moment.
+const STRIKES: u32 = 3;
+
+/// Whether an `ActiveState` means the tree has ended.
+fn ended(state: &str) -> Result<bool> {
+    match state {
+        "inactive" | "failed" => Ok(true),
+        "active" | "activating" | "deactivating" => Ok(false),
+        other => bail!("unexpected application state: {other}"),
+    }
+}
+
+/// Passes a check through, and tolerates a failed one until [`STRIKES`]
+/// have failed in a row.
+fn strike(strikes: &mut u32, check: Result<bool>) -> Result<bool> {
+    match check {
+        Ok(ended) => {
+            *strikes = 0;
+            Ok(ended)
+        }
+        Err(error) => {
+            *strikes += 1;
+            if *strikes >= STRIKES {
+                return Err(error.context(format!(
+                    "{STRIKES} consecutive checks of the application failed"
+                )));
+            }
+            Ok(false)
+        }
+    }
+}
+
 pub(super) async fn run(command: ApplicationsCmd, format: OutputFormat) -> Result<()> {
     root()?;
     trusted_binary(Path::new("/usr/bin/systemctl"))?;
@@ -405,30 +441,26 @@ pub(super) async fn run(command: ApplicationsCmd, format: OutputFormat) -> Resul
                 );
             }
             let outcome = async {
+                let mut strikes = 0;
                 let completed = loop {
                     if !directory(&manifest.id).exists() {
                         break false;
                     }
-                    let state =
-                        match manager(&["show", "--value", "--property=ActiveState", &application])
-                        {
-                            Ok(state) => state,
-                            Err(_) if !directory(&manifest.id).exists() => break false,
-                            Err(error) => return Err(error),
-                        };
-                    if state == "inactive" || state == "failed" {
+                    let check =
+                        manager(&["show", "--value", "--property=ActiveState", &application])
+                            .and_then(|state| ended(&state));
+                    if check.is_err() && !directory(&manifest.id).exists() {
+                        break false;
+                    }
+                    if strike(&mut strikes, check)? {
                         break true;
                     }
-                    ensure!(
-                        state == "active" || state == "activating" || state == "deactivating",
-                        "unexpected application state: {state}"
-                    );
                     tokio::select! {
                         _ = interrupt.recv() => break false,
                         _ = terminate.recv() => break false,
                         _ = hangup.recv() => break false,
                         _ = quit.recv() => break false,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {},
+                        _ = tokio::time::sleep(POLL) => {},
                     }
                 };
                 let status = if directory(&manifest.id).exists() {
@@ -657,6 +689,29 @@ mod tests {
         for path in ["tool", "/usr/../bin/tool", "/", "/proc/self/exe"] {
             assert!(payload_path(Path::new(path)).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn observation_ends_on_exit_and_survives_a_brief_manager_outage() {
+        assert!(ended("inactive").unwrap() && ended("failed").unwrap());
+        for state in ["active", "activating", "deactivating"] {
+            assert!(!ended(state).unwrap(), "{state}");
+        }
+        assert!(ended("maintenance").is_err());
+
+        // A daemon-reexec drops one or two `systemctl show` calls.
+        let mut strikes = 0;
+        for _ in 1..STRIKES {
+            assert!(!strike(&mut strikes, Err(anyhow::anyhow!("reset"))).unwrap());
+        }
+        assert!(!strike(&mut strikes, Ok(false)).unwrap());
+        assert_eq!(strikes, 0);
+        for _ in 1..STRIKES {
+            strike(&mut strikes, Err(anyhow::anyhow!("reset"))).unwrap();
+        }
+        let error = strike(&mut strikes, Err(anyhow::anyhow!("reset"))).unwrap_err();
+        assert!(format!("{error:#}").contains("reset"), "{error:#}");
+        assert!(strike(&mut 0, Ok(true)).unwrap());
     }
 
     #[test]
