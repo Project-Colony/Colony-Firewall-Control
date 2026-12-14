@@ -705,7 +705,7 @@ impl RuleSet {
             break;
         }
         let Some(winner) = winner.or(generic_allow) else {
-            return undecided.map_or(Match::None, Match::Undecidable);
+            return undecided.map_or(Match::None, |u| Match::Undecidable(u, maybe_closed));
         };
         // Every resolution of the undecided rules gives the winner's action.
         let settled = if winner.action == Action::Allow {
@@ -714,7 +714,9 @@ impl RuleSet {
             !maybe_allow
         };
         match undecided {
-            Some(first) if !settled => Match::Undecidable(first),
+            Some(first) if !settled => {
+                Match::Undecidable(first, maybe_closed || winner.action != Action::Allow)
+            }
             _ => Match::Rule(winner),
         }
     }
@@ -746,7 +748,14 @@ pub enum Match<'a> {
     /// disagree. The caller asks the user, with the identity shown as unknown;
     /// a legacy hostname rule (`dst_host`) is refused instead, since no answer
     /// can establish the name.
-    Undecidable(&'a Rule),
+    Undecidable(
+        &'a Rule,
+        /// Whether some resolution of the undecided rules ends on a Deny or
+        /// Reject rule, one of theirs or the definite winner. `false` only
+        /// when every undecided rule is an Allow and no rule answered, so
+        /// each resolution is an Allow rule or no rule at all.
+        bool,
+    ),
     /// No rule is about this flow.
     None,
 }
@@ -821,7 +830,7 @@ mod tests {
                         );
                     } else {
                         assert!(
-                            matches!(result, Match::Undecidable(r) if r.name == "legacy-name"),
+                            matches!(result, Match::Undecidable(r, true) if r.name == "legacy-name"),
                             "{action:?} {host:?} verified={verified}"
                         );
                     }
@@ -900,7 +909,7 @@ mod tests {
         assert!(allow.is_unconfirmed_path_allow(&lookalike));
         assert!(matches!(
             set.lookup(&mk_conn(), &lookalike, now()),
-            Match::Undecidable(r) if r.name == "allow-path"
+            Match::Undecidable(r, false) if r.name == "allow-path"
         ));
         assert!(matches!(
             set.lookup(&mk_conn(), &mk_proc("/usr/bin/teams"), now()),
@@ -985,7 +994,7 @@ mod tests {
             let proc = mk_proc("/usr/bin/curl");
             assert_eq!(set.rules[0].scope.specificity(), 4);
             assert!(
-                matches!(set.lookup(&mk_conn(), &proc, now()), Match::Undecidable(r) if r.name == "legacy-name")
+                matches!(set.lookup(&mk_conn(), &proc, now()), Match::Undecidable(r, _) if r.name == "legacy-name")
             );
             let other_port = Connection {
                 dst_port: 80,
@@ -1073,7 +1082,7 @@ mod tests {
         let unhashed = mk_proc("/usr/bin/curl");
         assert_eq!(unhashed.sha256, None);
         match set.lookup(&conn, &unhashed, now()) {
-            Match::Undecidable(r) => assert_eq!(r.name, "deny-that-binary"),
+            Match::Undecidable(r, true) => assert_eq!(r.name, "deny-that-binary"),
             other => panic!("expected an abstention, got {other:?}"),
         }
         assert!(
@@ -1105,7 +1114,7 @@ mod tests {
         smtp.dst_port = 25;
         assert!(matches!(
             set.lookup(&smtp, &unhashed, now()),
-            Match::Undecidable(_)
+            Match::Undecidable(_, true)
         ));
     }
 
@@ -1561,7 +1570,17 @@ mod tests {
         ]);
         assert!(matches!(
             set.lookup(&mk_conn(), &Process::unknown(0), now()),
-            Match::Undecidable(r) if r.name == "allow-firefox"
+            Match::Undecidable(r, true) if r.name == "allow-firefox"
+        ));
+        // With no Deny beneath it, no resolution refuses.
+        let allow_only = sorted(vec![scoped(
+            "allow-firefox",
+            Action::Allow,
+            exe("/usr/bin/firefox"),
+        )]);
+        assert!(matches!(
+            allow_only.lookup(&mk_conn(), &Process::unknown(0), now()),
+            Match::Undecidable(r, false) if r.name == "allow-firefox"
         ));
     }
 
@@ -1580,7 +1599,7 @@ mod tests {
         ]);
         assert!(matches!(
             set.lookup(&mk_conn(), &Process::unknown(0), now()),
-            Match::Undecidable(r) if r.name == "deny-x"
+            Match::Undecidable(r, true) if r.name == "deny-x"
         ));
         // With no rule that disagrees, the refusal is settled either way.
         let deny_only = sorted(vec![
@@ -1632,7 +1651,7 @@ mod tests {
         let unhashed = mk_proc("/usr/bin/y");
         assert!(matches!(
             set.lookup(&mk_conn(), &unhashed, now()),
-            Match::Undecidable(r) if r.name == "allow-h"
+            Match::Undecidable(r, true) if r.name == "allow-h"
         ));
         let mut hashed = mk_proc("/usr/bin/y");
         hashed.sha256 = Some("aa".repeat(32));
@@ -1666,7 +1685,7 @@ mod tests {
         ]);
         assert!(matches!(
             set.lookup(&mk_conn(), &Process::unknown(0), now()),
-            Match::Undecidable(r) if r.name == "deny-x"
+            Match::Undecidable(r, true) if r.name == "deny-x"
         ));
         // A known other program is decided: the Deny cannot be about it.
         assert_eq!(
@@ -1701,7 +1720,7 @@ mod tests {
         ]);
         assert!(matches!(
             digest_only.lookup(&mk_conn(), &chromium, now()),
-            Match::Undecidable(r) if r.name == "deny-tool"
+            Match::Undecidable(r, true) if r.name == "deny-tool"
         ));
         let with_exe = sorted(vec![
             scoped("allow-https", Action::Allow, https),

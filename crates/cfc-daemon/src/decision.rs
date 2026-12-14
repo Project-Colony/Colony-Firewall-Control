@@ -59,6 +59,9 @@ pub enum Decision {
         /// identity (exe, uid or digest) is incomplete. `None` when no rule is
         /// about this flow.
         undecided: Option<uuid::Uuid>,
+        /// Whether the rules left open could end on a Deny or Reject rule.
+        /// See [`cfc_core::rule::Match::Undecidable`].
+        may_refuse: bool,
     },
 }
 
@@ -188,32 +191,33 @@ impl Engine {
     pub fn peek(&self, conn: &Connection, proc: &Process) -> Decision {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let rules = self.inner.rules.read();
-        let undecided = match rules.lookup(conn, proc, now_unix_ms) {
+        let (undecided, may_refuse) = match rules.lookup(conn, proc, now_unix_ms) {
             // Verbatim: a Reject rule must reach the datapath as Reject so
             // the refusal is actually injected, not silently downgraded.
             cfc_core::rule::Match::Rule(r) => {
                 return Decision::Resolved(Verdict::from_rule(r.action, r.id));
             }
             // No answer can establish a legacy hostname, so it stays refused.
-            cfc_core::rule::Match::Undecidable(r) if r.scope.dst_host.is_some() => {
+            cfc_core::rule::Match::Undecidable(r, _) if r.scope.dst_host.is_some() => {
                 tracing::debug!(rule = %r.name, "legacy hostname rule cannot be decided; refusing this flow");
                 return Decision::Resolved(Verdict::from_policy(cfc_core::Action::Deny));
             }
             // Incomplete identity is uncertainty, not a refusal: ask the user.
-            cfc_core::rule::Match::Undecidable(r) => {
+            cfc_core::rule::Match::Undecidable(r, may_refuse) => {
                 tracing::debug!(
                     rule = %r.name,
                     exe = %proc.exe.display(),
                     "process identity is incomplete; prompting for this flow"
                 );
-                Some(r.id)
+                (Some(r.id), may_refuse)
             }
-            cfc_core::rule::Match::None => None,
+            cfc_core::rule::Match::None => (None, false),
         };
         drop(rules);
         Decision::NeedsPrompt {
             fallback: self.fallback_verdict(),
             undecided,
+            may_refuse,
         }
     }
 
@@ -1228,8 +1232,10 @@ mod tests {
             Decision::NeedsPrompt {
                 fallback,
                 undecided,
+                may_refuse,
             } => {
                 assert_eq!(undecided, Some(id));
+                assert!(may_refuse);
                 assert_eq!(fallback, Verdict::from_policy(Action::Allow));
             }
             _ => panic!("expected NeedsPrompt"),
