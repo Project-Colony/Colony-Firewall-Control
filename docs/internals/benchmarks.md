@@ -16,8 +16,13 @@ cargo xtask build-ebpf
 ./scripts/vm-bench/run.sh
 ```
 
-One `sudo` is needed, once, to read the host's kernel image. `KERNEL`, `OUT`,
-`MEM`, `SMP` and `TIMEOUT` override the defaults.
+The kernel image is copied once into `target/vm-bench`. When
+`/boot/vmlinuz-$(uname -r)` is not readable (Arch installs it mode 0600),
+`run.sh` takes `/usr/lib/modules/$(uname -r)/vmlinuz` instead, which Arch
+installs world-readable, and then needs no `sudo`; only when neither can be
+read does it ask for one `sudo`, once. `KERNEL`, `OUT`, `MEM`, `SMP`,
+`TIMEOUT`, `SWEEP`, `DRAIN_SECS`, `ALT_DAEMON` and `PLAN` override the
+defaults.
 
 ## What it measures, and why each state exists
 
@@ -82,3 +87,36 @@ fall out.
 The absolute numbers are this VM's, not a bare-metal host's. What transfers is
 that every state was measured in the same guest, back to back, with one
 variable moving at a time.
+
+## The armed regression run (`PLAN=smoke`)
+
+The same guest can run `scripts/vm-bench/smoke.sh` in place of the bench, to
+check what unit tests cannot reach: the eBPF object through the real
+verifier, real NFQUEUE verdicts, and the kernel side of the refusals.
+
+```sh
+cargo build --release -p cfc-daemon -p cfc
+cargo xtask build-ebpf
+PLAN=smoke ./scripts/vm-bench/run.sh
+```
+
+Inside the guest it builds a veth pair to a network namespace with TCP
+listeners on ports 8080 to 8082, loads the shipped snippet, imports five
+rules and starts the daemon with the eBPF layer forced on. Each check prints
+one `CHECK <name> expected=<x> got=<y> PASS|FAIL` line:
+
+| check | what it proves |
+|---|---|
+| `net-precheck` | the guest network works before anything is armed |
+| `allow-tcp`, `deny-tcp`, `reject-tcp` | an Allow, a Deny (timeout) and a Reject (connection refused) rule, judged on a live queue |
+| `reject-udp6-legit` | a UDP Reject over IPv6 reaches the program as port-unreachable |
+| `forged-source-refusals-on-wire` | a program that binds a source address the host does not hold (`IPV6_FREEBIND`) makes the daemon send no refusal off the host: 0 packets seen on the peer side |
+| `kernel-deny-procwide` | a program denied outright gets `EPERM` from `connect()` |
+| `kernel-deny-daemon-dead`, `fail-closed-daemon-dead` | with the daemon killed, the pinned denial still answers `EPERM` and other new flows drop |
+| `pins-removed-when-layer-off`, `no-stale-kernel-deny`, `allow-tcp-ebpf-off` | a daemon restarted with `[ebpf] enabled = "off"` removes the pins, the old denial is gone, and the Allow rule still works |
+
+`run.sh` writes the `CHECK` lines to `target/vm-bench/report.txt` and exits
+non-zero when any check fails or none passed; the full guest console is in
+`target/vm-bench/guest.log`, with the daemon's errors and warnings from each
+run. The run on 2026-12-14 (Linux 7.3.8, KVM, the eBPF object built with
+`nightly-2026-11-20` and bpf-linker 0.12) passed all 12 checks.

@@ -4,7 +4,7 @@ Requires Rust stable (MSRV 1.100, gated in CI) and `protobuf-compiler`.
 On Debian/Ubuntu:
 
 ```sh
-sudo apt install protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+sudo apt install protobuf-compiler
 ```
 
 ```sh
@@ -57,6 +57,33 @@ SIGKILL, that rules survive a restart, that the event log names the deciding
 rule and that new loopback flows still pass with no daemon. The separate
 `smoke` workflow drives a `--dry-run` daemon to cover the gRPC and CLI
 surface.
+
+These suites check, without root or a live system, what would otherwise
+need one:
+
+- `crates/cfc-daemon/tests/nftables_snippets.rs` reads both shipped snippets
+  and checks the rule properties the daemon relies on but never sees, such
+  as related traffic skipping the queue only as an ICMP error and the
+  inbound table admitting only the DHCPv6 client port.
+- The unprivileged tests in `crates/cfc/src/confinement` cover the runtime
+  tree walk, the peer checks, the gate's systemd service-property
+  attestation, the denial controls, the strike count of the running-tree
+  checks, what triggers a re-check, and the rule that only the launch needs
+  an external interface. Nothing runs `cfc applications run` as root yet: on
+  systemd 262 or newer, with and without `--allow`, check that a
+  non-approved peer, `127.0.0.1` and an AF_UNIX socket are refused and the
+  approved peer works, run `systemctl daemon-reload` mid-run, and check that
+  stop leaves no unit, cgroup, manifest or failed entry.
+- The tray's D-Bus tests start a private `dbus-daemon` with a config that has
+  no service directories, so they never start a real notification server.
+  One test adds a service directory of its own, whose service file only
+  creates a file in a temporary directory. They print `skipped` and pass
+  when `dbus-daemon` is not installed.
+
+`scripts/vm-bench/run.sh` with `PLAN=smoke` runs an armed regression check in
+a throwaway VM, on a developer machine with KVM; see
+[benchmarks](benchmarks.md#the-armed-regression-run-plansmoke). CI does not
+run it.
 
 The Arch package is built end to end on every push
 (`makepkg` on the `-git` recipe), but it has never been published to the
