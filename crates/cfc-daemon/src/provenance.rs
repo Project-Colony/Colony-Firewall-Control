@@ -119,6 +119,16 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// Held by every test that writes [`ENABLED`] through a config load. The flag
+/// is process-wide and the test harness runs tests on parallel threads, so a
+/// load of the defaults in one test flipped it under another.
+#[cfg(test)]
+pub(crate) fn enabled_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The detected backend for this host, resolved once. `None` on a system
 /// with neither a pacman nor a dpkg database (or when detection raced a
 /// package manager mid-install and found neither).
@@ -1896,6 +1906,7 @@ mod tests {
     fn real_machine_curl_is_verified_and_a_tmp_copy_is_not() {
         // ENABLED is process-wide and config.rs's tests toggle it; pin it
         // so this test cannot be raced into a false pass.
+        let _switch = enabled_test_lock();
         set_enabled(true);
         let backend = BACKEND.as_ref().expect("a package database on this host");
         println!("backend: {}", backend.name());

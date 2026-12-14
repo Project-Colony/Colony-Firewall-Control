@@ -795,6 +795,8 @@ enabled = " Auto ""#
 
     #[test]
     fn missing_file_yields_defaults() {
+        // Loading applies the defaults' provenance switch process-wide.
+        let _switch = crate::provenance::enabled_test_lock();
         let cfg = Config::load_or_default(Path::new("/nonexistent/cfc/daemon.toml")).unwrap();
         assert_eq!(cfg.default_policy.prompt_timeout_secs, 30);
         assert_eq!(cfg.pause.default_secs, 600);
@@ -1028,6 +1030,7 @@ enabled = " Auto ""#
         // via reload_policy) re-applies it every time. load_or_default, the
         // startup path, does the same. Assert the wiring rather than
         // trusting the comment.
+        let _switch = crate::provenance::enabled_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.toml");
 
