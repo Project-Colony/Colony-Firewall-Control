@@ -800,9 +800,9 @@ pub const RPM_DB: &str = "/var/lib/rpm";
 
 /// Digs an errno out of an error chain.
 ///
-/// Local rather than shared with the eBPF loader's copy: that one lives behind
-/// the `ebpf` cargo feature, and provenance has to work in every build.
-fn errno_of(err: &anyhow::Error) -> Option<i32> {
+/// Also the eBPF loader's: this module is compiled in every build, the loader
+/// only with the `ebpf` feature.
+pub(crate) fn errno_of(err: &anyhow::Error) -> Option<i32> {
     err.chain()
         .find_map(|c| c.downcast_ref::<std::io::Error>())
         .and_then(std::io::Error::raw_os_error)

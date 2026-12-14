@@ -27,6 +27,9 @@ use super::{
     Report,
 };
 use crate::dns::DnsCache;
+// aya wraps syscall failures in typed errors whose `Display` has already lost
+// the number, so the chain has to be walked down to the `io::Error`.
+use crate::provenance::errno_of;
 
 /// A load that did not happen, with the reason in a form [`Report::log`] can
 /// pick a severity from.
@@ -155,16 +158,6 @@ fn classify_verify(err: &anyhow::Error) -> Degrade {
         // likely to be a rejection than a missing capability.
         _ => Degrade::Rejected,
     }
-}
-
-/// Digs the errno out of an error chain.
-///
-/// aya wraps syscall failures in typed errors whose `Display` has already lost
-/// the number, so the chain has to be walked down to the `io::Error`.
-fn errno_of(err: &anyhow::Error) -> Option<i32> {
-    err.chain()
-        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .and_then(std::io::Error::raw_os_error)
 }
 
 /// ELF symbol names of the three programs, as `llvm-readelf --symbols` reports
