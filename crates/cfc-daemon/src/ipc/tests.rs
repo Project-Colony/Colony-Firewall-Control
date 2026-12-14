@@ -152,6 +152,12 @@ fn service_with(require_group: bool, polkit: PolkitCheck) -> FirewallService {
         polkit,
         audience: Arc::new(PromptAudience::default()),
         streams: Quota::new("subscription", MAX_STREAMS_PER_UID, MAX_STREAMS),
+        event_queries: Quota::new(
+            "ListEvents call",
+            MAX_EVENT_QUERIES_PER_UID,
+            MAX_EVENT_QUERIES,
+        ),
+        event_readers: Arc::new(tokio::sync::Semaphore::new(EVENT_READERS)),
         resume_at_ms: Arc::new(AtomicI64::new(0)),
         pause_default_secs: 600,
         dry_run: true,
@@ -1441,6 +1447,78 @@ async fn event_pipeline_prunes_to_the_configured_cap() {
 
     let rows = store.query_events(10, 0, EventFilter::default()).unwrap();
     assert_eq!(rows.len(), 2, "table should be trimmed to max_rows");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_rule_write_waiting_for_the_lock_leaves_the_worker_free() {
+    let svc = Arc::new(service(true));
+    // Another thread holds the mutation lock until told to let go.
+    let (locked_tx, locked) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let svc = svc.clone();
+        move || {
+            let _held = svc.engine.lock_mutations();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        }
+    });
+    locked.recv().unwrap();
+    let write = tokio::spawn({
+        let svc = svc.clone();
+        async move { upsert(&svc, rule_pb(), peer(0, 0, 1)).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // The runtime's only worker must still run other tasks.
+    let other = tokio::time::timeout(std::time::Duration::from_secs(2), tokio::spawn(async {}));
+    let free = other.await.is_ok();
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    write.await.unwrap().unwrap();
+    assert!(free, "the rule write parked the runtime worker on the lock");
+    assert_eq!(svc.engine.rule_count(), 1);
+}
+
+#[tokio::test]
+async fn event_queries_are_bounded_per_uid_and_run_off_the_workers() {
+    let svc = Arc::new(service(true));
+    // Hold every reader permit, so calls queue.
+    let readers = svc
+        .event_readers
+        .clone()
+        .acquire_many_owned(EVENT_READERS as u32)
+        .await
+        .unwrap();
+    let user = peer(1000, GROUP_GID, 5);
+    let queued: Vec<_> = (0..MAX_EVENT_QUERIES_PER_UID)
+        .map(|_| {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                svc.list_events(request(ListEventsRequest::default(), user))
+                    .await
+            })
+        })
+        .collect();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let refused = svc
+        .list_events(request(ListEventsRequest::default(), user))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    let root = tokio::spawn({
+        let svc = svc.clone();
+        async move {
+            svc.list_events(request(ListEventsRequest::default(), peer(0, 0, 1)))
+                .await
+        }
+    });
+    drop(readers);
+    for call in queued {
+        call.await.unwrap().unwrap();
+    }
+    root.await.unwrap().unwrap();
 }
 
 #[tokio::test(start_paused = true)]

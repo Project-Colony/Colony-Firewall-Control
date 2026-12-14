@@ -253,6 +253,14 @@ const MAX_CONNECTIONS: usize = 256;
 /// of up to 256 events and an HTTP/2 send buffer.
 const MAX_STREAMS_PER_UID: usize = 16;
 const MAX_STREAMS: usize = 256;
+/// `ListEvents` calls one non-root uid may have waiting or running, and all
+/// non-root uids together. A query that matches nothing scans the whole
+/// table (about 20 ms at the default 100 000 rows).
+const MAX_EVENT_QUERIES_PER_UID: usize = 2;
+const MAX_EVENT_QUERIES: usize = 32;
+/// `ListEvents` queries running at once, on the blocking pool. The pool
+/// (16 threads) also serves the packet worker, DNS and rule validation.
+const EVENT_READERS: usize = 2;
 /// Concurrent HTTP/2 streams on one connection. tonic leaves it unlimited.
 const MAX_STREAMS_PER_CONNECTION: u32 = 32;
 /// A client must send the HTTP/2 connection preface (24 bytes) within this
@@ -859,6 +867,10 @@ struct FirewallService {
     audience: Arc<PromptAudience>,
     /// Open subscriptions per non-root uid ([`MAX_STREAMS_PER_UID`]).
     streams: Arc<Quota>,
+    /// `ListEvents` calls per non-root uid ([`MAX_EVENT_QUERIES_PER_UID`]).
+    event_queries: Arc<Quota>,
+    /// Permits to run an event query ([`EVENT_READERS`]).
+    event_readers: Arc<tokio::sync::Semaphore>,
     /// Wall-clock deadline of the current pause, 0 when not paused. Held
     /// here rather than in `Stats` so the pause timer and `GetStatus` agree.
     resume_at_ms: Arc<AtomicI64>,
@@ -952,41 +964,43 @@ impl FirewallService {
         if !keeps_stored_exe(&self.engine.snapshot(), &rule) {
             resolve_exe_off_thread(&mut rule.scope).await?;
         }
-        // hit_count and created_at belong to the daemon: a client editing a
-        // rule must not be able to rewrite its history, deliberately or (as
-        // every read-modify-write client did) by echoing back a count that
-        // already included an unflushed delta.
-        let _mutation = self.engine.lock_mutations();
-        if rule.duration == cfc_core::Duration::Always
-            && self.engine.snapshot().rules.iter().any(|old| {
-                old.id == rule.id && matches!(old.duration, cfc_core::Duration::Seconds(_))
+        self.mutate(move |engine, store| {
+            // hit_count and created_at belong to the daemon: a client editing
+            // a rule must not be able to rewrite its history, deliberately or
+            // (as every read-modify-write client did) by echoing back a count
+            // that already included an unflushed delta.
+            if rule.duration == cfc_core::Duration::Always
+                && engine.snapshot().rules.iter().any(|old| {
+                    old.id == rule.id && matches!(old.duration, cfc_core::Duration::Seconds(_))
+                })
+            {
+                return Err(Status::invalid_argument(
+                    "a timed rule cannot become Always in place; delete it and create a new rule",
+                ));
+            }
+            engine.preserve_server_owned(&mut rule);
+            store
+                .upsert(&rule)
+                .map_err(|e| Status::internal(format!("storage: {e}")))?;
+            let id = rule.id.to_string();
+            info!(
+                rpc = "UpsertRule",
+                peer_uid = peer.uid,
+                peer_pid = ?peer.pid,
+                rule_id = %id,
+                action = ?rule.action,
+                duration = ?rule.duration,
+                enabled = rule.enabled,
+                outcome = "ok",
+                "rule upserted"
+            );
+            engine.upsert_rule(rule);
+            Ok(UpsertRuleResponse {
+                id,
+                error: String::new(),
             })
-        {
-            return Err(Status::invalid_argument(
-                "a timed rule cannot become Always in place; delete it and create a new rule",
-            ));
-        }
-        self.engine.preserve_server_owned(&mut rule);
-        self.store
-            .upsert(&rule)
-            .map_err(|e| Status::internal(format!("storage: {e}")))?;
-        let id = rule.id.to_string();
-        info!(
-            rpc = "UpsertRule",
-            peer_uid = peer.uid,
-            peer_pid = ?peer.pid,
-            rule_id = %id,
-            action = ?rule.action,
-            duration = ?rule.duration,
-            enabled = rule.enabled,
-            outcome = "ok",
-            "rule upserted"
-        );
-        self.engine.upsert_rule(rule);
-        Ok(UpsertRuleResponse {
-            id,
-            error: String::new(),
         })
+        .await
     }
 
     async fn apply_rules_checked(
@@ -1012,48 +1026,70 @@ impl FirewallService {
             }
             pending.push(rule);
         }
-        let _mutation = self.engine.lock_mutations();
-        let existing = self.engine.snapshot();
-        for rule in &mut pending {
-            if rule.duration == cfc_core::Duration::Always
-                && existing.rules.iter().any(|old| {
-                    old.id == rule.id && matches!(old.duration, cfc_core::Duration::Seconds(_))
-                })
-            {
-                return Err(Status::invalid_argument(
-                    "a timed rule cannot become Always in place; delete it and create a new rule",
-                ));
+        let replace = req.replace;
+        self.mutate(move |engine, store| {
+            let existing = engine.snapshot();
+            for rule in &mut pending {
+                if rule.duration == cfc_core::Duration::Always
+                    && existing.rules.iter().any(|old| {
+                        old.id == rule.id && matches!(old.duration, cfc_core::Duration::Seconds(_))
+                    })
+                {
+                    return Err(Status::invalid_argument(
+                        "a timed rule cannot become Always in place; delete it and create a new rule",
+                    ));
+                }
+                engine.preserve_server_owned(rule);
             }
-            self.engine.preserve_server_owned(rule);
-        }
-        let removed = self
-            .store
-            .apply_rules(&pending, req.replace)
-            .map_err(|e| Status::internal(format!("storage: {e}")))?;
-        let assigned: Vec<String> = pending.iter().map(|rule| rule.id.to_string()).collect();
-        info!(
-            rpc = "ApplyRules",
-            peer_uid = peer.uid,
-            peer_pid = ?peer.pid,
-            replace = req.replace,
-            applied = assigned.len(),
-            removed,
-            rule_ids = ?assigned,
-            outcome = "ok",
-            "rules applied"
-        );
-        let mut final_rules = if req.replace {
-            Vec::new()
-        } else {
-            self.engine.snapshot().rules
-        };
-        final_rules.retain(|rule| !ids.contains(&rule.id));
-        final_rules.extend(pending);
-        self.engine.replace_rules(final_rules);
-        Ok(ApplyRulesResponse {
-            ids: assigned,
-            removed: u32::try_from(removed).unwrap_or(u32::MAX),
+            let removed = store
+                .apply_rules(&pending, replace)
+                .map_err(|e| Status::internal(format!("storage: {e}")))?;
+            let assigned: Vec<String> = pending.iter().map(|rule| rule.id.to_string()).collect();
+            info!(
+                rpc = "ApplyRules",
+                peer_uid = peer.uid,
+                peer_pid = ?peer.pid,
+                replace,
+                applied = assigned.len(),
+                removed,
+                rule_ids = ?assigned,
+                outcome = "ok",
+                "rules applied"
+            );
+            let mut final_rules = if replace {
+                Vec::new()
+            } else {
+                engine.snapshot().rules
+            };
+            final_rules.retain(|rule| !ids.contains(&rule.id));
+            final_rules.extend(pending);
+            engine.replace_rules(final_rules);
+            Ok(ApplyRulesResponse {
+                ids: assigned,
+                removed: u32::try_from(removed).unwrap_or(u32::MAX),
+            })
         })
+        .await
+    }
+
+    /// Runs a rule-set change on the blocking pool, under the engine's
+    /// mutation lock.
+    ///
+    /// The store commits with `synchronous=FULL`, and a rule change resyncs
+    /// the in-kernel layer, which reads `/proc` for every live process.
+    /// Neither belongs on the four runtime workers, and a worker waiting for
+    /// a parking_lot lock is a worker lost to prompt delivery.
+    async fn mutate<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Engine, &RuleStore) -> Result<T, Status> + Send + 'static,
+    ) -> Result<T, Status> {
+        let (engine, store) = (self.engine.clone(), self.store.clone());
+        tokio::task::spawn_blocking(move || {
+            let _mutation = engine.lock_mutations();
+            work(&engine, &store)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("rule write worker failed: {error}")))?
     }
 
     /// Stores the standing rule a prompt answer asked for. `Ok` carries the
@@ -1102,9 +1138,15 @@ impl FirewallService {
             String::new()
         };
         let id = rule.id;
-        let _mutation = self.engine.lock_mutations();
-        self.store.upsert(&rule).map_err(|e| e.to_string())?;
-        self.engine.upsert_rule(rule);
+        self.mutate(move |engine, store| {
+            store
+                .upsert(&rule)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            engine.upsert_rule(rule);
+            Ok(())
+        })
+        .await
+        .map_err(|status| status.message().to_string())?;
         Ok((id, note))
     }
 
@@ -1338,14 +1380,17 @@ impl Firewall for FirewallService {
         let id_str = req.into_inner().id;
         let id = uuid::Uuid::parse_str(&id_str)
             .map_err(|e| Status::invalid_argument(format!("bad uuid: {e}")))?;
-        let _mutation = self.engine.lock_mutations();
         let deleted = self
-            .store
-            .delete(id)
-            .map_err(|e| Status::internal(format!("storage: {e}")))?;
-        if deleted {
-            self.engine.remove_rule(id);
-        }
+            .mutate(move |engine, store| {
+                let deleted = store
+                    .delete(id)
+                    .map_err(|e| Status::internal(format!("storage: {e}")))?;
+                if deleted {
+                    engine.remove_rule(id);
+                }
+                Ok(deleted)
+            })
+            .await?;
         info!(
             rpc = "DeleteRule",
             peer_uid = peer.uid,
@@ -1539,10 +1584,33 @@ impl Firewall for FirewallService {
         if !sees_all && filter.exe_contains.is_some() {
             filter.uid = Some(peer.uid);
         }
-        let rows = self
-            .store
-            .query_events(limit, offset, filter)
-            .map_err(|e| Status::internal(format!("storage: {e}")))?;
+        // The scan runs on the blocking pool, at most EVENT_READERS at a time,
+        // and one uid can only queue a couple: a flood of slow queries from a
+        // read-only peer must not hold the runtime workers or the pool.
+        let _queued = if sees_all {
+            None
+        } else {
+            Some(self.event_queries.acquire(peer.uid).ok_or_else(|| {
+                Status::resource_exhausted(format!(
+                    "uid {} already has {MAX_EVENT_QUERIES_PER_UID} event queries in flight",
+                    peer.uid
+                ))
+            })?)
+        };
+        let reader = self
+            .event_readers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Status::unavailable("the event log is shutting down"))?;
+        let store = self.store.clone();
+        let rows = tokio::task::spawn_blocking(move || {
+            let _reader = reader;
+            store.query_events(limit, offset, filter)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("event query worker failed: {error}")))?
+        .map_err(|e| Status::internal(format!("storage: {e}")))?;
         let events: Vec<_> = rows
             .iter()
             .map(|row| {
@@ -1847,38 +1915,52 @@ async fn event_writer_task(
                 Some(row) => {
                     batch.push(row);
                     if batch.len() >= EVENT_BATCH_ROWS {
-                        write_batch(&store, &mut batch, &dropped);
+                        write_batch(&store, &mut batch, &dropped).await;
                     }
                 }
                 None => {
-                    write_batch(&store, &mut batch, &dropped);
+                    write_batch(&store, &mut batch, &dropped).await;
                     info!("event log writer stopped: queue closed");
                     return;
                 }
             },
-            _ = flush.tick() => write_batch(&store, &mut batch, &dropped),
-            _ = prune.tick() => match store.prune_events(max_rows) {
-                Ok(n) if n > 0 => tracing::debug!(removed = n, cap = max_rows, "pruned old events"),
-                Ok(_) => {}
-                Err(e) => warn!("event prune failed: {e}"),
-            },
+            _ = flush.tick() => write_batch(&store, &mut batch, &dropped).await,
+            _ = prune.tick() => {
+                let store = store.clone();
+                match tokio::task::spawn_blocking(move || store.prune_events(max_rows)).await {
+                    Ok(Ok(n)) if n > 0 => {
+                        tracing::debug!(removed = n, cap = max_rows, "pruned old events");
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => warn!("event prune failed: {e}"),
+                    Err(e) => warn!("event prune worker failed: {e}"),
+                }
+            }
         }
     }
 }
 
-fn write_batch(store: &RuleStore, batch: &mut Vec<EventRow>, dropped: &AtomicU64) {
+/// Commits `batch` on the blocking pool (a FULL-sync sqlite transaction has
+/// no place on a runtime worker) and empties it. A failed commit counts its
+/// rows as dropped.
+async fn write_batch(store: &RuleStore, batch: &mut Vec<EventRow>, dropped: &Arc<AtomicU64>) {
     if batch.is_empty() {
         return;
     }
-    if let Err(e) = store.insert_events(batch) {
-        let total = dropped.fetch_add(batch.len() as u64, Ordering::Relaxed) + batch.len() as u64;
-        warn!(
-            rows = batch.len(),
-            dropped = total,
-            "event log write failed: {e:#}"
-        );
-    }
-    batch.clear();
+    let rows = std::mem::replace(batch, Vec::with_capacity(EVENT_BATCH_ROWS));
+    let count = rows.len() as u64;
+    let store = store.clone();
+    let failure = match tokio::task::spawn_blocking(move || store.insert_events(&rows)).await {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(e) => format!("worker failed: {e}"),
+    };
+    let total = dropped.fetch_add(count, Ordering::Relaxed) + count;
+    warn!(
+        rows = count,
+        dropped = total,
+        "event log write failed: {failure}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1967,6 +2049,12 @@ pub async fn spawn(
         polkit: |peer, action| Box::pin(crate::polkit::check(peer, action)),
         audience: Arc::new(PromptAudience::default()),
         streams: Quota::new("subscription", MAX_STREAMS_PER_UID, MAX_STREAMS),
+        event_queries: Quota::new(
+            "ListEvents call",
+            MAX_EVENT_QUERIES_PER_UID,
+            MAX_EVENT_QUERIES,
+        ),
+        event_readers: Arc::new(tokio::sync::Semaphore::new(EVENT_READERS)),
         resume_at_ms: Arc::new(AtomicI64::new(0)),
         pause_default_secs: opts.pause_default_secs,
         dry_run: opts.dry_run,
