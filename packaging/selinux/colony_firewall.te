@@ -1,4 +1,4 @@
-policy_module(colony_firewall, 0.3.0)
+policy_module(colony_firewall, 0.4.0)
 
 ########################################
 #
@@ -19,7 +19,8 @@ policy_module(colony_firewall, 0.3.0)
 #     enforcement outlives the daemon;
 #   * reads /sys/kernel/btf/vmlinux and the tracefs event format files, to
 #     resolve struct offsets without CO-RE;
-#   * walks other processes' /proc entries to attribute a socket to a program;
+#   * walks other processes' /proc entries to attribute a socket to a program,
+#     and opens /proc/<pid>/exe to hash the image that program runs;
 #   * runs rpm(8) once per package-database generation, for provenance;
 #   * runs nft(8) once at start, to flush a legacy Fast Allow set, and once a
 #     minute, to ask whether the filtering table is loaded;
@@ -227,6 +228,25 @@ optional_policy(`
 domain_read_all_domains_state(colony_firewalld_t)
 kernel_read_system_state(colony_firewalld_t)
 kernel_read_net_sysctls(colony_firewalld_t)
+
+# The image itself. Attribution opens /proc/<pid>/exe and hashes the file,
+# and SELinux checks that open against the image's label, not the /proc
+# entry's. A denied open publishes no identity: the flow resolves to
+# exe=<unknown>, no exe rule matches, and a root daemon with its own exec
+# type (chronyd_exec_t, NetworkManager_exec_t) falls to no_ui_action.
+# exec_type covers bin_t and every daemon's entry type; /opt is usr_t. Home
+# and /tmp images are granted by type: userdom_read_user_home_content_files
+# would also open ssh_home_t and every other home content type.
+corecmd_read_all_executables(colony_firewalld_t)
+files_read_usr_files(colony_firewalld_t)
+files_read_generic_tmp_files(colony_firewalld_t)
+
+optional_policy(`
+	gen_require(`
+		type user_home_t, home_bin_t, user_tmp_t;
+	')
+	allow colony_firewalld_t { user_home_t home_bin_t user_tmp_t }:file read_file_perms;
+')
 
 ########################################
 #
