@@ -1255,7 +1255,7 @@ impl Firewall for FirewallService {
                     "verdict rejected: prompt was not delivered to this peer"
                 );
                 return Err(Status::permission_denied(
-                    "this prompt was not delivered to you",
+                    cfc_proto::PROMPT_NOT_DELIVERED_DENIAL,
                 ));
             }
         }

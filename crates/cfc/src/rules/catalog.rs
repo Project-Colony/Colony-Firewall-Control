@@ -53,6 +53,40 @@ pub(super) struct BundleRule {
 }
 
 impl BundleRule {
+    /// This program may reach this port.
+    const fn program(
+        name: &'static str,
+        exe_candidates: &'static [&'static str],
+        port: u16,
+        protocol: Option<proto::Protocol>,
+    ) -> Self {
+        Self {
+            name,
+            exe_candidates,
+            dst_port: Some(port),
+            protocol,
+            direction: None,
+            src_net: None,
+        }
+    }
+
+    /// These peers may reach this local port.
+    const fn inbound(
+        name: &'static str,
+        port: u16,
+        protocol: proto::Protocol,
+        src_net: &'static str,
+    ) -> Self {
+        Self {
+            name,
+            exe_candidates: &[],
+            dst_port: Some(port),
+            protocol: Some(protocol),
+            direction: Some(proto::Direction::Inbound),
+            src_net: Some(src_net),
+        }
+    }
+
     /// The path to use on this machine, or `None` if the program is not here.
     ///
     /// Bundles deliberately snapshot the current mapped target of a fixed
@@ -121,63 +155,36 @@ pub(super) fn bundles() -> Vec<Bundle> {
             summary: "what a machine needs to boot, resolve names, keep time and be updated",
             rules: vec![
                 // DNS - systemd-resolved owns the stub.
-                BundleRule {
-                    name: "default-systemd-resolved-dns",
-                    exe_candidates: &[
+                BundleRule::program(
+                    "default-systemd-resolved-dns",
+                    &[
                         "/usr/lib/systemd/systemd-resolved",
                         "/lib/systemd/systemd-resolved",
                     ],
-                    dst_port: Some(53),
-                    protocol: None,
-                    direction: None,
-                    src_net: None,
-                },
+                    53,
+                    None,
+                ),
                 // NTP - timesyncd or chrony.
-                BundleRule {
-                    name: "default-systemd-timesyncd",
-                    exe_candidates: &[
+                BundleRule::program(
+                    "default-systemd-timesyncd",
+                    &[
                         "/usr/lib/systemd/systemd-timesyncd",
                         "/lib/systemd/systemd-timesyncd",
                     ],
-                    dst_port: Some(123),
-                    protocol: Some(Udp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "default-chrony",
-                    exe_candidates: &["/usr/bin/chronyd", "/usr/sbin/chronyd"],
-                    dst_port: Some(123),
-                    protocol: Some(Udp),
-                    direction: None,
-                    src_net: None,
-                },
+                    123,
+                    Some(Udp),
+                ),
+                BundleRule::program(
+                    "default-chrony",
+                    &["/usr/bin/chronyd", "/usr/sbin/chronyd"],
+                    123,
+                    Some(Udp),
+                ),
                 // Package managers - HTTPS mirrors.
-                BundleRule {
-                    name: "default-pacman-https",
-                    exe_candidates: &["/usr/bin/pacman"],
-                    dst_port: Some(443),
-                    protocol: Some(Tcp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "default-paru-https",
-                    exe_candidates: &["/usr/bin/paru"],
-                    dst_port: Some(443),
-                    protocol: Some(Tcp),
-                    direction: None,
-                    src_net: None,
-                },
+                BundleRule::program("default-pacman-https", &["/usr/bin/pacman"], 443, Some(Tcp)),
+                BundleRule::program("default-paru-https", &["/usr/bin/paru"], 443, Some(Tcp)),
                 // SSH client.
-                BundleRule {
-                    name: "default-ssh-client",
-                    exe_candidates: &["/usr/bin/ssh"],
-                    dst_port: Some(22),
-                    protocol: Some(Tcp),
-                    direction: None,
-                    src_net: None,
-                },
+                BundleRule::program("default-ssh-client", &["/usr/bin/ssh"], 22, Some(Tcp)),
                 // DHCP clients. The units are ordered Before=network-pre.target,
                 // so filtering is live before any interface is configured: these
                 // rules are what lets the machine get a lease at boot with no UI
@@ -185,60 +192,48 @@ pub(super) fn bundles() -> Vec<Bundle> {
                 // over an AF_PACKET raw socket that bypasses netfilter anyway;
                 // these cover the routed unicast renewals, v4 on 67/udp and
                 // DHCPv6 on 547/udp.)
-                BundleRule {
-                    name: "default-dhcpcd",
-                    exe_candidates: &["/usr/bin/dhcpcd", "/usr/sbin/dhcpcd"],
-                    dst_port: Some(67),
-                    protocol: Some(Udp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "default-dhcpcd-v6",
-                    exe_candidates: &["/usr/bin/dhcpcd", "/usr/sbin/dhcpcd"],
-                    dst_port: Some(547),
-                    protocol: Some(Udp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "default-networkmanager-dhcp",
-                    exe_candidates: &["/usr/bin/NetworkManager", "/usr/sbin/NetworkManager"],
-                    dst_port: Some(67),
-                    protocol: Some(Udp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "default-networkmanager-dhcp6",
-                    exe_candidates: &["/usr/bin/NetworkManager", "/usr/sbin/NetworkManager"],
-                    dst_port: Some(547),
-                    protocol: Some(Udp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "default-networkd-dhcp",
-                    exe_candidates: &[
+                BundleRule::program(
+                    "default-dhcpcd",
+                    &["/usr/bin/dhcpcd", "/usr/sbin/dhcpcd"],
+                    67,
+                    Some(Udp),
+                ),
+                BundleRule::program(
+                    "default-dhcpcd-v6",
+                    &["/usr/bin/dhcpcd", "/usr/sbin/dhcpcd"],
+                    547,
+                    Some(Udp),
+                ),
+                BundleRule::program(
+                    "default-networkmanager-dhcp",
+                    &["/usr/bin/NetworkManager", "/usr/sbin/NetworkManager"],
+                    67,
+                    Some(Udp),
+                ),
+                BundleRule::program(
+                    "default-networkmanager-dhcp6",
+                    &["/usr/bin/NetworkManager", "/usr/sbin/NetworkManager"],
+                    547,
+                    Some(Udp),
+                ),
+                BundleRule::program(
+                    "default-networkd-dhcp",
+                    &[
                         "/usr/lib/systemd/systemd-networkd",
                         "/lib/systemd/systemd-networkd",
                     ],
-                    dst_port: Some(67),
-                    protocol: Some(Udp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "default-networkd-dhcp6",
-                    exe_candidates: &[
+                    67,
+                    Some(Udp),
+                ),
+                BundleRule::program(
+                    "default-networkd-dhcp6",
+                    &[
                         "/usr/lib/systemd/systemd-networkd",
                         "/lib/systemd/systemd-networkd",
                     ],
-                    dst_port: Some(547),
-                    protocol: Some(Udp),
-                    direction: None,
-                    src_net: None,
-                },
+                    547,
+                    Some(Udp),
+                ),
             ],
         },
         Bundle {
@@ -246,48 +241,33 @@ pub(super) fn bundles() -> Vec<Bundle> {
             summary: "package managers beyond pacman/paru, which are in `system`",
             rules: vec![
                 // apt-get hands the fetch to its method helpers.
-                BundleRule {
-                    name: "updates-apt-https",
-                    exe_candidates: &["/usr/lib/apt/methods/https"],
-                    dst_port: Some(443),
-                    protocol: Some(Tcp),
-                    direction: None,
-                    src_net: None,
-                },
+                BundleRule::program(
+                    "updates-apt-https",
+                    &["/usr/lib/apt/methods/https"],
+                    443,
+                    Some(Tcp),
+                ),
                 // Debian mirrors are still commonly plain HTTP; the packages
                 // are signed, so the transport is not what protects them.
-                BundleRule {
-                    name: "updates-apt-http",
-                    exe_candidates: &["/usr/lib/apt/methods/http"],
-                    dst_port: Some(80),
-                    protocol: Some(Tcp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "updates-dnf-https",
-                    exe_candidates: &["/usr/bin/dnf", "/usr/bin/dnf5"],
-                    dst_port: Some(443),
-                    protocol: Some(Tcp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "updates-flatpak-https",
-                    exe_candidates: &["/usr/bin/flatpak"],
-                    dst_port: Some(443),
-                    protocol: Some(Tcp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "updates-yay-https",
-                    exe_candidates: &["/usr/bin/yay"],
-                    dst_port: Some(443),
-                    protocol: Some(Tcp),
-                    direction: None,
-                    src_net: None,
-                },
+                BundleRule::program(
+                    "updates-apt-http",
+                    &["/usr/lib/apt/methods/http"],
+                    80,
+                    Some(Tcp),
+                ),
+                BundleRule::program(
+                    "updates-dnf-https",
+                    &["/usr/bin/dnf", "/usr/bin/dnf5"],
+                    443,
+                    Some(Tcp),
+                ),
+                BundleRule::program(
+                    "updates-flatpak-https",
+                    &["/usr/bin/flatpak"],
+                    443,
+                    Some(Tcp),
+                ),
+                BundleRule::program("updates-yay-https", &["/usr/bin/yay"], 443, Some(Tcp)),
             ],
         },
         Bundle {
@@ -301,41 +281,23 @@ pub(super) fn bundles() -> Vec<Bundle> {
             rules: vec![
                 // git speaks both, but through helpers: git-remote-https for
                 // HTTPS remotes and ssh for ssh:// remotes.
-                BundleRule {
-                    name: "dev-git-https",
-                    exe_candidates: &[
+                BundleRule::program(
+                    "dev-git-https",
+                    &[
                         "/usr/lib/git-core/git-remote-https",
                         "/usr/libexec/git-core/git-remote-https",
                     ],
-                    dst_port: Some(443),
-                    protocol: Some(Tcp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "dev-git-ssh",
-                    exe_candidates: &["/usr/bin/ssh"],
-                    dst_port: Some(22),
-                    protocol: Some(Tcp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "dev-cargo-https",
-                    exe_candidates: &["/usr/bin/cargo"],
-                    dst_port: Some(443),
-                    protocol: Some(Tcp),
-                    direction: None,
-                    src_net: None,
-                },
-                BundleRule {
-                    name: "dev-docker-https",
-                    exe_candidates: &["/usr/bin/dockerd", "/usr/bin/podman"],
-                    dst_port: Some(443),
-                    protocol: Some(Tcp),
-                    direction: None,
-                    src_net: None,
-                },
+                    443,
+                    Some(Tcp),
+                ),
+                BundleRule::program("dev-git-ssh", &["/usr/bin/ssh"], 22, Some(Tcp)),
+                BundleRule::program("dev-cargo-https", &["/usr/bin/cargo"], 443, Some(Tcp)),
+                BundleRule::program(
+                    "dev-docker-https",
+                    &["/usr/bin/dockerd", "/usr/bin/podman"],
+                    443,
+                    Some(Tcp),
+                ),
             ],
         },
         // The only bundle whose entries name no executable, because inbound
@@ -354,14 +316,7 @@ pub(super) fn bundles() -> Vec<Bundle> {
                 // inbound chain is worth enabling. LAN-scoped: this is the
                 // rule that stops you locking yourself out, not an invitation
                 // to the internet.
-                BundleRule {
-                    name: "inbound-ssh-lan",
-                    exe_candidates: &[],
-                    dst_port: Some(22),
-                    protocol: Some(Tcp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("192.168.0.0/16"),
-                },
+                BundleRule::inbound("inbound-ssh-lan", 22, Tcp, "192.168.0.0/16"),
                 // mDNS and LLMNR: how `.local` names resolve, and how printers,
                 // speakers and phones announce themselves. Denying these is
                 // what makes a LAN feel broken in ways nobody connects back to
@@ -392,118 +347,20 @@ pub(super) fn bundles() -> Vec<Bundle> {
                 // A LAN outside RFC1918 needs a hand-written rule. That is the
                 // right trade: a missing rule is a visible symptom, an
                 // internet-wide hole is not.
-                BundleRule {
-                    name: "inbound-mdns-lan",
-                    exe_candidates: &[],
-                    dst_port: Some(5353),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("192.168.0.0/16"),
-                },
-                BundleRule {
-                    name: "inbound-mdns-10",
-                    exe_candidates: &[],
-                    dst_port: Some(5353),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("10.0.0.0/8"),
-                },
-                BundleRule {
-                    name: "inbound-mdns-172",
-                    exe_candidates: &[],
-                    dst_port: Some(5353),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("172.16.0.0/12"),
-                },
-                BundleRule {
-                    name: "inbound-mdns-linklocal",
-                    exe_candidates: &[],
-                    dst_port: Some(5353),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("169.254.0.0/16"),
-                },
-                BundleRule {
-                    name: "inbound-mdns-v6-linklocal",
-                    exe_candidates: &[],
-                    dst_port: Some(5353),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("fe80::/10"),
-                },
-                BundleRule {
-                    name: "inbound-llmnr-lan",
-                    exe_candidates: &[],
-                    dst_port: Some(5355),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("192.168.0.0/16"),
-                },
-                BundleRule {
-                    name: "inbound-llmnr-10",
-                    exe_candidates: &[],
-                    dst_port: Some(5355),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("10.0.0.0/8"),
-                },
-                BundleRule {
-                    name: "inbound-llmnr-172",
-                    exe_candidates: &[],
-                    dst_port: Some(5355),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("172.16.0.0/12"),
-                },
-                BundleRule {
-                    name: "inbound-llmnr-linklocal",
-                    exe_candidates: &[],
-                    dst_port: Some(5355),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("169.254.0.0/16"),
-                },
-                BundleRule {
-                    name: "inbound-llmnr-v6-linklocal",
-                    exe_candidates: &[],
-                    dst_port: Some(5355),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("fe80::/10"),
-                },
-                BundleRule {
-                    name: "inbound-dhcp-client-lan",
-                    exe_candidates: &[],
-                    dst_port: Some(68),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("192.168.0.0/16"),
-                },
-                BundleRule {
-                    name: "inbound-dhcp-client-10",
-                    exe_candidates: &[],
-                    dst_port: Some(68),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("10.0.0.0/8"),
-                },
-                BundleRule {
-                    name: "inbound-dhcp-client-172",
-                    exe_candidates: &[],
-                    dst_port: Some(68),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("172.16.0.0/12"),
-                },
-                BundleRule {
-                    name: "inbound-dhcp-client-linklocal",
-                    exe_candidates: &[],
-                    dst_port: Some(68),
-                    protocol: Some(Udp),
-                    direction: Some(proto::Direction::Inbound),
-                    src_net: Some("169.254.0.0/16"),
-                },
+                BundleRule::inbound("inbound-mdns-lan", 5353, Udp, "192.168.0.0/16"),
+                BundleRule::inbound("inbound-mdns-10", 5353, Udp, "10.0.0.0/8"),
+                BundleRule::inbound("inbound-mdns-172", 5353, Udp, "172.16.0.0/12"),
+                BundleRule::inbound("inbound-mdns-linklocal", 5353, Udp, "169.254.0.0/16"),
+                BundleRule::inbound("inbound-mdns-v6-linklocal", 5353, Udp, "fe80::/10"),
+                BundleRule::inbound("inbound-llmnr-lan", 5355, Udp, "192.168.0.0/16"),
+                BundleRule::inbound("inbound-llmnr-10", 5355, Udp, "10.0.0.0/8"),
+                BundleRule::inbound("inbound-llmnr-172", 5355, Udp, "172.16.0.0/12"),
+                BundleRule::inbound("inbound-llmnr-linklocal", 5355, Udp, "169.254.0.0/16"),
+                BundleRule::inbound("inbound-llmnr-v6-linklocal", 5355, Udp, "fe80::/10"),
+                BundleRule::inbound("inbound-dhcp-client-lan", 68, Udp, "192.168.0.0/16"),
+                BundleRule::inbound("inbound-dhcp-client-10", 68, Udp, "10.0.0.0/8"),
+                BundleRule::inbound("inbound-dhcp-client-172", 68, Udp, "172.16.0.0/12"),
+                BundleRule::inbound("inbound-dhcp-client-linklocal", 68, Udp, "169.254.0.0/16"),
             ],
         },
     ]
@@ -549,17 +406,15 @@ fn browser_rules() -> Vec<BundleRule> {
     let mut out = Vec::with_capacity(BROWSERS.len() * 2);
     for (stem, paths) in BROWSERS {
         for (port, suffix) in [(HTTPS, "https"), (HTTP, "http")] {
-            out.push(BundleRule {
+            out.push(BundleRule::program(
                 // Leaked once, at startup, for a fixed and tiny set. The
                 // alternative is threading lifetimes through the whole bundle
                 // type for names that live as long as the process anyway.
-                name: Box::leak(format!("web-{stem}-{suffix}").into_boxed_str()),
-                exe_candidates: paths,
-                dst_port: Some(port),
-                protocol: Some(proto::Protocol::Tcp),
-                direction: None,
-                src_net: None,
-            });
+                Box::leak(format!("web-{stem}-{suffix}").into_boxed_str()),
+                paths,
+                port,
+                Some(proto::Protocol::Tcp),
+            ));
         }
     }
     out
@@ -656,13 +511,8 @@ pub(super) fn pre_0_7_entries(bundle: &Bundle) -> Vec<BundleRule> {
         .iter()
         .filter(|r| !PRE_0_7_CHANGED.iter().any(|(_, name, ..)| *name == r.name))
         .copied()
-        .chain(changed.map(|&(_, name, exe_candidates, port)| BundleRule {
-            name,
-            exe_candidates,
-            dst_port: Some(port),
-            protocol: Some(proto::Protocol::Tcp),
-            direction: None,
-            src_net: None,
+        .chain(changed.map(|&(_, name, exe_candidates, port)| {
+            BundleRule::program(name, exe_candidates, port, Some(proto::Protocol::Tcp))
         }))
         .collect()
 }

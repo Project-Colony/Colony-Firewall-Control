@@ -1,7 +1,7 @@
 //! `cfc log`: the persisted verdict/audit log ("what did X contact?").
 
 use crate::error::CliResult;
-use crate::output::{self, OutputFormat};
+use crate::output::{self, opt, OutputFormat};
 use crate::rules::ActionArg;
 use cfc_client::{convert, proto, Client};
 use std::time::Duration;
@@ -64,15 +64,6 @@ struct EventJson<'a> {
     dst_port: u32,
     dst_host: Option<&'a str>,
     rule_id: Option<&'a str>,
-}
-
-/// Empty proto strings mean "absent"; JSON should say null, not "".
-fn opt(s: &str) -> Option<&str> {
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
 }
 
 fn to_json(e: &proto::Event) -> EventJson<'_> {

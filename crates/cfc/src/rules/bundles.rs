@@ -4,6 +4,7 @@ use super::catalog::{bundles, pre_0_7_entries, Bundle, BundleRule};
 use super::short_id;
 use crate::error::{CliError, CliResult};
 use crate::output::{self, OutputFormat};
+use anyhow::Context;
 use cfc_client::{proto, Client};
 use std::path::PathBuf;
 
@@ -195,6 +196,7 @@ pub async fn bundle_add(
 
     let planned = plan(&bundle);
     let mut added = Vec::new();
+    let mut pending = Vec::new();
     let mut skipped_present = 0u32;
     // A rule with an entry's name but another id was not installed by this
     // bundle. A copy seeded before 0.7.0 counts as present; any other one
@@ -233,23 +235,18 @@ pub async fn bundle_add(
             skipped_present += 1;
             continue;
         }
-        let spec = &by_name[*rule_name];
-        if !dry_run {
-            let mut rule = proto_for(spec, &exe.to_string_lossy());
-            rule.id = id;
-            client.upsert_rule(rule).await?;
-        }
-        if !format.is_json() {
-            println!(
-                "{}: {rule_name}  ({}{})",
-                if dry_run { "would add" } else { "added" },
-                output::terminal_safe(&exe.to_string_lossy()),
-                spec.dst_port
-                    .map(|p| format!(" -> :{p}"))
-                    .unwrap_or_default()
-            );
-        }
+        let mut rule = proto_for(by_name[*rule_name], &exe.to_string_lossy());
+        rule.id = id;
+        pending.push(rule);
         added.push(*rule_name);
+    }
+    // One batch, as `import` does: a refused entry leaves none of the
+    // others installed.
+    if !dry_run && !pending.is_empty() {
+        client
+            .apply_rules(pending.clone(), false)
+            .await
+            .with_context(|| format!("bundle `{}` refused; no rules were changed", bundle.name))?;
     }
 
     if format.is_json() {
@@ -261,6 +258,18 @@ pub async fn bundle_add(
             "not_installed_here": planned.absent,
             "rules": added,
         }));
+    }
+    for rule in &pending {
+        println!(
+            "{}: {}  ({}{})",
+            if dry_run { "would add" } else { "added" },
+            rule.name,
+            output::terminal_safe(rule.scope.as_ref().map_or("", |s| s.exe_path.as_str())),
+            by_name[rule.name.as_str()]
+                .dst_port
+                .map(|p| format!(" -> :{p}"))
+                .unwrap_or_default()
+        );
     }
 
     // Saying what was skipped is the point, not a footnote: a bundle that
@@ -329,7 +338,21 @@ pub async fn bundle_remove(
             continue;
         }
         if !dry_run {
-            client.delete_rule(&r.id).await?;
+            if let Err(error) = client.delete_rule(&r.id).await {
+                // There is no batch delete, so the ones before this are gone;
+                // the human output already listed each of them.
+                if format.is_json() {
+                    output::print_json(&serde_json::json!({
+                        "bundle": bundle.name,
+                        "dry_run": dry_run,
+                        "removed": removed.len(),
+                        "rules": removed,
+                        "kept": kept,
+                        "error": error.to_string(),
+                    }))?;
+                }
+                return Err(error.into());
+            }
         }
         if !format.is_json() {
             println!(

@@ -66,6 +66,11 @@ pub fn rfc3339(unix_ms: i64) -> Option<String> {
     chrono::DateTime::from_timestamp_millis(unix_ms).map(|t| t.to_rfc3339())
 }
 
+/// Empty proto strings mean "absent"; JSON should say null, not "".
+pub fn opt(s: &str) -> Option<&str> {
+    (!s.is_empty()).then_some(s)
+}
+
 /// Render untrusted values as one terminal-safe line. JSON keeps raw values.
 pub use cfc_client::convert::display_safe as terminal_safe;
 

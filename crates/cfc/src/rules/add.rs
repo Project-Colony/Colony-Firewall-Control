@@ -183,13 +183,6 @@ pub async fn add(client: &mut Client, args: AddArgs, format: OutputFormat) -> Cl
             )
             .into());
         }
-        if args.dst_host.is_some() {
-            return Err(anyhow::anyhow!(
-                "--dst-host cannot be combined with --direction in: inbound, the \
-                 destination is this machine."
-            )
-            .into());
-        }
         // Same class of trap, different predicate: inbound flows are never
         // attributed to a program (the daemon's resolver refuses to try), so
         // a program-scoped inbound rule lists, ranks, and never fires - and
@@ -259,7 +252,8 @@ pub async fn add(client: &mut Client, args: AddArgs, format: OutputFormat) -> Cl
         parent_exe: String::new(),
         uid: args.uid.unwrap_or(0),
         has_uid: args.uid.is_some(),
-        dst_host: args.dst_host.clone().unwrap_or_default(),
+        // Refused above: hostnames never scope a rule.
+        dst_host: String::new(),
         dst_net: args.dst_net.clone().unwrap_or_default(),
         dst_port: args.dst_port.map(u32::from).unwrap_or(0),
         has_dst_port: args.dst_port.is_some(),

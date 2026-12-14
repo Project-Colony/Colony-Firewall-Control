@@ -25,3 +25,8 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/colony-firewall/cfc.sock";
 /// begins. The app shows a lasting read-only notice when a refusal starts
 /// with it, so the daemon builds that refusal from this constant.
 pub const READ_ONLY_DENIAL: &str = "read-only access";
+
+/// The daemon's refusal of an answer to a prompt it has no delivery record
+/// for, usually because another UI answered it first. `cfc prompts` matches
+/// it to keep answering later prompts.
+pub const PROMPT_NOT_DELIVERED_DENIAL: &str = "this prompt was not delivered to you";

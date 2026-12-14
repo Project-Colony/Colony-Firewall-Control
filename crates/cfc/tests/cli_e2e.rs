@@ -21,6 +21,26 @@ struct Verdict {
     scope: Option<pb::RuleScope>,
 }
 
+impl From<pb::VerdictRequest> for Verdict {
+    fn from(req: pb::VerdictRequest) -> Self {
+        Verdict {
+            prompt_id: req.prompt_id,
+            action: req.action,
+            duration: req.duration,
+            scope: req.persist_scope,
+        }
+    }
+}
+
+/// How the daemon refuses a regular user: `standing` in cfc-daemon's ipc/mod.rs.
+const READ_ONLY: &str = "read-only access: the caller did not seal itself at startup \
+    (an old or modified build; restart the app after an upgrade). Firewall changes are \
+    accepted only from the installed Colony Firewall app and tray, or from root (sudo cfc ...).";
+
+/// How the daemon refuses an answer to a prompt it no longer lists for the
+/// caller, after another UI answered it first: `submit_verdict` in ipc/mod.rs.
+const NOT_DELIVERED: &str = cfc_proto::PROMPT_NOT_DELIVERED_DENIAL;
+
 #[derive(Default)]
 struct FakeDaemon {
     verdicts: Arc<Mutex<Vec<Verdict>>>,
@@ -32,10 +52,20 @@ struct FakeDaemon {
     /// Answer SubmitVerdict with "applied, but the rule was not saved" - the
     /// state a full or read-only /var/lib produces.
     rule_persist_fails: bool,
+    /// Answer SubmitVerdict with accepted=false, as when another UI answered
+    /// the prompt first.
+    verdict_too_late: bool,
+    /// Fail SubmitVerdict with this code and message, for one prompt id or
+    /// for every prompt (None).
+    verdict_error: Option<(Option<&'static str>, tonic::Code, &'static str)>,
+    /// Prompts sent per subscription, ids 42, 43, ...; 0 means one.
+    prompts: u32,
     /// Rule names whose upsert should fail, so a mid-file import failure can be
     /// tested. Without this the fake daemon has no failure mode at all and the
     /// central atomicity claim goes unexercised.
     upsert_fails_for: Arc<Mutex<Vec<String>>>,
+    /// Rule ids whose delete should fail.
+    delete_fails_for: Vec<String>,
     /// Set when a prompt subscriber goes away.
     unsubscribed: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -58,39 +88,42 @@ impl Firewall for FakeDaemon {
     ) -> Result<Response<Self::StreamPromptsStream>, Status> {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let unsubscribed = self.unsubscribed.clone();
+        let prompts = self.prompts.max(1);
         tokio::spawn(async move {
-            let ev = pb::PromptEvent {
-                prompt_id: "42".into(),
-                connection: Some(pb::ConnectionInfo {
-                    dst_host_verified: false,
-                    id: "c1".into(),
-                    timestamp_unix_ms: chrono::Utc::now().timestamp_millis(),
-                    protocol: pb::Protocol::Tcp as i32,
-                    direction: pb::Direction::Outbound as i32,
-                    src_ip: "192.0.2.10".into(),
-                    src_port: 5555,
-                    dst_ip: "93.184.216.34".into(),
-                    dst_port: 443,
-                    dst_host: "example.com".into(),
-                }),
-                process: Some(pb::ProcessInfo {
-                    pid: 4242,
-                    ppid: 1,
-                    uid: Some(1000),
-                    gid: Some(1000),
-                    exe: "/usr/bin/curl".into(),
-                    cmdline: vec!["curl".into(), "https://example.com".into()],
-                    cwd: "/home/u".into(),
-                    sha256: "9f2c1a3b4d5e6f70".into(),
-                    package: "curl 8.21.0-1".into(),
-                    provenance: pb::Provenance::Verified as i32,
-                }),
-                // Far enough out that a slow CI box cannot expire it.
-                deadline_unix_ms: chrono::Utc::now().timestamp_millis() + 60_000,
-                binds_to_hash: false,
-                undecided_rule_id: String::new(),
-            };
-            let _ = tx.send(Ok(ev)).await;
+            for id in 42..42 + prompts {
+                let ev = pb::PromptEvent {
+                    prompt_id: id.to_string(),
+                    connection: Some(pb::ConnectionInfo {
+                        dst_host_verified: false,
+                        id: "c1".into(),
+                        timestamp_unix_ms: chrono::Utc::now().timestamp_millis(),
+                        protocol: pb::Protocol::Tcp as i32,
+                        direction: pb::Direction::Outbound as i32,
+                        src_ip: "192.0.2.10".into(),
+                        src_port: 5555,
+                        dst_ip: "93.184.216.34".into(),
+                        dst_port: 443,
+                        dst_host: "example.com".into(),
+                    }),
+                    process: Some(pb::ProcessInfo {
+                        pid: 4242,
+                        ppid: 1,
+                        uid: Some(1000),
+                        gid: Some(1000),
+                        exe: "/usr/bin/curl".into(),
+                        cmdline: vec!["curl".into(), "https://example.com".into()],
+                        cwd: "/home/u".into(),
+                        sha256: "9f2c1a3b4d5e6f70".into(),
+                        package: "curl 8.21.0-1".into(),
+                        provenance: pb::Provenance::Verified as i32,
+                    }),
+                    // Far enough out that a slow CI box cannot expire it.
+                    deadline_unix_ms: chrono::Utc::now().timestamp_millis() + 60_000,
+                    binds_to_hash: false,
+                    undecided_rule_id: String::new(),
+                };
+                let _ = tx.send(Ok(ev)).await;
+            }
             // Hold the stream open; the CLI is expected to leave on its own
             // once --count is satisfied.
             tokio::select! {
@@ -107,17 +140,18 @@ impl Firewall for FakeDaemon {
     ) -> Result<Response<pb::VerdictResponse>, Status> {
         let req = req.into_inner();
         let wanted_rule = req.persist_scope.is_some();
-        self.verdicts.lock().unwrap().push(Verdict {
-            prompt_id: req.prompt_id,
-            action: req.action,
-            duration: req.duration,
-            scope: req.persist_scope,
-        });
+        if let Some((only, code, message)) = self.verdict_error {
+            if only.is_none_or(|id| id == req.prompt_id) {
+                self.verdicts.lock().unwrap().push(Verdict::from(req));
+                return Err(Status::new(code, message));
+            }
+        }
+        self.verdicts.lock().unwrap().push(Verdict::from(req));
         // A real daemon reports the rule separately from the verdict, and can
         // apply one without saving the other.
         let persisted = wanted_rule && !self.rule_persist_fails;
         Ok(Response::new(pb::VerdictResponse {
-            accepted: true,
+            accepted: !self.verdict_too_late,
             error: String::new(),
             persisted_rule_id: if persisted {
                 "11111111-1111-4111-8111-111111111111".to_string()
@@ -233,6 +267,9 @@ impl Firewall for FakeDaemon {
         req: Request<pb::DeleteRuleRequest>,
     ) -> Result<Response<pb::DeleteRuleResponse>, Status> {
         let id = req.into_inner().id;
+        if self.delete_fails_for.contains(&id) {
+            return Err(Status::internal("storage: disk full"));
+        }
         self.calls.lock().unwrap().push(Call::Delete(id));
         Ok(Response::new(pb::DeleteRuleResponse { deleted: true }))
     }
@@ -449,33 +486,35 @@ async fn auto_deny_answers_one_prompt_and_exits() {
     assert_eq!(v["provenance"], "verified");
 }
 
-/// Drives the interactive decision tree over piped stdin (line mode).
-async fn answer_interactively(tag: &str, keys: &'static str) -> (Vec<Verdict>, String) {
+/// Runs `cfc prompts` with `args` against `fake`, feeding it `keys`.
+async fn run_prompts(
+    tag: &str,
+    fake: FakeDaemon,
+    args: &'static [&'static str],
+    keys: Option<&'static str>,
+) -> (Vec<Verdict>, std::process::Output) {
     let path = socket_path(tag);
-    let verdicts = Arc::new(Mutex::new(Vec::new()));
-    let server = serve(
-        path.clone(),
-        FakeDaemon {
-            verdicts: verdicts.clone(),
-            ..Default::default()
-        },
-    )
-    .await;
+    let verdicts = fake.verdicts.clone();
+    let server = serve(path.clone(), fake).await;
 
     let sock = path.to_string_lossy().into_owned();
     let out = tokio::task::spawn_blocking(move || {
-        run_cli_with_stdin(
-            &["--socket", &sock, "prompts", "--count", "1"],
-            Some(keys),
-            Duration::from_secs(20),
-        )
+        let mut argv = vec!["--socket", &sock, "prompts"];
+        argv.extend_from_slice(args);
+        run_cli_with_stdin(&argv, keys, Duration::from_secs(20))
     })
     .await
     .unwrap();
 
     server.abort();
     let _ = std::fs::remove_file(&path);
+    let got = verdicts.lock().unwrap().clone();
+    (got, out)
+}
 
+/// Drives the interactive decision tree over piped stdin (line mode).
+async fn answer_interactively(tag: &str, keys: &'static str) -> (Vec<Verdict>, String) {
+    let (got, out) = run_prompts(tag, FakeDaemon::default(), &["--count", "1"], Some(keys)).await;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
         out.status.success(),
@@ -483,8 +522,159 @@ async fn answer_interactively(tag: &str, keys: &'static str) -> (Vec<Verdict>, S
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-    let got = verdicts.lock().unwrap().clone();
     (got, stdout)
+}
+
+// Prompts go to every UI and the daemon takes the first answer. The CLI used
+// to report a late one as "expired (daemon applied deny)" while the GUI's
+// allow had been applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_lost_the_race_says_nothing_was_applied() {
+    let fake = FakeDaemon {
+        verdict_too_late: true,
+        ..Default::default()
+    };
+    let (got, out) = run_prompts("late", fake, &["--count", "1"], Some("d\n1\n")).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(stdout.contains("already resolved"), "{stdout}");
+    assert!(!stdout.contains("daemon applied"), "{stdout}");
+}
+
+// The daemon refuses a regular user's answers. `cfc prompts` used to exit 1
+// at the first one; it now says why and keeps watching.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_answer_leaves_the_session_watching() {
+    let fake = FakeDaemon {
+        verdict_error: Some((None, tonic::Code::PermissionDenied, READ_ONLY)),
+        prompts: 2,
+        ..Default::default()
+    };
+    let (got, out) = run_prompts("denied", fake, &["--count", "2"], Some("a\n1\na\n1\n")).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("read-only access"), "{stdout}");
+    assert!(stdout.contains("watching only"), "{stdout}");
+    // The second prompt is shown, not asked.
+    assert!(stdout.contains("prompt 43"), "{stdout}");
+    assert_eq!(got.len(), 1, "{got:?}");
+
+    // --auto-* has nothing to fall back to, so it still fails.
+    let fake = FakeDaemon {
+        verdict_error: Some((None, tonic::Code::PermissionDenied, READ_ONLY)),
+        ..Default::default()
+    };
+    let (_, out) = run_prompts("denied-auto", fake, &["--auto-deny", "--count", "1"], None).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("read-only access"));
+}
+
+// When another UI answers first, the daemon refuses a late answer from an
+// official non-root client as "not delivered to you". That refusal is about
+// one prompt and must not stop the session from answering the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_answered_elsewhere_does_not_stop_the_next_answer() {
+    let fake = FakeDaemon {
+        verdict_error: Some((Some("42"), tonic::Code::PermissionDenied, NOT_DELIVERED)),
+        prompts: 2,
+        ..Default::default()
+    };
+    let (got, out) = run_prompts("lost", fake, &["--count", "2"], Some("a\n1\nd\n1\n")).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("already resolved"), "{stdout}");
+    assert!(!stdout.contains("watching only"), "{stdout}");
+    assert!(stderr.contains(NOT_DELIVERED), "{stderr}");
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1].prompt_id, "43");
+    assert_eq!(got[1].action, pb::Action::Deny as i32);
+
+    let fake = FakeDaemon {
+        verdict_error: Some((Some("42"), tonic::Code::PermissionDenied, NOT_DELIVERED)),
+        prompts: 2,
+        ..Default::default()
+    };
+    let (got, out) = run_prompts(
+        "lost-auto",
+        fake,
+        &["--auto-deny", "--count", "2", "--json"],
+        None,
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(got.len(), 2, "{got:?}");
+    let accepted: Vec<_> = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v.get("verdict").is_some())
+        .map(|v| (v["prompt_id"].clone(), v["accepted"].clone()))
+        .collect();
+    assert_eq!(
+        accepted,
+        [
+            (serde_json::json!("42"), serde_json::json!(false)),
+            (serde_json::json!("43"), serde_json::json!(true)),
+        ],
+        "{stdout}"
+    );
+}
+
+// An answer lost to a daemon restart used to count toward --count, so
+// `--auto-deny --count 1` exited 0 with nothing answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undelivered_auto_answer_does_not_count() {
+    let fake = FakeDaemon {
+        verdict_error: Some((Some("42"), tonic::Code::Unavailable, "restarting")),
+        prompts: 2,
+        ..Default::default()
+    };
+    let (got, out) = run_prompts(
+        "undelivered",
+        fake,
+        &["--auto-deny", "--count", "1", "--json"],
+        None,
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(stderr.contains("answer not delivered"), "{stderr}");
+    assert_eq!(got.len(), 2, "{got:?}");
+    let records: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert!(
+        records
+            .iter()
+            .any(|v| v["event"] == "not_delivered" && v["prompt_id"] == "42"),
+        "{stdout}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|v| v["prompt_id"] == "43" && v["accepted"] == true),
+        "{stdout}"
+    );
+
+    // An error the daemon itself returned still ends an unattended run.
+    let fake = FakeDaemon {
+        verdict_error: Some((None, tonic::Code::Internal, "boom")),
+        ..Default::default()
+    };
+    let (_, out) = run_prompts("failed-auto", fake, &["--auto-deny", "--count", "1"], None).await;
+    assert_eq!(out.status.code(), Some(1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1086,9 +1276,7 @@ async fn removing_a_bundle_preserves_a_manual_rule_with_the_same_name() {
 // carries the bundle's id. Removing the bundle must not delete that Deny.
 #[tokio::test]
 async fn removing_a_bundle_keeps_its_rule_edited_into_a_deny() {
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest("colony-firewall-bundle\0inbound\0inbound-ssh-lan");
-    let id = uuid::Uuid::from_bytes(digest[..16].try_into().unwrap()).to_string();
+    let id = bundle_rule_id("inbound", "inbound-ssh-lan");
     let dir = std::env::temp_dir().join(format!("cfc-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     let socket = dir.join("cli.sock");
@@ -1123,6 +1311,93 @@ async fn removing_a_bundle_keeps_its_rule_edited_into_a_deny() {
     assert!(calls.lock().unwrap().is_empty());
     server.abort();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn bundle_rule_id(bundle: &str, name: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("colony-firewall-bundle\0{bundle}\0{name}"));
+    uuid::Uuid::from_bytes(digest[..16].try_into().unwrap()).to_string()
+}
+
+/// Runs `cfc <args>` against `fake` and returns the output and the mutations.
+async fn run_against(
+    tag: &str,
+    fake: FakeDaemon,
+    args: &'static [&'static str],
+) -> (std::process::Output, Vec<Call>) {
+    let socket = socket_path(tag);
+    let calls = fake.calls.clone();
+    let server = serve(socket.clone(), fake).await;
+    let socket_arg = socket.to_string_lossy().into_owned();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut argv = vec!["--socket", &socket_arg];
+        argv.extend_from_slice(args);
+        run_cli(&argv, Duration::from_secs(10))
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+    let calls = calls.lock().unwrap().clone();
+    (out, calls)
+}
+
+// `bundle add` upserted one rule per RPC, so a refusal halfway left the
+// first entries installed and printed no summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_bundle_entry_installs_none_of_the_others() {
+    let args = &["rules", "bundle", "add", "inbound"];
+    let fake = FakeDaemon {
+        upsert_fails_for: Arc::new(Mutex::new(vec!["inbound-mdns-10".into()])),
+        ..Default::default()
+    };
+    let (out, calls) = run_against("bundle-refused", fake, args).await;
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no rules were changed"), "{err}");
+    assert!(err.contains("inbound-mdns-10"), "{err}");
+    assert!(calls.is_empty(), "{calls:?}");
+
+    let (out, calls) = run_against("bundle-added", FakeDaemon::default(), args).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(calls.contains(&Call::Upsert(bundle_rule_id("inbound", "inbound-ssh-lan"))));
+    assert!(
+        calls.iter().all(|c| matches!(c, Call::Upsert(_))),
+        "{calls:?}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("added: inbound-ssh-lan"), "{stdout}");
+}
+
+// Removal has no batch RPC; a failure must still say what already went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_bundle_removal_reports_what_was_removed() {
+    let ssh = bundle_rule_id("inbound", "inbound-ssh-lan");
+    let mdns = bundle_rule_id("inbound", "inbound-mdns-lan");
+    let fake = FakeDaemon {
+        existing: Arc::new(Mutex::new(vec![
+            stub_rule(&ssh, "inbound-ssh-lan"),
+            stub_rule(&mdns, "inbound-mdns-lan"),
+        ])),
+        delete_fails_for: vec![mdns],
+        ..Default::default()
+    };
+    let (out, calls) = run_against(
+        "bundle-remove-fails",
+        fake,
+        &["--json", "rules", "bundle", "remove", "inbound"],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(calls, vec![Call::Delete(ssh)]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON summary");
+    assert_eq!(v["removed"], 1);
+    assert_eq!(v["rules"], serde_json::json!(["inbound-ssh-lan"]));
+    assert!(v["error"].as_str().unwrap().contains("disk full"), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

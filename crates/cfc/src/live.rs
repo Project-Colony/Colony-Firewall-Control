@@ -139,15 +139,15 @@ fn to_json<'a>(
         direction: convert::direction_label(conn.direction),
         pid: proc.map(|p| p.pid),
         uid: proc.and_then(|p| p.uid),
-        exe: proc.map(|p| p.exe.as_str()).filter(|s| !s.is_empty()),
+        exe: proc.and_then(|p| output::opt(&p.exe)),
         src_ip: &conn.src_ip,
         src_port: conn.src_port,
         dst_ip: &conn.dst_ip,
         dst_port: conn.dst_port,
-        dst_host: Some(conn.dst_host.as_str()).filter(|s| !s.is_empty()),
+        dst_host: output::opt(&conn.dst_host),
         dst_host_verified: conn.dst_host_verified,
         verdict: convert::action_label(ev.verdict),
-        rule_id: Some(ev.rule_id.as_str()).filter(|s| !s.is_empty()),
+        rule_id: output::opt(&ev.rule_id),
     }
 }
 

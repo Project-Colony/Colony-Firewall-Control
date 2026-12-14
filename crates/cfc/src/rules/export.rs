@@ -192,28 +192,17 @@ pub struct ExportedRule {
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportedScope {
-    #[serde(default)]
     pub exe_path: Option<String>,
-    #[serde(default)]
     pub exe_sha256: Option<String>,
-    #[serde(default)]
     pub parent_exe: Option<String>,
-    #[serde(default)]
     pub uid: Option<u32>,
-    #[serde(default)]
     pub dst_host: Option<String>,
-    #[serde(default)]
     pub dst_net: Option<String>,
-    #[serde(default)]
     pub dst_port: Option<u16>,
-    #[serde(default)]
     pub protocol: Option<String>,
     /// "in" or "out". Absent retains the historical outbound meaning.
-    #[serde(default)]
     pub direction: Option<String>,
-    #[serde(default)]
     pub src_net: Option<String>,
-    #[serde(default)]
     pub src_port: Option<u16>,
 }
 
@@ -332,13 +321,11 @@ impl ExportedRule {
         }
         // The same trap the daemon rejects, caught here so the message can name
         // the rule in a 200-line file.
-        if direction_idx == Some(proto::Direction::Inbound as i32)
-            && (self.scope.dst_net.is_some() || self.scope.dst_host.is_some())
-        {
+        if direction_idx == Some(proto::Direction::Inbound as i32) && self.scope.dst_net.is_some() {
             return Err(format!(
-                "rule `{name}`: an inbound rule cannot be scoped on dst_net or \
-                 dst_host - inbound, the destination is this machine. Use \
-                 src_net for the peer."
+                "rule `{name}`: an inbound rule cannot be scoped on dst_net - \
+                 inbound, the destination is this machine. Use src_net for the \
+                 peer."
             ));
         }
         // Same trap, program-shaped: inbound flows are never attributed to a
@@ -419,7 +406,6 @@ impl ExportedRule {
             || self.scope.exe_sha256.is_some()
             || self.scope.parent_exe.is_some()
             || self.scope.uid.is_some()
-            || self.scope.dst_host.is_some()
             || self.scope.dst_net.is_some()
             || self.scope.dst_port.is_some()
             || self.scope.src_net.is_some()
@@ -449,7 +435,8 @@ impl ExportedRule {
             parent_exe: self.scope.parent_exe.unwrap_or_default(),
             uid: self.scope.uid.unwrap_or(0),
             has_uid: self.scope.uid.is_some(),
-            dst_host: self.scope.dst_host.unwrap_or_default(),
+            // reject_hostname_policy refused any dst_host above.
+            dst_host: String::new(),
             dst_net: self.scope.dst_net.unwrap_or_default(),
             dst_port: self.scope.dst_port.map(u32::from).unwrap_or(0),
             has_dst_port: self.scope.dst_port.is_some(),
@@ -477,13 +464,7 @@ impl ExportedRule {
 
 pub fn exported_rule(r: &proto::RuleInfo) -> ExportedRule {
     let scope = r.scope.as_ref();
-    let opt_string = |s: &str| {
-        if s.is_empty() {
-            None
-        } else {
-            Some(s.to_string())
-        }
-    };
+    let opt_string = |s: &str| output::opt(s).map(str::to_owned);
     ExportedRule {
         id: r.id.clone(),
         name: r.name.clone(),
