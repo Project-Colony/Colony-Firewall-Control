@@ -12,7 +12,8 @@
 //! ```
 //!
 //! The target is always `bpfel-unknown-none`: `ebpf-check` refuses
-//! big-endian objects, and the loader only runs on little-endian hosts.
+//! big-endian objects, and a bpfel object loads only on a little-endian
+//! kernel (releases build x86_64 only).
 
 use std::env;
 use std::path::{Path, PathBuf};
