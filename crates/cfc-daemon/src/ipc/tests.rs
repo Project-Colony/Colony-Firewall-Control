@@ -1416,6 +1416,7 @@ fn observed_for(uid: u32) -> ObservedConnection {
     obs.process.cmdline = vec!["curl".into(), "--token=secret".into()];
     obs.process.cwd = Some(PathBuf::from("/home/someone/clients"));
     obs.connection.dst_host = Some("example.org".into());
+    obs.undecided = Some(uuid::Uuid::new_v4());
     obs
 }
 
@@ -1448,11 +1449,13 @@ async fn the_live_feed_hides_other_users_processes_from_a_non_root_peer() {
     assert_eq!(process.exe, cfc_core::UNKNOWN_EXE);
     assert!(process.cmdline.is_empty() && process.cwd.is_empty());
     assert_eq!(process.pid, 0);
+    assert!(other.rule_id.is_empty(), "ListRules would name the program");
     let connection = other.connection.unwrap();
     assert!(connection.dst_host.is_empty());
     assert_eq!(connection.dst_port, 443);
 
     let own = feed.next().await.unwrap().unwrap();
+    assert!(!own.rule_id.is_empty());
     assert_eq!(own.process.unwrap().exe, "/usr/bin/curl");
     assert_eq!(own.connection.unwrap().dst_host, "example.org");
 
@@ -1487,8 +1490,10 @@ async fn the_event_log_hides_other_users_processes_from_a_non_root_peer() {
     assert_eq!(other.exe, cfc_core::UNKNOWN_EXE);
     assert_eq!(other.pid, 0);
     assert!(other.dst_host.is_empty());
+    assert!(other.rule_id.is_empty());
     let own = events.iter().find(|e| e.uid == Some(1000)).unwrap();
     assert_eq!(own.exe, "/usr/bin/curl");
+    assert!(!own.rule_id.is_empty());
 
     assert!(
         list(user, "secret-tool").await.is_empty(),

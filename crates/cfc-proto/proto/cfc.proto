@@ -44,7 +44,7 @@ service Firewall {
   // Live observed connections (for the live view, no verdict requested).
   // Root sees every flow in full. Any other peer sees its own uid's flows in
   // full; for other flows the process is "<unknown>" with pid 0 and only the
-  // owner uid, and dst_host is empty.
+  // owner uid, and dst_host and rule_id are empty.
   rpc StreamConnections(SubscribeRequest) returns (stream ConnectionEvent);
 
   // Daemon status / stats.
@@ -61,7 +61,8 @@ service Firewall {
 
   // Persisted verdict/audit log, newest first. Read-only. Other uids' rows
   // reach a non-root peer as in StreamConnections (exe "<unknown>", pid 0,
-  // no dst_host), and its exe_contains filter only searches its own rows.
+  // no dst_host, no rule_id), and its exe_contains filter only searches its
+  // own rows.
   rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
 }
 

@@ -182,9 +182,12 @@ pub fn process_to_pb(p: &Process) -> pb::ProcessInfo {
 /// (`/proc/net/tcp`), and hides another user's executable, working
 /// directory and descriptors (`ptrace_may_access`), and their command line
 /// under `hidepid`. The feed and the log keep to the same line: addresses,
-/// ports, verdict, rule and owner uid stay; the process becomes
-/// [`cfc_core::UNKNOWN_EXE`] with no pid, and the DNS name goes.
+/// ports, verdict and owner uid stay; the process becomes
+/// [`cfc_core::UNKNOWN_EXE`] with no pid, and the DNS name goes. So does the
+/// rule id: `ListRules` is open to every peer, and a rule that names a
+/// program or a host would give both back.
 pub fn redact_connection_event(event: &mut pb::ConnectionEvent) {
+    event.rule_id.clear();
     if let Some(process) = event.process.as_mut() {
         *process = pb::ProcessInfo {
             uid: process.uid,
@@ -200,6 +203,7 @@ pub fn redact_connection_event(event: &mut pb::ConnectionEvent) {
 
 /// [`redact_connection_event`] for a row of the event log.
 pub fn redact_event(event: &mut pb::Event) {
+    event.rule_id.clear();
     event.exe = cfc_core::UNKNOWN_EXE.to_string();
     event.pid = 0;
     event.dst_host.clear();
