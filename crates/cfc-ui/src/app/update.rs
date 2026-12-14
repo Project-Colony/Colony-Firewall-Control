@@ -461,9 +461,8 @@ impl App {
                 match build_rule_from_editor(editor) {
                     Ok(rule) => {
                         editor.validation = None;
-                        if asks_for_admin(&rule) {
-                            self.log.info(t("log_waiting_for_admin"), self.now_ms);
-                        }
+                        // Said only once a request is on its way.
+                        let admin_line = asks_for_admin(&rule).then(|| t("log_waiting_for_admin"));
                         let socket = self.socket_path.clone();
                         if let Some(prompt_id) = editor.prompt_id.clone() {
                             let action = editor.action;
@@ -500,12 +499,18 @@ impl App {
                             editor.saving = true;
                             card.submitting = true;
                             self.sync_key_target();
+                            if let Some(line) = admin_line {
+                                self.log.info(line, self.now_ms);
+                            }
                             Task::perform(
                                 submit_verdict(socket, prompt_id, action, scope, duration, true),
                                 Message::PromptRuleSaved,
                             )
                         } else {
                             editor.saving = true;
+                            if let Some(line) = admin_line {
+                                self.log.info(line, self.now_ms);
+                            }
                             Task::perform(upsert_rule(socket, rule), Message::RuleSaved)
                         }
                     }

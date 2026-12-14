@@ -222,6 +222,26 @@ fn a_narrowed_customization_leaves_the_flow_it_excludes_to_its_card() {
 }
 
 #[test]
+fn a_save_that_sends_nothing_does_not_say_it_waits_for_an_administrator() {
+    let waiting = |app: &App| {
+        app.log
+            .iter()
+            .any(|e| e.display().contains("administrator authorization"))
+    };
+    let (mut app, _) = App::new(Startup::default());
+    let event = prompt_event();
+    app.prompts.push(PromptCard::new(event.clone(), 0));
+    let _ = app.update(Message::CustomizePromptRule(event.prompt_id.clone()));
+    let _ = app.update(Message::EditorExe(String::new()));
+    let _ = app.update(Message::EditorDstNet("10.0.0.0/8".into()));
+    assert_eq!(app.update(Message::SaveRule).units(), 0);
+    assert!(!waiting(&app));
+    // The second Save sends the Allow for every program.
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+    assert!(waiting(&app));
+}
+
+#[test]
 fn a_customization_that_covers_the_flow_answers_it() {
     let (mut app, _) = App::new(Startup::default());
     let event = prompt_event();
