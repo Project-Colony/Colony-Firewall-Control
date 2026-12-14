@@ -2201,7 +2201,7 @@ mod tests {
         // The consumer is a tokio task on the same runtime; give it a turn.
         for _ in 0..20 {
             if cache
-                .lookup_cached(std::net::IpAddr::V4(observed_ip))
+                .cached_named(std::net::IpAddr::V4(observed_ip))
                 .is_some()
             {
                 break;
@@ -2209,16 +2209,9 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert_eq!(
-            cache
-                .lookup_cached(std::net::IpAddr::V4(observed_ip))
-                .as_deref(),
-            Some(observed_name),
-            "the synthetic answer never reached DnsCache"
-        );
-        assert_eq!(
-            cache.cached_trust(std::net::IpAddr::V4(observed_ip)),
-            Some(crate::dns::Trust::Observed),
-            "an answer off the wire must be stored as first-hand"
+            cache.cached_named(std::net::IpAddr::V4(observed_ip)),
+            Some((observed_name.to_string(), false)),
+            "the synthetic answer never reached DnsCache, or was taken as confirmed"
         );
         println!("captured (synthetic): {observed_name} -> {observed_ip}");
 
@@ -2265,8 +2258,8 @@ mod tests {
             resolved.sort();
             resolved.dedup();
             for ip in resolved {
-                match cache.lookup_cached(ip) {
-                    Some(name) => println!("captured (live): {name} -> {ip}"),
+                match cache.cached_named(ip) {
+                    Some((name, _)) => println!("captured (live): {name} -> {ip}"),
                     None => println!(
                         "not captured (live): {ip} - expected when the local \
                          resolver answered from its own cache"
