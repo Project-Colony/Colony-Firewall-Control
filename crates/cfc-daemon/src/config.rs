@@ -187,8 +187,9 @@ impl Profile {
     /// What the profiles still differ on is how long to wait for an answer.
     ///
     /// The outbound table cannot lock an operator out of a remote machine: it
-    /// hooks `output` on `ct state new` only, so an inbound SSH session's
-    /// replies are `ct state established` and are never queued. While the
+    /// queues only `ct state new` and connections a conntrack helper expected,
+    /// so an inbound SSH session's replies are `ct state established` and are
+    /// never queued. While the
     /// daemon runs, new loopback flows follow explicit policy and unmatched
     /// local IPC is allowed without prompting; while no daemon listens, the
     /// snippet's `bypass` on `lo` allows them. Rules can still be added with `cfc` from that
@@ -739,8 +740,8 @@ enabled = " Auto ""#
     ///
     /// A config parse error propagates out of `Config::load` and the daemon
     /// exits *before* `READY=1`. `packaging/systemd/nftables-snippet.conf` ends with
-    /// `ct state new queue num 0` with **no** `bypass` (only the loopback rule
-    /// above it has one), so a loaded table with no daemon behind it drops
+    /// `ct state new queue num 0` with **no** `bypass` (only the two loopback
+    /// rules above it have one), so a loaded table with no daemon behind it drops
     /// every new non-loopback outbound connection. Refusing to
     /// start over a misspelled enrichment-layer switch would turn a one-letter
     /// mistake into an outage, so an unknown value warns and falls back -

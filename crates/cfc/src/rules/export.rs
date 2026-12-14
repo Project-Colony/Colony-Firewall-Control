@@ -294,8 +294,10 @@ impl ExportedRule {
                 "rule `{name}`: duration_seconds requires duration `seconds`"
             ));
         }
-        // The daemon keeps a past creation time, so the rule ends when the
-        // exported one did; one already past is stored expired.
+        // For an id it does not hold, the daemon keeps this past creation
+        // time, so the rule ends when the exported one did, and one already
+        // past is stored expired. An id it holds keeps its stored window
+        // unless the duration changes.
         let created_at_unix_ms = match self.expires_at_unix_ms {
             None => 0,
             Some(_) if duration != proto::Duration::Seconds => {

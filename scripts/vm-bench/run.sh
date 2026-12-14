@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Build the guest and boot it. The guest's own output is the verdict.
 #
-#   sudo -v && ./scripts/vm-bench/run.sh
+#   ./scripts/vm-bench/run.sh              the latency bench
+#   PLAN=smoke ./scripts/vm-bench/run.sh   the armed regression run
 #
-# Needs qemu-system-x86_64, KVM, and one `sudo` to read the host kernel image
-# (it is copied once into the work directory and then owned by you). Everything
-# else is assembled from this machine's own binaries; nothing is downloaded.
+# Needs qemu-system-x86_64 and KVM. The host kernel image is copied once into
+# the work directory; that takes one `sudo` only when neither /boot nor
+# /usr/lib/modules/<release>/vmlinuz is readable. Everything else is assembled
+# from this machine's own binaries; nothing is downloaded.
 #
 # Knobs, all optional:
 #   KERNEL      the kernel image to boot (default: this machine's)

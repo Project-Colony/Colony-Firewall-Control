@@ -285,7 +285,9 @@ message StatusResponse {
   bool enforcing = 14;
 
   // Where in-kernel enforcement stands: "off", "unavailable", "process",
-  // "pinned" or "inherited".
+  // "pinned", "inherited" or "unsteered" (a previous daemon's pins still
+  // refusing, steered by nothing), or "starting" before the eBPF layer has
+  // reported.
   //
   // Reported because losing this layer is silent. Every decision falls back to
   // the userspace packet path, nothing errors, no test fails - the firewall

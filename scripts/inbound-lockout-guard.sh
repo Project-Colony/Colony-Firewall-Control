@@ -4,7 +4,7 @@
 #
 # The failure this prevents is specific, and permanent when it lands. You
 # enable inbound filtering over SSH; the chain loads; your session survives,
-# because `ct state established,related accept` covers it. Then the daemon
+# because `ct state established accept` covers it. Then the daemon
 # restarts, or the box reboots, and the next SSH connection is a NEW inbound
 # flow with no rule to admit it. The machine is now unreachable and the fix
 # needs the console you do not have.

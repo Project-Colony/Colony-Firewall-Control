@@ -323,8 +323,8 @@ impl Engine {
     /// Whether the kernel should refuse every `connect()` of this process:
     /// exactly when [`Self::process_wide_action`] answers Deny or Reject.
     ///
-    /// The one question every in-kernel writer asks (exec, both resync
-    /// sweeps, the exe table), so they cannot disagree. An abstention is not
+    /// The one question every in-kernel writer asks (exec, the resync, the
+    /// exe table), so they cannot disagree. An abstention is not
     /// a refusal: the packet path decides that flow, with the digest in hand
     /// when it can hash the image, and prompts when the identity stays
     /// incomplete. Keeping a kernel entry there instead (what the sweeps did
