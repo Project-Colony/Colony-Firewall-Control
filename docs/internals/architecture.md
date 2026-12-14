@@ -847,7 +847,7 @@ build graphs stay independent and are matched at install time.
 programs cannot look up `task_struct::real_parent` themselves; they read two
 `.rodata` globals that default to 0 ("unresolved", report ppid 0). The loader
 parses `/sys/kernel/btf/vmlinux` and patches both offsets in before load. It
-parses the blob directly rather than through `aya::Btf`, because aya-obj 0.3
+parses the blob directly rather than through `aya::Btf`, because aya-obj 0.6
 exposes `id_by_type_name_kind` and keeps every route from a type id to a member
 offset `pub(crate)`. Side benefit: the parser has no aya dependency and is unit
 tested in the default build.
@@ -1304,7 +1304,7 @@ So the program does not guess. Two `.rodata` globals -
 `TASK_REAL_PARENT_OFFSET` and `TASK_TGID_OFFSET` - default to `0`, meaning
 "unresolved", and the program leaves `ppid = 0` in that case. The **loader** is
 expected to read both offsets out of `/sys/kernel/btf/vmlinux` (aya can parse
-BTF) and override them via `EbpfLoader::set_global` before load. That is real
+BTF) and override them via `EbpfLoader::override_global` before load. That is real
 CO-RE, done at load time by the side that can actually do it.
 
 `ppid == 0` is a defined, non-fatal state: userspace treats it as "unknown" and
@@ -1453,7 +1453,7 @@ feature (**on** by default) and `[ebpf] enabled` in `daemon.toml` (default
    `/sys/kernel/btf/vmlinux` and patches them in with
    `EbpfLoader::override_global` (`set_global` is deprecated as of aya 0.13.2).
    It parses the BTF blob by hand rather than through `aya::Btf`, because
-   aya-obj 0.3 exposes only `Btf::id_by_type_name_kind` publicly and keeps
+   aya-obj 0.6 exposes only `Btf::id_by_type_name_kind` publicly and keeps
    `Btf::types()`, `type_by_id`, `BtfMember` and `Struct::members` all
    `pub(crate)` - there is no public "offset of this member" API.
 3. attaches each program independently; any failure is a warning.

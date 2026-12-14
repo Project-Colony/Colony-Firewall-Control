@@ -14,7 +14,7 @@ use anyhow::{anyhow, Context as _};
 use aya::maps::{HashMap as BpfHashMap, MapData, RingBuf};
 use aya::programs::links::FdLink;
 use aya::programs::{CgroupAttachMode, CgroupSkb, CgroupSkbAttachType, ProgramError, TracePoint};
-use aya::{Btf, Ebpf, EbpfLoader};
+use aya::{Ebpf, EbpfLoader};
 use cfc_core::Process;
 use cfc_ebpf_proto::dns::{self, DnsCursor, DNS_HEADER_LEN};
 use cfc_ebpf_proto::{ConnectReport, DnsAnswer, DnsPacket, ExecEvent, ExitEvent};
@@ -341,6 +341,8 @@ pub(super) fn load_and_attach(
     //
     // aya's `create_pinned_by_name` opens an existing pin when there is one and
     // creates it otherwise, so this is both the first-run and the restart path.
+    // It reuses a pin only when its definition matches the object; a mismatch
+    // fails the load (see the ABI_VERSION bump rule).
     // `DENY_EVENTS` is pinned for a reason worth spelling out, because the
     // first instinct is not to: a ring buffer nobody is draining fills up. It
     // does, and that costs a log line and nothing else - the refusal already
@@ -442,22 +444,6 @@ pub(super) fn load_and_attach(
         &cfc_ebpf_proto::ABI_VERSION,
         true,
     );
-    // The kernel's own BTF, used by aya to sanitize the object's BTF against
-    // what this kernel supports. Optional: a kernel without it still loads
-    // programs, it just gives worse verifier diagnostics.
-    let kernel_btf = match Btf::from_sys_fs() {
-        Ok(btf) => Some(btf),
-        Err(e) => {
-            // Was `.ok()`, which threw this away. It is not fatal - programs
-            // still load - but it is exactly the fact you want in the journal
-            // when a verifier rejection arrives with unhelpful diagnostics.
-            report.notes.push(format!(
-                "kernel BTF unavailable ({e}); verifier diagnostics will be poorer"
-            ));
-            None
-        }
-    };
-    loader.btf(kernel_btf.as_ref());
     // Bound outside the `if` so the borrows outlive the loader.
     let (real_parent, tgid) = offsets.map(|o| (o.real_parent, o.tgid)).unwrap_or((0, 0));
     if offsets.is_some() {

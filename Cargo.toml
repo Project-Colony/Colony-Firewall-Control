@@ -39,10 +39,10 @@ cfc-ebpf-proto = { path = "crates/cfc-ebpf-proto" }
 # default -- so a plain `cargo build --workspace` does compile it. That costs
 # nothing at runtime (the loader is not reached while `[ebpf] enabled` is off)
 # and nothing at build time beyond aya itself: aya is pure Rust and needs no
-# bpf-linker, no nightly and no BPF-capable kernel to compile. aya 0.14 pairs
-# with the aya-ebpf 0.2.x the kernel-side crate uses, and declares
-# rust-version 1.87, comfortably inside this workspace's 1.100 MSRV.
-aya = "0.14.0"
+# bpf-linker, no nightly and no BPF-capable kernel to compile. aya 0.16 reads
+# objects built with the aya-ebpf 0.2.x the kernel-side crate uses, and
+# declares rust-version 1.98, inside this workspace's 1.100 MSRV.
+aya = "0.16.0"
 
 # IPC
 tonic = "0.14.9"
@@ -113,7 +113,7 @@ owo-colors = { version = "4.4.0", features = ["supports-colors"] }
 # Utility
 # Held at 0.12: 0.13 removes the automatic eventual fairness that the daemon's
 # per-packet locks rely on under load.
-parking_lot = "0.12.5"
+parking_lot = "0.13.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 ipnet = { version = "2.12.2", features = ["serde"] }
