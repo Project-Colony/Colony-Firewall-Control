@@ -15,7 +15,10 @@
 //!
 //! 2. **Per-RPC peer identity.** Reading (status, rules, the live feed,
 //!    the event log, receiving prompts) is open to every peer that could
-//!    connect. Changing the firewall (answering a prompt, writing or deleting
+//!    connect. In the live feed and the event log a non-root peer sees its
+//!    own uid's flows in full and other flows without what the kernel hides
+//!    from it ([`convert::redact_connection_event`]).
+//!    Changing the firewall (answering a prompt, writing or deleting
 //!    rules, pause and resume, importing rules) is open to:
 //!    - **root**, and the daemon's own uid (root in production; a process
 //!      with the daemon's uid could ptrace it anyway);
@@ -1389,6 +1392,9 @@ impl Firewall for FirewallService {
             .authorize(&req, "StreamConnections", Access::ReadOnly)
             .await?;
         let slot = self.stream_slot(peer)?;
+        // Root sees every flow in full; any other peer sees its own uid's
+        // flows in full and the rest as the kernel shows them to it.
+        let sees_all = privileged(peer.uid, self.control.own_uid);
         let (tx, rx) = mpsc::channel(256);
         let mut sub = self.observed_tx.subscribe();
         tokio::spawn(async move {
@@ -1401,12 +1407,15 @@ impl Firewall for FirewallService {
                 };
                 match received {
                     Ok(obs) => {
-                        let ev = ConnectionEvent {
+                        let mut ev = ConnectionEvent {
                             connection: Some(convert::connection_to_pb(&obs.connection)),
                             process: Some(convert::process_to_pb(&obs.process)),
                             verdict: convert::verdict_to_pb_action(&obs.verdict) as i32,
                             rule_id: obs.rule_id().map(|id| id.to_string()).unwrap_or_default(),
                         };
+                        if !sees_all && obs.process.uid != Some(peer.uid) {
+                            convert::redact_connection_event(&mut ev);
+                        }
                         if tx.send(Ok(ev)).await.is_err() {
                             break;
                         }
@@ -1543,14 +1552,31 @@ impl Firewall for FirewallService {
         &self,
         req: Request<ListEventsRequest>,
     ) -> Result<Response<ListEventsResponse>, Status> {
-        self.authorize(&req, "ListEvents", Access::ReadOnly).await?;
-        let (limit, offset, filter) =
+        let peer = self.authorize(&req, "ListEvents", Access::ReadOnly).await?;
+        let (limit, offset, mut filter) =
             event_query_from_pb(&req.into_inner()).map_err(Status::invalid_argument)?;
+        // As the live feed: root sees every row in full, any other peer its
+        // own uid's rows in full and the rest without the fields the kernel
+        // hides from it. A search by executable would tell which hidden rows
+        // match, so it only looks at the peer's own rows.
+        let sees_all = privileged(peer.uid, self.control.own_uid);
+        if !sees_all && filter.exe_contains.is_some() {
+            filter.uid = Some(peer.uid);
+        }
         let rows = self
             .store
             .query_events(limit, offset, filter)
             .map_err(|e| Status::internal(format!("storage: {e}")))?;
-        let events: Vec<_> = rows.iter().map(convert::event_row_to_pb).collect();
+        let events: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let mut event = convert::event_row_to_pb(row);
+                if !sees_all && row.uid != Some(peer.uid) {
+                    convert::redact_event(&mut event);
+                }
+                event
+            })
+            .collect();
         Ok(Response::new(ListEventsResponse {
             total_returned: events.len() as u64,
             events,
@@ -1632,6 +1658,7 @@ fn event_query_from_pb(req: &ListEventsRequest) -> Result<(u32, u32, EventFilter
         exe_contains: (!req.exe_contains.is_empty()).then(|| req.exe_contains.clone()),
         action,
         since_ts_unix_ms: (req.since_unix_ms > 0).then_some(req.since_unix_ms),
+        uid: None,
     };
     Ok((limit, req.offset.min(MAX_EVENT_OFFSET), filter))
 }

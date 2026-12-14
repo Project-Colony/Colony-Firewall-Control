@@ -204,6 +204,35 @@ pub fn process_to_pb(p: &Process) -> pb::ProcessInfo {
     }
 }
 
+/// What a non-root peer is shown of a flow that belongs to another uid.
+///
+/// The kernel shows every local user each socket's addresses and owner uid
+/// (`/proc/net/tcp`), and hides another user's executable, working
+/// directory and descriptors (`ptrace_may_access`), and their command line
+/// under `hidepid`. The feed and the log keep to the same line: addresses,
+/// ports, verdict, rule and owner uid stay; the process becomes
+/// [`cfc_core::UNKNOWN_EXE`] with no pid, and the DNS name goes.
+pub fn redact_connection_event(event: &mut pb::ConnectionEvent) {
+    if let Some(process) = event.process.as_mut() {
+        *process = pb::ProcessInfo {
+            uid: process.uid,
+            exe: cfc_core::UNKNOWN_EXE.to_string(),
+            ..Default::default()
+        };
+    }
+    if let Some(connection) = event.connection.as_mut() {
+        connection.dst_host.clear();
+        connection.dst_host_verified = false;
+    }
+}
+
+/// [`redact_connection_event`] for a row of the event log.
+pub fn redact_event(event: &mut pb::Event) {
+    event.exe = cfc_core::UNKNOWN_EXE.to_string();
+    event.pid = 0;
+    event.dst_host.clear();
+}
+
 pub fn scope_to_pb(s: &RuleScope) -> pb::RuleScope {
     pb::RuleScope {
         exe_path: s

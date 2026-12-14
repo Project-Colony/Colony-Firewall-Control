@@ -1244,6 +1244,93 @@ fn observed(dst_port: u16, action: cfc_core::Action) -> ObservedConnection {
     }
 }
 
+fn observed_for(uid: u32) -> ObservedConnection {
+    let mut obs = observed(443, cfc_core::Action::Allow);
+    obs.process.uid = Some(uid);
+    obs.process.cmdline = vec!["curl".into(), "--token=secret".into()];
+    obs.process.cwd = Some(PathBuf::from("/home/someone/clients"));
+    obs.connection.dst_host = Some("example.org".into());
+    obs
+}
+
+#[tokio::test]
+async fn the_live_feed_hides_other_users_processes_from_a_non_root_peer() {
+    let svc = service(true);
+    let mut feed = svc
+        .stream_connections(request(
+            SubscribeRequest::default(),
+            peer(1000, GROUP_GID, 5),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut root_feed = svc
+        .stream_connections(request(SubscribeRequest::default(), peer(0, 0, 1)))
+        .await
+        .unwrap()
+        .into_inner();
+    svc.observed_tx.send(observed_for(1001)).unwrap();
+    svc.observed_tx.send(observed_for(1000)).unwrap();
+
+    let other = feed.next().await.unwrap().unwrap();
+    let process = other.process.unwrap();
+    assert_eq!(
+        process.uid,
+        Some(1001),
+        "the owner uid stays, as in /proc/net"
+    );
+    assert_eq!(process.exe, cfc_core::UNKNOWN_EXE);
+    assert!(process.cmdline.is_empty() && process.cwd.is_empty());
+    assert_eq!(process.pid, 0);
+    let connection = other.connection.unwrap();
+    assert!(connection.dst_host.is_empty());
+    assert_eq!(connection.dst_port, 443);
+
+    let own = feed.next().await.unwrap().unwrap();
+    assert_eq!(own.process.unwrap().exe, "/usr/bin/curl");
+    assert_eq!(own.connection.unwrap().dst_host, "example.org");
+
+    let seen_by_root = root_feed.next().await.unwrap().unwrap();
+    assert_eq!(seen_by_root.process.unwrap().cmdline.len(), 2);
+}
+
+#[tokio::test]
+async fn the_event_log_hides_other_users_processes_from_a_non_root_peer() {
+    let svc = service(true);
+    let row = |uid: u32, exe: &str| {
+        let mut obs = observed_for(uid);
+        obs.process.exe = PathBuf::from(exe);
+        convert::event_row_from_observed(&obs)
+    };
+    svc.store
+        .insert_events(&[row(1001, "/opt/secret-tool"), row(1000, "/usr/bin/curl")])
+        .unwrap();
+    let list = |who: PeerId, exe_contains: &str| {
+        let req = ListEventsRequest {
+            exe_contains: exe_contains.into(),
+            ..ListEventsRequest::default()
+        };
+        let call = svc.list_events(request(req, who));
+        async move { call.await.unwrap().into_inner().events }
+    };
+
+    let user = peer(1000, GROUP_GID, 5);
+    let events = list(user, "").await;
+    assert_eq!(events.len(), 2);
+    let other = events.iter().find(|e| e.uid == Some(1001)).unwrap();
+    assert_eq!(other.exe, cfc_core::UNKNOWN_EXE);
+    assert_eq!(other.pid, 0);
+    assert!(other.dst_host.is_empty());
+    let own = events.iter().find(|e| e.uid == Some(1000)).unwrap();
+    assert_eq!(own.exe, "/usr/bin/curl");
+
+    assert!(
+        list(user, "secret-tool").await.is_empty(),
+        "a search must not reveal what another user's hidden rows hold"
+    );
+    assert_eq!(list(peer(0, 0, 1), "secret-tool").await.len(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn event_pipeline_persists_the_live_feed() {
     let store = RuleStore::open_in_memory().unwrap();
