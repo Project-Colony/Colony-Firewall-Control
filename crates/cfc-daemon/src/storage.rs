@@ -97,9 +97,12 @@ fn heal_legacy_protocol(rule: &mut Rule) -> bool {
 /// * A digest in upper case or padded with spaces. 0.2.x stored digests
 ///   verbatim, and the matcher compares exact lowercase hex, so such a
 ///   `deny --sha256` listed, ranked first and never fired.
-/// * `parent_exe` on a Deny or Reject. The matcher has never evaluated it,
-///   so the rule refused its program whatever the parent was. Quarantining
-///   it instead let that program through.
+/// * `parent_exe` on a Deny or Reject that names a program (`exe_path` or
+///   `exe_sha256`). The matcher has never evaluated it, so the rule refused
+///   that program whatever the parent was. Quarantining it instead let the
+///   program through. A refusal that names no program keeps the predicate
+///   and stays quarantined: without it, `deny parent_exe=X uid=1000` would
+///   refuse every flow of uid 1000.
 fn heal_stored_rule(rule: &mut Rule) -> Vec<&'static str> {
     let mut healed = Vec::new();
     if heal_legacy_protocol(rule) {
@@ -113,7 +116,10 @@ fn heal_stored_rule(rule: &mut Rule) -> Vec<&'static str> {
             }
         }
     }
-    if rule.action != cfc_core::Action::Allow && rule.scope.parent_exe.take().is_some() {
+    if rule.action != cfc_core::Action::Allow
+        && rule.scope.names_program()
+        && rule.scope.parent_exe.take().is_some()
+    {
         healed.push("dropped parent_exe, which is never evaluated");
     }
     healed
@@ -168,14 +174,15 @@ fn unknown_fields(json: &str, rule: &Rule) -> Vec<String> {
 /// read-modify-write that sends the refused scope straight back to a daemon
 /// that now rejects it.
 ///
-/// Quarantining a Deny or Reject removes a refusal, so for those the gates
-/// keep only the shapes that refuse nothing when loaded: an executable path
-/// or digest no process can have, and a program scope on inbound flows,
-/// which are never attributed. An inbound destination scope is evaluated
-/// as written, so a refusal carrying one loads. An unscoped rule stays
-/// quarantined whatever its action: loaded, an unscoped refusal blocks
-/// every connection, and the kernel layer would hold that for every
-/// process. Run [`heal_stored_rule`] first.
+/// Quarantining a Deny or Reject removes a refusal, yet the gates apply to
+/// every action. Loaded, the shapes they catch refuse nothing (an
+/// executable path or digest no process can have, a program scope on
+/// inbound flows, which are never attributed), refuse every connection (an
+/// unscoped rule; the kernel layer would hold that for every process), or
+/// refuse more than written and cannot be edited through the API (a
+/// `parent_exe` refusal that names no program, an inbound destination
+/// scope). The one refusal kept is the program-scoped `parent_exe` one,
+/// which [`heal_stored_rule`] corrects; run it first.
 fn quarantine_reason(rule: &Rule) -> Option<String> {
     // A legacy hostname never authorizes a flow. Retain its complete scope
     // and original priority as uncertainty instead of removing its guard.
@@ -201,13 +208,7 @@ fn quarantine_reason(rule: &Rule) -> Option<String> {
     crate::convert::reject_unscoped(&rule.scope)
         .and_then(|()| rule.scope.reject_unmatchable_exe())
         .and_then(|()| rule.scope.reject_unmatchable_parent())
-        .and_then(|()| {
-            if allow {
-                rule.scope.reject_inbound_destination_scope()
-            } else {
-                Ok(())
-            }
-        })
+        .and_then(|()| rule.scope.reject_inbound_destination_scope())
         .and_then(|()| rule.scope.reject_unattributable_inbound_scope())
         .err()
 }
@@ -346,42 +347,14 @@ impl RuleStore {
                     } else {
                         Vec::new()
                     };
-                    if !healed.is_empty() {
-                        tracing::warn!(
-                            rule_id = %id,
-                            rule_name = %rule.name,
-                            changes = ?healed,
-                            "stored rule corrected in memory at load"
-                        );
-                        healed_ids.push(id.clone());
-                    }
-                    let unknown = unknown_fields(&json, &rule);
-                    let reason = quarantine_reason(&rule).or_else(|| {
-                        // Parsing dropped these, and a newer build adds
-                        // fields to narrow rules. A refusal without one only
-                        // refuses more; a legacy hostname rule never grants.
-                        (rule.action == cfc_core::Action::Allow
-                            && rule.scope.dst_host.is_none()
-                            && !unknown.is_empty())
-                        .then(|| {
-                            format!(
-                                "carries fields this build does not know ({}); \
-                                 without them the Allow could admit more than \
-                                 it says",
-                                unknown.join(", ")
-                            )
-                        })
-                    });
-                    if reason.is_none() && !unknown.is_empty() {
-                        tracing::warn!(
-                            rule_id = %id,
-                            rule_name = %rule.name,
-                            fields = ?unknown,
-                            "stored rule carries fields this build does not \
-                             know; it is applied without them"
-                        );
-                    }
-                    if let Some(reason) = reason {
+                    if let Some(mut reason) = quarantine_reason(&rule) {
+                        if !healed.is_empty() {
+                            // The row on disk still carries what was corrected.
+                            reason = format!(
+                                "after load-time corrections ({}): {reason}",
+                                healed.join("; ")
+                            );
+                        }
                         // One warning per rule, naming it and saying why, in
                         // the gate's own words. A quarantine with no log line
                         // is indistinguishable from the rule silently
@@ -396,6 +369,42 @@ impl RuleStore {
                         );
                         quarantined += 1;
                         continue;
+                    }
+                    // Parsing dropped these, and a newer build adds fields to
+                    // narrow rules. A refusal without one only refuses more;
+                    // a legacy hostname rule never grants.
+                    let unknown = unknown_fields(&json, &rule);
+                    if !unknown.is_empty() {
+                        if rule.action == cfc_core::Action::Allow && rule.scope.dst_host.is_none() {
+                            tracing::warn!(
+                                rule_id = %id,
+                                rule_name = %rule.name,
+                                fields = ?unknown,
+                                "stored Allow carries fields this build does not \
+                                 know and is not applied: without them it could \
+                                 admit more than it says. The row is preserved; \
+                                 a build that knows those fields applies it, or \
+                                 delete it with `cfc rules remove {id}`"
+                            );
+                            quarantined += 1;
+                            continue;
+                        }
+                        tracing::warn!(
+                            rule_id = %id,
+                            rule_name = %rule.name,
+                            fields = ?unknown,
+                            "stored rule carries fields this build does not \
+                             know; it is applied without them"
+                        );
+                    }
+                    if !healed.is_empty() {
+                        tracing::warn!(
+                            rule_id = %id,
+                            rule_name = %rule.name,
+                            changes = ?healed,
+                            "stored rule corrected in memory at load"
+                        );
+                        healed_ids.push(id.clone());
                     }
                     if rule.enabled && rule.scope.dst_host.is_some() {
                         // Its refusals are recorded as the default policy,
@@ -1124,20 +1133,40 @@ mod tests {
     }
 
     #[test]
-    fn a_restrictive_inbound_destination_scope_loads_as_written() {
-        // The matcher evaluates dst_net inbound (one of this host's
-        // addresses), so the refusal does what it did before the gate.
+    fn a_parent_exe_refusal_that_names_no_program_stays_quarantined() {
+        // Without the predicate this refuses every flow of uid 1000, and
+        // outranks `allow --exe` rules of the same specificity.
+        let store = RuleStore::open_in_memory().unwrap();
+        let mut scope = RuleScope::any();
+        scope.parent_exe = Some("/usr/bin/bash".into());
+        scope.uid = Some(1000);
+        let mut healed = Rule::new("deny-bash-children", Action::Deny, scope);
+        assert!(super::heal_stored_rule(&mut healed).is_empty());
+        assert!(super::quarantine_reason(&healed)
+            .unwrap()
+            .contains("parent_exe"));
+        store.upsert(&healed).unwrap();
+        assert!(store.snapshot().unwrap().rules.is_empty());
+        assert_eq!(store.skipped_rules(), 1);
+    }
+
+    #[test]
+    fn an_inbound_destination_scope_is_quarantined_for_every_action() {
+        // Inbound, dst_net is this host: on a host inside the /24 this
+        // "deny from my LAN" refuses port 22 from everywhere. The API also
+        // refuses the shape, so a loaded copy could not be edited or
+        // toggled.
         let mut scope = RuleScope::any();
         scope.direction = Some(cfc_core::Direction::Inbound);
-        scope.dst_net = Some("192.168.1.5/32".parse().unwrap());
+        scope.dst_net = Some("192.168.1.0/24".parse().unwrap());
         scope.dst_port = Some(22);
-        for action in [Action::Deny, Action::Reject] {
-            assert_eq!(
-                super::quarantine_reason(&Rule::new("in", action, scope.clone())),
-                None
+        for action in [Action::Allow, Action::Deny, Action::Reject] {
+            assert!(
+                super::quarantine_reason(&Rule::new("in", action, scope.clone()))
+                    .unwrap()
+                    .contains("dst_net")
             );
         }
-        assert!(super::quarantine_reason(&Rule::new("in", Action::Allow, scope)).is_some());
     }
 
     #[test]
