@@ -252,6 +252,21 @@ can tell which flows it opens. It also covers one pinned to a digest
 compare. While the daemon runs, the packet path still applies the Deny to
 every flow the Allow does not cover.
 
+**A rule's uid is the filesystem uid.** The packet path matches `--uid`
+against the uid the kernel reports with each queued packet: the filesystem
+uid of the process that created the socket, taken when it was created.
+The in-kernel verdicts read the process's filesystem uid too (the fourth
+field of the `Uid:` line in `/proc/<pid>/status`), so a setuid-root program
+a user runs, such as `mount.nfs` or `sudo`, counts as uid 0 on both paths.
+A privilege drop still separates them. The kernel's verdict for a process
+is written at exec and on each rule change, from the uid the process has at
+that moment, while a socket keeps the uid of its creator. A daemon that
+opens a socket as root and then calls `setresuid()` sends from it as uid 0
+on the packet path, but after the next rule change the in-kernel verdict
+uses its new uid. A Deny that names the new uid can then make that socket's
+`connect()` fail in the kernel although the packet path would allow the
+flow.
+
 **Watch the hit counter.** `cfc rules list` shows `hits` per rule. A rule
 with zero hits after weeks of use is probably obsolete or wrong.
 
@@ -326,6 +341,15 @@ nobody is watching: a program can make its own UDP attribution ambiguous
 (binding a port another of its user's sockets shares) or exit before
 `/proc` is read, and its flow then gets the permissive fallback. Keep
 `no_ui_action` at Deny where program denies matter.
+
+A flow from a [confined application tree](first-run.md#explicit-application-confinement)
+is never prompted. When its program cannot be identified, a rule that could
+refuse it (a program-scoped Deny or Reject that may match) refuses the flow,
+even to a peer the tree's manifest approves. An Allow that cannot be decided
+changes nothing there: the manifest decides. A tree launched with a command
+path that names another file on the host (`-- /usr/bin/tool` while the host
+has its own) has an unidentified program, so launch it with a path that
+does not exist on the host, such as `/app/program`.
 
 ## What this firewall does *not* protect against
 
