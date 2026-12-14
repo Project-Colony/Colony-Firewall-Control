@@ -46,51 +46,25 @@ pub fn resolve_rule<'a>(
         return Ok(r);
     }
 
-    let exact_name: Vec<&proto::RuleInfo> = rules.iter().filter(|r| r.name == needle).collect();
-    if let Some(one) = single(&exact_name) {
-        return Ok(one);
-    }
-    if exact_name.len() > 1 {
-        return Err(ambiguous(&exact_name));
-    }
-
-    let prefix: Vec<&proto::RuleInfo> = rules.iter().filter(|r| r.id.starts_with(needle)).collect();
-    if let Some(one) = single(&prefix) {
-        return Ok(one);
-    }
-    if prefix.len() > 1 {
-        return Err(ambiguous(&prefix));
-    }
-
     let lower = needle.to_lowercase();
-    let by_name: Vec<&proto::RuleInfo> = rules
-        .iter()
-        .filter(|r| r.name.to_lowercase() == lower)
-        .collect();
-    if let Some(one) = single(&by_name) {
-        return Ok(one);
+    let exact_name = |r: &proto::RuleInfo| r.name == needle;
+    let id_prefix = |r: &proto::RuleInfo| r.id.starts_with(needle);
+    let any_case_name = |r: &proto::RuleInfo| r.name.to_lowercase() == lower;
+    let tiers: [&dyn Fn(&proto::RuleInfo) -> bool; 3] = [&exact_name, &id_prefix, &any_case_name];
+    for tier in tiers {
+        match rules.iter().filter(|r| tier(r)).collect::<Vec<_>>()[..] {
+            [] => {}
+            [one] => return Ok(one),
+            ref many => {
+                return Err(ResolveError::Ambiguous(
+                    many.iter()
+                        .map(|r| (r.id.clone(), r.name.clone()))
+                        .collect(),
+                ))
+            }
+        }
     }
-    if by_name.len() > 1 {
-        return Err(ambiguous(&by_name));
-    }
-
     Err(ResolveError::NotFound)
-}
-
-fn single<'a>(matches: &[&'a proto::RuleInfo]) -> Option<&'a proto::RuleInfo> {
-    match matches {
-        [only] => Some(only),
-        _ => None,
-    }
-}
-
-fn ambiguous(matches: &[&proto::RuleInfo]) -> ResolveError {
-    ResolveError::Ambiguous(
-        matches
-            .iter()
-            .map(|r| (r.id.clone(), r.name.clone()))
-            .collect(),
-    )
 }
 
 /// Resolution against the live daemon, with the CLI's exit-code mapping:
