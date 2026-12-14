@@ -301,9 +301,19 @@ usually past it. For such a program:
   `nosuid` mount, a path the daemon could not confirm), an Allow cannot be
   bound to the image, so "Allow always" applies once and saves no rule (the
   UI says why), and every new flow, each
-  retransmit included, opens its own prompt. A hand-written path-only rule
-  (`sudo cfc rules add --exe <path>`) works, but whoever can write that file
-  inherits it. Installing the program root-owned is the better fix.
+  retransmit included, opens its own prompt. On a path the daemon confirmed,
+  a hand-written path-only rule (`sudo cfc rules add --exe <path>`) works,
+  but whoever can write that file inherits it. Installing the program
+  root-owned is the better fix.
+- On a path the daemon could not confirm (a Flatpak `/app` path, for
+  one), neither of those works: a path-only Allow is never applied to an
+  unconfirmed path, and the image has no digest to pin. The only Allow that
+  applies is one that names no program, scoped by destination and port
+  (`sudo cfc rules add --action allow --dst-net <server> --dst-port 443 --protocol tcp`,
+  or the app's rule editor after polkit authorization). It opens that
+  destination to every program, or to every program of one user with
+  `--uid`. A program run in the host's mount namespace, from one of its
+  mounts, has a path the daemon can confirm.
 
 **Incomplete identity is asked, not refused.** A flow whose executable,
 uid or digest is unknown (unattributed UDP, an expired attribution budget,
@@ -452,9 +462,17 @@ Each limit above in more detail, and the ones the table does not list:
   path as its own mount namespace sees it. When that path names a different
   file in the daemon's view (a container's or `unshare -rm` user's
   `/usr/bin/curl`), the executable is reported as unknown, so path rules for
-  the host's file do not match it, in the packet path or in the kernel's
-  connect hooks. A path the daemon cannot stat (a Flatpak
-  `/app` path, a path that exists only in a container, a path a user mounted
+  the host's file do not match it on the packet path, and the daemon writes
+  no in-kernel deny for it. The kernel's connect hooks can still refuse it.
+  With the eBPF layer up, the exec program judges a new process by the path
+  string passed to `execve()`, with no namespace check, and refuses it when
+  the kernel's table holds a host Deny for that path. While the daemon runs,
+  it clears that refusal when it reads the exec record, so only a
+  `connect()` made before then fails. If the record is lost (the exec ring
+  overflowed), the refusal stays until the process exits or a rule changes.
+  While no daemon runs, it lasts as long as the process. A path the daemon
+  cannot stat (a Flatpak `/app` path, a path that exists only in a
+  container, a path a user mounted
   in a namespace of their own, or a path under `/home`, `/root`, `/run/user`
   or `/tmp` hidden by the daemon's `ProtectHome` and `PrivateTmp`) counts as
   confirmed only when the process shares pid 1's mount namespace and its image
@@ -462,7 +480,10 @@ Each limit above in more detail, and the ones the table does not list:
   rules and hash-pinned rules still match it, but a path-only Allow does not:
   the flow is prompted. An Allow answered at that prompt is bound to the
   image's digest, so it is asked again after each update of the program. To
-  allow such a program without prompts, pin its hash. Code already running as
+  allow such a program without prompts, pin its hash. An image over 64 MiB
+  has no digest to bind or pin, so only an Allow that names no program
+  applies to it (see the 64 MiB limit under
+  [rule design principles](#rule-design-principles)). Code already running as
   a user can also borrow an allowed program's identity by running it with
   chosen arguments or with `LD_PRELOAD`, which a hash pin does not prevent.
   An image deleted while it runs is matched by the path it had (an upgraded
@@ -559,8 +580,12 @@ addresses, ports, protocol, verdict and owner uid; the process shows as
 `<unknown>` with pid 0 and no command line, working directory, sha256 or
 package, and the host name and rule id are empty. A non-root
 `cfc log --exe X` searches only the caller's own rows. Root (`sudo cfc live`,
-`sudo cfc log`) sees everything. One side channel stays open: `ListRules` hit
-counts still rise when another user's flow matches a rule.
+`sudo cfc log`) sees everything. `ListRules` is not scoped: every peer gets
+every rule, with the program paths, digests and destinations that other
+users' prompt answers stored. After the user with uid 1000 answers "Allow
+always" for a program under their home directory, any other member of
+`colony-firewall` can read that path with `cfc rules list`. Hit counts also rise when another
+user's flow matches a rule.
 
 A non-root uid may hold 32 control connections, 16 `StreamPrompts` or
 `StreamConnections` subscriptions and 2 `ListEvents` calls in flight; all

@@ -778,12 +778,19 @@ the exec program's precommit gate stays shut, existing entries are only
 cleared, and the packet path enforces every rule; the startup notes say
 "process exits are not tracked".
 
-The in-kernel identity of a process comes from the same checks as the
-packet path's: a process whose `/proc/<pid>/exe` names a different file in
-the daemon's view (a container, `unshare -rm`), or whose image the daemon
-cannot open (FUSE without `allow_other`, an LSM denial), is unknown, so a
-host path rule does not refuse it in the kernel. `" (deleted)"` is stripped
-only for an image on the process's own mount in the daemon's user namespace.
+The daemon's in-kernel verdicts (`on_exec` and the resync) take a
+process's identity from the same checks as the packet path: a process whose
+`/proc/<pid>/exe` names a different file in the daemon's view (a container,
+`unshare -rm`), or whose image the daemon cannot open (FUSE without
+`allow_other`, an LSM denial), is unknown, so the daemon writes no deny for
+it from a host path rule. `" (deleted)"` is stripped only for an image on
+the process's own mount in the daemon's user namespace. The exec program's
+precommit has no such check. It hashes the `execve()` string, so a
+container's `/usr/bin/curl` started while `EXE_RULES` holds a host
+`deny --exe /usr/bin/curl` is refused in the kernel: until `on_exec`
+corrects the verdict while the daemon runs, until the process exits or the
+next resync if the exec record is lost, and for the process's lifetime while
+no daemon runs.
 
 `EXE_RULES` lets the exec program refuse a program started while no daemon
 runs. It hashes the string `execve()` was handed, so the daemon compiles only
