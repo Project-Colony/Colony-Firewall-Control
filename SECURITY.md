@@ -32,9 +32,11 @@ etc.).
 
 Out of scope: the limits documented in
 [What this firewall does not protect against](docs/guide/hardening.md#what-this-firewall-does-not-protect-against),
-such as root processes, established or inherited flows, replies on
-inbound-initiated connections while inbound filtering is off, local relays,
-AF_PACKET and raw sockets, and code running as an allowed program's user,
+such as root processes, established or inherited flows, a new socket that
+reuses a UDP or ICMP tuple an allowed program used within the conntrack
+timeout, replies on inbound-initiated connections while inbound filtering is
+off, local relays, AF_PACKET and raw sockets, and code running as an allowed
+program's user,
 and the residual risks listed under
 [The control socket and who can talk to it](docs/guide/hardening.md#the-control-socket-and-who-can-talk-to-it)
 (code already running inside the official app or tray).

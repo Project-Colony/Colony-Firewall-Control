@@ -98,9 +98,10 @@ terminal asks you about the rest.
 - opensnitch JSON import for one-shot migration
 - Named profiles: relaxed / balanced / strict (in `daemon.toml`)
 - Shell completions and man pages, generated from the binary
-- **Optional eBPF backend**: exec tracking and DNS response diagnostics
-  from inside the kernel supplement `/proc` attribution; uncorrelated DNS
-  observations never supply policy identity
+- **Optional eBPF backend**: exec tracking from inside the kernel supplements
+  `/proc` attribution, a program denied outright is refused at `connect()`,
+  and host names read from DNS answers label flows, marked unverified; no
+  rule decides on them
 - Memory-safe Rust top to bottom for a root daemon parsing untrusted packets
 
 ## Installation
@@ -234,16 +235,16 @@ stays on this machine:
 | Data | Stored or sent | Where, and why |
 |---|---|---|
 | Rules | stored | `/var/lib/colony-firewall/rules.db`, readable by root only: what you allowed or blocked, with program paths, and a hash for rules pinned to a binary |
-| Connection log | stored | the same database. For every decided flow: the time, protocol, source and destination address and port, destination host name, program path, pid, uid, verdict and deciding rule. `cfc log` reads it. Capped at `[events] max_rows` rows (100000 by default), oldest first; set it to 0 in `/etc/colony-firewall/daemon.toml` and restart the daemon to keep none |
+| Connection log | stored | the same database. For every decided flow: the time, protocol, source and destination address and port, confirmed destination host name, program path, pid, uid, verdict and deciding rule. `cfc log` reads it. Capped at `[events] max_rows` rows (100000 by default), oldest first; set it to 0 in `/etc/colony-firewall/daemon.toml` and restart the daemon to keep none |
 | System journal | stored | blocked connections (program, pid, uid, destination) and every accepted or refused change (who asked, which program, the polkit answer), through systemd-journald like any service log |
-| Host names | sent | the daemon names a destination by a reverse (PTR) lookup, confirmed by a forward lookup, through the system resolver, so your DNS server sees those lookups. With the eBPF layer on, DNS answers this machine receives are also read in the kernel; they stay in the daemon's memory |
+| Host names | stored in memory; sent only if you opt in | with the eBPF layer on, DNS answers this machine receives are read in the kernel to label flows; they stay in the daemon's memory, and the event log keeps only confirmed names. With `[dns] reverse_lookups = true` (off by default) the daemon also names a newly allowed destination by a reverse (PTR) lookup, confirmed by a forward lookup, through the system resolver, so your DNS server sees those lookups |
 | App and tray | stored | `$XDG_CONFIG_HOME/Colony/Colony Firewall Control/preferences.json` (`~/.config` when unset): the choices made in Preferences (language, theme, accent, text size, accessibility, prompt and notification options) and nothing else. The app writes it, the tray only reads it. The tray also writes its icon to `$XDG_RUNTIME_DIR/cfc-tray/icons`, which lives in memory until you log out, only when the icon theme lacks it |
 | Rule exports | stored | only where `cfc rules export --out` is told to write |
 
 The app, the tray and `cfc` talk to the daemon only through the local socket
 `/run/colony-firewall/cfc.sock` (`root:colony-firewall`, 0660). Colony
-Firewall Control connects to no server: the DNS lookups above are the only
-network traffic it causes itself.
+Firewall Control connects to no server: the opt-in DNS lookups above are the
+only network traffic it causes itself.
 
 ## License
 

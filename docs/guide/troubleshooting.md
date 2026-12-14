@@ -9,21 +9,35 @@ enabling enforcement on any machine you reach over SSH.
 ## Daemon restarts and rule upgrades
 
 Once loaded, both nft tables survive daemon stops and restarts. With no queue
-listener, new tracked flows drop; established and related traffic retains its
-authorization. To intentionally remove filtering, disable the corresponding
-nft unit with `--now`:
+listener, new tracked flows drop, connections a conntrack helper expects
+included; established traffic, and ICMP errors about it, keep their
+authorization. To intentionally remove filtering, disable the nft units and
+the daemon with `--now`:
 
 ```sh
-sudo systemctl disable --now colony-firewall-nft colony-firewalld
-sudo systemctl disable --now colony-firewall-nft-inbound
+sudo systemctl disable --now colony-firewall-nft-inbound colony-firewall-nft colony-firewalld
 ```
 
 `disable` removes the network managers' requirement on the unit and reloads
 systemd before stopping it. A plain `systemctl stop` keeps that requirement
 loaded, so an active NetworkManager or systemd-networkd stops with the unit,
 and starting the manager again loads the table again. Disable the daemon too
-if filtering should stay off: starting it loads the outbound table. Uninstall
-removes both tables and Colony's pinned BPF directory.
+if filtering should stay off: starting it loads the outbound table. With
+inbound filtering enabled, disabling `colony-firewall-nft-inbound` is not
+optional: while it is enabled, its `Wants=` starts the daemon at boot, and
+the daemon's `Requires=` loads the outbound table even when both other units
+are disabled. Uninstall removes both tables and Colony's pinned BPF directory.
+
+With the eBPF layer up, programs a rule denies outright also fail `connect()`
+with `EPERM` from the kernel, and those pinned denials outlive the daemon and
+both tables. Once the daemon is stopped, lift them as root:
+
+```sh
+sudo rm -rf /sys/fs/bpf/colony-firewall
+```
+
+or reboot. A daemon started later with the layer on pins them again; one
+started with `[ebpf] enabled = false` removes them itself.
 
 Never `restart` an nft unit, including from configuration management: it
 deletes the table before loading it again, which leaves new flows unfiltered
@@ -35,8 +49,14 @@ run `systemctl daemon-reload`, then `systemctl reenable colony-firewall-nft`
 (and the inbound unit only if already enabled; never the daemon, whose
 `Also=` would enable a disabled nft unit), and
 `systemctl reload colony-firewall-nft` (and the inbound unit if active) before
-relying on the new rules. Reenable installs the native network-manager
-requirements on existing deployments. A startup error saying the
+relying on the new rules. Until the reload, the old ruleset drops the refusals
+the daemon sends for outbound flows, so outbound Reject acts like Deny.
+Reenable installs the native network-manager
+requirements on existing deployments. The daemon and the eBPF object share an
+ABI version (now 5, pinned under `/sys/fs/bpf/colony-firewall/v5`): an older
+`cfc-ebpf.o` fails the check and the layer stays off, so upgrade both
+together. The first start of a new version removes the pins of the previous
+one. A startup error saying the
 legacy fast_allow nftables set could not be flushed means a mark left by an
 older release may still be accepted; resolve that error and inspect the loaded
 table. The nft units load
@@ -52,6 +72,16 @@ activation. It uses Python's SQLite and TOML standard libraries; Python older
 than 3.11 needs `CFC_RULES_DB` set to the actual configured database path for
 this check. `CFC_INBOUND_FORCE=1` remains the explicit console override.
 
+A refusal by the guard stops only the current start. It does not undo
+`systemctl enable`: after a refused `enable --now` the unit stays enabled, the
+next boot has no remote session for the guard to see, and the inbound table
+loads. Restarting NetworkManager or systemd-networkd runs the guard again and
+fails with it, since both require the unit. The same holds when the guard
+cannot read the saved rules (no `rules.db` yet, a corrupt database, a TOML
+error in `daemon.toml`). Both refusal messages say so. Run
+`sudo systemctl disable colony-firewall-nft-inbound` until a lasting inbound
+Allow rule exists.
+
 ## Testing over SSH without locking yourself out
 
 The outbound table cannot refuse a new inbound SSH session. It hooks
@@ -65,9 +95,10 @@ down too. Two things can still cut you off:
   admits one. Its final `queue num 0` has no `bypass`, so while no daemon
   listens it drops every new inbound connection whatever the rules say. The
   session you enabled it from survives; the next one does not. Its lockout
-  guard (see above) refuses to load the table when no inbound Allow rule
-  could admit an established session, but it does not check the rule's
-  source network, and no rule admits anything while the daemon is down.
+  guard (see above) refuses that start when no inbound Allow rule could admit
+  an established session, but the unit stays enabled and loads at the next
+  boot, the guard does not check the rule's source network, and no rule
+  admits anything while the daemon is down.
 - **Outbound lookups your login makes.** `sshd` and its PAM and NSS stack
   can open new outbound flows while you log in: reverse DNS with
   `UseDNS yes`, an LDAP, Kerberos, SSSD or RADIUS server. They are root
@@ -110,8 +141,12 @@ nft delete table inet colony_firewall           # stop enqueueing outbound
 systemctl start colony-firewalld                # give the queue a consumer again
 ```
 
-Deleting the tables disables enforcement; starting the daemon resumes it,
-and with it any inbound Allow rule you wrote.
+Deleting the tables disables the nftables side of enforcement; starting the
+daemon resumes it, and with it any inbound Allow rule you wrote. Programs a
+rule denies outright stay refused by the eBPF layer's pinned denials until
+`rm -rf /sys/fs/bpf/colony-firewall` (with the daemon stopped) or a reboot;
+see [Daemon restarts and rule upgrades](#daemon-restarts-and-rule-upgrades).
+Inbound SSH is not affected by them: they refuse `connect()` only.
 
 ## No network after enabling
 
@@ -295,7 +330,10 @@ installed Colony Firewall app and tray, or from root (sudo cfc ...).
 ```
 
 - **From `cfc`**: run it with `sudo`. A non-root `cfc prompts` still shows
-  prompts but cannot answer them, and does not count as a connected UI.
+  prompts and the answer keys, because it cannot know in advance whether the
+  daemon will take its answers. The daemon refuses the first one with this
+  message, `cfc` prints it and only watches from then on. It never counts as
+  a connected UI, so `no_ui_action` keeps applying.
 - **"this colony-firewall is not the installed /usr/bin/colony-firewall
   (restart it after an upgrade)"** or **"the caller did not seal itself at
   startup"**: the app or tray was upgraded under you, or is a 0.7 build.
@@ -308,8 +346,12 @@ installed Colony Firewall app and tray, or from root (sudo cfc ...).
 - **"the caller loaded /home/…/something.so"**: a library from outside the
   root-owned system directories is mapped into the app, usually a global
   `LD_PRELOAD` (MangoHud, gamemode) or a user-installed Vulkan layer or
-  GTK/input-method module. Start the app without it. The daemon refuses to
-  trust a process that runs code it cannot vouch for.
+  GTK/input-method module. A library from a disk image or FUSE tree you
+  mounted counts too, even under a system-looking path: the daemon judges
+  each mapped file by device and inode against pid 1's mount table, and a
+  mount the host shows as `nosuid` never counts as sealed. Start the app
+  without it. The daemon refuses to trust a process that runs code it cannot
+  vouch for.
 - **"the caller is being traced"**: a debugger or `strace` is attached.
 - **"the caller runs in a private mnt (or user) namespace"**: the app was
   started inside a sandbox or container wrapper. Start it directly.
@@ -330,8 +372,9 @@ journalctl -u colony-firewalld -g 'refusing a firewall change'
 
 Pause, resume and rule import change the whole firewall at once, and an
 Allow rule that names no program lets every program through, so the app and
-tray need an administrator password for them (polkit: every time for pause
-and resume, kept a few minutes for the others). Root (`sudo cfc`) is never
+tray need an administrator password for them (polkit: every time for pause,
+resume and an Allow that names no program; one password covers a few minutes
+of rule imports). Root (`sudo cfc`) is never
 asked. Rules that name a program, and Deny rules, never ask. What the
 refusals mean:
 
@@ -366,10 +409,13 @@ Debugging your own programs then needs root.
 The snippet's `output` hook matches loopback traffic too. On systems using
 systemd-resolved, every DNS query goes to the stub resolver at
 `127.0.0.53:53` - over loopback. The shipped ruleset queues new loopback
-flows with their own rule, just above the final queue rule:
+flows, and loopback connections a conntrack helper expects, with their own
+rules, just above the final queue rules:
 
 ```
+oifname "lo" ct state related ct status expected queue num 0 bypass
 oifname "lo" ct state new queue num 0 bypass
+ct state related ct status expected queue num 0
 ct state new queue num 0
 ```
 
@@ -394,14 +440,16 @@ loopback flow whenever the daemon is down, and one with an explicit
 `oifname lo accept` skips the daemon for loopback entirely, so loopback
 rules never apply.
 
-Note the daemon already exempts its *own* reverse-DNS lookups internally
-(they would otherwise deadlock the queue); the loopback rule is about
-everyone else's DNS.
+With `[dns] reverse_lookups = true`, the daemon exempts its *own*
+reverse-DNS lookups internally (they would otherwise deadlock the queue); the
+loopback rule is about everyone else's DNS.
 
 ## Traffic that never reaches the daemon
 
-The `output` chain (and the inbound one) only queues `ct state new`.
-Two kinds of packet are settled in the kernel instead:
+The `output` chain (and the inbound one) queues `ct state new` and the
+connections a conntrack helper expects. Established traffic and ICMP errors
+about it are accepted. Two other kinds of packet are settled in the kernel
+instead:
 
 - **Link control is accepted.** IPv6 neighbour discovery and MLD, which
   conntrack itself marks untracked, and IGMP membership traffic. Only the
@@ -415,6 +463,19 @@ Two kinds of packet are settled in the kernel instead:
   `policy drop`. To keep such flows, load a local copy of the snippet with
   an accept for them above the queue rules (see
   [Changing the shipped ruleset](#changing-the-shipped-ruleset)).
+
+## FTP data, SIP media or TFTP stopped working
+
+A conntrack helper turns what one connection carried (an FTP `PORT` or
+`PASV` reply, a SIP offer) into an expected connection. Colony queues the
+first packets of such a connection and judges them like a new flow, in both
+tables; it does not accept them as related traffic. Helpers come from other
+tables: firewalld's `ftp`, `sip` and `tftp` services, an administrator's
+`ct helper set`, or `net.netfilter.nf_conntrack_helper=1` on kernels before
+6.0. With a helper attached, FTP data and SIP media connections need a rule.
+Outbound, the program gets a prompt, or needs a rule that covers the data
+port; inbound, with the inbound table on, they need an inbound rule. While
+the daemon is down they drop, except outbound loopback ones.
 
 ## Changing the shipped ruleset
 
@@ -450,6 +511,18 @@ replace the table in one transaction. Upgrades do not touch the copy, so
 compare it with the shipped file after each one. The inbound unit takes the
 same drop-in with `nftables-inbound.conf`.
 
+A copy made from 0.9.3 or earlier lacks the output chain's first rule,
+`meta mark 0xcfc00002 oifname != "lo" drop`, the three
+`oifname "lo" meta skuid 0 meta mark 0xcfc00002 ...` accept lines, the split
+of related traffic into the ICMP accept and the expected-connection queue
+rules, and the removal of `set fast_allow`. Merge all of them. Without the
+accept lines, outbound Reject acts like Deny and the journal shows one WARN,
+`sending reject response failed`. Without the drop line, only the daemon's own
+address check keeps an outbound refusal that matches a known flow from leaving
+the host. An inbound copy needs the same related/expected split. The shipped
+inbound table also stopped admitting UDP 547 from link-local peers: it admits
+only UDP 546 from `fe80::/10`, the DHCPv6 client port.
+
 ## Fail-open vs fail-closed matrix
 
 What happens to a **new outbound connection** in each state:
@@ -461,14 +534,23 @@ What happens to a **new outbound connection** in each state:
 | Daemon up, nft rule *not* loaded   | Allowed, unfiltered (silent - daemon sees nothing) | Same |
 | Daemon paused (`cfc pause`)        | Rules still enforced; only *unmatched* flows pass instead of prompting. Auto-resumes | Same |
 
+With the eBPF layer up, one thing holds in every row: a program a rule
+denies outright gets `EPERM` from `connect()`, from pinned kernel state that
+outlives the daemon and both tables (see
+[Daemon restarts and rule upgrades](#daemon-restarts-and-rule-upgrades)).
+
 Pause has a deadline: it auto-resumes after `[pause] default_secs`
-(default 10 minutes) or whatever `cfc pause --for` asked for, clamped to
-24 hours. `cfc status` shows the resume time.
+(default 10 minutes) or whatever `cfc pause --for` asked for (at least 1s;
+`--for 0` is a usage error), clamped to 24 hours. `cfc status` shows the
+resume time, and the pause ends then even if the machine was suspended in
+between; if the wall clock was set back, it ends after the granted awake
+time. Pause does not widen a tree started with `cfc applications run`.
 
 The two "silent" rows are the ones that bite: everything looks healthy
 (`cfc status` answers, the GUI connects) but no packet is being judged.
 `sudo nft list table inet colony_firewall` is the ground truth for whether
-enforcement is on.
+the nftables side is on; `cfc status` reports the in-kernel layer
+separately.
 
 ## Prompt timeouts per profile
 
@@ -510,8 +592,13 @@ appear on a headless server" below.
 Uncommenting a `[default_policy]` field overrides *that one field* and
 leaves the rest of the profile alone - so `profile = "strict"` plus
 `prompt_timeout_secs = 30` is strict with a longer window, not balanced.
-The profile and every `[default_policy]` field hot-reload on `SIGHUP`, as
-does `[provenance]`; every other section needs a restart.
+The profile and every `[default_policy]` field (`no_ui_action`,
+`timeout_action`, `prompt_timeout_secs`, `inbound_action`) hot-reload on
+`SIGHUP`, as does `[provenance] enabled`; every other section needs a
+restart. If `daemon.toml` is missing or fails to parse when `SIGHUP` arrives,
+the running policy stays and the daemon logs an error. Action values are read
+in any case (`deny`, `Deny`, `DENY`); a word that names no action reads as
+Deny, with a warning.
 
 ## Prompts never appear on a headless server
 
@@ -539,7 +626,8 @@ Then pick one of three fixes:
 
 **1. Answer prompts from the terminal.** This is what `sudo cfc prompts`
 is for - it subscribes just like the GUI does, so the daemon starts asking
-(without sudo it only watches, and the daemon keeps applying `no_ui_action`):
+(without sudo the daemon refuses its answers and keeps applying
+`no_ui_action`):
 
 ```sh
 sudo cfc prompts
@@ -553,6 +641,16 @@ Run it for a while, answer the traffic you expect, and you have a rule
 set. For a bounded unattended window - during a package install, say -
 `--auto-allow` or `--auto-deny` answer everything without asking, and
 `--count N` exits after N prompts.
+
+When another UI answered a prompt first, or it expired, `cfc prompts` prints
+`not applied: the prompt was already resolved (answered elsewhere or
+expired); no rule was saved` (JSON: `accepted` false) and keeps answering
+later prompts. An answer that cannot reach the daemon, during a restart for
+instance, is reported on stderr as `answer not delivered: ...` and the
+session goes on. With `--json`, `--auto-allow` and `--auto-deny` also print
+`{"event":"not_delivered","prompt_id":...,"error":...}` for it, and that
+prompt does not count toward `--count`. An authorization refusal or any
+other error the daemon returns ends an `--auto-*` run with exit 1.
 
 **2. Pre-seed rules and accept the fallback.** `sudo cfc rules
 bundle add system` (also spelled `sudo cfc rules bootstrap-defaults`) covers
@@ -575,8 +673,11 @@ effect without a restart.
 Note that `sudo cfc prompts` and the GUI can both be connected at once, and
 both see the prompts addressed to you. Delivery is scoped by the uid
 that owns the connecting process: you receive prompts for your own
-processes, root receives everything, and traffic the daemon could not
-attribute to any process goes to every session. Only a subscriber that
+processes, and root receives everything, including traffic with no socket
+owner (an in-kernel client such as the WireGuard or VXLAN underlay,
+NFS/SUNRPC, CIFS or Ceph). With no
+root UI connected, that traffic takes `no_ui_action` at once; run
+`sudo cfc prompts`, or write a rule, to decide it. Only a subscriber that
 actually received a prompt can answer it, so a verdict from another
 user's session is refused with "this prompt was not delivered to you".
 
@@ -611,9 +712,25 @@ you see it, you are almost certainly running the daemon outside the
 bundled unit, or with an edited unit that dropped `CAP_NET_RAW` from
 `AmbientCapabilities` / `CapabilityBoundingSet`.
 
-Two cases where Reject legitimately falls back to a plain drop:
-protocols other than TCP and UDP (there is no meaningful refusal to send
-for ICMP), and a packet too short to quote in an ICMP error.
+Reject also falls back to a plain drop in these cases:
+
+- protocols other than TCP and UDP (there is no meaningful refusal to send
+  for ICMP), and a packet too short to quote in an ICMP error;
+- an outbound refusal while the loaded ruleset predates the
+  `oifname "lo" ... meta mark 0xcfc00002` accept lines: after an upgrade,
+  `sudo systemctl reload colony-firewall-nft`, and merge those lines into a
+  local copy (see [Changing the shipped ruleset](#changing-the-shipped-ruleset)).
+  The journal shows one WARN, `sending reject response failed`;
+- the flow's address on this host is not one the host holds (read at most
+  once a second, so an address added less than a second ago counts as not
+  held), including addresses served only by a local route (AnyIP), and hosts
+  with VRF devices, where local delivery does not go through `lo`;
+- an inbound refusal to a link-local peer that addressed one of the host's
+  global addresses, or a link-local address held on two interfaces;
+- `127.0.0.1` reached from off the host with `route_localnet`;
+- a datagram sent to a subnet-directed broadcast such as `192.168.1.255`.
+
+[Hardening](hardening.md#deny-or-reject) explains why.
 
 ## systemd keeps restarting the daemon
 
@@ -677,18 +794,36 @@ row with `sudo cfc rules remove <id>`, giving the full id from the journal,
 and re-create it with `sudo cfc rules add`.
 
 The same warning counts **quarantined** rows: rules an older version
-accepted that the daemon now refuses (for example one scoped only on a
-parent executable, which would match every process). They are not
-applied, not listed, and preserved on disk. The journal names each one
-and why:
+accepted that the daemon now refuses. They are not applied, not listed, and
+preserved on disk. Whatever their action, these are quarantined: rules that
+constrain nothing; rules with a parent executable that name no program;
+placeholder, relative or over-long executable paths; inbound rules scoped to
+a program, a uid, a digest or a destination network; and `exe_sha256` values
+of the wrong length or with non-hex characters. Two more are quarantined only
+when they are Allow rules: the legacy `other` protocol, and fields this
+version does not know (written by a newer version, after a downgrade), since
+without them the rule could admit more than it says. The journal names each
+one and why:
 
 ```sh
 journalctl -u colony-firewalld -g 'fails the API boundary'
+journalctl -u colony-firewalld -g 'fields this build does not know'
 ```
 
-Remove it with `sudo cfc rules remove <id>` (the full id) and re-create it
-in a form the daemon accepts. `sudo cfc rules import --replace` also deletes
-such rows.
+When a row was corrected at load and then still quarantined, the reason
+starts with `after load-time corrections (...)`. Remove it with
+`sudo cfc rules remove <id>` (the full id) and re-create it in a form the
+daemon accepts. `sudo cfc rules import --replace` also deletes such rows.
+
+Some rows are corrected in memory instead, and applied: a stored Deny or
+Reject that names a program (`--exe` or `--sha256`) and carries a parent
+executable loads without it (it was never evaluated); a refusal with the
+`other` protocol loads without it; upper-case or space-padded digests from
+0.2.x databases are lowercased, so an Allow pinned to such a digest starts
+matching. Each correction is logged once per rule (`corrected in memory at
+load`), and saving the rule again writes it to disk. A Deny or Reject with
+fields this version does not know loads without them. `skipped_rules` in
+`cfc status` counts quarantined rows only.
 
 ## An Allow rule no longer lets a program through
 
@@ -703,6 +838,24 @@ specific one still wins. A `/0` network no longer counts when rules are
 ranked either, so a rule that relied on `--dst-net 0.0.0.0/0` to outrank
 another may now lose the tie to a Deny. `cfc rules list` shows the rules
 involved; the hit counters show which one answers.
+
+## A rule is refused, or its lifetime changes
+
+A new enabled Allow whose only scope is a `/0` network (for example
+`--direction in --src-net 0.0.0.0/0`) is refused: it would admit a whole
+address family to or from every program and port. Add a port, a protocol, a
+narrower network, a uid or a program. Deny, Reject and disabled rules are
+still accepted, and stored rules keep loading.
+
+A timed rule (one that lasts a number of seconds) leaves the kernel's table
+and the store at its deadline, within one maintenance pass; after a suspend,
+within 30 seconds of resume. An edit that makes an existing rule timed, or
+changes its number of seconds, starts the new lifetime at the time of the
+edit. An edit that keeps the same duration keeps the original start, so
+toggling or renaming a timed rule does not extend it. Turning a timed rule
+into an always rule in place is still refused. `cfc rules import` of an id
+the daemon already has ignores the exported expiry: the same duration keeps
+the stored start, and a changed number of seconds runs from the import.
 
 ## A prompt says the program could not be identified
 
@@ -734,10 +887,35 @@ then repeat `ExecStart=` with `--debug` appended) and look for:
 journalctl -u colony-firewalld -g 'udp attribution ambiguous|attribution budget expired|table unreadable|identity is incomplete'
 ```
 
-"udp attribution ambiguous" means several sockets could own the datagram
-(typically `SO_REUSEPORT` or a wildcard-bound socket shared across
-programs); scope a rule on the port instead of the program for that
-traffic.
+"udp attribution ambiguous" means sockets of two processes of the same uid
+share the flow's local port (typically `SO_REUSEPORT`). Every UDP socket of
+the packet's uid on that port counts, whatever its bound address or peer,
+because a connected socket can still `sendto()` anywhere and `IP_PKTINFO`
+sets any source address. One program with separate IPv4 and IPv6 sockets on a
+port (avahi, systemd-resolved on 5353) is attributed. Scope a rule on the
+port instead of the program for that traffic.
+
+## Journal lines that look worse than they are
+
+- `verdict for a packet the kernel no longer held (a ruleset reload or a
+  device going down flushed it)`, at info level, after
+  `systemctl reload colony-firewall-nft`, a firewalld reload or a VPN
+  interface going down. The kernel had already dropped those packets. The
+  line is written for the first such answer and every 256th after it.
+- `process exits are not tracked, so no in-kernel denial is written; the
+  packet path enforces every rule`, in the eBPF startup notes. The kernel has
+  neither the exit consumer nor an exit tracepoint with `group_dead`, so a
+  denial written for a pid could outlive its process. Every rule is still
+  enforced, by the packet path.
+
+This one needs action:
+`could not remove stale BPF pins at /sys/fs/bpf/colony-firewall/v<N>`. That
+version's connect programs stay attached beside the new ones and keep
+refusing by a map nothing updates. The daemon lacks `CAP_SYS_ADMIN`, which
+detaching them by link id would need. Stop the daemon, remove
+`/sys/fs/bpf/colony-firewall` as root, and start it again, or reboot.
+`cfc status` shows `in-kernel yes (a previous daemon's pins, not steered by
+this one)` while such pins are attached and this daemon does not steer them.
 
 ## Where things live
 
@@ -753,5 +931,5 @@ traffic.
 | eBPF object (optional)  | `/usr/lib/colony-firewall/cfc-ebpf.o` (`[ebpf] object_path`) |
 
 `cfc` takes `--socket <path>`, and the GUI and tray read the `CFC_SOCKET`
-environment variable, to point at a non-default socket (useful with
-`--dry-run` daemons during development).
+environment variable (an empty value counts as unset), to point at a
+non-default socket (useful with `--dry-run` daemons during development).
