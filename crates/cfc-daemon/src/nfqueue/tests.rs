@@ -80,6 +80,9 @@ struct StubResolver {
     /// `None`, so a regression would not change any verdict - it would
     /// just silently cost 2.4 ms a packet again.
     socket_lookups: std::sync::atomic::AtomicUsize,
+    /// What `confined_tree` answers, and how many times it was asked.
+    tree: Option<Arc<confinement::Tree>>,
+    tree_lookups: std::sync::atomic::AtomicUsize,
 }
 
 impl ProcessResolver for StubResolver {
@@ -100,6 +103,12 @@ impl ProcessResolver for StubResolver {
 
     fn resolve(&self, _owner: &process_resolve::SocketOwner) -> Process {
         self.process.clone()
+    }
+
+    fn confined_tree(&self, _pid: u32) -> Option<Arc<confinement::Tree>> {
+        self.tree_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.tree.clone()
     }
 }
 
@@ -172,6 +181,8 @@ impl TestEnv {
                 pid: Some(4242),
                 process: test_process(4242, "/usr/bin/curl"),
                 socket_lookups: std::sync::atomic::AtomicUsize::new(0),
+                tree: None,
+                tree_lookups: std::sync::atomic::AtomicUsize::new(0),
             },
         }
     }
@@ -1031,6 +1042,95 @@ fn a_spent_journal_budget_costs_no_audit_row() {
     assert_eq!(h.stats.connections_denied(), u64::from(n));
 }
 
+// ---- Confined application trees ----
+
+/// A [`TestEnv`] whose process runs in a confined tree that approves
+/// `approved`, as DynamicUser uid 61200.
+fn confined_env(rules: Vec<Rule>, policy: DefaultPolicy, approved: &[&str]) -> TestEnv {
+    let mut env = TestEnv::new(rules, policy);
+    env.resolver.tree = Some(Arc::new(confinement::Tree {
+        id: "0123456789abcdef0123456789abcdef".to_string(),
+        allow: approved.iter().map(|ip| ip.parse().unwrap()).collect(),
+    }));
+    env
+}
+
+const TREE_META: PacketMeta = PacketMeta {
+    uid: Some(61200),
+    ..NO_META
+};
+
+fn delivered(outcome: PacketOutcome) -> Verdict {
+    match outcome {
+        PacketOutcome::Deliver { verdict, .. } => verdict,
+        other => panic!("a confined flow is never prompted, got {other:?}"),
+    }
+}
+
+/// The approved peer is allowed without a prompt, even where nobody
+/// could have answered one and `no_ui_action` is Deny. Before, the flow
+/// was prompted, no desktop UI could see it, and it was refused.
+#[test]
+fn a_confined_tree_reaches_its_approved_peer_without_a_prompt() {
+    let env = confined_env(vec![], dp_deny(), &["5.6.7.8"]);
+    let verdict = delivered(env.handle(&tcp_packet(443), &TREE_META));
+    assert_eq!(verdict.action, Action::Allow);
+}
+
+/// Anything else is refused without a prompt, even when the policy
+/// would allow it and while paused.
+#[test]
+fn a_confined_tree_is_refused_everything_else() {
+    let env = confined_env(vec![], dp_allow(), &["203.0.113.7"]);
+    env.stats.set_paused(true);
+    let verdict = delivered(env.handle(&tcp_packet(443), &TREE_META));
+    assert_eq!(verdict.action, Action::Deny);
+    // A rule Allow does not widen the tree either.
+    let env = confined_env(vec![allow_port_rule(443)], dp_allow(), &["203.0.113.7"]);
+    let verdict = delivered(env.handle(&tcp_packet(443), &TREE_META));
+    assert_eq!(verdict, Verdict::from_policy(Action::Deny));
+}
+
+/// An ordinary rule can still narrow an approved peer, and gets the hit.
+#[test]
+fn a_rule_refusal_still_narrows_a_confined_tree() {
+    let rule = deny_port_rule(443);
+    let env = confined_env(vec![rule.clone()], dp_deny(), &["5.6.7.8"]);
+    let verdict = delivered(env.handle(&tcp_packet(443), &TREE_META));
+    assert_eq!(verdict, Verdict::from_rule(Action::Deny, rule.id));
+    assert_eq!(env.engine.snapshot().rules[0].hit_count, 1);
+}
+
+/// A route over lo is refused even to an approved address, like the
+/// unit's own interface filter refuses it.
+#[test]
+fn a_confined_tree_is_refused_over_loopback() {
+    let env = confined_env(vec![], dp_deny(), &["5.6.7.8"]);
+    let meta = PacketMeta {
+        loopback: true,
+        ..TREE_META
+    };
+    assert_eq!(
+        delivered(env.handle(&tcp_packet(443), &meta)).action,
+        Action::Deny
+    );
+}
+
+/// Only a DynamicUser uid makes the cgroup read happen.
+#[test]
+fn an_ordinary_uid_is_never_looked_up_as_a_tree() {
+    let env = confined_env(vec![], dp_deny(), &["5.6.7.8"]);
+    let meta = PacketMeta {
+        uid: Some(1000),
+        ..NO_META
+    };
+    assert!(matches!(
+        env.handle(&tcp_packet(443), &meta),
+        PacketOutcome::Prompt { .. }
+    ));
+    assert_eq!(env.resolver.tree_lookups.load(Ordering::Relaxed), 0);
+}
+
 // ---- FlowKey dedup ----
 
 fn conn_to(dst_port: u16, src_port: u16) -> Connection {
@@ -1491,6 +1591,8 @@ impl LoopHarness {
                 pid: Some(4242),
                 process: test_process(4242, "/usr/bin/curl"),
                 socket_lookups: std::sync::atomic::AtomicUsize::new(0),
+                tree: None,
+                tree_lookups: std::sync::atomic::AtomicUsize::new(0),
             }),
             waiters: HashMap::new(),
             pending_flows: HashMap::new(),
@@ -1795,6 +1897,8 @@ fn unattributed_harness(rules: Vec<Rule>, policy: DefaultPolicy) -> LoopHarness 
         pid: None,
         process: Process::unknown(0),
         socket_lookups: std::sync::atomic::AtomicUsize::new(0),
+        tree: None,
+        tree_lookups: std::sync::atomic::AtomicUsize::new(0),
     });
     h
 }

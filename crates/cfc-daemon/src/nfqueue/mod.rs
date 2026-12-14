@@ -62,6 +62,7 @@
 //! bounded stop.
 
 use crate::config::NfqConfig;
+use crate::confinement;
 use crate::decision::{Decision, Engine};
 use crate::dns::DnsCache;
 use crate::ipc::EventSink;
@@ -549,7 +550,7 @@ pub fn spawn(
         stats,
         events,
         dns: Box::new(dns_cache),
-        resolver: Box::new(ProcfsResolver),
+        resolver: Box::new(ProcfsResolver::default()),
         waiters: HashMap::new(),
         pending_flows: HashMap::new(),
         next_prompt_id: prompt_session_seed(),
@@ -1240,10 +1241,15 @@ trait ProcessResolver {
         uid: Option<u32>,
     ) -> Option<process_resolve::SocketOwner>;
     fn resolve(&self, owner: &process_resolve::SocketOwner) -> Process;
+    /// The `cfc applications run` tree `pid` belongs to, if any.
+    fn confined_tree(&self, pid: u32) -> Option<Arc<confinement::Tree>>;
 }
 
 /// Production resolver backed by /proc.
-struct ProcfsResolver;
+#[derive(Default)]
+struct ProcfsResolver {
+    trees: confinement::Trees,
+}
 
 impl ProcessResolver for ProcfsResolver {
     fn socket_owner(
@@ -1261,6 +1267,10 @@ impl ProcessResolver for ProcfsResolver {
 
     fn resolve(&self, owner: &process_resolve::SocketOwner) -> Process {
         owner.resolve()
+    }
+
+    fn confined_tree(&self, pid: u32) -> Option<Arc<confinement::Tree>> {
+        self.trees.of_pid(pid)
     }
 }
 
@@ -1434,6 +1444,26 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
         conn = conn.with_host_verified(host, verified);
     }
 
+    // A confined tree always runs as a DynamicUser uid, so no other flow
+    // pays for the cgroup read.
+    let tree = match (pid_hint, proc.uid) {
+        (Some(pid), Some(uid)) if confinement::DYNAMIC_UIDS.contains(&uid) => {
+            deps.resolver.confined_tree(pid)
+        }
+        _ => None,
+    };
+    if let Some(tree) = tree {
+        let verdict = confined_verdict(&tree, &conn, &proc, meta.loopback, deps.engine);
+        if let VerdictSource::Rule(id) = verdict.source {
+            deps.engine.count_hit(id);
+        }
+        return PacketOutcome::Deliver {
+            connection: conn,
+            process: proc,
+            verdict,
+        };
+    }
+
     match deps.engine.evaluate(&conn, &proc) {
         Decision::Resolved(verdict) => PacketOutcome::Deliver {
             connection: conn,
@@ -1499,6 +1529,33 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
                 undecided,
             }
         }
+    }
+}
+
+/// The verdict for a flow from a confined application tree.
+///
+/// The tree's manifest decides, and an ordinary rule can only narrow it: a
+/// rule's refusal applies, a rule's Allow only to an approved peer. Nothing
+/// here prompts or falls to the default policy. No desktop UI can see a
+/// prompt about a DynamicUser uid, so a prompt resolved to `no_ui_action`,
+/// which refused the approved peers too; and pause does not widen a tree. A
+/// route over lo is refused even to an approved address, as the unit's
+/// `RestrictNetworkInterfaces=~lo` refuses it.
+fn confined_verdict(
+    tree: &confinement::Tree,
+    conn: &Connection,
+    proc: &Process,
+    loopback: bool,
+    engine: &Engine,
+) -> Verdict {
+    let approved = tree.approves(conn.dst_ip) && !loopback;
+    match engine.peek(conn, proc) {
+        Decision::Resolved(rule) if rule.action != Action::Allow || approved => rule,
+        _ => Verdict::from_policy(if approved {
+            Action::Allow
+        } else {
+            Action::Deny
+        }),
     }
 }
 
