@@ -1,4 +1,5 @@
-//! Attest the native systemd cgroup filters before releasing the application.
+//! Attest the native systemd cgroup filters before releasing the application,
+//! and re-attest them from the launcher while the tree runs.
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
@@ -1088,7 +1089,7 @@ mod platform {
         Ok(())
     }
 
-    fn interfaces() -> Result<(u32, u32)> {
+    fn interfaces() -> Result<(u32, Option<u32>)> {
         let loopback = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
         ensure!(loopback != 0, "missing loopback interface");
         for entry in fs::read_dir("/sys/class/net")? {
@@ -1099,10 +1100,28 @@ mod platform {
             let name = CString::new(entry.file_name().as_encoded_bytes())?;
             let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
             if index != 0 && index != loopback {
-                return Ok((loopback, index));
+                return Ok((loopback, Some(index)));
             }
         }
-        bail!("no non-loopback interface for native filter attestation")
+        Ok((loopback, None))
+    }
+
+    /// The interface the IP filter's controls run on, and the one the
+    /// interface filter must pass. The launch gate needs an external
+    /// interface. A running tree can lose its only one (a dock unplugged):
+    /// the IP controls then run on loopback, where a filter that let
+    /// loopback traffic through would fail the denial controls, and only the
+    /// interface filter's pass control is skipped.
+    fn control_interfaces(
+        loopback: u32,
+        external: Option<u32>,
+        launch: bool,
+    ) -> Result<(u32, Option<u32>)> {
+        match external {
+            Some(external) => Ok((external, Some(external))),
+            None if launch => bail!("no non-loopback interface for native filter attestation"),
+            None => Ok((loopback, None)),
+        }
     }
 
     fn denial_controls(allowed: &[IpAddr]) -> [IpAddr; 2] {
@@ -1120,8 +1139,9 @@ mod platform {
         ]
     }
 
-    fn filters(cgroup: &File, allowed: &[IpAddr]) -> Result<()> {
+    fn filters(cgroup: &File, allowed: &[IpAddr], launch: bool) -> Result<()> {
         let (loopback, external) = interfaces()?;
+        let (ip_interface, external) = control_interfaces(loopback, external, launch)?;
         for direction in [0, 1] {
             let direct = query(cgroup, direction, false)?;
             let effective = query(cgroup, direction, true)?;
@@ -1133,16 +1153,18 @@ mod platform {
                 native_maps(&fd, ip, allowed, loopback)?;
                 if ip {
                     for peer in allowed {
-                        test_run(&fd, &packet(*peer, direction == 0), external, 1)?;
+                        test_run(&fd, &packet(*peer, direction == 0), ip_interface, 1)?;
                     }
                     for peer in denial_controls(allowed) {
-                        test_run(&fd, &packet(peer, direction == 0), external, 0)?;
+                        test_run(&fd, &packet(peer, direction == 0), ip_interface, 0)?;
                     }
                 } else {
                     for peer in denial_controls(allowed) {
                         let packet = packet(peer, direction == 0);
                         test_run(&fd, &packet, loopback, 0)?;
-                        test_run(&fd, &packet, external, 1)?;
+                        if let Some(external) = external {
+                            test_run(&fd, &packet, external, 1)?;
+                        }
                     }
                 }
                 native_maps(&fd, ip, allowed, loopback)?;
@@ -1197,7 +1219,7 @@ mod platform {
         let cgroup = cgroup(unit)?;
         attest_properties(unit, user, &allowed)?;
         let uid = identity(user)?;
-        filters(&cgroup, allow)?;
+        filters(&cgroup, allow, true)?;
         attest_properties(unit, user, &allowed)?;
         ensure!(
             identity(user)? == uid,
@@ -1218,9 +1240,11 @@ mod platform {
     const REATTEST_EVERY: u32 = 30;
 
     /// Re-attests a running tree from the launcher. The gate attests once,
-    /// before the application starts, but systemd recompiles and re-attaches
-    /// a running unit's programs on daemon-reload and daemon-reexec, and a
-    /// slice allowance added later is folded into the unit's map then.
+    /// before the application starts. systemd may recompile and re-attach a
+    /// running unit's programs on daemon-reload or daemon-reexec, and fold a
+    /// later slice allowance into the unit's map (not checked against
+    /// systemd 262's source). The periodic check also catches a map changed
+    /// in place.
     #[derive(Default)]
     pub(in crate::confinement) struct Watch {
         attested: Option<Vec<Vec<u32>>>,
@@ -1245,7 +1269,7 @@ mod platform {
             let service = properties(&get_unit(unit)?, SERVICE)?;
             cgroup_properties(&service, &host_prefixes(allow), true)?;
             ancestors()?;
-            filters(&cgroup, allow)?;
+            filters(&cgroup, allow, false)?;
             self.attested = Some(ids);
             self.polls = 0;
             Ok(())
@@ -1271,6 +1295,15 @@ mod platform {
             let mut moved = ids.clone();
             moved[2] = vec![12, 13];
             assert!(due(Some(&ids), &moved, 1));
+        }
+
+        #[test]
+        fn only_the_launch_needs_an_external_interface() {
+            assert_eq!(control_interfaces(1, Some(3), true).unwrap(), (3, Some(3)));
+            assert_eq!(control_interfaces(1, Some(3), false).unwrap(), (3, Some(3)));
+            assert!(control_interfaces(1, None, true).is_err());
+            // The re-attestation keeps the IP and loopback-deny controls.
+            assert_eq!(control_interfaces(1, None, false).unwrap(), (1, None));
         }
     }
 }
