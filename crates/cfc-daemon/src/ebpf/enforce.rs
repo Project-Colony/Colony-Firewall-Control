@@ -604,13 +604,33 @@ impl VerdictSink {
     }
 }
 
-/// `/proc/<pid>/exe` as rules match it (`policy_exe_path`). `None` when the
-/// process is gone or its image cannot be read.
+/// `/proc/<pid>/exe` as rules match it, with the packet path's identity
+/// checks (`process_resolve`). `None` when the process is gone or its image
+/// cannot be read.
+///
+/// The kernel renders the link in the process's own mount namespace, so a
+/// container's `/usr/bin/curl` reads the same as the host's. A path that names
+/// a different file here is therefore not this image, and reads as unknown,
+/// as it does on the packet path: a host rule for that path must not refuse
+/// in-kernel a flow the packet path would prompt for. " (deleted)" is dropped
+/// only for an image on the process's own mount, in the daemon's user
+/// namespace, for the same reason.
 fn proc_exe(pid: u32) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
-    let link = format!("/proc/{pid}/exe");
+    let link = std::path::PathBuf::from(format!("/proc/{pid}/exe"));
+    // Opened first, so the checks below all describe one image even if the
+    // process execs meanwhile: a later path then names another file.
+    let image = std::fs::File::open(&link).ok()?;
+    let meta = image.metadata().ok()?;
     let path = std::fs::read_link(&link).ok()?;
-    let unlinked = std::fs::metadata(&link).ok()?.nlink() == 0;
+    let elsewhere = std::fs::metadata(&path)
+        .is_ok_and(|here| (here.dev(), here.ino()) != (meta.dev(), meta.ino()));
+    if elsewhere {
+        return Some(std::path::PathBuf::from(cfc_core::UNKNOWN_EXE));
+    }
+    let unlinked = meta.nlink() == 0
+        && crate::process_resolve::mounted_in(&image, &link.with_file_name("mountinfo"))
+        && crate::process_resolve::in_our_user_namespace(pid);
     Some(crate::process_resolve::policy_exe_path(path, unlinked))
 }
 
@@ -622,6 +642,8 @@ fn proc_exe(pid: u32) -> Option<std::path::PathBuf> {
 /// from the resolved path and the live uid is the whole decision surface; the
 /// hash stays `None` here on purpose: a hash-scoped rule then abstains, the
 /// sweep clears, and the packet path, which reads the hash, decides.
+/// `exe_confirmed` stays false: it only decides path-only Allows, and neither
+/// answer to those can produce a kernel deny.
 ///
 /// `None` means the process is gone or its /proc is unreadable, which callers
 /// must treat as "no answer" rather than falling back to a guess.
@@ -1171,6 +1193,102 @@ mod tests {
              abstains and the packet path, which reads it, decides"
         );
         assert!(starttime.is_some(), "a live pid has a start time");
+    }
+
+    /// Spawns `program args`, waits until `/proc/<pid>/exe` reads `shown`, and
+    /// returns what `proc_exe` makes of it, after `before_read` ran. `None`
+    /// when the image never showed up there (no unprivileged namespaces).
+    fn proc_exe_of(
+        program: &str,
+        args: &[&std::ffi::OsStr],
+        shown: &Path,
+        before_read: impl FnOnce(),
+    ) -> Option<PathBuf> {
+        let mut child = std::process::Command::new(program)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let link = format!("/proc/{}/exe", child.id());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mapped = loop {
+            if std::fs::read_link(&link).ok().as_deref() == Some(shown) {
+                break true;
+            }
+            if Instant::now() > deadline || child.try_wait().ok().flatten().is_some() {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let exe = mapped.then(|| {
+            before_read();
+            proc_exe(child.id())
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        exe.flatten()
+    }
+
+    /// The in-kernel deciders read identity the way the packet path does: a
+    /// path that names another file in the daemon's namespace is unknown, and
+    /// " (deleted)" stays on an image from another user namespace. Otherwise
+    /// a container's `/usr/bin/curl` drew the host's deny for that path in
+    /// the kernel while the packet path prompted for it.
+    #[test]
+    fn proc_exe_applies_the_packet_paths_namespace_checks() {
+        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = dir.path().join("curl");
+        let image = dir.path().join("sleep");
+        std::fs::write(&host, b"the host's file at this path").expect("write");
+        std::fs::copy(sleep, &image).expect("copy sleep");
+
+        // Bytes mounted over `host` in a private namespace: same path, other
+        // file.
+        let script = r#"mount --bind "$1" "$0" && exec "$0" 30"#;
+        let elsewhere = proc_exe_of(
+            "unshare",
+            &[
+                "-rm".as_ref(),
+                "sh".as_ref(),
+                "-c".as_ref(),
+                script.as_ref(),
+                host.as_os_str(),
+                image.as_os_str(),
+            ],
+            &host,
+            || {},
+        );
+        if let Some(exe) = elsewhere {
+            assert_eq!(exe, PathBuf::from(cfc_core::UNKNOWN_EXE));
+        }
+
+        let deleted = || {
+            let _ = std::fs::remove_file(&image);
+        };
+        let mut suffixed = image.clone().into_os_string();
+        suffixed.push(crate::process_resolve::DELETED_SUFFIX);
+
+        // Here, an upgraded program keeps the path its rules name...
+        let exe = proc_exe_of(image.to_str().unwrap(), &["30".as_ref()], &image, deleted);
+        assert_eq!(exe.as_deref(), Some(image.as_path()));
+
+        // ...and from another user namespace it keeps the suffix.
+        std::fs::copy(sleep, &image).expect("copy sleep");
+        if let Some(exe) = proc_exe_of(
+            "unshare",
+            &["--user".as_ref(), image.as_os_str(), "30".as_ref()],
+            &image,
+            deleted,
+        ) {
+            assert_eq!(exe.as_os_str(), suffixed);
+        }
     }
 
     /// A view that cannot be read must not become a guess: both callers turn

@@ -914,7 +914,7 @@ impl MappedImage {
 /// Whether `file` was opened through a mount of the namespace whose
 /// `mountinfo` is given. The open file pins its mount, so the id cannot be
 /// reused while it is checked. False when either cannot be read.
-fn mounted_in(file: &fs::File, mountinfo: &Path) -> bool {
+pub(crate) fn mounted_in(file: &fs::File, mountinfo: &Path) -> bool {
     use std::os::fd::AsRawFd as _;
     let fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()));
     let Some(id) = fdinfo.ok().and_then(|info| {
@@ -944,7 +944,7 @@ fn path_names_image(path: &Path, key: &ImageKey) -> bool {
 
 /// Whether `pid` runs in the daemon's user namespace. False when either link
 /// cannot be read.
-fn in_our_user_namespace(pid: u32) -> bool {
+pub(crate) fn in_our_user_namespace(pid: u32) -> bool {
     match (
         fs::read_link(format!("/proc/{pid}/ns/user")),
         fs::read_link("/proc/self/ns/user"),
