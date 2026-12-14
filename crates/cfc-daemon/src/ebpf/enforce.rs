@@ -429,13 +429,15 @@ impl VerdictSink {
         let exes = self.engine.compilable_exe_paths().unwrap_or_default();
 
         let mut wanted: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
-        for exe in exes.iter().filter(|exe| kernel_matchable(exe)) {
+        for exe in &exes {
             let proc = Process {
                 exe: exe.clone(),
                 exe_confirmed: true,
                 ..Process::unknown(0)
             };
-            if self.engine.denies_process_wide(&proc) {
+            // Probed only when it would be compiled: rules name paths users
+            // choose, and the probe touches the file.
+            if self.engine.denies_process_wide(&proc) && kernel_matchable(exe) {
                 let key = cfc_ebpf_proto::hash_exe_path(exe.as_os_str().as_encoded_bytes());
                 wanted.insert(key, cfc_ebpf_proto::verdict::DENY);
             }
@@ -536,8 +538,13 @@ impl VerdictSink {
 /// `on_exec` catches up or for good when its record is lost, a program the
 /// packet path never matches. A path this daemon cannot open (its sandbox
 /// hides homes and /tmp) is kept, as before.
+///
+/// Only a regular file is read, and without blocking: a rule may name a FIFO
+/// or a device, and an open that waits for a writer would hold every later
+/// resync behind it.
 fn kernel_matchable(exe: &Path) -> bool {
     use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     if exe.as_os_str().len() >= cfc_ebpf_proto::FILENAME_LEN - 1 {
         return false;
     }
@@ -546,11 +553,22 @@ fn kernel_matchable(exe: &Path) -> bool {
         Ok(_) => {}
         Err(_) => return true,
     }
-    let Ok(mut file) = std::fs::File::open(exe) else {
+    match std::fs::symlink_metadata(exe) {
+        Ok(meta) if !meta.is_file() => return false,
+        Ok(_) => {}
+        Err(_) => return true,
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(exe)
+    else {
         return true;
     };
     let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
+    file.metadata().is_ok_and(|m| m.is_file())
+        && file.read_exact(&mut magic).is_ok()
+        && magic == *b"\x7fELF"
 }
 
 /// One write a resync means to make, and what it was decided from.
@@ -1237,6 +1255,13 @@ mod tests {
         let stub = dir.join("stub");
         std::fs::write(&stub, b"\x7fE").expect("write");
         assert!(!kernel_matchable(&stub), "too short to be an ELF file");
+
+        // Not opened for reading: that would wait for a writer, for good.
+        let fifo = dir.join("fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+        assert!(!kernel_matchable(&fifo), "not a regular file");
 
         let long = PathBuf::from(format!("/{}", "x".repeat(cfc_ebpf_proto::FILENAME_LEN)));
         assert!(!kernel_matchable(&long), "the kernel would cut it");
