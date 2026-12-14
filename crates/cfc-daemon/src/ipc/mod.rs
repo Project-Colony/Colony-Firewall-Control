@@ -146,6 +146,24 @@ fn keeps_stored_exe(stored: &cfc_core::RuleSet, rule: &cfc_core::Rule) -> bool {
             .any(|old| old.id == rule.id && old.scope.exe_path == rule.scope.exe_path)
 }
 
+/// Refuses to turn a stored timed rule into an `Always` one under the same
+/// id.
+fn refuse_timed_to_always(
+    existing: &cfc_core::RuleSet,
+    rule: &cfc_core::Rule,
+) -> Result<(), Status> {
+    let was_timed = existing
+        .rules
+        .iter()
+        .any(|old| old.id == rule.id && matches!(old.duration, cfc_core::Duration::Seconds(_)));
+    if rule.duration == cfc_core::Duration::Always && was_timed {
+        return Err(Status::invalid_argument(
+            "a timed rule cannot become Always in place; delete it and create a new rule",
+        ));
+    }
+    Ok(())
+}
+
 /// Logs a rule write the daemon refused, with its reason.
 ///
 /// Without it the journal held only successful writes and authorization
@@ -941,7 +959,6 @@ impl FirewallService {
             .rule
             .ok_or_else(|| Status::invalid_argument("rule required"))?;
         let mut rule = convert::rule_from_pb(&proto).map_err(Status::invalid_argument)?;
-        convert::reject_unpersistable_duration(rule.duration).map_err(Status::invalid_argument)?;
         self.confirm_generic_allow(peer, &rule)
             .await
             .map_err(Status::permission_denied)?;
@@ -955,15 +972,7 @@ impl FirewallService {
             // a rule must not be able to rewrite its history, deliberately or
             // (as every read-modify-write client did) by echoing back a count
             // that already included an unflushed delta.
-            if rule.duration == cfc_core::Duration::Always
-                && engine.snapshot().rules.iter().any(|old| {
-                    old.id == rule.id && matches!(old.duration, cfc_core::Duration::Seconds(_))
-                })
-            {
-                return Err(Status::invalid_argument(
-                    "a timed rule cannot become Always in place; delete it and create a new rule",
-                ));
-            }
+            refuse_timed_to_always(&engine.snapshot(), &rule)?;
             engine.preserve_server_owned(&mut rule);
             store
                 .upsert(&rule)
@@ -1002,8 +1011,6 @@ impl FirewallService {
         let stored = self.engine.snapshot();
         for proto in req.rules {
             let mut rule = convert::rule_from_pb(&proto).map_err(Status::invalid_argument)?;
-            convert::reject_unpersistable_duration(rule.duration)
-                .map_err(Status::invalid_argument)?;
             if !ids.insert(rule.id) {
                 return Err(Status::invalid_argument("duplicate rule id"));
             }
@@ -1016,15 +1023,7 @@ impl FirewallService {
         self.mutate(move |engine, store| {
             let existing = engine.snapshot();
             for rule in &mut pending {
-                if rule.duration == cfc_core::Duration::Always
-                    && existing.rules.iter().any(|old| {
-                        old.id == rule.id && matches!(old.duration, cfc_core::Duration::Seconds(_))
-                    })
-                {
-                    return Err(Status::invalid_argument(
-                        "a timed rule cannot become Always in place; delete it and create a new rule",
-                    ));
-                }
+                refuse_timed_to_always(&existing, rule)?;
                 engine.preserve_server_owned(rule);
             }
             let removed = store
@@ -1108,7 +1107,6 @@ impl FirewallService {
             duration_seconds: 0,
         };
         let mut rule = convert::rule_from_pb(&rule_pb)?;
-        convert::reject_unpersistable_duration(rule.duration)?;
         // "Customize" in the app can turn the answer into a rule for every
         // program; that needs what UpsertRule needs.
         self.confirm_generic_allow(peer, &rule).await?;

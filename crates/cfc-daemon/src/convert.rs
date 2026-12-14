@@ -154,18 +154,6 @@ pub fn duration_from_pb(d: i32) -> Result<cfc_core::Duration, String> {
     }
 }
 
-/// `Once` is a one-shot answer to a single prompt, applied by the router as
-/// the packet's verdict. A persisted `Once` rule is meaningless: rule lookup
-/// treats it as never-expiring and storage purges it at the next start, so
-/// it silently becomes either "forever" or "gone". Reject it at the API
-/// boundary instead of persisting a lie.
-pub fn reject_unpersistable_duration(d: cfc_core::Duration) -> Result<(), String> {
-    if d == cfc_core::Duration::Once {
-        return Err("Once rules cannot be persisted".to_string());
-    }
-    Ok(())
-}
-
 pub fn connection_to_pb(c: &Connection) -> pb::ConnectionInfo {
     pb::ConnectionInfo {
         id: c.id.to_string(),
@@ -439,7 +427,17 @@ pub fn rule_from_pb(r: &pb::RuleInfo) -> Result<Rule, String> {
             if r.duration_seconds != 0 {
                 return Err("duration_seconds requires timed duration".into());
             }
-            duration_from_pb(r.duration)?
+            // `Once` is a one-shot answer to a single prompt, applied by the
+            // router as the packet's verdict. A stored `Once` rule is
+            // meaningless: lookup treats it as never-expiring and storage
+            // purges it at the next start, so it silently becomes either
+            // "forever" or "gone". Every caller of this function stores.
+            match duration_from_pb(r.duration)? {
+                cfc_core::Duration::Once => {
+                    return Err("Once rules cannot be persisted".to_string())
+                }
+                duration => duration,
+            }
         },
         scope,
         created_at,
@@ -563,13 +561,20 @@ mod tests {
 
     #[test]
     fn once_duration_is_not_persistable() {
-        assert!(reject_unpersistable_duration(Duration::Once).is_err());
+        let scope = RuleScope {
+            dst_port: Some(443),
+            ..RuleScope::any()
+        };
         for d in [
+            Duration::Once,
             Duration::UntilRestart,
             Duration::Always,
             Duration::Seconds(60),
         ] {
-            assert!(reject_unpersistable_duration(d).is_ok());
+            let mut rule = Rule::new("x", Action::Deny, scope.clone());
+            rule.duration = d;
+            let result = rule_from_pb(&rule_to_pb(&rule));
+            assert_eq!(result.is_err(), d == Duration::Once, "{d:?}: {result:?}");
         }
     }
 
