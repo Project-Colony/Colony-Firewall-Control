@@ -160,7 +160,7 @@ fn stat_small<'a>(label: &'a str, value: String) -> Element<'a, Message> {
         .into()
 }
 
-/// `programs` labels the keys with [`app_labels`]; destinations are already
+/// `programs` labels the keys with [`app_label`]; destinations are already
 /// display-safe and short enough to show whole.
 fn top_table<'a>(
     title: &'a str,
@@ -179,13 +179,12 @@ fn top_table<'a>(
         body.push(ui_text(t("stats_nothing")).size(sz(11)).into());
     }
 
-    let keys: Vec<&str> = rows.iter().map(|(key, _)| *key).collect();
-    let labels = if programs {
-        app_labels(&keys)
-    } else {
-        keys.iter().map(|key| key.to_string()).collect()
-    };
-    for ((_, counts), label) in rows.into_iter().zip(labels) {
+    for (key, counts) in rows {
+        let label = if programs {
+            app_label(key)
+        } else {
+            key.to_string()
+        };
         body.push(
             row![
                 ui_text(label).size(sz(11)).width(Length::Fill),
@@ -208,21 +207,11 @@ fn top_table<'a>(
         .into()
 }
 
-/// Labels for the Top apps rows: each program's file name, or its whole
-/// path where two rows share a file name, so a `/tmp/firefox` cannot pass
-/// for `/usr/bin/firefox`. Escaped like every other program name.
-fn app_labels(keys: &[&str]) -> Vec<String> {
-    let name = |key: &str| {
-        std::path::Path::new(key)
-            .file_name()
-            .map_or_else(|| key.to_string(), |n| n.to_string_lossy().into_owned())
-    };
-    keys.iter()
-        .map(|key| {
-            let shared = keys.iter().filter(|other| name(other) == name(key)).count() > 1;
-            convert::display_safe(&if shared { key.to_string() } else { name(key) })
-        })
-        .collect()
+/// The label of a Top apps row: the program's whole path, escaped like
+/// every other program name. A file name alone let `/tmp/firefox` pass for
+/// `/usr/bin/firefox`.
+fn app_label(key: &str) -> String {
+    convert::display_safe(key)
 }
 
 fn humanize_seconds(s: u64) -> String {
@@ -258,16 +247,10 @@ mod tests {
     }
 
     #[test]
-    fn app_labels_escape_names_and_tell_same_named_programs_apart() {
-        assert_eq!(
-            app_labels(&["/usr/bin/curl", "curl", "unknown"]),
-            ["/usr/bin/curl", "curl", "unknown"]
-        );
-        assert_eq!(
-            app_labels(&["/usr/bin/firefox", "/tmp/firefox", "/usr/bin/curl"]),
-            ["/usr/bin/firefox", "/tmp/firefox", "curl"]
-        );
-        let label = &app_labels(&["/home/u/\u{202e}gpj.exe"])[0];
+    fn app_labels_show_the_whole_escaped_path() {
+        assert_eq!(app_label("/tmp/firefox"), "/tmp/firefox");
+        assert_eq!(app_label("unknown"), "unknown");
+        let label = app_label("/home/u/\u{202e}gpj.exe");
         assert!(!label.contains('\u{202e}'), "{label}");
         assert!(label.ends_with("gpj.exe"), "{label}");
     }
