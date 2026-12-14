@@ -827,6 +827,57 @@ async fn a_prompt_answer_customized_to_every_program_needs_polkit() {
     assert_eq!(svc.engine.rule_count(), 0);
 }
 
+/// Journal lines written while `body` runs on this thread.
+///
+/// One process-wide subscriber writes to a per-thread buffer. A
+/// thread-local subscriber would race the other tests: tracing caches
+/// whether a call site is enabled when another thread hits it first.
+async fn journal_of<F: std::future::Future>(body: F) -> (F::Output, String) {
+    thread_local! {
+        static CAPTURE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    struct ThisThread;
+    impl std::io::Write for ThisThread {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            CAPTURE.with(|capture| capture.borrow_mut().extend_from_slice(bytes));
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| ThisThread)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("no other subscriber");
+    });
+    CAPTURE.with(|capture| capture.borrow_mut().clear());
+    let output = body.await;
+    let text = CAPTURE.with(|capture| String::from_utf8(capture.take()).unwrap());
+    (output, text)
+}
+
+#[tokio::test]
+async fn an_applied_answer_is_logged_even_when_its_rule_is_refused() {
+    let svc = service_with(true, polkit_denies);
+    let _ui = pending_prompt(&svc).await;
+    let mut req = answer(peer(1000, GROUP_GID, OFFICIAL_PID));
+    req.get_mut().duration = cfc_proto::v1::Duration::Always as i32;
+    req.get_mut().persist_scope = allow_pb(None, true).scope;
+    let (reply, journal) = journal_of(svc.submit_verdict(req)).await;
+    assert!(reply.unwrap().into_inner().accepted);
+    let line = journal
+        .lines()
+        .find(|line| line.contains("verdict submitted"))
+        .unwrap_or_else(|| panic!("no audit line in:\n{journal}"));
+    assert!(line.contains("prompt_id=5"), "{line}");
+    assert!(line.contains("action=Allow"), "{line}");
+    assert!(line.contains(crate::polkit::GENERIC_ALLOW), "{line}");
+}
+
 #[tokio::test]
 async fn an_upgraded_client_stops_counting_as_a_ui_at_its_next_prompt() {
     use std::net::{IpAddr, Ipv4Addr};

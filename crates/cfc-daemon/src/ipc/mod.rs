@@ -1056,6 +1056,58 @@ impl FirewallService {
         })
     }
 
+    /// Stores the standing rule a prompt answer asked for. `Ok` carries the
+    /// rule id and a note for the user, `Err` the reason no rule was stored.
+    /// The verdict itself has already been applied either way.
+    async fn persist_prompt_rule(
+        &self,
+        peer: PeerId,
+        req: &VerdictRequest,
+        scope: cfc_proto::v1::RuleScope,
+        binding: &crate::prompts::PromptBinding,
+    ) -> Result<(uuid::Uuid, String), String> {
+        // One authority on what a storable rule is: `rule_from_pb`, the same
+        // conversion the UpsertRule path runs, gates and all. This path used
+        // to replicate a single gate of the list by hand (`reject_unscoped`),
+        // so the *higher volume* of the two paths - every "Allow always"
+        // click in the tray, every prompt answered in the GUI - happily
+        // persisted scopes UpsertRule refuses: a parent_exe-only scope that
+        // matches every process, or the `<unknown>` placeholder as an exe. A
+        // copied gate list would just drift again the next time one is added.
+        let rule_pb = RuleInfo {
+            id: String::new(),
+            name: format!("user prompt {}", req.prompt_id),
+            enabled: true,
+            action: req.action,
+            duration: req.duration,
+            scope: Some(scope),
+            created_at_unix_ms: 0,
+            hit_count: 0,
+            duration_seconds: 0,
+        };
+        let mut rule = convert::rule_from_pb(&rule_pb)?;
+        convert::reject_unpersistable_duration(rule.duration)?;
+        // "Customize" in the app can turn the answer into a rule for every
+        // program; that needs what UpsertRule needs.
+        self.confirm_generic_allow(peer, &rule).await?;
+        // Persist only an explicit mapped target.
+        bind_prompt_allow(&mut rule, binding)?;
+        resolve_exe_off_thread(&mut rule.scope)
+            .await
+            .map_err(|status| status.message().to_string())?;
+        let note = if rule.action == cfc_core::Action::Allow && binding.hash_expected {
+            "the allow is bound to the prompted binary's sha256; a changed file will prompt again"
+                .to_string()
+        } else {
+            String::new()
+        };
+        let id = rule.id;
+        let _mutation = self.engine.lock_mutations();
+        self.store.upsert(&rule).map_err(|e| e.to_string())?;
+        self.engine.upsert_rule(rule);
+        Ok((id, note))
+    }
+
     /// From the app or tray, an Allow that applies to every program needs
     /// polkit's [`crate::polkit::GENERIC_ALLOW`]; root never does. `Err` is
     /// the reason to show.
@@ -1140,7 +1192,7 @@ impl Firewall for FirewallService {
         let peer = self
             .authorize(&req, "SubmitVerdict", Access::Control)
             .await?;
-        let req = req.into_inner();
+        let mut req = req.into_inner();
 
         // Ownership: only a peer this prompt was actually delivered to may
         // answer it. Root is exempt (it can do everything anyway).
@@ -1185,113 +1237,36 @@ impl Firewall for FirewallService {
             self.audience.forget(id);
         }
 
-        let mut persisted_rule = None;
-        let mut persist_error = String::new();
-        let mut persist_note = String::new();
-        if let (Some(binding), Some(scope_pb)) = (binding, req.persist_scope.clone()) {
-            // One authority on what a storable rule is: `rule_from_pb`, the
-            // same conversion the UpsertRule path runs, gates and all. This
-            // path used to replicate a single gate of the list by hand
-            // (`reject_unscoped`), so the *higher volume* of the two paths -
-            // every "Allow always" click in the tray, every prompt answered in
-            // the GUI - happily persisted scopes UpsertRule refuses: a
-            // parent_exe-only scope that matches every process, or the
-            // `<unknown>` placeholder as an exe. A copied gate list would just
-            // drift again the next time one is added.
-            let rule_pb = RuleInfo {
-                id: String::new(),
-                name: format!("user prompt {}", req.prompt_id),
-                enabled: true,
-                action: req.action,
-                duration: req.duration,
-                scope: Some(scope_pb),
-                created_at_unix_ms: 0,
-                hit_count: 0,
-                duration_seconds: 0,
-            };
-            match convert::rule_from_pb(&rule_pb).and_then(|rule| {
-                convert::reject_unpersistable_duration(rule.duration)?;
-                Ok(rule)
-            }) {
-                Ok(mut rule) => {
-                    // "Customize" in the app can turn the answer into a rule
-                    // for every program; that needs what UpsertRule needs.
-                    if let Err(error) = self.confirm_generic_allow(peer, &rule).await {
-                        persist_error = format!("the verdict was applied, but the standing rule could not be saved: {error}");
-                        return Ok(Response::new(VerdictResponse {
-                            accepted,
-                            persisted_rule_id: String::new(),
-                            persist_error,
-                            persist_note,
-                            error: String::new(),
-                        }));
-                    }
-                    // Persist only an explicit mapped target. The one-time
-                    // verdict is already applied, so report a rejected standing
-                    // policy through persist_error rather than retrying it.
-                    if let Err(error) = bind_prompt_allow(&mut rule, &binding) {
-                        persist_error = format!("the verdict was applied, but the standing rule could not be saved: {error}");
-                        return Ok(Response::new(VerdictResponse {
-                            accepted,
-                            persisted_rule_id: String::new(),
-                            persist_error,
-                            persist_note,
-                            error: String::new(),
-                        }));
-                    }
-                    if let Err(error) = resolve_exe_off_thread(&mut rule.scope).await {
-                        persist_error = format!("the verdict was applied, but the standing rule could not be saved: {error}");
-                        return Ok(Response::new(VerdictResponse {
-                            accepted,
-                            persisted_rule_id: String::new(),
-                            persist_error,
-                            persist_note,
-                            error: String::new(),
-                        }));
-                    }
-                    if rule.action == cfc_core::Action::Allow && binding.hash_expected {
-                        persist_note = "the allow is bound to the prompted binary's sha256; a changed file will prompt again".into();
-                    }
-                    let _mutation = self.engine.lock_mutations();
-                    match self.store.upsert(&rule) {
-                        Ok(()) => {
-                            persisted_rule = Some(rule.id);
-                            self.engine.upsert_rule(rule);
-                        }
-                        Err(e) => {
-                            // Reported to the caller, not only to the journal.
-                            // The verdict itself is still valid and still
-                            // applies to the waiting connection - only the
-                            // standing rule failed - so this must not turn
-                            // into `accepted = false`. But a client that says
-                            // "Rule created" on the strength of `accepted`
-                            // alone is telling the user something untrue,
-                            // which for a firewall is the worst kind of wrong.
-                            warn!("failed to persist rule from prompt verdict: {e}");
-                            persist_error = format!(
-                                "the verdict was applied, but the \
-                                 standing rule could not be saved: {e}"
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    // NOT a Status error: the verdict was already submitted
-                    // above and reached the waiting connection, so failing the
-                    // RPC now would tell the client nothing happened when half
-                    // of it did - and the client would invite a retry of a
-                    // prompt that no longer exists. The rule degrades to a
-                    // one-shot answer instead, and the reason travels back so
-                    // the client can say why no standing rule exists.
-                    warn!("refusing to persist rule from prompt verdict: {e}");
-                    persist_error = format!(
-                        "the verdict was applied, but the \
-                         standing rule could not be saved: {e}"
-                    );
-                }
+        let persisted = match (binding, req.persist_scope.take()) {
+            (Some(binding), Some(scope)) => {
+                Some(self.persist_prompt_rule(peer, &req, scope, &binding).await)
             }
-        }
+            _ => None,
+        };
+        // NOT a Status error when the rule fails: the verdict was already
+        // submitted above and reached the waiting connection, so failing the
+        // RPC now would tell the client nothing happened when half of it did -
+        // and the client would invite a retry of a prompt that no longer
+        // exists. The rule degrades to a one-shot answer instead, and the
+        // reason travels back so the client can say why no standing rule
+        // exists. Nor may it turn into `accepted = false`: a client that says
+        // "Rule created" on the strength of `accepted` alone is telling the
+        // user something untrue, which for a firewall is the worst kind of
+        // wrong.
+        let (persisted_rule, persist_note, persist_error) = match persisted {
+            Some(Ok((id, note))) => (Some(id), note, String::new()),
+            Some(Err(error)) => (
+                None,
+                String::new(),
+                format!(
+                    "the verdict was applied, but the standing rule could not be saved: {error}"
+                ),
+            ),
+            None => (None, String::new(), String::new()),
+        };
 
+        // Every answer that reached the router is logged here, whichever
+        // check stopped its standing rule.
         info!(
             rpc = "SubmitVerdict",
             peer_uid = peer.uid,
@@ -1299,6 +1274,7 @@ impl Firewall for FirewallService {
             prompt_id = %req.prompt_id,
             action = ?action,
             persisted_rule = ?persisted_rule,
+            persist_error = persist_error.as_str(),
             outcome = if accepted { "accepted" } else { "no-such-prompt" },
             "verdict submitted"
         );
