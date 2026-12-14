@@ -6,9 +6,7 @@
 //! manufactured `Allow`. Callers map the `String` error to
 //! `Status::invalid_argument`.
 
-use cfc_core::{
-    Action, Connection, Direction, Process, Protocol, Provenance, Rule, RuleScope, Verdict,
-};
+use cfc_core::{Action, Connection, Direction, Process, Protocol, Provenance, Rule, RuleScope};
 use cfc_proto::v1 as pb;
 use std::str::FromStr;
 
@@ -92,20 +90,6 @@ pub fn provenance_to_pb(p: Provenance) -> pb::Provenance {
         Provenance::Unpackaged => pb::Provenance::Unpackaged,
         Provenance::Verified => pb::Provenance::Verified,
         Provenance::Modified => pb::Provenance::Modified,
-    }
-}
-
-/// Unlike `action_from_pb` this does not fail closed, because there is
-/// nothing to fail closed *to*: provenance is advisory metadata, never a
-/// verdict input. An unset field (an older client) and an integer from a
-/// newer schema both mean the same thing operationally - "this build cannot
-/// say" - which is exactly [`Provenance::Unknown`].
-pub fn provenance_from_pb(p: i32) -> Provenance {
-    match pb::Provenance::try_from(p).unwrap_or(pb::Provenance::Unspecified) {
-        pb::Provenance::Unpackaged => Provenance::Unpackaged,
-        pb::Provenance::Verified => Provenance::Verified,
-        pb::Provenance::Modified => Provenance::Modified,
-        pb::Provenance::Unspecified => Provenance::Unknown,
     }
 }
 
@@ -269,44 +253,30 @@ pub fn scope_to_pb(s: &RuleScope) -> pb::RuleScope {
 /// The remaining fields are total by construction: a string is a string, and
 /// the `has_*` flags carry presence explicitly.
 pub fn scope_from_pb(s: &pb::RuleScope) -> Result<RuleScope, String> {
-    let dst_net = match empty_to_none(&s.dst_net) {
-        Some(n) => {
-            Some(ipnet::IpNet::from_str(&n).map_err(|e| format!("bad dst_net `{n:.64}`: {e}"))?)
-        }
-        None => None,
+    let net = |text: &str, field: &str| {
+        empty_to_none(text)
+            .map(|n| ipnet::IpNet::from_str(&n).map_err(|e| format!("bad {field} `{n:.64}`: {e}")))
+            .transpose()
+    };
+    let port = |has: bool, value: u32, field: &str| {
+        has.then(|| {
+            u16::try_from(value)
+                .map_err(|_| format!("{field} {value} is out of range; a port is 0-65535"))
+        })
+        .transpose()
     };
     let protocol = match s.has_protocol {
         true => Some(protocol_from_pb(s.protocol)?),
         false => None,
     };
-    let dst_port =
-        match s.has_dst_port {
-            true => Some(u16::try_from(s.dst_port).map_err(|_| {
-                format!("dst_port {} is out of range; a port is 0-65535", s.dst_port)
-            })?),
-            false => None,
-        };
     let direction = match s.has_direction {
         true => Some(direction_from_pb(s.direction)?),
         false => None,
     };
-    let src_net = match empty_to_none(&s.src_net) {
-        Some(n) => {
-            Some(ipnet::IpNet::from_str(&n).map_err(|e| format!("bad src_net `{n:.64}`: {e}"))?)
-        }
-        None => None,
-    };
-    let src_port =
-        match s.has_src_port {
-            true => Some(u16::try_from(s.src_port).map_err(|_| {
-                format!("src_port {} is out of range; a port is 0-65535", s.src_port)
-            })?),
-            false => None,
-        };
     let scope = RuleScope {
         direction,
-        src_net,
-        src_port,
+        src_net: net(&s.src_net, "src_net")?,
+        src_port: port(s.has_src_port, s.src_port, "src_port")?,
         exe_path: empty_to_none(&s.exe_path).map(Into::into),
         // Canonicalised at the wire, not merely stored: digests are matched by
         // exact string equality against the daemon's lowercase hex, so an
@@ -318,8 +288,8 @@ pub fn scope_from_pb(s: &pb::RuleScope) -> Result<RuleScope, String> {
         parent_exe: empty_to_none(&s.parent_exe).map(Into::into),
         uid: s.has_uid.then_some(s.uid),
         dst_host: empty_to_none(&s.dst_host),
-        dst_net,
-        dst_port,
+        dst_net: net(&s.dst_net, "dst_net")?,
+        dst_port: port(s.has_dst_port, s.dst_port, "dst_port")?,
         protocol,
     };
     scope.reject_hostname_policy()?;
@@ -447,10 +417,6 @@ pub fn rule_from_pb(r: &pb::RuleInfo) -> Result<Rule, String> {
     Ok(rule)
 }
 
-pub fn verdict_to_pb_action(v: &Verdict) -> pb::Action {
-    action_to_pb(v.action)
-}
-
 /// Flattens a decided flow into the row shape persisted by
 /// [`crate::storage::RuleStore::insert_events`].
 pub fn event_row_from_observed(
@@ -518,11 +484,7 @@ fn action_db_from_str(s: &str) -> Option<Action> {
 }
 
 fn empty_to_none(s: &str) -> Option<String> {
-    if s.is_empty() {
-        None
-    } else {
-        Some(s.to_string())
-    }
+    (!s.is_empty()).then(|| s.to_owned())
 }
 
 #[cfg(test)]
@@ -730,24 +692,18 @@ mod tests {
     }
 
     #[test]
-    fn provenance_roundtrip() {
-        for p in [
+    fn each_provenance_has_its_own_wire_value() {
+        let wire: std::collections::HashSet<i32> = [
             Provenance::Unknown,
             Provenance::Unpackaged,
             Provenance::Verified,
             Provenance::Modified,
-        ] {
-            assert_eq!(provenance_from_pb(provenance_to_pb(p) as i32), p);
-        }
-    }
-
-    #[test]
-    fn provenance_unknown_absorbs_unset_and_version_skew() {
-        // Advisory metadata, so an unrecognized value degrades to "cannot
-        // say" instead of erroring a whole prompt off the wire.
-        assert_eq!(provenance_from_pb(0), Provenance::Unknown);
-        assert_eq!(provenance_from_pb(99), Provenance::Unknown);
-        assert_eq!(provenance_from_pb(-1), Provenance::Unknown);
+        ]
+        .into_iter()
+        .map(|p| provenance_to_pb(p) as i32)
+        .collect();
+        assert_eq!(wire.len(), 4);
+        assert!(wire.contains(&(cfc_proto::v1::Provenance::Unspecified as i32)));
     }
 
     #[test]
@@ -765,7 +721,6 @@ mod tests {
         let pb = process_to_pb(&p);
         assert_eq!(pb.package, "curl 8.21.0-1");
         assert_eq!(pb.provenance, cfc_proto::v1::Provenance::Modified as i32);
-        assert_eq!(provenance_from_pb(pb.provenance), Provenance::Modified);
 
         // "Owned but unverifiable" (dpkg): a package name alongside
         // UNSPECIFIED must survive the wire as exactly that pair.

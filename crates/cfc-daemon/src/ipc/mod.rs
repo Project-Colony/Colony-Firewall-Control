@@ -1415,7 +1415,7 @@ impl Firewall for FirewallService {
                         let mut ev = ConnectionEvent {
                             connection: Some(convert::connection_to_pb(&obs.connection)),
                             process: Some(convert::process_to_pb(&obs.process)),
-                            verdict: convert::verdict_to_pb_action(&obs.verdict) as i32,
+                            verdict: convert::action_to_pb(obs.verdict.action) as i32,
                             rule_id: obs.rule_id().map(|id| id.to_string()).unwrap_or_default(),
                         };
                         if !sees_all && obs.process.uid != Some(peer.uid) {
