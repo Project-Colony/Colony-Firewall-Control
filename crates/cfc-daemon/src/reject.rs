@@ -34,9 +34,10 @@
 //! Dedicated raw sockets carry [`REJECT_MARK`] (inbound refusals, which may
 //! leave the host) or [`LOOPBACK_REJECT_MARK`] (outbound refusals, which go to
 //! a local application). The nftables exception requires the mark, socket
-//! UID 0 and a TCP RST or ICMP port-unreachable response, and accepts
-//! [`LOOPBACK_REJECT_MARK`] only on `oifname "lo"`. Other INVALID and
-//! UNTRACKED outbound packets drop.
+//! UID 0 and a TCP RST or ICMP port-unreachable response. The snippet's first
+//! rule drops [`LOOPBACK_REJECT_MARK`] on any interface but `lo`, before
+//! conntrack state can accept a refusal that matches a known flow. Other
+//! INVALID and UNTRACKED outbound packets drop.
 //!
 //! The daemon also checks before sending: the end of the flow on this host
 //! (the source of an outbound packet, the destination of an inbound one) has
@@ -63,8 +64,8 @@ use tracing::{debug, trace, warn};
 /// Public packet marker, constrained by socket UID and refusal type in nftables.
 /// Carried by inbound refusals, which answer a remote peer.
 const REJECT_MARK: u32 = 0xcfc0_0001;
-/// Carried by outbound refusals. nftables accepts it only on `oifname "lo"`,
-/// so a forged source address cannot route one of them off the host.
+/// Carried by outbound refusals. nftables drops it on any interface but
+/// `lo`, so a forged source address cannot route one of them off the host.
 const LOOPBACK_REJECT_MARK: u32 = 0xcfc0_0002;
 
 /// IANA protocol numbers we emit.
@@ -1071,10 +1072,20 @@ mod tests {
         let snippet = include_str!("../../../packaging/systemd/nftables-snippet.conf");
         let inbound = format!("meta skuid 0 meta mark {REJECT_MARK:#x} ");
         let outbound = format!("oifname \"lo\" meta skuid 0 meta mark {LOOPBACK_REJECT_MARK:#x} ");
-        let marked: Vec<&str> = snippet
+        let guard = format!("meta mark {LOOPBACK_REJECT_MARK:#x} oifname != \"lo\" drop");
+        let rules: Vec<&str> = snippet
             .lines()
             .map(str::trim)
-            .filter(|l| !l.starts_with('#') && l.contains("mark"))
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        // A refusal that matches a known flow is `ct state established` or
+        // `related`, and those accepts would let it out on any interface.
+        let guard_at = rules.iter().position(|l| *l == guard).expect(&guard);
+        let first_ct = rules.iter().position(|l| l.starts_with("ct state"));
+        assert!(Some(guard_at) < first_ct, "{rules:#?}");
+        let marked: Vec<&str> = rules
+            .into_iter()
+            .filter(|l| l.contains("mark") && *l != guard)
             .collect();
         assert_eq!(marked.len(), 6, "{marked:#?}");
         let from_loopback = marked.iter().filter(|l| l.starts_with(&outbound)).count();
