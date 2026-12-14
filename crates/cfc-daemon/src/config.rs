@@ -371,10 +371,9 @@ pub struct EbpfConfig {
     /// Where the BPF object built by `cargo xtask build-ebpf` was installed.
     /// `None` means `crate::ebpf::DEFAULT_OBJECT_PATH`.
     pub object_path: Option<PathBuf>,
-    /// Legacy key from the removed Fast Allow path. Ignored; a warning is
-    /// logged. Still parsed rather than rejected: a parse error stops the
-    /// daemon while the fail-closed nftables table stays loaded, so an
-    /// upgrade would take the host offline.
+    /// Legacy key from the removed Fast Allow path. Ignored; it is still
+    /// read only so the daemon can warn that it does nothing now (serde
+    /// would skip an unknown key silently).
     pub fast_allow: bool,
     /// Legacy key from the removed Fast Allow path. Ignored; a warning is
     /// logged.
@@ -416,12 +415,6 @@ impl EbpfMode {
     /// Whether to try loading at all.
     pub fn wants_load(self) -> bool {
         !matches!(self, Self::Off)
-    }
-
-    /// Whether a human explicitly asked for this, as opposed to the daemon
-    /// deciding for itself.
-    pub fn is_forced(self) -> bool {
-        matches!(self, Self::On)
     }
 }
 
@@ -719,8 +712,8 @@ enabled = " Auto ""#
         assert_eq!(cfg.ebpf.enabled, EbpfMode::Auto);
     }
 
-    /// The removed Fast Allow keys must keep parsing: rejecting them would
-    /// stop the daemon on upgrade with the fail-closed table still loaded.
+    /// The removed Fast Allow keys are still read, so the daemon can warn
+    /// that they do nothing.
     #[test]
     fn the_legacy_fast_allow_keys_still_parse() {
         let cfg =
@@ -732,9 +725,9 @@ enabled = " Auto ""#
 
     #[test]
     fn ebpf_mode_helpers_match_their_names() {
-        assert!(EbpfMode::Auto.wants_load() && !EbpfMode::Auto.is_forced());
-        assert!(EbpfMode::On.wants_load() && EbpfMode::On.is_forced());
-        assert!(!EbpfMode::Off.wants_load() && !EbpfMode::Off.is_forced());
+        assert!(EbpfMode::Auto.wants_load());
+        assert!(EbpfMode::On.wants_load());
+        assert!(!EbpfMode::Off.wants_load());
     }
 
     #[test]
