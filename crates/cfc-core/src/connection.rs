@@ -70,14 +70,6 @@ impl Connection {
         self
     }
 
-    /// Attaches a name that has *not* been confirmed against the address.
-    /// See [`Self::dst_host_verified`].
-    pub fn with_host(mut self, host: impl Into<String>) -> Self {
-        self.dst_host = Some(host.into());
-        self.dst_host_verified = false;
-        self
-    }
-
     /// Attaches a name and says whether it was confirmed against the address.
     pub fn with_host_verified(mut self, host: impl Into<String>, verified: bool) -> Self {
         self.dst_host = Some(host.into());

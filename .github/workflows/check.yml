@@ -55,7 +55,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -73,7 +73,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked --no-fail-fast
 
@@ -97,7 +97,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy -p cfc-daemon --no-default-features --all-targets --locked -- -D warnings
       - run: cargo test -p cfc-daemon --no-default-features --locked --no-fail-fast
@@ -112,7 +112,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --workspace --profile fast --locked
 
@@ -128,7 +128,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --workspace --profile release --locked
 
@@ -173,7 +173,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libnfnetlink-dev libnetfilter-queue-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked --no-fail-fast
 
@@ -288,17 +288,6 @@ jobs:
           # --global` writes /root/.gitconfig, which builder cannot read (0700),
           # and the setting it just made is invisible to the makepkg run below.
           runuser -l builder -c "git config --global --add safe.directory '${GITHUB_WORKSPACE}'"
-
-          # What the clone actually sees. This job has never passed - it dies at
-          # "does not appear to be a git repository" - and the candidates
-          # (missing .git, unreadable path, ownership, a config written where it
-          # cannot be read) are indistinguishable from the failure message alone.
-          echo "::group::what builder sees at ${GITHUB_WORKSPACE}"
-          ls -ld "${GITHUB_WORKSPACE}" "${GITHUB_WORKSPACE}/.git" 2>&1 || true
-          runuser -l builder -c "git -C '${GITHUB_WORKSPACE}' rev-parse --is-inside-work-tree" 2>&1 || true
-          runuser -l builder -c "git -C '${GITHUB_WORKSPACE}' log -1 --format=%H" 2>&1 || true
-          runuser -l builder -c "git config --global --list" 2>&1 || true
-          echo "::endgroup::"
 
       - name: makepkg (build + package)
         run: |

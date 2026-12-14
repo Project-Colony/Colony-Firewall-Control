@@ -3,7 +3,6 @@
 //! Wraps the tonic-generated `FirewallClient` with a Unix-domain-socket
 //! transport. Used by `cfc-ui`, `cfc-tray` and `cfc`.
 
-use anyhow::Context;
 use cfc_proto::v1::firewall_client::FirewallClient;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -17,7 +16,18 @@ use tower::service_fn;
 pub mod convert;
 
 pub use cfc_proto::v1 as proto;
-pub use cfc_proto::READ_ONLY_DENIAL;
+pub use cfc_proto::{PROMPT_NOT_DELIVERED_DENIAL, READ_ONLY_DENIAL};
+
+/// Control socket for the app and tray: `$CFC_SOCKET` when set and not
+/// empty, else [`cfc_proto::DEFAULT_SOCKET_PATH`]. The CLI has `--socket`
+/// for the same purpose: pointing a client at another daemon (a `--dry-run`
+/// instance, a test socket in a temp dir) without a rebuild.
+pub fn socket_path_from_env() -> PathBuf {
+    match std::env::var_os("CFC_SOCKET") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => PathBuf::from(cfc_proto::DEFAULT_SOCKET_PATH),
+    }
+}
 
 /// First reconnect delay used by the resilient streams.
 pub const RECONNECT_INITIAL: Duration = Duration::from_millis(250);
@@ -69,9 +79,6 @@ pub enum ClientError {
     #[error("rpc: {0}")]
     Rpc(tonic::Status),
 
-    #[error("transport: {0}")]
-    Transport(#[from] tonic::transport::Error),
-
     /// The daemon closed a subscription stream without an error. Normal
     /// during a restart, fatal for a one-shot (non-following) consumer.
     #[error("stream closed by the daemon")]
@@ -97,8 +104,7 @@ impl ClientError {
             ClientError::SocketMissing { .. }
             | ClientError::PermissionDenied { .. }
             | ClientError::StaleSocket { .. }
-            | ClientError::Connect { .. }
-            | ClientError::Transport(_) => true,
+            | ClientError::Connect { .. } => true,
             ClientError::Rpc(status) => status.code() == tonic::Code::Unavailable,
             ClientError::StreamClosed | ClientError::Denied(_) => false,
         }
@@ -204,23 +210,11 @@ impl Client {
         let path = socket_path.as_ref().to_path_buf();
         let connect_path = path.clone();
 
-        // Pre-flight: connect once ourselves so the raw io::ErrorKind is
-        // visible. Inside `connect_with_connector` it is boxed by tonic and
-        // ENOENT / EACCES / ECONNREFUSED become indistinguishable.
-        match UnixStream::connect(&path).await {
-            Ok(stream) => drop(stream),
-            Err(e) => return Err(io_to_client_error(&path, &e)),
-        }
-
-        let endpoint = Endpoint::try_from("http://localhost")
-            .context("building endpoint")
-            .map_err(|e| ClientError::Connect {
-                path: path.clone(),
-                source: e.into(),
-            })?
-            .timeout(timeout);
-
-        let channel = endpoint
+        // The URI is a placeholder: the connector below dials the socket.
+        // Its io::Error comes back boxed inside tonic's transport error, and
+        // transport_to_client_error walks the chain down to it.
+        let channel = Endpoint::from_static("http://localhost")
+            .timeout(timeout)
             .connect_with_connector(service_fn(move |_: Uri| {
                 let p = connect_path.clone();
                 async move {
@@ -344,22 +338,20 @@ impl Client {
 
     pub async fn stream_connections(
         &mut self,
-        client_id: String,
     ) -> Result<tonic::Streaming<proto::ConnectionEvent>, ClientError> {
         let resp = self
             .inner
-            .stream_connections(proto::SubscribeRequest { client_id })
+            .stream_connections(proto::SubscribeRequest {})
             .await?;
         Ok(resp.into_inner())
     }
 
     pub async fn stream_prompts(
         &mut self,
-        client_id: String,
     ) -> Result<tonic::Streaming<proto::PromptEvent>, ClientError> {
         let resp = self
             .inner
-            .stream_prompts(proto::SubscribeRequest { client_id })
+            .stream_prompts(proto::SubscribeRequest {})
             .await?;
         Ok(resp.into_inner())
     }
@@ -484,37 +476,25 @@ pub enum StreamItem<T> {
 
 /// Next backoff delay: doubling, capped at [`RECONNECT_MAX`].
 pub fn next_backoff(current: Duration) -> Duration {
-    let doubled = current.saturating_mul(2);
-    if doubled > RECONNECT_MAX {
-        RECONNECT_MAX
-    } else {
-        doubled
-    }
+    current.saturating_mul(2).min(RECONNECT_MAX)
 }
 
 /// A server-streaming subscription that [`stream_resilient`] can re-establish.
 pub trait ResilientSubscription: Sized + Send + 'static {
     fn subscribe(
         client: &mut Client,
-        client_id: String,
     ) -> impl std::future::Future<Output = Result<tonic::Streaming<Self>, ClientError>> + Send;
 }
 
 impl ResilientSubscription for proto::ConnectionEvent {
-    async fn subscribe(
-        client: &mut Client,
-        client_id: String,
-    ) -> Result<tonic::Streaming<Self>, ClientError> {
-        client.stream_connections(client_id).await
+    async fn subscribe(client: &mut Client) -> Result<tonic::Streaming<Self>, ClientError> {
+        client.stream_connections().await
     }
 }
 
 impl ResilientSubscription for proto::PromptEvent {
-    async fn subscribe(
-        client: &mut Client,
-        client_id: String,
-    ) -> Result<tonic::Streaming<Self>, ClientError> {
-        client.stream_prompts(client_id).await
+    async fn subscribe(client: &mut Client) -> Result<tonic::Streaming<Self>, ClientError> {
+        client.stream_prompts().await
     }
 }
 
@@ -530,7 +510,6 @@ enum PumpOutcome {
 /// Connect, subscribe, and forward events until something breaks.
 async fn pump_once<T: ResilientSubscription>(
     path: &Path,
-    client_id: &str,
     tx: &tokio::sync::mpsc::Sender<StreamItem<T>>,
 ) -> PumpOutcome {
     let mut client = match Client::connect(path).await {
@@ -542,7 +521,7 @@ async fn pump_once<T: ResilientSubscription>(
             }
         }
     };
-    let mut stream = match T::subscribe(&mut client, client_id.to_string()).await {
+    let mut stream = match T::subscribe(&mut client).await {
         Ok(s) => s,
         Err(err) => {
             return PumpOutcome::Lost {
@@ -588,17 +567,17 @@ async fn pump_once<T: ResilientSubscription>(
 ///
 /// Connect, subscribe, forward; on any failure emit
 /// [`StreamItem::Disconnected`] and retry with exponential backoff capped
-/// at [`RECONNECT_MAX`]. The returned stream ends only when dropped.
+/// at [`RECONNECT_MAX`]. The returned stream ends only when dropped. `T`
+/// picks the feed: `proto::ConnectionEvent` or `proto::PromptEvent`.
 pub fn stream_resilient<T: ResilientSubscription>(
     socket_path: impl AsRef<Path>,
-    client_id: String,
 ) -> impl Stream<Item = StreamItem<T>> {
     let path = socket_path.as_ref().to_path_buf();
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     tokio::spawn(async move {
         let mut backoff = RECONNECT_INITIAL;
         loop {
-            match pump_once::<T>(&path, &client_id, &tx).await {
+            match pump_once::<T>(&path, &tx).await {
                 PumpOutcome::ConsumerGone => return,
                 PumpOutcome::Lost { err, connected } => {
                     // A subscription that actually came up resets the
@@ -617,22 +596,6 @@ pub fn stream_resilient<T: ResilientSubscription>(
         }
     });
     ReceiverStream::new(rx)
-}
-
-/// [`stream_resilient`] for the live connection feed.
-pub fn stream_connections_resilient(
-    socket_path: impl AsRef<Path>,
-    client_id: String,
-) -> impl Stream<Item = StreamItem<proto::ConnectionEvent>> {
-    stream_resilient::<proto::ConnectionEvent>(socket_path, client_id)
-}
-
-/// [`stream_resilient`] for the prompt feed.
-pub fn stream_prompts_resilient(
-    socket_path: impl AsRef<Path>,
-    client_id: String,
-) -> impl Stream<Item = StreamItem<proto::PromptEvent>> {
-    stream_resilient::<proto::PromptEvent>(socket_path, client_id)
 }
 
 #[cfg(test)]
@@ -717,6 +680,40 @@ mod tests {
             Box::new(Wrapper(std::io::Error::from(ErrorKind::PermissionDenied))),
         );
         assert!(matches!(err, ClientError::PermissionDenied { .. }));
+    }
+
+    /// The connect path itself, not a synthetic wrapper: tonic's connect error
+    /// must still lead the chain walk to the connector's `io::Error`.
+    #[tokio::test]
+    async fn connect_failures_keep_their_io_kind_through_tonic() {
+        let dir = std::env::temp_dir().join(format!("cfc-client-connect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.sock");
+        let err = Client::connect(&missing).await.err().unwrap();
+        assert!(matches!(err, ClientError::SocketMissing { .. }), "{err:?}");
+
+        // A socket file nobody listens on, as a killed daemon leaves it.
+        let stale = dir.join("stale.sock");
+        drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+        let err = Client::connect(&stale).await.err().unwrap();
+        assert!(matches!(err, ClientError::StaleSocket { .. }), "{err:?}");
+
+        // Root ignores the mode bits, so EACCES only shows up for other users.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            let locked = dir.join("locked.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = Client::connect(&locked).await.err().unwrap();
+            assert!(
+                matches!(err, ClientError::PermissionDenied { .. }),
+                "{err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

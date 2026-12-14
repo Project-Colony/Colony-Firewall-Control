@@ -5,29 +5,32 @@
 //! first-class front-end for the firewall.
 
 use crate::error::{CliError, CliResult};
-use crate::output::{self, OutputFormat};
+use crate::output::{self, opt, OutputFormat};
 use crate::tty::{self, Key, RawMode};
 use anyhow::Context;
-use cfc_client::{convert, proto, Client, StreamItem};
+use cfc_client::{convert, proto, Client, ClientError, StreamItem};
 use futures::StreamExt;
 use owo_colors::{OwoColorize, Stream::Stdout};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 #[derive(Debug, clap::Args)]
 pub struct PromptArgs {
-    /// Answer every prompt with deny, no questions asked. For scripts and
-    /// headless boxes that want a hard default without a GUI.
+    /// Answer every prompt raised from now on with deny, no questions asked.
+    /// For scripts and headless boxes that want a hard default without a GUI.
     #[arg(long, conflicts_with = "auto_allow")]
     pub auto_deny: bool,
 
-    /// Answer every prompt with allow. Dangerous; useful for a bounded
-    /// window (e.g. during an install) or in tests.
+    /// Answer every prompt raised from now on with allow. Dangerous; useful
+    /// for a bounded window (e.g. during an install) or in tests.
     #[arg(long)]
     pub auto_allow: bool,
 
-    /// Exit after this many prompts. 0 means run until interrupted.
+    /// Exit after this many prompts. A prompt whose answer could not reach
+    /// the daemon does not count, nor does one that --auto-* leaves alone
+    /// because it was raised before the command started. 0 means run until
+    /// interrupted.
     #[arg(long, default_value_t = 0)]
     pub count: u32,
 }
@@ -42,16 +45,6 @@ impl PromptArgs {
             None
         }
     }
-}
-
-/// What the user picked for a prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Choice {
-    Answer(proto::Action),
-    /// Let it time out: the daemon applies its configured timeout action.
-    Skip,
-    Quit,
-    Expired,
 }
 
 /// Which flows a persisted rule should cover. Mirrors the GUI's buttons so
@@ -133,15 +126,6 @@ struct PromptJson<'a> {
     verdict: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     accepted: Option<bool>,
-}
-
-/// Empty proto strings mean "absent"; JSON should say null, not "".
-fn opt(s: &str) -> Option<&str> {
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
 }
 
 fn to_json<'a>(
@@ -245,6 +229,19 @@ pub fn short_sha(sha: &str) -> Option<String> {
     Some(sha.chars().take(12).collect())
 }
 
+/// Whether the daemon raised `ev` before `started_unix_ms`. It sets a
+/// prompt's deadline to the moment it raised it plus `prompt_timeout_secs`.
+///
+/// shortcut: assumes `prompt_timeout_secs` did not change since the oldest
+/// pending prompt was raised. A reload after the command started that
+/// shortens it makes the first prompts after it look older than they are,
+/// so they are left alone. A reload before the command started that shortens
+/// it while older prompts were still pending makes those look newer, so they
+/// are answered. Upgrade by sending the raise time in `PromptEvent`.
+fn raised_before(ev: &proto::PromptEvent, started_unix_ms: i64, timeout_ms: i64) -> bool {
+    ev.deadline_unix_ms - timeout_ms < started_unix_ms
+}
+
 fn secs_left(deadline_unix_ms: i64, now_unix_ms: i64) -> i64 {
     if deadline_unix_ms <= 0 {
         return i64::MAX;
@@ -306,7 +303,8 @@ impl Term {
         Ok(Self {
             keys: tty::spawn_key_reader(),
             line_mode: raw.is_none(),
-            countdown: tty::stdout_is_tty(),
+            // An in-place countdown (`\r`) needs a terminal.
+            countdown: std::io::stdout().is_terminal(),
             raw,
         })
     }
@@ -425,10 +423,12 @@ pub async fn run(
     args: PromptArgs,
     format: OutputFormat,
 ) -> CliResult {
+    let started_unix_ms = chrono::Utc::now().timestamp_millis();
     // The daemon's own defaults, used to explain what happened when a
     // prompt expires under the user's fingers.
     let status = client.status().await?;
     let timeout_action = convert::action_label(status.timeout_action).to_string();
+    let prompt_timeout_ms = i64::from(status.prompt_timeout_secs) * 1000;
 
     let auto = args.auto();
     let interactive = auto.is_none() && !format.is_json();
@@ -443,7 +443,7 @@ pub async fn run(
     if !format.is_json() {
         match auto {
             Some(a) => println!(
-                "answering every prompt with {} (Ctrl-C to stop)",
+                "answering every new prompt with {} (Ctrl-C to stop)",
                 convert::action_label(a as i32)
             ),
             None if interactive => println!(
@@ -453,7 +453,7 @@ pub async fn run(
         }
     }
 
-    let mut stream = cfc_client::stream_prompts_resilient(socket, "cfc-cli".into());
+    let mut stream = cfc_client::stream_resilient::<proto::PromptEvent>(socket);
     let mut seen = 0u32;
     let mut connected_once = false;
 
@@ -481,18 +481,34 @@ pub async fn run(
                 }
             }
             StreamItem::Event(ev) => {
-                let quit = handle_prompt(
+                // A subscriber is also sent the prompts still pending, which
+                // a user may be reading in the app right now. An unattended
+                // answer is for the prompts raised while it runs.
+                if auto.is_some() && raised_before(&ev, started_unix_ms, prompt_timeout_ms) {
+                    if !format.is_json() {
+                        println!(
+                            "  left alone: prompt {} was raised before this command started",
+                            ev.prompt_id
+                        );
+                    }
+                    continue;
+                }
+                let handled = handle_prompt(
                     client,
                     &ev,
                     auto,
-                    term.as_mut(),
+                    &mut term,
                     &mut signals,
                     format,
                     &timeout_action,
                 )
                 .await?;
+                // The daemon never got the answer, so the prompt is not done.
+                if handled == Handled::NotDelivered {
+                    continue;
+                }
                 seen += 1;
-                if quit || (args.count > 0 && seen >= args.count) {
+                if handled == Handled::Quit || (args.count > 0 && seen >= args.count) {
                     break;
                 }
             }
@@ -505,34 +521,45 @@ pub async fn run(
     Ok(())
 }
 
-/// Handles one prompt. Returns true when the user asked to quit.
+/// What became of one prompt.
+#[derive(PartialEq, Eq)]
+enum Handled {
+    /// Answered, skipped or only shown.
+    Done,
+    /// The user asked to quit.
+    Quit,
+    /// The answer could not reach the daemon; it does not count toward
+    /// `--count`.
+    NotDelivered,
+}
+
+/// Handles one prompt.
 #[allow(clippy::too_many_arguments)]
 async fn handle_prompt(
     client: &mut Client,
     ev: &proto::PromptEvent,
     auto: Option<proto::Action>,
-    term: Option<&mut Term>,
+    terminal: &mut Option<Term>,
     signals: &mut Signals,
     format: OutputFormat,
     timeout_action: &str,
-) -> Result<bool, CliError> {
+) -> Result<Handled, CliError> {
     // Automated modes answer immediately and never persist a rule: an
     // unattended process should not be writing firewall policy.
     if let Some(action) = auto {
-        let accepted = submit(client, &ev.prompt_id, action, proto::Duration::Once, None).await?;
-        report(ev, action, accepted, format, timeout_action)?;
-        return Ok(false);
+        let answer = submit(client, &ev.prompt_id, action, proto::Duration::Once, None).await;
+        return settle(answer, ev, action, format, terminal);
     }
 
     if format.is_json() {
         output::print_ndjson(&to_json(ev, None, None))?;
-        return Ok(false);
+        return Ok(Handled::Done);
     }
 
-    let Some(term) = term else {
+    let Some(term) = terminal.as_mut() else {
         // No terminal and no --auto-*: show it and let it time out.
         print_prompt(ev);
-        return Ok(false);
+        return Ok(Handled::Done);
     };
 
     term.discard_typeahead();
@@ -540,7 +567,7 @@ async fn handle_prompt(
 
     let label = "answer: [a]llow [d]eny [r]eject [s]kip [q]uit";
     term.announce(label);
-    let choice = match term
+    let action = match term
         .choose(
             signals,
             label,
@@ -549,26 +576,18 @@ async fn handle_prompt(
         )
         .await
     {
-        Input::Key('a') => Choice::Answer(proto::Action::Allow),
-        Input::Key('d') => Choice::Answer(proto::Action::Deny),
-        Input::Key('r') => Choice::Answer(proto::Action::Reject),
-        Input::Key('q') => Choice::Quit,
-        Input::Key(_) => Choice::Skip,
-        Input::TimedOut => Choice::Expired,
-        Input::Interrupted | Input::Closed => Choice::Quit,
-    };
-
-    let action = match choice {
-        Choice::Quit => return Ok(true),
-        Choice::Skip => {
-            println!("  skipped (the daemon will apply {timeout_action} at the deadline)");
-            return Ok(false);
+        Input::Key('a') => proto::Action::Allow,
+        Input::Key('d') => proto::Action::Deny,
+        Input::Key('r') => proto::Action::Reject,
+        Input::Key('q') | Input::Interrupted | Input::Closed => return Ok(Handled::Quit),
+        Input::Key(_) => {
+            skipped(timeout_action);
+            return Ok(Handled::Done);
         }
-        Choice::Expired => {
-            println!("  expired (daemon applied {timeout_action})");
-            return Ok(false);
+        Input::TimedOut => {
+            expired(timeout_action);
+            return Ok(Handled::Done);
         }
-        Choice::Answer(a) => a,
     };
 
     // Duration. "Once" answers this prompt only and persists nothing: the
@@ -588,14 +607,14 @@ async fn handle_prompt(
         Input::Key('1') => None,
         Input::Key('2') => Some(proto::Duration::UntilRestart),
         Input::Key('3') => Some(proto::Duration::Always),
-        Input::Key('q') | Input::Interrupted | Input::Closed => return Ok(true),
+        Input::Key('q') | Input::Interrupted | Input::Closed => return Ok(Handled::Quit),
         Input::Key(_) => {
-            println!("  skipped (the daemon will apply {timeout_action} at the deadline)");
-            return Ok(false);
+            skipped(timeout_action);
+            return Ok(Handled::Done);
         }
         Input::TimedOut => {
-            println!("  expired (daemon applied {timeout_action})");
-            return Ok(false);
+            expired(timeout_action);
+            return Ok(Handled::Done);
         }
     };
 
@@ -619,13 +638,13 @@ async fn handle_prompt(
                 Input::Key('3') => Scope::Destination,
                 // Escape, which an arrow key also starts.
                 Input::Key('s') => {
-                    println!("  skipped (the daemon will apply {timeout_action} at the deadline)");
-                    return Ok(false);
+                    skipped(timeout_action);
+                    return Ok(Handled::Done);
                 }
-                Input::Key(_) | Input::Interrupted | Input::Closed => return Ok(true),
+                Input::Key(_) | Input::Interrupted | Input::Closed => return Ok(Handled::Quit),
                 Input::TimedOut => {
-                    println!("  expired (daemon applied {timeout_action})");
-                    return Ok(false);
+                    expired(timeout_action);
+                    return Ok(Handled::Done);
                 }
             };
             match build_scope(picked, ev.process.as_ref(), ev.connection.as_ref()) {
@@ -642,9 +661,59 @@ async fn handle_prompt(
         }
     };
 
-    let accepted = submit(client, &ev.prompt_id, action, duration, scope).await?;
-    report(ev, action, accepted, format, timeout_action)?;
-    Ok(false)
+    let answer = submit(client, &ev.prompt_id, action, duration, scope).await;
+    settle(answer, ev, action, format, terminal)
+}
+
+/// Reports what became of a submitted answer.
+///
+/// An authorization refusal means every later answer is refused too: it
+/// turns an interactive session (`terminal` set) into a watcher and ends an
+/// --auto-* one. An answer that could not reach the daemon, for example
+/// while it restarts, is reported and the session goes on; the prompt stream
+/// reconnects by itself.
+fn settle(
+    answer: Result<bool, ClientError>,
+    ev: &proto::PromptEvent,
+    action: proto::Action,
+    format: OutputFormat,
+    terminal: &mut Option<Term>,
+) -> Result<Handled, CliError> {
+    match answer {
+        Ok(accepted) => report(ev, action, accepted, format)?,
+        // Refused for this prompt only; the next one may be answered.
+        Err(ClientError::Denied(reason)) if reason == cfc_client::PROMPT_NOT_DELIVERED_DENIAL => {
+            eprintln!("  refused: {reason}");
+            report(ev, action, false, format)?;
+        }
+        Err(ClientError::Denied(reason)) if terminal.is_some() => {
+            println!("  refused: {reason}");
+            println!("  this session cannot answer prompts; watching only from now on");
+            *terminal = None;
+        }
+        Err(error) if error.is_unreachable() => {
+            eprintln!(
+                "  answer not delivered: {}",
+                output::terminal_safe(&error.to_string())
+            );
+            if format.is_json() {
+                output::print_ndjson(&serde_json::json!({
+                    "event": "not_delivered",
+                    "prompt_id": ev.prompt_id,
+                    "error": error.to_string(),
+                }))?;
+            }
+            return Ok(Handled::NotDelivered);
+        }
+        Err(error) if terminal.is_some() => {
+            eprintln!(
+                "  answer failed: {}",
+                output::terminal_safe(&error.to_string())
+            );
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Handled::Done)
 }
 
 async fn submit(
@@ -653,7 +722,7 @@ async fn submit(
     action: proto::Action,
     duration: proto::Duration,
     scope: Option<proto::RuleScope>,
-) -> Result<bool, CliError> {
+) -> Result<bool, ClientError> {
     let wanted_rule = scope.is_some();
     let outcome = client
         .submit_verdict(prompt_id, action, duration, scope)
@@ -683,7 +752,6 @@ fn report(
     action: proto::Action,
     accepted: bool,
     format: OutputFormat,
-    timeout_action: &str,
 ) -> CliResult {
     let label = convert::action_label(action as i32);
     if format.is_json() {
@@ -692,9 +760,22 @@ fn report(
     if accepted {
         println!("  {label} -> {}", ev.prompt_id);
     } else {
-        println!("  expired (daemon applied {timeout_action})");
+        // Every UI gets the prompt, so another one may have answered first;
+        // the timeout action is not necessarily what was applied.
+        println!(
+            "  not applied: the prompt was already resolved (answered elsewhere or \
+             expired); no rule was saved"
+        );
     }
     Ok(())
+}
+
+fn skipped(timeout_action: &str) {
+    println!("  skipped (the daemon will apply {timeout_action} at the deadline)");
+}
+
+fn expired(timeout_action: &str) {
+    println!("  expired (daemon applied {timeout_action})");
 }
 
 fn print_prompt(ev: &proto::PromptEvent) {
@@ -731,13 +812,14 @@ fn print_prompt(ev: &proto::PromptEvent) {
     );
     // Before the user answers, because it changes what answering means: the
     // daemon judged this executable's path rewritable by a non-root user, so
-    // an allow-always will bind to the binary's current hash rather than
-    // follow whatever bytes sit at the path next.
+    // an allow-always that names this program will bind to the binary's
+    // current hash rather than follow whatever bytes sit at the path next.
+    // An allow for the endpoint IP names no program and is not pinned.
     if ev.binds_to_hash {
         if ev.process.as_ref().is_some_and(|p| !p.sha256.is_empty()) {
-            println!("  binding  allow-always will pin to this binary's sha256");
+            println!("  binding  an allow for this app will pin to this binary's sha256");
         } else {
-            println!("  binding  image hash unavailable; persistent allow cannot be saved");
+            println!("  binding  image hash unavailable; an allow for this app cannot be saved");
         }
     }
     if let Some(line) = undecided_line(ev) {

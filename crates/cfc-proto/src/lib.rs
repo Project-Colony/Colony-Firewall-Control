@@ -25,3 +25,39 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/colony-firewall/cfc.sock";
 /// begins. The app shows a lasting read-only notice when a refusal starts
 /// with it, so the daemon builds that refusal from this constant.
 pub const READ_ONLY_DENIAL: &str = "read-only access";
+
+/// The daemon's refusal of an answer to a prompt it has no delivery record
+/// for, usually because another UI answered it first. `cfc prompts` matches
+/// it to keep answering later prompts.
+pub const PROMPT_NOT_DELIVERED_DENIAL: &str = "this prompt was not delivered to you";
+
+#[cfg(test)]
+mod tests {
+    use super::v1;
+    use prost::Message as _;
+
+    /// Fields removed from the schema are `reserved`, and a build that still
+    /// sends them must decode cleanly: a package upgrade runs old clients
+    /// against a new daemon and the other way round.
+    #[test]
+    fn messages_from_a_build_with_the_removed_fields_still_decode() {
+        // Field 1 (`client_id`), string "tray".
+        let subscribe = [0x0a, 4, b't', b'r', b'a', b'y'];
+        assert_eq!(
+            v1::SubscribeRequest::decode(&subscribe[..]).unwrap(),
+            v1::SubscribeRequest {}
+        );
+        // `accepted` = true, then field 2 (`error`), string "x".
+        let verdict = [0x08, 1, 0x12, 1, b'x'];
+        assert!(v1::VerdictResponse::decode(&verdict[..]).unwrap().accepted);
+        // `id` = "r", then field 2 (`error`), empty.
+        let upsert = [0x0a, 1, b'r', 0x12, 0];
+        assert_eq!(v1::UpsertRuleResponse::decode(&upsert[..]).unwrap().id, "r");
+        // Field 2 (`total_returned`) = 3, no events.
+        let events = [0x10, 3];
+        assert!(v1::ListEventsResponse::decode(&events[..])
+            .unwrap()
+            .events
+            .is_empty());
+    }
+}

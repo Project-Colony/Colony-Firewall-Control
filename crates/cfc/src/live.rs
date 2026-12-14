@@ -96,9 +96,11 @@ pub fn matches(f: &LiveFilters, ev: &proto::ConnectionEvent) -> bool {
 }
 
 /// The destination as a user thinks of it: the resolved hostname when the
-/// daemon has one, the literal IP otherwise.
+/// daemon confirmed one, the literal IP otherwise. A name seen only in a DNS
+/// answer can be planted, and a marker after it would not survive the
+/// column's truncation, so it is left to `--json` (`dst_host_verified`).
 pub fn destination(conn: &proto::ConnectionInfo) -> String {
-    let host = if conn.dst_host.is_empty() {
+    let host = if conn.dst_host.is_empty() || !conn.dst_host_verified {
         conn.dst_ip.as_str()
     } else {
         conn.dst_host.as_str()
@@ -120,6 +122,7 @@ struct LiveEventJson<'a> {
     dst_ip: &'a str,
     dst_port: u32,
     dst_host: Option<&'a str>,
+    dst_host_verified: bool,
     verdict: &'a str,
     rule_id: Option<&'a str>,
 }
@@ -136,14 +139,15 @@ fn to_json<'a>(
         direction: convert::direction_label(conn.direction),
         pid: proc.map(|p| p.pid),
         uid: proc.and_then(|p| p.uid),
-        exe: proc.map(|p| p.exe.as_str()).filter(|s| !s.is_empty()),
+        exe: proc.and_then(|p| output::opt(&p.exe)),
         src_ip: &conn.src_ip,
         src_port: conn.src_port,
         dst_ip: &conn.dst_ip,
         dst_port: conn.dst_port,
-        dst_host: Some(conn.dst_host.as_str()).filter(|s| !s.is_empty()),
+        dst_host: output::opt(&conn.dst_host),
+        dst_host_verified: conn.dst_host_verified,
         verdict: convert::action_label(ev.verdict),
-        rule_id: Some(ev.rule_id.as_str()).filter(|s| !s.is_empty()),
+        rule_id: output::opt(&ev.rule_id),
     }
 }
 
@@ -216,7 +220,7 @@ pub async fn run_once(
     filters: LiveFilters,
     format: OutputFormat,
 ) -> CliResult {
-    let mut stream = client.stream_connections("cfc-cli".into()).await?;
+    let mut stream = client.stream_connections().await?;
     if !format.is_json() {
         print_header();
     }
@@ -238,7 +242,7 @@ pub async fn run_once(
 /// Follow mode: reconnects forever, marking each reconnection. Survives a
 /// daemon restart, which is what a `cfc live` left in tmux needs.
 pub async fn run_follow(socket: &Path, filters: LiveFilters, format: OutputFormat) -> CliResult {
-    let mut stream = cfc_client::stream_connections_resilient(socket, "cfc-cli".into());
+    let mut stream = cfc_client::stream_resilient::<proto::ConnectionEvent>(socket);
     let mut first = true;
     if !format.is_json() {
         print_header();
@@ -291,7 +295,7 @@ mod tests {
                 dst_ip: "93.184.216.34".into(),
                 dst_port,
                 dst_host: "example.com".into(),
-                dst_host_verified: false,
+                dst_host_verified: true,
             }),
             process: Some(proto::ProcessInfo {
                 pid,
@@ -439,6 +443,10 @@ mod tests {
         let mut bare = conn.clone();
         bare.dst_host = String::new();
         assert_eq!(destination(&bare), "93.184.216.34:443");
+
+        let mut unverified = conn.clone();
+        unverified.dst_host_verified = false;
+        assert_eq!(destination(&unverified), "93.184.216.34:443");
     }
 
     #[test]
@@ -450,6 +458,7 @@ mod tests {
         assert_eq!(v["pid"], 10);
         assert_eq!(v["uid"], 1000);
         assert_eq!(v["dst_host"], "example.com");
+        assert_eq!(v["dst_host_verified"], true);
         assert_eq!(v["verdict"], "deny");
         assert_eq!(v["protocol"], "tcp");
         assert_eq!(v["rule_id"], serde_json::Value::Null);

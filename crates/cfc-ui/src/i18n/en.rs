@@ -12,8 +12,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("hint_keys_title", "Keys answer the top prompt:"),
     ("hint_allow_once", "A  allow once"),
     ("hint_block_once", "D  block for now"),
-    ("hint_allow_program", "Shift+A  always allow program"),
-    ("hint_block_program", "Shift+D  always block program"),
+    ("hint_allow_program", "Shift+A twice  always allow program"),
+    ("hint_block_program", "Shift+D twice  always block program"),
     // Header and status log
     ("title_prompts", "Pending prompts"),
     ("title_live", "Live connections"),
@@ -58,10 +58,24 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "log_waiting_for_admin",
         "Waiting for administrator authorization...",
     ),
+    (
+        "log_confirm_allow_program",
+        "press Shift+A again to confirm: {consequence}",
+    ),
+    (
+        "log_confirm_block_program",
+        "press Shift+D again to confirm: {consequence}",
+    ),
+    (
+        "log_always_needs_button",
+        "{consequence}: the window took focus after this prompt arrived, so only the card's \
+         button can do that",
+    ),
     ("log_enforcement_paused", "enforcement paused - {resume}"),
     ("log_enforcement_resumed", "enforcement resumed"),
     ("log_pause_failed", "pause failed: {error}"),
     ("log_save_rule_failed", "saving rule failed: {error}"),
+    ("log_toggle_rule_failed", "changing the rule failed: {error}"),
     ("log_rule_saved", "rule saved: {summary}, {duration}"),
     (
         "log_rule_saved_disabled",
@@ -118,8 +132,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "prompts_empty_keys",
-        "Keyboard, on the top prompt: A allow once / D block for now; Shift+A always allow \
-         this program, Shift+D always block it.",
+        "Keyboard, on the top prompt: A allow once / D block for now; Shift+A twice always \
+         allows this program, Shift+D twice always blocks it, on a prompt that arrived while \
+         this window had focus.",
     ),
     ("prompt_row_program", "Program"),
     ("prompt_row_path", "Path"),
@@ -194,6 +209,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("rules_search", "Search by name / exe / host"),
     ("rules_count", "{count} rules"),
     ("rules_count_filtered", "{shown}/{count} rules"),
+    (
+        "rules_truncated",
+        "Showing the first {shown} of {count} matching rules. Search to find the others.",
+    ),
     ("rules_empty_title", "No rules yet"),
     (
         "rules_empty_body",
@@ -218,10 +237,30 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("editor_keys", "Esc cancel · Enter save"),
     ("editor_cancel", "Cancel"),
     ("editor_save", "Save"),
+    ("editor_saving", "Saving..."),
     ("editor_name", "Name"),
+    (
+        "editor_name_from_daemon",
+        "Name (set by the daemon; rename it later from the list)",
+    ),
     ("editor_action", "Action"),
     ("editor_duration", "Duration"),
     ("editor_protocol", "Protocol"),
+    (
+        "editor_answers_prompt",
+        "Save also answers the waiting connection with this action, if this rule covers it. \
+         If it does not, the connection stays on its card.",
+    ),
+    (
+        "editor_rule_misses_prompt",
+        "this rule does not cover the waiting connection ({prompt}), so Save will not answer \
+         it: answer it on its card, then Save again to store this rule",
+    ),
+    (
+        "editor_prompt_expired_in_flight",
+        "the prompt expired before Save reached the daemon, so no rule was stored; Save \
+         again to store this rule",
+    ),
     (
         "editor_scope_intro",
         "At least one match below is required:",
@@ -249,11 +288,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "also restricted to {scope} - kept on save, edit with cfc",
     ),
     ("protocol_any", "Any"),
+    ("protocol_tcp", "TCP"),
+    ("protocol_udp", "UDP"),
+    ("protocol_icmp", "ICMP"),
+    ("editor_not_listed", "(not listed)"),
     ("option_allow", "Allow"),
     ("option_deny", "Deny"),
     ("option_reject", "Reject"),
     ("option_timed", "Timed (preserve lifetime)"),
-    ("option_once", "Once"),
     ("option_until_restart", "Until restart"),
     ("option_always", "Always"),
     ("scope_inbound", "inbound"),
@@ -277,6 +319,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "error_hash_required",
         "the prompted image could not be hashed; only a one-time Allow is available",
+    ),
+    (
+        "error_pinned_program",
+        "this rule is pinned to one binary's sha256, so its program cannot change; add a new \
+         rule for the other program instead",
     ),
     (
         "error_scope_empty",

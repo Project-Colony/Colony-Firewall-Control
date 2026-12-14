@@ -4,7 +4,6 @@ use cfc_core::{Rule, RuleScope, RuleSet};
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
-use std::time::Instant;
 
 const IPPROTO_TCP: u8 = 6;
 
@@ -63,8 +62,11 @@ fn test_process(pid: u32, exe: &str) -> Process {
         uid: Some(1000),
         gid: Some(1000),
         exe: PathBuf::from(exe),
+        exe_confirmed: true,
         cmdline: vec![exe.to_string()],
         sha256: Some("aa".repeat(32)),
+        // The resolver reports one (`a_resolved_process_carries_its_start_time`).
+        started_at: chrono::DateTime::from_timestamp(1_700_000_000, 0),
         ..Process::unknown(pid)
     }
 }
@@ -79,6 +81,9 @@ struct StubResolver {
     /// `None`, so a regression would not change any verdict - it would
     /// just silently cost 2.4 ms a packet again.
     socket_lookups: std::sync::atomic::AtomicUsize,
+    /// What `confined_tree` answers, and how many times it was asked.
+    tree: Option<Arc<confinement::Tree>>,
+    tree_lookups: std::sync::atomic::AtomicUsize,
 }
 
 impl ProcessResolver for StubResolver {
@@ -99,6 +104,12 @@ impl ProcessResolver for StubResolver {
 
     fn resolve(&self, _owner: &process_resolve::SocketOwner) -> Process {
         self.process.clone()
+    }
+
+    fn confined_tree(&self, _pid: Option<u32>, _uid: u32) -> Option<Arc<confinement::Tree>> {
+        self.tree_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.tree.clone()
     }
 }
 
@@ -135,6 +146,7 @@ impl HostCache for StubDns {
 
 const NO_META: PacketMeta = PacketMeta {
     uid: None,
+    uid_reported: false,
     gid: None,
     direction: Direction::Outbound,
     loopback: false,
@@ -143,6 +155,7 @@ const NO_META: PacketMeta = PacketMeta {
 /// The same, for a packet the kernel queued from the input hook.
 const INBOUND_META: PacketMeta = PacketMeta {
     uid: None,
+    uid_reported: false,
     gid: None,
     direction: Direction::Inbound,
     loopback: false,
@@ -153,12 +166,16 @@ struct TestEnv {
     stats: Stats,
     dns: StubDns,
     resolver: StubResolver,
+    unowned: std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>>,
 }
 
 impl TestEnv {
     fn new(rules: Vec<Rule>, policy: DefaultPolicy) -> Self {
         Self {
-            engine: Engine::new(RuleSet { rules }, Arc::new(std::sync::RwLock::new(policy))),
+            engine: Engine::new(
+                RuleSet { rules },
+                Arc::new(parking_lot::RwLock::new(policy)),
+            ),
             stats: Stats::new(),
             dns: StubDns {
                 self_pid: None,
@@ -169,7 +186,10 @@ impl TestEnv {
                 pid: Some(4242),
                 process: test_process(4242, "/usr/bin/curl"),
                 socket_lookups: std::sync::atomic::AtomicUsize::new(0),
+                tree: None,
+                tree_lookups: std::sync::atomic::AtomicUsize::new(0),
             },
+            unowned: unowned_cache(),
         }
     }
 
@@ -179,6 +199,7 @@ impl TestEnv {
             stats: &self.stats,
             dns: &self.dns,
             resolver: &self.resolver,
+            unowned: &self.unowned,
         };
         handle_packet(payload, meta, &deps)
     }
@@ -190,25 +211,27 @@ impl TestEnv {
 // in without having been authorised. These pin the three ways that could
 // silently stop being true.
 
-/// Past the cap, a flow takes the configured fallback instead of being
-/// parked.
+/// Past the cap, a flow is refused instead of being parked.
 ///
 /// Every parked packet holds the nfq message it arrived in, and that owns
 /// the 68 KiB netlink buffer the kernel copied it into. Nothing bounded
 /// the count, so a process opening flows faster than a human answers
 /// bubbles - a torrent client reaching for peers, a scan - grew it until
 /// the worker ran out of memory. Overflow now takes the same branch a
-/// saturated prompt router already took, which is fail-closed - and it
-/// is the whole branch: the denial is counted and published, not just
+/// saturated prompt router takes, a refusal - and it is the whole
+/// branch: the denial is counted and published, not just
 /// verdicted. It used to be verdict-only, so the flood this cap exists
 /// for was denied with nothing in the stats and nothing in the feed.
 #[test]
-fn a_prompt_backlog_at_its_cap_falls_back_instead_of_parking() {
+fn a_prompt_backlog_at_its_cap_refuses_instead_of_parking() {
     let mut h = LoopHarness::new(vec![], vec![], dp_deny());
 
     // Fill to the cap through the real path, so the state is exactly what
-    // production would hold.
+    // production would hold. Spread over enough owners that no owner's
+    // share runs out first.
     for i in 0..MAX_PARKED_PROMPTS {
+        let mut process = test_process(4242, "/usr/bin/curl");
+        process.uid = Some(1000 + (i % 8) as u32);
         h.worker()
             .park_for_prompt(
                 FakeMsg::new(i as u32, tcp_packet(443)),
@@ -216,26 +239,29 @@ fn a_prompt_backlog_at_its_cap_falls_back_instead_of_parking() {
                 // the same flow onto one prompt, which is the behaviour under
                 // test elsewhere and would collapse this to a single waiter.
                 conn_to(1024 + i as u16, 1111),
-                test_process(4242, "/usr/bin/curl"),
+                process,
                 Verdict::default_deny(),
                 None,
             )
             .unwrap();
         // Drain as we go: the harness channel holds 16, and a full channel
         // takes the saturation branch instead of parking - which is the
-        // *other* fallback path and would hide what this test is about.
+        // *other* refusal path and would hide what this test is about.
         while h.prompt_rx.try_recv().is_ok() {}
     }
     assert_eq!(h.worker().waiters.len(), MAX_PARKED_PROMPTS);
     let parked_verdicts = h.verdicts().len();
 
-    // One more. It must be answered, not parked.
+    // One more, from an owner with no prompt yet. It must be answered,
+    // not parked.
     let overflow_id = MAX_PARKED_PROMPTS as u32 + 1;
+    let mut newcomer = test_process(4242, "/usr/bin/curl");
+    newcomer.uid = Some(2000);
     h.worker()
         .park_for_prompt(
             FakeMsg::new(overflow_id, tcp_packet(443)),
             conn_to(9000, 1111),
-            test_process(4242, "/usr/bin/curl"),
+            newcomer,
             Verdict::default_deny(),
             None,
         )
@@ -250,19 +276,19 @@ fn a_prompt_backlog_at_its_cap_falls_back_instead_of_parking() {
     assert_eq!(
         new_verdicts,
         vec![(overflow_id, NfqVerdict::Drop)],
-        "overflow must take the fallback verdict, and dp_deny() means Drop"
+        "overflow is refused"
     );
     // The saturated-router branch counts and publishes what it denies;
     // this branch claims to be the same branch, so it must too.
     assert_eq!(
         h.stats.connections_denied(),
         1,
-        "the fallback denial is counted"
+        "the overflow denial is counted"
     );
     let observed = h
         .observed_rx
         .try_recv()
-        .expect("the fallback denial reaches the feed");
+        .expect("the overflow denial reaches the feed");
     assert_eq!(observed.verdict.action, Action::Deny);
 }
 
@@ -275,10 +301,10 @@ fn a_prompt_backlog_at_its_cap_falls_back_instead_of_parking() {
 /// Unbounded riding let one chatty flow (unreplied UDP, a SYN spray
 /// across source ports) fill the whole queue within a prompt timeout
 /// and blackhole every new flow on the machine. Past the per-prompt
-/// cap, overflow is answered with the fallback, counted and published
-/// like any other denial, while the prompt itself stays intact.
+/// cap, overflow is refused, counted and published like any other
+/// denial, while the prompt itself stays intact.
 #[test]
-fn a_full_prompt_answers_overflow_with_the_fallback_instead_of_parking() {
+fn a_full_prompt_refuses_overflow_instead_of_parking() {
     let mut h = LoopHarness::new(vec![], vec![], dp_deny());
 
     // One flow throughout: the destination stays fixed and the source
@@ -313,7 +339,7 @@ fn a_full_prompt_answers_overflow_with_the_fallback_instead_of_parking() {
     assert_eq!(
         h.verdicts(),
         vec![(overflow_id, NfqVerdict::Drop)],
-        "overflow must take the fallback verdict, and dp_deny() means Drop"
+        "overflow is refused"
     );
     assert_eq!(
         h.stats.connections_denied(),
@@ -466,6 +492,79 @@ fn an_outbound_flow_still_resolves_its_process() {
             .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
+}
+
+/// A packet the kernel sent without NFQA_UID, while uid reporting is
+/// on, has a fileless socket. When the search finds no owner for it (a
+/// kernel socket), the next packets of that 5-tuple are not searched
+/// again.
+#[test]
+fn a_kernel_socket_pays_for_socket_attribution_once() {
+    let mut env = TestEnv::new(vec![], dp_deny());
+    unattributed(&mut env);
+    let lookups = |env: &TestEnv| env.resolver.socket_lookups.load(Ordering::Relaxed);
+    let meta = PacketMeta {
+        uid_reported: true,
+        ..NO_META
+    };
+    match env.handle(&tcp_packet(443), &meta) {
+        PacketOutcome::Prompt {
+            process,
+            connection,
+            ..
+        } => {
+            assert!(!process.exe_is_known());
+            assert_eq!(process.uid, None);
+            assert_eq!(connection.uid, None);
+        }
+        other => panic!("expected a prompt, got {other:?}"),
+    }
+    assert_eq!(lookups(&env), 1);
+    // A retransmit is not searched again; another tuple is.
+    let _ = env.handle(&tcp_packet(443), &meta);
+    assert_eq!(lookups(&env), 1);
+    let _ = env.handle(&tcp_packet(80), &meta);
+    assert_eq!(lookups(&env), 2);
+
+    // A reported owner is always searched for.
+    let owned = PacketMeta {
+        uid: Some(1000),
+        ..meta
+    };
+    let _ = env.handle(&tcp_packet(443), &owned);
+    assert_eq!(lookups(&env), 3);
+
+    // So is every packet when the kernel never agreed to report owners:
+    // a missing uid then says nothing about the socket.
+    let _ = env.handle(&tcp_packet(443), &NO_META);
+    let _ = env.handle(&tcp_packet(443), &NO_META);
+    assert_eq!(lookups(&env), 5);
+}
+
+/// An MPTCP subflow is fileless, but the search finds the process that
+/// holds its MPTCP socket, and that owner is kept: skipping the search
+/// judged such flows as an unknown process, so an exe-scoped Deny
+/// could not decide them.
+#[test]
+fn a_fileless_socket_with_a_found_owner_keeps_it() {
+    let env = TestEnv::new(vec![], dp_deny());
+    let meta = PacketMeta {
+        uid_reported: true,
+        ..NO_META
+    };
+    for expected_lookups in [1, 2] {
+        match env.handle(&tcp_packet(443), &meta) {
+            PacketOutcome::Prompt { process, .. } => {
+                assert_eq!(process.pid, 4242);
+                assert!(process.exe_is_known());
+            }
+            other => panic!("expected a prompt, got {other:?}"),
+        }
+        assert_eq!(
+            env.resolver.socket_lookups.load(Ordering::Relaxed),
+            expected_lookups
+        );
+    }
 }
 
 /// Only `LOCAL_OUT` is outbound. An unexpected hook must land on the
@@ -672,7 +771,7 @@ fn malformed_packet_applies_default_policy() {
 #[test]
 fn self_dns_bypass_accepts_silently() {
     // Even with a deny rule that would match, the daemon's own traffic
-    // must pass or the reverse resolver deadlocks.
+    // passes without being judged.
     let mut env = TestEnv::new(vec![deny_port_rule(53)], dp_deny());
     env.dns.self_pid = Some(4242);
     let meta = PacketMeta {
@@ -721,6 +820,7 @@ fn decisions_do_not_start_dns_enrichment_before_delivery() {
         stats: &env.stats,
         dns: &dns,
         resolver: &env.resolver,
+        unowned: &env.unowned,
     };
     assert!(matches!(
         handle_packet(&tcp_packet(443), &NO_META, &deps),
@@ -840,6 +940,298 @@ fn legacy_hostname_policy_refuses_independently_of_diagnostic_dns() {
     }
 }
 
+/// Overflow while a prompt may be on screen is refused even when the
+/// operator set `no_ui_action` and `timeout_action` to Allow. Before,
+/// the fifth parallel connection of a program took `no_ui_action` and
+/// was accepted while the user was still looking at the first four.
+#[test]
+fn overflow_is_refused_even_when_the_policy_allows() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_allow());
+    let fallback = h.worker().engine.fallback_verdict();
+    assert_eq!(fallback.action, Action::Allow);
+    for i in 0..=MAX_PACKETS_PER_PROMPT {
+        h.worker()
+            .park_for_prompt(
+                FakeMsg::new(i as u32, tcp_packet(443)),
+                conn_to(443, 1111 + i as u16),
+                test_process(4242, "/usr/bin/curl"),
+                fallback,
+                None,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        h.verdicts(),
+        vec![(MAX_PACKETS_PER_PROMPT as u32, NfqVerdict::Drop)],
+        "the packet past the per-prompt cap is refused"
+    );
+
+    // A full router channel is the same situation: refused.
+    while h.prompt_rx.try_recv().is_ok() {}
+    for port in 0..16 {
+        h.worker()
+            .park_for_prompt(
+                FakeMsg::new(100 + port, tcp_packet(443)),
+                conn_to(2000 + port as u16, 1111),
+                test_process(4242, "/usr/bin/curl"),
+                fallback,
+                None,
+            )
+            .unwrap();
+    }
+    h.worker()
+        .park_for_prompt(
+            FakeMsg::new(200, tcp_packet(443)),
+            conn_to(3000, 1111),
+            test_process(4242, "/usr/bin/curl"),
+            fallback,
+            None,
+        )
+        .unwrap();
+    assert_eq!(h.verdicts().last(), Some(&(200, NfqVerdict::Drop)));
+
+    // A router that is gone cannot show anything: no_ui_action applies.
+    h.prompt_rx.close();
+    while h.prompt_rx.try_recv().is_ok() {}
+    h.worker()
+        .park_for_prompt(
+            FakeMsg::new(300, tcp_packet(443)),
+            conn_to(4000, 1111),
+            test_process(4242, "/usr/bin/curl"),
+            fallback,
+            None,
+        )
+        .unwrap();
+    assert_eq!(h.verdicts().last(), Some(&(300, NfqVerdict::Accept)));
+}
+
+/// One owner cannot hold the whole prompt backlog: past its share, its
+/// own new flows are refused while another user's flow still prompts.
+#[test]
+fn one_owner_cannot_fill_the_prompt_backlog_for_everyone() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    for i in 0..MAX_PARKED_PROMPTS_PER_UID {
+        h.worker()
+            .park_for_prompt(
+                FakeMsg::new(i as u32, tcp_packet(443)),
+                conn_to(1024 + i as u16, 1111),
+                test_process(4242, "/usr/bin/curl"),
+                Verdict::default_deny(),
+                None,
+            )
+            .unwrap();
+        while h.prompt_rx.try_recv().is_ok() {}
+    }
+    assert!(h.verdicts().is_empty());
+
+    let flooder = MAX_PARKED_PROMPTS_PER_UID as u32;
+    h.worker()
+        .park_for_prompt(
+            FakeMsg::new(flooder, tcp_packet(443)),
+            conn_to(9000, 1111),
+            test_process(4242, "/usr/bin/curl"),
+            Verdict::default_deny(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(h.verdicts(), vec![(flooder, NfqVerdict::Drop)]);
+
+    let mut other = test_process(5151, "/usr/bin/firefox");
+    other.uid = Some(1001);
+    h.worker()
+        .park_for_prompt(
+            FakeMsg::new(flooder + 1, tcp_packet(443)),
+            conn_to(9000, 1111),
+            other,
+            Verdict::default_deny(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(h.verdicts().len(), 1, "the other user's flow parks");
+    let req = h.prompt_rx.try_recv().expect("and is prompted");
+    assert_eq!(req.process.uid, Some(1001));
+}
+
+/// A refusal flood writes at most the budget of journal lines per
+/// window plus one summary, and the count of the rest is not lost.
+#[test]
+fn refusal_lines_are_budgeted_and_the_rest_counted() {
+    let t0 = Instant::now();
+    let mut log = RefusalLog::new(t0);
+    let admitted = (0..REFUSAL_LINES_PER_WINDOW + 30)
+        .filter(|_| log.admit(t0))
+        .count();
+    assert_eq!(admitted, REFUSAL_LINES_PER_WINDOW as usize);
+    // Still inside the window: nothing is summarised yet.
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW / 2), 0);
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW), 30);
+    // A new window has a fresh budget, and an empty one says nothing.
+    assert!(log.admit(t0 + REFUSAL_LOG_WINDOW));
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW * 3), 0);
+}
+
+/// Every refusal still gets its audit row when the journal budget is
+/// spent.
+#[test]
+fn a_spent_journal_budget_costs_no_audit_row() {
+    let mut h = LoopHarness::new(vec![], vec![deny_port_rule(443)], dp_deny());
+    let n = REFUSAL_LINES_PER_WINDOW * 3;
+    for id in 0..n {
+        h.worker()
+            .handle_message(FakeMsg::new(id, tcp_packet(443)))
+            .unwrap();
+    }
+    assert_eq!(h.audited().len(), n as usize);
+    assert_eq!(h.stats.connections_denied(), u64::from(n));
+}
+
+// ---- Confined application trees ----
+
+/// A [`TestEnv`] whose process runs in a confined tree that approves
+/// `approved`, as DynamicUser uid 61200.
+fn confined_env(rules: Vec<Rule>, policy: DefaultPolicy, approved: &[&str]) -> TestEnv {
+    let mut env = TestEnv::new(rules, policy);
+    env.resolver.tree = Some(Arc::new(confinement::Tree {
+        id: "0123456789abcdef0123456789abcdef".to_string(),
+        allow: approved.iter().map(|ip| ip.parse().unwrap()).collect(),
+    }));
+    env
+}
+
+const TREE_META: PacketMeta = PacketMeta {
+    uid: Some(61200),
+    ..NO_META
+};
+
+fn delivered(outcome: PacketOutcome) -> Verdict {
+    match outcome {
+        PacketOutcome::Deliver { verdict, .. } => verdict,
+        other => panic!("a confined flow is never prompted, got {other:?}"),
+    }
+}
+
+/// The approved peer is allowed without a prompt, even where nobody
+/// could have answered one and `no_ui_action` is Deny. Before, the flow
+/// was prompted, no desktop UI could see it, and it was refused.
+#[test]
+fn a_confined_tree_reaches_its_approved_peer_without_a_prompt() {
+    let env = confined_env(vec![], dp_deny(), &["5.6.7.8"]);
+    let verdict = delivered(env.handle(&tcp_packet(443), &TREE_META));
+    assert_eq!(verdict.action, Action::Allow);
+}
+
+/// Anything else is refused without a prompt, even when the policy
+/// would allow it and while paused.
+#[test]
+fn a_confined_tree_is_refused_everything_else() {
+    let env = confined_env(vec![], dp_allow(), &["203.0.113.7"]);
+    env.stats.set_paused(true);
+    let verdict = delivered(env.handle(&tcp_packet(443), &TREE_META));
+    assert_eq!(verdict.action, Action::Deny);
+    // A rule Allow does not widen the tree either.
+    let env = confined_env(vec![allow_port_rule(443)], dp_allow(), &["203.0.113.7"]);
+    let verdict = delivered(env.handle(&tcp_packet(443), &TREE_META));
+    assert_eq!(verdict, Verdict::from_policy(Action::Deny));
+}
+
+/// An ordinary rule can still narrow an approved peer, and gets the hit.
+#[test]
+fn a_rule_refusal_still_narrows_a_confined_tree() {
+    let rule = deny_port_rule(443);
+    let env = confined_env(vec![rule.clone()], dp_deny(), &["5.6.7.8"]);
+    let verdict = delivered(env.handle(&tcp_packet(443), &TREE_META));
+    assert_eq!(verdict, Verdict::from_rule(Action::Deny, rule.id));
+    assert_eq!(env.engine.snapshot().rules[0].hit_count, 1);
+}
+
+/// A rule that may refuse the flow but cannot be decided (a hash-pinned
+/// Deny over an image with no digest) refuses an approved peer, and the
+/// feed names it.
+#[test]
+fn an_undecided_rule_refuses_an_approved_peer() {
+    let mut rule = deny_port_rule(443);
+    rule.scope.exe_path = Some(PathBuf::from("/usr/bin/curl"));
+    rule.scope.exe_sha256 = Some("bb".repeat(32));
+    let mut env = confined_env(vec![rule.clone()], dp_allow(), &["5.6.7.8"]);
+    env.resolver.process.sha256 = None;
+    match env.handle(&tcp_packet(443), &TREE_META) {
+        PacketOutcome::Deliver {
+            verdict, undecided, ..
+        } => {
+            assert_eq!(verdict, Verdict::from_policy(Action::Deny));
+            assert_eq!(undecided, Some(rule.id));
+        }
+        other => panic!("a confined flow is never prompted, got {other:?}"),
+    }
+}
+
+/// A route over lo is refused even to an approved address, like the
+/// unit's own interface filter refuses it.
+#[test]
+fn a_confined_tree_is_refused_over_loopback() {
+    let env = confined_env(vec![], dp_deny(), &["5.6.7.8"]);
+    let meta = PacketMeta {
+        loopback: true,
+        ..TREE_META
+    };
+    assert_eq!(
+        delivered(env.handle(&tcp_packet(443), &meta)).action,
+        Action::Deny
+    );
+}
+
+/// A tree flow whose socket no process was found for (ambiguous UDP,
+/// a spent attribution budget) is still judged by the manifest, found
+/// through its uid. Before, it took the ordinary path and was prompted
+/// where no desktop UI could see it.
+#[test]
+fn an_unattributed_tree_flow_is_judged_by_its_manifest() {
+    let mut env = confined_env(vec![], dp_deny(), &["5.6.7.8"]);
+    unattributed(&mut env);
+    let verdict = delivered(env.handle(&tcp_packet(443), &TREE_META));
+    assert_eq!(verdict.action, Action::Allow);
+    assert_eq!(env.resolver.tree_lookups.load(Ordering::Relaxed), 1);
+}
+
+/// An undecided Allow cannot refuse a flow, and a rule's Allow reaches only
+/// an approved peer, so it leaves an unidentified tree program to its
+/// manifest. Before, an exe-only Allow (a tray "Always allow app" rule)
+/// refused every flow of such a tree.
+#[test]
+fn an_undecided_allow_leaves_a_tree_to_its_manifest() {
+    let rule = exe_rule(Action::Allow, "/usr/bin/pacman");
+    let mut env = confined_env(vec![rule.clone()], dp_deny(), &["5.6.7.8"]);
+    unattributed(&mut env);
+    match env.handle(&tcp_packet(443), &TREE_META) {
+        PacketOutcome::Deliver {
+            verdict, undecided, ..
+        } => {
+            assert_eq!(verdict, Verdict::from_policy(Action::Allow));
+            assert_eq!(undecided, None);
+        }
+        other => panic!("a confined flow is never prompted, got {other:?}"),
+    }
+    let mut env = confined_env(vec![rule], dp_allow(), &["203.0.113.7"]);
+    unattributed(&mut env);
+    let verdict = delivered(env.handle(&tcp_packet(443), &TREE_META));
+    assert_eq!(verdict, Verdict::from_policy(Action::Deny));
+}
+
+/// Only a DynamicUser uid makes the cgroup read happen.
+#[test]
+fn an_ordinary_uid_is_never_looked_up_as_a_tree() {
+    let env = confined_env(vec![], dp_deny(), &["5.6.7.8"]);
+    let meta = PacketMeta {
+        uid: Some(1000),
+        ..NO_META
+    };
+    assert!(matches!(
+        env.handle(&tcp_packet(443), &meta),
+        PacketOutcome::Prompt { .. }
+    ));
+    assert_eq!(env.resolver.tree_lookups.load(Ordering::Relaxed), 0);
+}
+
 // ---- FlowKey dedup ----
 
 fn conn_to(dst_port: u16, src_port: u16) -> Connection {
@@ -890,6 +1282,74 @@ fn prompts_do_not_share_authorization_between_users_or_images() {
         FlowKey::for_flow(&conn, &owner),
         FlowKey::for_flow(&conn, &other)
     );
+}
+
+/// Retransmits and parallel connections of one process ride one prompt,
+/// with the start time the production resolver reports for it.
+#[test]
+fn one_process_parks_its_parallel_connections_on_one_prompt() {
+    let me = std::process::id();
+    let started_at = crate::process_resolve::resolve(me).started_at;
+    assert!(started_at.is_some(), "the resolver reports a start time");
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    h.worker().resolver = Box::new(StubResolver {
+        pid: Some(me),
+        process: Process {
+            started_at,
+            ..test_process(me, "/usr/bin/curl")
+        },
+        socket_lookups: std::sync::atomic::AtomicUsize::new(0),
+        tree: None,
+        tree_lookups: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let syn = tcp_packet(443);
+    let mut parallel = tcp_packet(443);
+    parallel[20..22].copy_from_slice(&6666u16.to_be_bytes());
+    for (id, packet) in [(1, syn.clone()), (2, syn), (3, parallel)] {
+        h.worker().handle_message(FakeMsg::new(id, packet)).unwrap();
+    }
+    assert!(h.prompt_rx.try_recv().is_ok());
+    assert!(h.prompt_rx.try_recv().is_err(), "one prompt only");
+    assert_eq!(h.worker().waiters.len(), 1);
+    let parked = h.worker().waiters.values().next().unwrap().packets.len();
+    assert_eq!(parked, 3);
+}
+
+/// The answer to a prompt reaches only the process the card showed. A
+/// second process of the same image, connecting to the same place while
+/// the prompt is open, gets a prompt of its own.
+#[test]
+fn an_answer_does_not_release_another_process_of_the_same_image() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    let shown = test_process(4242, "/usr/bin/python3");
+    let other = test_process(5353, "/usr/bin/python3");
+    for (id, process) in [(1, shown), (2, other)] {
+        h.worker()
+            .park_for_prompt(
+                FakeMsg::new(id, tcp_packet(443)),
+                conn_to(443, 10000 + id as u16),
+                process,
+                Verdict::default_deny(),
+                None,
+            )
+            .unwrap();
+    }
+    let first = h.prompt_rx.try_recv().expect("first process prompted");
+    let second = h.prompt_rx.try_recv().expect("second process prompted");
+    assert_eq!(first.process.pid, 4242);
+    assert_eq!(second.process.pid, 5353);
+
+    h.worker()
+        .resolve_prompt(PromptVerdict {
+            prompt_id: first.prompt_id,
+            verdict: Verdict {
+                action: Action::Allow,
+                source: VerdictSource::UserPrompt,
+            },
+        })
+        .unwrap();
+    assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Accept)]);
+    assert_eq!(h.worker().waiters.len(), 1, "the other process still waits");
 }
 
 #[test]
@@ -1012,12 +1472,31 @@ fn ambiguous_udp_with_no_rules_is_prompted() {
 }
 
 #[test]
-fn flow_key_uses_exe_when_known_else_pid() {
+fn flow_key_is_one_process_of_a_known_image() {
     let conn = conn_to(443, 1111);
-    // Same app, different pids: one prompt.
-    assert_eq!(
+    // Same image, different processes: the card shows one process, so
+    // each gets its own prompt.
+    assert_ne!(
         FlowKey::for_flow(&conn, &test_process(1, "/usr/bin/curl")),
         FlowKey::for_flow(&conn, &test_process(2, "/usr/bin/curl"))
+    );
+    // A reused pid is another process.
+    let reused = Process {
+        started_at: chrono::DateTime::from_timestamp(1_700_000_500, 0),
+        ..test_process(1, "/usr/bin/curl")
+    };
+    assert_ne!(
+        FlowKey::for_flow(&conn, &test_process(1, "/usr/bin/curl")),
+        FlowKey::for_flow(&conn, &reused)
+    );
+    // Without a start time the pid cannot be told from a reused one.
+    let timeless = Process {
+        started_at: None,
+        ..test_process(1, "/usr/bin/curl")
+    };
+    assert_ne!(
+        FlowKey::for_flow(&conn, &timeless),
+        FlowKey::for_flow(&conn, &timeless)
     );
     // Different apps: separate prompts.
     assert_ne!(
@@ -1038,7 +1517,7 @@ fn flow_key_uses_exe_when_known_else_pid() {
 #[test]
 fn digest_less_images_share_a_prompt_only_on_a_sealed_path() {
     let sealed = "/usr/bin/env";
-    if !cfc_core::exe_path::is_root_sealed(std::path::Path::new(sealed)).unwrap_or(false) {
+    if !cfc_core::exe_path::is_root_sealed_image(std::path::Path::new(sealed)).unwrap_or(false) {
         return;
     }
     let conn = conn_to(443, 1111);
@@ -1046,19 +1525,39 @@ fn digest_less_images_share_a_prompt_only_on_a_sealed_path() {
         sha256: None,
         ..test_process(pid, exe)
     };
-    // Over 64 MiB, so no digest: retransmits and siblings still share.
+    // Over 64 MiB, so no digest: retransmits and parallel connections of
+    // one process still share.
     assert_eq!(
         FlowKey::for_flow(&conn, &digest_less(1, sealed)),
-        FlowKey::for_flow(&conn, &digest_less(2, sealed))
+        FlowKey::for_flow(&conn_to(443, 2222), &digest_less(1, sealed))
+    );
+    // Not when the path is unconfirmed: another mount namespace may
+    // have a different file there.
+    let unconfirmed = Process {
+        exe_confirmed: false,
+        ..digest_less(1, sealed)
+    };
+    assert_ne!(
+        FlowKey::for_flow(&conn, &unconfirmed),
+        FlowKey::for_flow(&conn, &unconfirmed)
     );
     let other_user = Process {
         uid: Some(1001),
-        ..digest_less(2, sealed)
+        ..digest_less(1, sealed)
     };
     assert_ne!(
         FlowKey::for_flow(&conn, &digest_less(1, sealed)),
         FlowKey::for_flow(&conn, &other_user)
     );
+    // Root-owned and read-only, but on a nosuid mount, the kind a user can
+    // make: the prompt binding refuses it, so the flow key does too.
+    let nosuid = "/proc/version";
+    if cfc_core::exe_path::is_root_sealed(std::path::Path::new(nosuid)).unwrap_or(false) {
+        assert_ne!(
+            FlowKey::for_flow(&conn, &digest_less(1, nosuid)),
+            FlowKey::for_flow(&conn, &digest_less(1, nosuid))
+        );
+    }
     // A path its user can rewrite is no identity without the digest.
     let dir = tempfile::tempdir().unwrap();
     let tool = dir.path().join("tool");
@@ -1216,7 +1715,11 @@ impl LoopHarness {
                 log: log.clone(),
             },
             loopback_ifindex: 1,
-            engine: Engine::new(RuleSet { rules }, Arc::new(std::sync::RwLock::new(policy))),
+            uid_reported: false,
+            engine: Engine::new(
+                RuleSet { rules },
+                Arc::new(parking_lot::RwLock::new(policy)),
+            ),
             rejecter: Rejecter::open(),
             prompt_tx,
             verdict_rx,
@@ -1232,12 +1735,17 @@ impl LoopHarness {
                 pid: Some(4242),
                 process: test_process(4242, "/usr/bin/curl"),
                 socket_lookups: std::sync::atomic::AtomicUsize::new(0),
+                tree: None,
+                tree_lookups: std::sync::atomic::AtomicUsize::new(0),
             }),
             waiters: HashMap::new(),
             pending_flows: HashMap::new(),
             next_prompt_id: 1,
             verdict_channel_open: true,
             tuning: test_tuning(),
+            stale_verdicts: 0,
+            refusal_log: RefusalLog::new(Instant::now()),
+            unowned: unowned_cache(),
             stop: stop.clone(),
             last_activity: Arc::new(AtomicI64::new(unix_ms())),
         };
@@ -1534,6 +2042,8 @@ fn unattributed_harness(rules: Vec<Rule>, policy: DefaultPolicy) -> LoopHarness 
         pid: None,
         process: Process::unknown(0),
         socket_lookups: std::sync::atomic::AtomicUsize::new(0),
+        tree: None,
+        tree_lookups: std::sync::atomic::AtomicUsize::new(0),
     });
     h
 }
@@ -1576,19 +2086,19 @@ fn resolve_prompt_applies_the_users_allow_to_an_undecided_flow() {
 }
 
 #[test]
-fn an_undecided_prompt_past_the_cap_takes_no_ui_action() {
+fn an_undecided_prompt_past_the_cap_is_refused_and_keeps_its_rule() {
     let rule = exe_rule(Action::Deny, "/usr/bin/curl");
     let mut h = unattributed_harness(vec![rule.clone()], dp_deny());
     // Unknown identities never share a prompt, so every packet parks its
-    // own until the backlog cap.
-    for i in 0..MAX_PARKED_PROMPTS {
+    // own until the cap for packets with no known owner.
+    for i in 0..MAX_PARKED_PROMPTS_PER_UID {
         h.worker()
             .handle_message(FakeMsg::new(i as u32, tcp_packet(443)))
             .unwrap();
         while h.prompt_rx.try_recv().is_ok() {}
     }
     assert!(h.verdicts().is_empty());
-    let overflow = MAX_PARKED_PROMPTS as u32;
+    let overflow = MAX_PARKED_PROMPTS_PER_UID as u32;
     h.worker()
         .handle_message(FakeMsg::new(overflow, tcp_packet(443)))
         .unwrap();
@@ -1859,6 +2369,31 @@ fn recv_error_budget_resets_on_a_successful_recv() {
         "worker survived a reset error budget"
     );
 
+    h.stop_and_expect_ok(&done);
+}
+
+/// The kernel answers a verdict for a packet it already flushed with an
+/// ENOENT ack. Before, each one cost the 250 ms error backoff on the only
+/// datapath thread, and a hundred in a row ended the daemon.
+#[test]
+fn stale_verdict_acks_cost_no_backoff_and_no_error_budget() {
+    let enoent = || Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+    // More acks than the budget of 3, then a packet.
+    let mut script: Vec<_> = (0..10).map(|_| enoent()).collect();
+    script.push(Ok(FakeMsg::new(9, tcp_packet(443))));
+    let mut h =
+        LoopHarness::new(script, vec![allow_port_rule(443)], dp_deny()).with_tuning(Tuning {
+            // Longer than `wait_until` waits: one backoff fails the test.
+            error_backoff: Duration::from_secs(60),
+            ..test_tuning()
+        });
+    let done = h.start();
+    assert!(
+        wait_until(|| h.verdicts().len() == 1),
+        "the packet behind the acks was verdicted without a backoff"
+    );
+    assert_eq!(h.verdicts(), vec![(9, NfqVerdict::Accept)]);
+    // An exhausted budget would have ended the loop with an error.
     h.stop_and_expect_ok(&done);
 }
 

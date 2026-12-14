@@ -22,12 +22,13 @@
 use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::anyhow;
 use tracing::debug;
 
-/// The family and table the snippet declares, and the legacy set inside it.
+/// The family and table the snippet declares, and the legacy set that older
+/// snippets declared inside it.
 const FAMILY: &str = "inet";
 const TABLE: &str = "colony_firewall";
 const SET: &str = "fast_allow";
@@ -48,10 +49,6 @@ const NFT_CANDIDATES: [&str; 2] = ["/usr/sbin/nft", "/usr/bin/nft"];
 /// seconds is far past any healthy command and far short of the unit's
 /// start timeout.
 const NFT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How often the deadline is re-checked while waiting; same value and same
-/// reasoning as the rpm query's.
-const NFT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Whether `table inet colony_firewall` is loaded at all.
 ///
@@ -79,9 +76,9 @@ pub(super) fn table_loaded() -> anyhow::Result<bool> {
 /// there is accepted by the ruleset.
 ///
 /// A missing table or a missing set is success: there is nothing in either
-/// that could accept a mark. At boot `colony-firewall-nft.service` is ordered
-/// before the daemon, so the table is normally loaded and this empties the set
-/// it still declares.
+/// that could accept a mark. The shipped snippet no longer declares the set,
+/// and loading it deletes the older table first, so the set is found only in
+/// a table an older snippet loaded and nothing has reloaded since.
 pub(super) fn flush() -> anyhow::Result<()> {
     match run(Op::FlushSet) {
         Ok(()) => {
@@ -194,28 +191,21 @@ fn run(op: Op) -> Result<(), Failed> {
             .map(|_| String::from_utf8_lossy(&buf).into_owned())
     });
 
-    let deadline = Instant::now() + NFT_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(e) => {
-                return Err(Failed::Run(
-                    anyhow::Error::new(e).context("waiting for nft"),
-                ))
-            }
-        }
-        if Instant::now() >= deadline {
-            // Killing closes the pipe, which ends the reader thread on its
-            // own; nothing waits on it because there is nothing it could add.
-            let _ = child.kill();
-            let _ = child.wait();
+    let status = match crate::provenance::wait_with_deadline(&mut child, NFT_TIMEOUT) {
+        Ok(Some(status)) => status,
+        // Killing closes the pipe, which ends the reader thread on its own;
+        // nothing waits on it because there is nothing it could add.
+        Ok(None) => {
             return Err(Failed::Run(anyhow!(
                 "nft did not finish within {NFT_TIMEOUT:?} (another process may be \
                  holding the nftables transaction lock)"
-            )));
+            )))
         }
-        std::thread::sleep(NFT_POLL_INTERVAL);
+        Err(e) => {
+            return Err(Failed::Run(
+                anyhow::Error::new(e).context("waiting for nft"),
+            ))
+        }
     };
     let stderr = reader
         .join()

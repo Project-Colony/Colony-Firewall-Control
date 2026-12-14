@@ -269,12 +269,10 @@ pub const READ_ONLY_HINT_MAX: usize = 400;
 /// the status log's exact-text coalescing actually fires on repeats - then
 /// clips to `max_chars`.
 pub fn connection_hint(detail: &str, max_chars: usize) -> String {
-    let normalized = detail.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.chars().count() <= max_chars {
-        return normalized;
-    }
-    let head: String = normalized.chars().take(max_chars).collect();
-    format!("{head}...")
+    ellipsize(
+        &detail.split_whitespace().collect::<Vec<_>>().join(" "),
+        max_chars,
+    )
 }
 
 /// The single status-log line for a failed connection.

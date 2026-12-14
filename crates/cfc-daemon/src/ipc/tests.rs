@@ -66,9 +66,16 @@ const OFFICIAL_PID: i32 = 77;
 
 /// An official client whose binary is replaced after its first check.
 const UPGRADED_PID: i32 = 4243;
+/// An official client whose checks are counted in [`COUNTED_CHECKS`].
+const COUNTED_PID: i32 = 4244;
+static COUNTED_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn stub_official(peer: &PeerId, _: &[PathBuf]) -> Result<PathBuf, String> {
     static UPGRADED_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if peer.pid == Some(COUNTED_PID) {
+        COUNTED_CHECKS.fetch_add(1, Ordering::Relaxed);
+        return Ok(PathBuf::from("/usr/bin/colony-firewall"));
+    }
     if peer.pid == Some(UPGRADED_PID) {
         return if UPGRADED_CHECKS.fetch_add(1, Ordering::Relaxed) == 0 {
             Ok(PathBuf::from("/usr/bin/colony-firewall-tray"))
@@ -113,7 +120,7 @@ fn service(require_group: bool) -> FirewallService {
 
 fn service_with(require_group: bool, polkit: PolkitCheck) -> FirewallService {
     let store = RuleStore::open_in_memory().unwrap();
-    let policy: SharedPolicy = Arc::new(std::sync::RwLock::new(crate::config::DefaultPolicy {
+    let policy: SharedPolicy = Arc::new(parking_lot::RwLock::new(crate::config::DefaultPolicy {
         no_ui_action: cfc_core::Action::Deny,
         timeout_action: cfc_core::Action::Deny,
         inbound_action: cfc_core::Action::Deny,
@@ -135,7 +142,6 @@ fn service_with(require_group: bool, polkit: PolkitCheck) -> FirewallService {
             auth: SocketAuth {
                 group: "cfc-test".into(),
                 group_gid: Some(GROUP_GID),
-                group_gated: true,
                 require_group,
             },
             own_uid: OWN_UID,
@@ -144,10 +150,144 @@ fn service_with(require_group: bool, polkit: PolkitCheck) -> FirewallService {
         },
         polkit,
         audience: Arc::new(PromptAudience::default()),
+        streams: Quota::new("subscription", MAX_STREAMS_PER_UID, MAX_STREAMS),
+        event_queries: Quota::new(
+            "ListEvents call",
+            MAX_EVENT_QUERIES_PER_UID,
+            MAX_EVENT_QUERIES,
+        ),
+        event_readers: Arc::new(tokio::sync::Semaphore::new(EVENT_READERS)),
         resume_at_ms: Arc::new(AtomicI64::new(0)),
         pause_default_secs: 600,
         dry_run: true,
     }
+}
+
+// -- resource caps -------------------------------------------------------
+
+#[test]
+fn a_quota_caps_each_uid_and_the_total_and_frees_on_drop() {
+    let quota = Quota::new("test slot", 2, 3);
+    let a1 = quota.acquire(1000).unwrap();
+    let _a2 = quota.acquire(1000).unwrap();
+    assert!(quota.acquire(1000).is_none(), "uid 1000's share is used");
+    let _b1 = quota.acquire(1001).unwrap();
+    assert!(quota.acquire(1002).is_none(), "the total is used");
+    drop(a1);
+    assert!(
+        quota.acquire(1002).is_some(),
+        "a dropped slot is free again"
+    );
+    assert_eq!(quota.held.lock().0.get(&1002), None, "and that one too");
+}
+
+#[tokio::test]
+async fn subscriptions_are_capped_per_uid_but_never_for_root() {
+    let svc = service(true);
+    let watcher = peer(1000, GROUP_GID, 5);
+    let mut open = Vec::new();
+    for _ in 0..MAX_STREAMS_PER_UID {
+        open.push(
+            svc.stream_connections(request(SubscribeRequest::default(), watcher))
+                .await
+                .unwrap()
+                .into_inner(),
+        );
+    }
+    for status in [
+        svc.stream_connections(request(SubscribeRequest::default(), watcher))
+            .await
+            .unwrap_err(),
+        svc.stream_prompts(request(SubscribeRequest::default(), watcher))
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    }
+    for who in [peer(0, 0, 1), peer(OWN_UID, OWN_UID, 2)] {
+        svc.stream_prompts(request(SubscribeRequest::default(), who))
+            .await
+            .unwrap();
+    }
+
+    // A client that hangs up gives its slot back without waiting for an
+    // event.
+    drop(open.pop());
+    let mut reopened = None;
+    for _ in 0..1000 {
+        if let Ok(stream) = svc
+            .stream_connections(request(SubscribeRequest::default(), watcher))
+            .await
+        {
+            reopened = Some(stream);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(reopened.is_some());
+}
+
+/// A uid that is neither root nor the test's own, so the connection cap
+/// applies to the test process.
+const CAPPED_OWN_UID: u32 = 4_000_000_000;
+
+#[tokio::test]
+async fn connections_past_the_uid_cap_are_dropped() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let connections = Quota::new("connection", 2, 8);
+    let mut clients = Vec::new();
+    let mut admitted = Vec::new();
+    for _ in 0..3 {
+        let (server, client) = tokio::net::UnixStream::pair().unwrap();
+        clients.push(client);
+        admitted.push(admit(Ok(server), &connections, CAPPED_OWN_UID).await);
+    }
+    assert!(admitted[0].as_ref().is_some_and(Result::is_ok));
+    assert!(admitted[1].as_ref().is_some_and(Result::is_ok));
+    assert!(admitted[2].is_none(), "the third connection is dropped");
+
+    // Privileged: the daemon's own uid is never counted.
+    let (server, _client) = tokio::net::UnixStream::pair().unwrap();
+    let own = nix::unistd::geteuid().as_raw();
+    assert!(admit(Ok(server), &connections, own)
+        .await
+        .is_some_and(|r| r.is_ok()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn running_out_of_descriptors_pauses_accepts() {
+    let connections = Quota::new("connection", 2, 8);
+    let started = tokio::time::Instant::now();
+    let starved = std::io::Error::from_raw_os_error(libc::EMFILE);
+    assert!(admit(Err(starved), &connections, 0).await.is_none());
+    assert!(started.elapsed() >= ACCEPT_BACKOFF);
+    let other = std::io::Error::from_raw_os_error(libc::ECONNABORTED);
+    assert!(admit(Err(other), &connections, 0)
+        .await
+        .is_some_and(|r| r.is_err()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_never_speaks_is_disconnected() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let connections = Quota::new("connection", 2, 8);
+    let own = nix::unistd::geteuid().as_raw();
+
+    let (server, _silent) = tokio::net::UnixStream::pair().unwrap();
+    let mut stream = PeerStream::new(server, &connections, own).unwrap().unwrap();
+    let error = stream.read(&mut [0; 64]).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+
+    // A client that sent its preface is never timed out.
+    let (server, mut speaking) = tokio::net::UnixStream::pair().unwrap();
+    let mut stream = PeerStream::new(server, &connections, own).unwrap().unwrap();
+    speaking.write_all(&[b'P'; GREETING_BYTES]).await.unwrap();
+    let mut preface = [0; GREETING_BYTES];
+    stream.read_exact(&mut preface).await.unwrap();
+    let idle = tokio::time::timeout(GREETING_TIMEOUT * 6, stream.read(&mut [0; 64])).await;
+    assert!(idle.is_err(), "still waiting for data, not timed out");
 }
 
 fn peer(uid: u32, gid: u32, pid: i32) -> PeerId {
@@ -428,14 +568,45 @@ async fn a_read_only_refusal_says_why_and_what_to_use_instead() {
 /// A pending prompt about uid 1000's process, with an answering UI so it
 /// waits, and uid 1000 in its audience.
 async fn pending_prompt(svc: &FirewallService) -> crate::prompts::PromptSubscription {
-    use std::net::{IpAddr, Ipv4Addr};
+    let ui = queued_prompt(svc).await;
+    svc.audience.record(5, 1000);
+    ui
+}
+
+/// Prompt 5 about uid 1000's process, held for the returned answering
+/// subscription, which no stream has shown yet.
+async fn queued_prompt(svc: &FirewallService) -> crate::prompts::PromptSubscription {
+    queue(svc, prompt_request(5, Some(1000))).await
+}
+
+/// Like [`pending_prompt`], about a program at an unconfirmed path, so a
+/// persisted Allow for it must be bound to the image's digest.
+async fn hash_bound_prompt(svc: &FirewallService) -> crate::prompts::PromptSubscription {
+    let mut req = prompt_request(5, Some(1000));
+    req.process.exe = "/home/u/.local/bin/tool".into();
+    req.process.sha256 = Some("ab".repeat(32));
+    let ui = queue(svc, req).await;
+    svc.audience.record(5, 1000);
+    ui
+}
+
+async fn queue(svc: &FirewallService, req: PromptRequest) -> crate::prompts::PromptSubscription {
     let ui = svc.router.subscribe(1000, true);
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(crate::prompts::run_router_task(rx, svc.router.clone()));
+    tx.send(req).await.unwrap();
+    while svc.stats.prompts_pending() == 0 {
+        tokio::task::yield_now().await;
+    }
+    ui
+}
+
+fn prompt_request(prompt_id: u64, uid: Option<u32>) -> PromptRequest {
+    use std::net::{IpAddr, Ipv4Addr};
     let mut process = cfc_core::Process::unknown(4321);
-    process.uid = Some(1000);
-    tx.send(PromptRequest {
-        prompt_id: 5,
+    process.uid = uid;
+    PromptRequest {
+        prompt_id,
         connection: cfc_core::Connection::new(
             cfc_core::Protocol::Tcp,
             cfc_core::Direction::Outbound,
@@ -446,14 +617,141 @@ async fn pending_prompt(svc: &FirewallService) -> crate::prompts::PromptSubscrip
         ),
         process,
         undecided: None,
-    })
-    .await
-    .unwrap();
-    while svc.stats.prompts_pending() == 0 {
+    }
+}
+
+#[tokio::test]
+async fn a_late_answering_subscriber_is_shown_pending_prompts_and_may_answer() {
+    // The tray holds prompt 5; the GUI it opens subscribes afterwards.
+    let svc = service(true);
+    let mut tray = queued_prompt(&svc).await;
+    let original = tray.recv().await.unwrap();
+    let official = peer(1000, GROUP_GID, OFFICIAL_PID);
+    let mut gui = svc
+        .stream_prompts(request(SubscribeRequest::default(), official))
+        .await
+        .unwrap()
+        .into_inner();
+    let shown = tokio::time::timeout(std::time::Duration::from_secs(5), gui.next())
+        .await
+        .expect("the pending prompt is shown at subscribe")
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.prompt_id, "5");
+    assert_eq!(shown.deadline_unix_ms, original.deadline_unix_ms);
+    assert!(
+        svc.submit_verdict(answer(official))
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted,
+        "the replayed prompt put the GUI in its audience"
+    );
+}
+
+#[tokio::test]
+async fn a_read_only_subscriber_is_not_replayed_pending_prompts() {
+    let svc = service(true);
+    let _tray = queued_prompt(&svc).await;
+    let mut watcher = svc
+        .stream_prompts(request(
+            SubscribeRequest::default(),
+            peer(1000, GROUP_GID, 5),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let nothing = tokio::time::timeout(std::time::Duration::from_millis(50), watcher.next());
+    assert!(nothing.await.is_err());
+    assert!(!svc.audience.allows(5, 1000));
+}
+
+#[tokio::test]
+async fn a_lagging_stream_is_resent_the_prompts_it_missed() {
+    let svc = service(true);
+    let official = peer(1000, GROUP_GID, OFFICIAL_PID);
+    let mut stream = svc
+        .stream_prompts(request(SubscribeRequest::default(), official))
+        .await
+        .unwrap()
+        .into_inner();
+    let (tx, rx) = mpsc::channel(16);
+    tokio::spawn(crate::prompts::run_router_task(rx, svc.router.clone()));
+    // More than the stream's queue plus the broadcast ring hold while
+    // nobody reads: the stream task sees Lagged.
+    let total = 700;
+    for id in 1..=total {
+        tx.send(prompt_request(id, Some(1000))).await.unwrap();
+    }
+    while svc.stats.prompts_pending() < total {
         tokio::task::yield_now().await;
     }
-    svc.audience.record(5, 1000);
-    ui
+    let mut seen = HashSet::new();
+    for _ in 0..total {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("every pending prompt arrives")
+            .unwrap()
+            .unwrap();
+        assert!(
+            seen.insert(event.prompt_id.clone()),
+            "{} twice",
+            event.prompt_id
+        );
+    }
+    let extra = tokio::time::timeout(std::time::Duration::from_millis(50), stream.next());
+    assert!(extra.await.is_err(), "no duplicate after the resend");
+}
+
+#[tokio::test]
+async fn a_closed_ui_leaves_the_census_before_the_next_prompt() {
+    let svc = service(true);
+    let stream = svc
+        .stream_prompts(request(
+            SubscribeRequest::default(),
+            peer(1000, GROUP_GID, OFFICIAL_PID),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(svc.router.has_answering_ui(1000));
+    drop(stream);
+    for _ in 0..1000 {
+        if !svc.router.has_answering_ui(1000) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !svc.router.has_answering_ui(1000),
+        "a hung-up client must not hold the next prompt for the timeout"
+    );
+}
+
+#[tokio::test]
+async fn a_burst_of_prompts_pays_one_official_check() {
+    let svc = service(true);
+    let mut stream = svc
+        .stream_prompts(request(
+            SubscribeRequest::default(),
+            peer(1000, GROUP_GID, COUNTED_PID),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let (tx, rx) = mpsc::channel(16);
+    tokio::spawn(crate::prompts::run_router_task(rx, svc.router.clone()));
+    for id in 1..=3 {
+        tx.send(prompt_request(id, Some(1000))).await.unwrap();
+    }
+    for _ in 0..3 {
+        stream.next().await.unwrap().unwrap();
+    }
+    assert_eq!(
+        COUNTED_CHECKS.load(Ordering::Relaxed),
+        2,
+        "one check at subscribe, one before the first prompt"
+    );
 }
 
 fn answer(peer: PeerId) -> Request<VerdictRequest> {
@@ -547,6 +845,191 @@ async fn a_prompt_answer_customized_to_every_program_needs_polkit() {
         reply.persist_error
     );
     assert_eq!(svc.engine.rule_count(), 0);
+}
+
+/// "Allow always" from prompt 5 with `scope`.
+fn persist(peer: PeerId, scope: cfc_proto::v1::RuleScope) -> Request<VerdictRequest> {
+    let mut req = answer(peer);
+    req.get_mut().duration = cfc_proto::v1::Duration::Always as i32;
+    req.get_mut().persist_scope = Some(scope);
+    req
+}
+
+// A prompt about a program at an unconfirmed path binds a persisted Allow
+// to the prompted image. An Allow for port 443 that names no program is not
+// about the image. It was refused as "its executable path changed", from the
+// app only after a polkit dialog; it needs what UpsertRule needs.
+#[tokio::test]
+async fn an_allow_naming_no_program_is_not_bound_to_the_prompted_image() {
+    let every_program = allow_pb(None, true).scope.unwrap();
+    let app = peer(1000, GROUP_GID, OFFICIAL_PID);
+    for (who, polkit) in [
+        (app, polkit_allows as PolkitCheck),
+        (peer(0, 0, 1), polkit_must_not_be_asked),
+    ] {
+        let svc = service_with(true, polkit);
+        let _ui = hash_bound_prompt(&svc).await;
+        let reply = svc
+            .submit_verdict(persist(who, every_program.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(reply.accepted);
+        assert!(reply.persist_error.is_empty(), "{}", reply.persist_error);
+        assert!(reply.persist_note.is_empty(), "{}", reply.persist_note);
+        let rules = svc.engine.snapshot().rules;
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].scope.exe_sha256, None, "nothing to bind");
+    }
+
+    // Refused by polkit, it is still not stored.
+    let svc = service_with(true, polkit_denies);
+    let _ui = hash_bound_prompt(&svc).await;
+    let reply = svc
+        .submit_verdict(persist(app, every_program))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        reply.persist_error.contains(crate::polkit::GENERIC_ALLOW),
+        "{}",
+        reply.persist_error
+    );
+    assert_eq!(svc.engine.rule_count(), 0);
+}
+
+// The binding is checked before polkit, so an Allow it refuses never costs
+// the user a password dialog first.
+#[tokio::test]
+async fn a_refused_binding_never_asks_polkit() {
+    let svc = service_with(true, polkit_must_not_be_asked);
+    let _ui = hash_bound_prompt(&svc).await;
+    let other = cfc_proto::v1::RuleScope {
+        exe_path: "/home/u/.local/bin/other".into(),
+        ..Default::default()
+    };
+    let reply = svc
+        .submit_verdict(persist(peer(1000, GROUP_GID, OFFICIAL_PID), other))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reply.accepted);
+    assert!(
+        reply.persist_error.contains("must name the prompted image"),
+        "{}",
+        reply.persist_error
+    );
+    assert_eq!(svc.engine.rule_count(), 0);
+}
+
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Every journal line of every thread, for writes logged on the blocking
+/// pool. Tests pick their own lines by a unique id.
+static EVERY_THREAD: parking_lot::Mutex<Vec<u8>> = parking_lot::Mutex::new(Vec::new());
+
+/// One process-wide subscriber writing to a per-thread buffer and to
+/// [`EVERY_THREAD`]. A thread-local subscriber would race the other
+/// tests: tracing caches whether a call site is enabled when another
+/// thread hits it first.
+fn capture_journal() {
+    struct Capture;
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            CAPTURE.with(|capture| capture.borrow_mut().extend_from_slice(bytes));
+            EVERY_THREAD.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| Capture)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("no other subscriber");
+    });
+}
+
+/// Journal lines written while `body` runs on this thread.
+async fn journal_of<F: std::future::Future>(body: F) -> (F::Output, String) {
+    capture_journal();
+    CAPTURE.with(|capture| capture.borrow_mut().clear());
+    let output = body.await;
+    let text = CAPTURE.with(|capture| String::from_utf8(capture.take()).unwrap());
+    (output, text)
+}
+
+#[tokio::test]
+async fn a_delete_is_logged_when_the_client_hangs_up_during_the_write() {
+    use std::future::Future as _;
+    capture_journal();
+    let svc = service(true);
+    let root = peer(0, 0, 1);
+    let id = svc
+        .upsert_rule(request(
+            UpsertRuleRequest {
+                rule: Some(rule_pb()),
+            },
+            root,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    // Held here, the mutation lock parks the write on the blocking pool.
+    let lock = svc.engine.lock_mutations();
+    let mut call = Box::pin(svc.delete_rule(request(DeleteRuleRequest { id: id.clone() }, root)));
+    // Polled once by hand: an await here would hold the lock across it.
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(
+        call.as_mut().poll(&mut cx).is_pending(),
+        "the write waits for the lock"
+    );
+    drop(call); // the client hung up
+    drop(lock);
+    for _ in 0..400 {
+        if svc.engine.rule_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(svc.engine.rule_count(), 0, "the write ran to its end");
+    let journal = String::from_utf8_lossy(&EVERY_THREAD.lock()).into_owned();
+    assert!(
+        journal
+            .lines()
+            .any(|line| line.contains("rule delete") && line.contains(&id)),
+        "no audit line for {id}"
+    );
+}
+
+#[tokio::test]
+async fn an_applied_answer_is_logged_even_when_its_rule_is_refused() {
+    let svc = service_with(true, polkit_denies);
+    let _ui = pending_prompt(&svc).await;
+    let mut req = answer(peer(1000, GROUP_GID, OFFICIAL_PID));
+    req.get_mut().duration = cfc_proto::v1::Duration::Always as i32;
+    req.get_mut().persist_scope = allow_pb(None, true).scope;
+    let (reply, journal) = journal_of(svc.submit_verdict(req)).await;
+    assert!(reply.unwrap().into_inner().accepted);
+    let line = |message: &str| {
+        journal
+            .lines()
+            .find(|line| line.contains(message))
+            .unwrap_or_else(|| panic!("no {message:?} line in:\n{journal}"))
+    };
+    let applied = line("verdict submitted");
+    assert!(applied.contains("prompt_id=5"), "{applied}");
+    assert!(applied.contains("action=Allow"), "{applied}");
+    assert!(applied.contains("outcome=\"accepted\""), "{applied}");
+    let refused = line("prompt rule not stored");
+    assert!(refused.contains("prompt_id=5"), "{refused}");
+    assert!(refused.contains(crate::polkit::GENERIC_ALLOW), "{refused}");
 }
 
 #[tokio::test]
@@ -701,6 +1184,57 @@ fn pause_never_resolves_to_forever() {
     // A misconfigured `default_secs = 0` must not mean "pause until
     // someone notices".
     assert_eq!(resolve_pause_secs(0, 0), 1);
+}
+
+#[test]
+fn a_pause_ends_at_its_wall_clock_deadline_or_its_awake_time() {
+    let ten_min = std::time::Duration::from_secs(600);
+    let two_min = std::time::Duration::from_secs(120);
+    // Suspended for hours after two awake minutes: the deadline passed.
+    assert!(pause_is_over(50_000, 40_000, two_min, ten_min));
+    // Awake and before the deadline.
+    assert!(!pause_is_over(30_000, 40_000, two_min, ten_min));
+    // The wall clock was set back: the awake time still ends it.
+    assert!(pause_is_over(0, 40_000, ten_min, ten_min));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_whose_deadline_passed_during_suspend_ends_on_wake() {
+    let svc = service(true);
+    svc.set_paused(request(
+        SetPausedRequest {
+            paused: true,
+            duration_secs: 600,
+        },
+        peer(0, 0, 1),
+    ))
+    .await
+    .unwrap();
+    // tokio's clock does not move during suspend; the wall clock does.
+    // Stand in for that by moving the deadline into the past.
+    let now = chrono::Utc::now().timestamp_millis();
+    svc.resume_at_ms.store(now - 1, Ordering::Relaxed);
+    tokio::time::sleep(PAUSE_CHECK_EVERY * 2).await;
+    assert!(!svc.stats.is_paused(), "ended within a second of waking");
+    assert_eq!(svc.resume_at_ms.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_still_ends_after_its_awake_time() {
+    let svc = service(true);
+    svc.set_paused(request(
+        SetPausedRequest {
+            paused: true,
+            duration_secs: 30,
+        },
+        peer(0, 0, 1),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(29)).await;
+    assert!(svc.stats.is_paused());
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(!svc.stats.is_paused());
 }
 
 #[test]
@@ -903,13 +1437,17 @@ fn only_the_owning_session_enters_a_prompts_audience() {
 }
 
 #[test]
-fn unattributed_prompts_admit_every_session() {
+fn unowned_prompts_admit_only_root() {
     let a = PromptAudience::default();
     for uid in [0, 1000, 1001] {
         deliver_to(&a, 7, None, uid);
     }
-    for uid in [0, 1000, 1001] {
-        assert!(a.allows(7, uid), "uid {uid} was shown an unowned prompt");
+    assert!(a.allows(7, 0));
+    for uid in [1000, 1001] {
+        assert!(
+            !a.allows(7, uid),
+            "a non-root session was shown a kernel socket's prompt"
+        );
     }
 }
 
@@ -960,6 +1498,98 @@ fn observed(dst_port: u16, action: cfc_core::Action) -> ObservedConnection {
         },
         undecided: None,
     }
+}
+
+fn observed_for(uid: u32) -> ObservedConnection {
+    let mut obs = observed(443, cfc_core::Action::Allow);
+    obs.process.uid = Some(uid);
+    obs.process.cmdline = vec!["curl".into(), "--token=secret".into()];
+    obs.process.cwd = Some(PathBuf::from("/home/someone/clients"));
+    obs.connection.dst_host = Some("example.org".into());
+    obs.undecided = Some(uuid::Uuid::new_v4());
+    obs
+}
+
+#[tokio::test]
+async fn the_live_feed_hides_other_users_processes_from_a_non_root_peer() {
+    let svc = service(true);
+    let mut feed = svc
+        .stream_connections(request(
+            SubscribeRequest::default(),
+            peer(1000, GROUP_GID, 5),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut root_feed = svc
+        .stream_connections(request(SubscribeRequest::default(), peer(0, 0, 1)))
+        .await
+        .unwrap()
+        .into_inner();
+    svc.observed_tx.send(observed_for(1001)).unwrap();
+    svc.observed_tx.send(observed_for(1000)).unwrap();
+
+    let other = feed.next().await.unwrap().unwrap();
+    let process = other.process.unwrap();
+    assert_eq!(
+        process.uid,
+        Some(1001),
+        "the owner uid stays, as in /proc/net"
+    );
+    assert_eq!(process.exe, cfc_core::UNKNOWN_EXE);
+    assert!(process.cmdline.is_empty() && process.cwd.is_empty());
+    assert_eq!(process.pid, 0);
+    assert!(other.rule_id.is_empty(), "ListRules would name the program");
+    let connection = other.connection.unwrap();
+    assert!(connection.dst_host.is_empty());
+    assert_eq!(connection.dst_port, 443);
+
+    let own = feed.next().await.unwrap().unwrap();
+    assert!(!own.rule_id.is_empty());
+    assert_eq!(own.process.unwrap().exe, "/usr/bin/curl");
+    assert_eq!(own.connection.unwrap().dst_host, "example.org");
+
+    let seen_by_root = root_feed.next().await.unwrap().unwrap();
+    assert_eq!(seen_by_root.process.unwrap().cmdline.len(), 2);
+}
+
+#[tokio::test]
+async fn the_event_log_hides_other_users_processes_from_a_non_root_peer() {
+    let svc = service(true);
+    let row = |uid: u32, exe: &str| {
+        let mut obs = observed_for(uid);
+        obs.process.exe = PathBuf::from(exe);
+        convert::event_row_from_observed(&obs)
+    };
+    svc.store
+        .insert_events(&[row(1001, "/opt/secret-tool"), row(1000, "/usr/bin/curl")])
+        .unwrap();
+    let list = |who: PeerId, exe_contains: &str| {
+        let req = ListEventsRequest {
+            exe_contains: exe_contains.into(),
+            ..ListEventsRequest::default()
+        };
+        let call = svc.list_events(request(req, who));
+        async move { call.await.unwrap().into_inner().events }
+    };
+
+    let user = peer(1000, GROUP_GID, 5);
+    let events = list(user, "").await;
+    assert_eq!(events.len(), 2);
+    let other = events.iter().find(|e| e.uid == Some(1001)).unwrap();
+    assert_eq!(other.exe, cfc_core::UNKNOWN_EXE);
+    assert_eq!(other.pid, 0);
+    assert!(other.dst_host.is_empty());
+    assert!(other.rule_id.is_empty());
+    let own = events.iter().find(|e| e.uid == Some(1000)).unwrap();
+    assert_eq!(own.exe, "/usr/bin/curl");
+    assert!(!own.rule_id.is_empty());
+
+    assert!(
+        list(user, "secret-tool").await.is_empty(),
+        "a search must not reveal what another user's hidden rows hold"
+    );
+    assert_eq!(list(peer(0, 0, 1), "secret-tool").await.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1021,6 +1651,78 @@ async fn event_pipeline_prunes_to_the_configured_cap() {
 
     let rows = store.query_events(10, 0, EventFilter::default()).unwrap();
     assert_eq!(rows.len(), 2, "table should be trimmed to max_rows");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_rule_write_waiting_for_the_lock_leaves_the_worker_free() {
+    let svc = Arc::new(service(true));
+    // Another thread holds the mutation lock until told to let go.
+    let (locked_tx, locked) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let svc = svc.clone();
+        move || {
+            let _held = svc.engine.lock_mutations();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        }
+    });
+    locked.recv().unwrap();
+    let write = tokio::spawn({
+        let svc = svc.clone();
+        async move { upsert(&svc, rule_pb(), peer(0, 0, 1)).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // The runtime's only worker must still run other tasks.
+    let other = tokio::time::timeout(std::time::Duration::from_secs(2), tokio::spawn(async {}));
+    let free = other.await.is_ok();
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    write.await.unwrap().unwrap();
+    assert!(free, "the rule write parked the runtime worker on the lock");
+    assert_eq!(svc.engine.rule_count(), 1);
+}
+
+#[tokio::test]
+async fn event_queries_are_bounded_per_uid_and_run_off_the_workers() {
+    let svc = Arc::new(service(true));
+    // Hold every reader permit, so calls queue.
+    let readers = svc
+        .event_readers
+        .clone()
+        .acquire_many_owned(EVENT_READERS as u32)
+        .await
+        .unwrap();
+    let user = peer(1000, GROUP_GID, 5);
+    let queued: Vec<_> = (0..MAX_EVENT_QUERIES_PER_UID)
+        .map(|_| {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                svc.list_events(request(ListEventsRequest::default(), user))
+                    .await
+            })
+        })
+        .collect();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let refused = svc
+        .list_events(request(ListEventsRequest::default(), user))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    let root = tokio::spawn({
+        let svc = svc.clone();
+        async move {
+            svc.list_events(request(ListEventsRequest::default(), peer(0, 0, 1)))
+                .await
+        }
+    });
+    drop(readers);
+    for call in queued {
+        call.await.unwrap().unwrap();
+    }
+    root.await.unwrap().unwrap();
 }
 
 #[tokio::test(start_paused = true)]

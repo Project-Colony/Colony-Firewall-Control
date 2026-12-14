@@ -47,7 +47,6 @@ aya = "0.14.0"
 # IPC
 tonic = "0.14.9"
 prost = "0.14.6"
-tonic-build = "0.14.9"
 tonic-prost = "0.14.9"
 tonic-prost-build = "0.14.9"
 
@@ -83,8 +82,11 @@ procfs = "0.18.0"
 dns-lookup = "4.0.2"
 
 # Process / system
-nix = { version = "0.32.0", features = ["process", "user", "signal"] }
+nix = { version = "0.32.0", features = ["process", "user", "signal", "net"] }
 libc = "0.2.191"
+# Raw sockets for the daemon's refusals. Already in the graph through tokio,
+# hyper-util and dns-lookup; "all" is what hyper-util builds it with.
+socket2 = { version = "0.6.5", features = ["all"] }
 sha2 = "0.11.1"
 # D-Bus: polkit CheckAuthorization on the system bus in the daemon (pause,
 # resume, rule import), and notification answers on the session bus in the tray.
@@ -119,9 +121,6 @@ ipnet = { version = "2.12.2", features = ["serde"] }
 # Tests
 tempfile = "3.27.0"
 proptest = "1.12.0"
-
-[profile.dev]
-opt-level = 0
 
 [profile.fast]
 inherits = "release"

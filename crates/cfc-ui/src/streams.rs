@@ -9,55 +9,17 @@ use crate::app::Message;
 use cfc_client::{proto, StreamItem};
 use futures::{stream, Stream, StreamExt};
 use iced::Subscription;
-use std::hash::Hash;
 use std::path::PathBuf;
 
-/// How this client names itself to the daemon's subscriber bookkeeping.
-const CLIENT_ID: &str = "cfc-ui";
-
-#[derive(Clone, Hash, PartialEq, Eq)]
-pub struct SubKey {
-    pub kind: SubKind,
-    pub path: PathBuf,
-}
-
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-pub enum SubKind {
-    Live,
-    Prompts,
-}
-
+/// Both feeds hand iced the same `PathBuf`, and stay two subscriptions:
+/// iced identifies one by its builder's type and function pointer as well
+/// as by the data.
 pub fn live_subscription(path: PathBuf) -> Subscription<Message> {
-    Subscription::run_with(
-        SubKey {
-            kind: SubKind::Live,
-            path,
-        },
-        build_stream,
-    )
+    Subscription::run_with(path, |path| live_stream(path.clone()))
 }
 
 pub fn prompts_subscription(path: PathBuf) -> Subscription<Message> {
-    Subscription::run_with(
-        SubKey {
-            kind: SubKind::Prompts,
-            path,
-        },
-        build_stream,
-    )
-}
-
-fn build_stream(key: &SubKey) -> impl Stream<Item = Message> {
-    let path = key.path.clone();
-    let kind = key.kind;
-    match kind {
-        SubKind::Live => {
-            Box::pin(live_stream(path)) as std::pin::Pin<Box<dyn Stream<Item = Message> + Send>>
-        }
-        SubKind::Prompts => {
-            Box::pin(prompts_stream(path)) as std::pin::Pin<Box<dyn Stream<Item = Message> + Send>>
-        }
-    }
+    Subscription::run_with(path, |path| prompts_stream(path.clone()))
 }
 
 fn map_live(item: StreamItem<proto::ConnectionEvent>) -> Message {
@@ -81,7 +43,7 @@ fn map_prompts(item: StreamItem<proto::PromptEvent>) -> Message {
 /// its executor and a runtime is guaranteed to be in context.
 fn live_stream(path: PathBuf) -> impl Stream<Item = Message> + Send {
     stream::once(async move {
-        cfc_client::stream_connections_resilient(path, CLIENT_ID.to_string()).map(map_live)
+        cfc_client::stream_resilient::<proto::ConnectionEvent>(path).map(map_live)
     })
     .flatten()
 }
@@ -89,7 +51,7 @@ fn live_stream(path: PathBuf) -> impl Stream<Item = Message> + Send {
 /// See [`live_stream`] for why construction is deferred.
 fn prompts_stream(path: PathBuf) -> impl Stream<Item = Message> + Send {
     stream::once(async move {
-        cfc_client::stream_prompts_resilient(path, CLIENT_ID.to_string()).map(map_prompts)
+        cfc_client::stream_resilient::<proto::PromptEvent>(path).map(map_prompts)
     })
     .flatten()
 }
@@ -131,17 +93,27 @@ mod tests {
         }
     }
 
-    /// Both feeds share the one `stream_trouble` flag, so a reconnect on
-    /// either must be able to clear it - the same message on purpose.
+    /// iced keeps one stream per identity, so two feeds on one socket must
+    /// not hash alike, or one of them would never run.
     #[test]
-    fn both_feeds_report_reconnection_with_the_same_message() {
-        assert!(matches!(
-            map_live(StreamItem::Connected),
-            Message::StreamConnected
-        ));
-        assert!(matches!(
-            map_prompts(StreamItem::Connected),
-            Message::StreamConnected
-        ));
+    fn the_two_feeds_on_one_socket_are_two_subscriptions() {
+        use iced::advanced::subscription::{into_recipes, Hasher};
+        use std::hash::Hasher as _;
+        let identity = |subscription: Subscription<Message>| {
+            let recipes = into_recipes(subscription);
+            assert_eq!(recipes.len(), 1);
+            let mut hasher = Hasher::default();
+            recipes[0].hash(&mut hasher);
+            hasher.finish()
+        };
+        let path = PathBuf::from("/run/colony-firewall/cfc.sock");
+        assert_ne!(
+            identity(live_subscription(path.clone())),
+            identity(prompts_subscription(path.clone()))
+        );
+        assert_eq!(
+            identity(live_subscription(path.clone())),
+            identity(live_subscription(path))
+        );
     }
 }

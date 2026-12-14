@@ -121,9 +121,9 @@ async fn run() -> anyhow::Result<()> {
     // The default policy is shared between the decision engine and the
     // prompt router and hot-reloads on SIGHUP (see `reload_policy`).
     // Everything else is bound at startup and does NOT hot-reload:
-    // [nfqueue] queue_num / queue_max_len / fail_open, [storage] path and
-    // the IPC socket path all require a restart to change.
-    let policy: decision::SharedPolicy = Arc::new(std::sync::RwLock::new(cfg.default_policy));
+    // [nfqueue] queue_num / queue_max_len, [storage] path and the IPC
+    // socket path all require a restart to change.
+    let policy: decision::SharedPolicy = Arc::new(parking_lot::RwLock::new(cfg.default_policy));
 
     let engine = decision::Engine::new(store.snapshot()?, policy.clone());
 
@@ -133,7 +133,7 @@ async fn run() -> anyhow::Result<()> {
 
     let (observed_tx, _) = tokio::sync::broadcast::channel(1024);
     let stats = stats::Stats::new();
-    let dns_cache = dns::DnsCache::new();
+    let dns_cache = dns::DnsCache::with_reverse_lookups(cfg.dns.reverse_lookups);
     // Verdict responses flow from the async prompt router back to the
     // NFQUEUE worker thread over a std channel.
     let (verdict_tx, verdict_rx) = std::sync::mpsc::channel();
@@ -225,8 +225,8 @@ async fn run() -> anyhow::Result<()> {
     // Held for the daemon's lifetime: dropping it detaches the programs.
     let _ebpf = ebpf::start(
         // `--dry-run` means "tell me what you would do without touching the
-        // machine". Creating BPF maps and claiming the exclusive root-cgroup
-        // slot is emphatically touching the machine.
+        // machine". Creating BPF maps and attaching programs to the root
+        // cgroup is emphatically touching the machine.
         &if args.dry_run {
             // Say it here rather than leaving the layer's own note to guess:
             // it reports what it did, not who decided.
@@ -244,8 +244,9 @@ async fn run() -> anyhow::Result<()> {
         // direction of the dependency the same as everywhere else: the eBPF
         // layer is handed what it may read, and owns nothing the daemon needs.
         Some(engine.clone()),
+        args.dry_run,
     );
-    _ebpf.report.log();
+    _ebpf.report.log(cfg.dns.reverse_lookups);
     // Publish it so `cfc status` can say where enforcement lives without anyone
     // having to go and read the journal.
     ebpf::set_enforcement_level(_ebpf.report.enforcement);
@@ -298,10 +299,8 @@ async fn run() -> anyhow::Result<()> {
 
     let _ = sd_notify::notify(&["STOPPING=1"]);
     let deltas = engine.drain_hits();
-    if !deltas.is_empty() {
-        if let Err(e) = store.merge_hit_counts(&deltas) {
-            tracing::warn!("final hit-count flush failed: {e}");
-        }
+    if let Err(e) = store.merge_hit_counts(&deltas) {
+        tracing::warn!("final hit-count flush failed: {e}");
     }
     // Best-effort removal of the control socket so no stale file lingers
     // (ipc::spawn also unlinks before bind, so a crash that leaves one

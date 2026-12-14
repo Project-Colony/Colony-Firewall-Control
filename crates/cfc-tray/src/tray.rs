@@ -14,7 +14,8 @@ use crate::theme;
 
 /// What a menu click or a resolved notification asks the main loop to do.
 /// Menu callbacks run on the tray service task and notification waits on
-/// blocking tasks; neither may touch the client, so they only send.
+/// tasks or threads of their own; neither may touch the client, so they
+/// only send.
 #[derive(Debug, Clone)]
 pub enum Cmd {
     Pause(u32),
@@ -25,18 +26,16 @@ pub enum Cmd {
     /// (the `default` action), or dismissed/expired (`__closed`).
     PromptResult {
         prompt_id: String,
+        /// The bubble's [`crate::model::Slot::serial`].
+        serial: u64,
         exe: String,
-        key: String,
+        answer: crate::answers::Answer,
     },
     /// An actionable prompt notification was shown; `id` is the server id
     /// needed to close it once its prompt is over.
     PromptShown {
         prompt_id: String,
-        id: u32,
-    },
-    /// The collapsed overflow notification was shown; `id` is the server
-    /// id needed to update its count in place later.
-    OverflowShown {
+        serial: u64,
         id: u32,
     },
     /// The collapsed overflow notification resolved.
@@ -45,6 +44,9 @@ pub enum Cmd {
     },
     /// A pause or resume request finished; `Err` is the reason to show.
     PauseDone(Result<(), String>),
+    /// A capability probe finished: whether the server renders buttons,
+    /// `None` when no server answered.
+    Probed(Option<bool>),
 }
 
 pub struct TrayApp {

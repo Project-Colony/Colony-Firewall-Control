@@ -1,22 +1,18 @@
 //! Kernel-sourced process identity, fed by the `sched_process_exec` /
 //! `sched_process_exit` tracepoints.
 //!
-//! This is the userspace mirror of the BPF `PROCS` hash map, kept in sync by
-//! the two ring-buffer consumers in [`crate::ebpf`]. Process resolution
-//! consults it before reading `/proc/<pid>/{stat,status}`.
+//! Fed by the two ring-buffer consumers in [`crate::ebpf`]. Process resolution
+//! falls back to it when `/proc/<pid>/status` can no longer be read.
 //!
 //! # What it does and does not buy us
 //!
-//! It buys three things:
+//! It buys two things:
 //!
 //! * **Credentials for processes that are already gone.** NFQUEUE hands the
 //!   daemon a packet some microseconds after the socket wrote it; a
 //!   short-lived process (`curl`, a shell one-liner, an installer hook) can
 //!   easily be reaped before `/proc/<pid>` is opened. An exec record retains
 //!   uid/gid/ppid, but its filename cannot attest the mapped executable path.
-//! * **Exec-time uid/gid/ppid instead of read-time.** `/proc/<pid>/status`
-//!   reports whatever the process is *now*; the exec event reports what it was
-//!   when it was launched, which is the thing a rule is really about.
 //! * **Explicit eviction.** A confirmed thread-group death evicts the entry.
 //!   On kernels without `group_dead`, the exit consumer checks that the group
 //!   is gone before treating a thread exit as process death.
@@ -221,28 +217,19 @@ impl KernelProcTable {
         );
     }
 
-    /// Every live entry, for a caller that has to act on all of them at once
-    /// rather than answer one lookup.
+    /// Whether the exec consumer recorded an exec of `pid` at or after
+    /// `since`.
     ///
-    /// The one such caller is the in-kernel verdict resync: when a rule
-    /// changes, the answer for *already running* processes changes with it, and
-    /// there is no event to hang that off - `exec` already happened. Entries
-    /// past their TTL are skipped rather than evicted, because this is not a
-    /// lookup and should not have side effects on the table.
-    ///
-    /// Returns empty when the table is not live, exactly as [`Self::get`] does:
-    /// without the exec tracepoint these entries are stale by construction.
-    pub fn live_processes(&self, now: Instant) -> Vec<KernelProc> {
-        if !self.is_live() {
-            return Vec::new();
-        }
+    /// The in-kernel verdict resync asks this under the verdict map's lock,
+    /// right before it writes: such an exec has its verdict from `on_exec`,
+    /// judged from a fresher view than the resync's. Answers whether or not
+    /// the table is live, since it reports what the consumer did.
+    pub fn exec_seen_since(&self, pid: u32, since: Instant) -> bool {
         self.inner
             .map
             .read()
-            .values()
-            .filter(|e| now.saturating_duration_since(e.seen_at) <= ENTRY_TTL)
-            .map(|e| e.proc.clone())
-            .collect()
+            .get(&pid)
+            .is_some_and(|e| e.seen_at >= since)
     }
 
     /// The most recently exec'd pids, newest first, capped at `limit`.
@@ -263,8 +250,13 @@ impl KernelProcTable {
             .filter(|(_, e)| now.saturating_duration_since(e.seen_at) <= ENTRY_TTL)
             .map(|(pid, e)| (*pid, e.seen_at))
             .collect();
-        entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+        // Runs per attribution miss with up to MAX_ENTRIES records: select the
+        // newest `limit` first, then sort only those.
+        if entries.len() > limit && limit > 0 {
+            entries.select_nth_unstable_by_key(limit - 1, |e| std::cmp::Reverse(e.1));
+        }
         entries.truncate(limit);
+        entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
         entries.into_iter().map(|(pid, _)| pid).collect()
     }
 
@@ -344,6 +336,19 @@ mod tests {
     }
 
     #[test]
+    fn recent_pids_are_the_newest_first_and_capped() {
+        let (t, now) = live_table();
+        for (i, pid) in [5u32, 9, 2, 7, 3].into_iter().enumerate() {
+            let seen = now + Duration::from_millis(i as u64);
+            t.observe_exec(&exec(pid, "/usr/bin/true", 1000, 1), None, seen);
+        }
+        let later = now + Duration::from_secs(1);
+        assert_eq!(t.recent_pids(3, later), [3, 7, 2]);
+        assert_eq!(t.recent_pids(10, later), [3, 7, 2, 9, 5]);
+        assert!(t.recent_pids(0, later).is_empty());
+    }
+
+    #[test]
     fn a_table_that_is_not_live_never_answers() {
         let t = KernelProcTable::new();
         let now = Instant::now();
@@ -355,6 +360,23 @@ mod tests {
         );
         t.set_live(true);
         assert!(t.get(42, Some(500), now).is_some());
+    }
+
+    /// The resync's last check before it writes: an exec recorded since its
+    /// run began has its own verdict.
+    #[test]
+    fn an_exec_recorded_after_an_instant_is_seen_since_it() {
+        let t = KernelProcTable::new();
+        let before = Instant::now();
+        let at = before + Duration::from_millis(5);
+        t.observe_exec(&exec(42, "/usr/bin/curl", 1000, 1), None, at);
+        assert!(
+            t.exec_seen_since(42, before),
+            "and whether or not it is live"
+        );
+        assert!(t.exec_seen_since(42, at));
+        assert!(!t.exec_seen_since(42, at + Duration::from_secs(1)));
+        assert!(!t.exec_seen_since(43, before));
     }
 
     #[test]

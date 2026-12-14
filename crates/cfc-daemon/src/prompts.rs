@@ -47,22 +47,21 @@ use tracing::{debug, trace, warn};
 ///    another logged-in user's UI is not handed the event at all, so it
 ///    never learns the prompt id, and `SubmitVerdict`'s audience check
 ///    refuses it even if the id were guessed.
-/// 3. **Unattributed traffic goes to everyone.** `process_uid == None`
-///    means /proc attribution failed (the process exited before it could be
-///    read). Deliberate trade-off: nobody can *claim* such a flow, so
-///    restricting it would mean no session ever gets asked and every
-///    unattributed connection would silently fall to `timeout_action` /
-///    `no_ui_action` - a fail-open-shaped regression in the exact case
-///    where a human should look. Prompting everyone is the lesser evil,
-///    and it is only reachable for flows the daemon could not attribute.
+/// 3. **Unowned traffic is the system's.** `process_uid == None` on an
+///    outbound packet means the kernel reported no socket owner (NFQA_UID):
+///    the socket has no file, so it is an in-kernel client (the WireGuard,
+///    VXLAN or L2TP underlay, SUNRPC/NFS, CIFS, Ceph). A user socket keeps
+///    its uid even when the process exits before /proc is read. Kernel
+///    traffic belongs to no session, so like a root daemon's it is offered
+///    to root only.
 ///
-/// Note the consequence of (2) with no (1): on a host where the only UI
-/// runs as an ordinary user, prompts for *root-owned* processes (system
-/// daemons) are not delivered to it. They resolve by policy instead - see
-/// the fast path in [`PromptRouter::enqueue`]. Run a root subscriber (the
-/// CLI) if you want to be asked about system daemons.
+/// Note the consequence of (2) and (3) with no (1): on a host where the only
+/// UI runs as an ordinary user, prompts for *root-owned* processes (system
+/// daemons) and for kernel sockets are not delivered to it. They resolve by
+/// policy instead - see the fast path in [`PromptRouter::enqueue`]. Run a
+/// root subscriber (the CLI) if you want to be asked about them.
 pub fn should_deliver(process_uid: Option<u32>, subscriber_uid: u32) -> bool {
-    subscriber_uid == 0 || process_uid.is_none_or(|owner| owner == subscriber_uid)
+    subscriber_uid == 0 || process_uid == Some(subscriber_uid)
 }
 
 #[derive(Clone)]
@@ -98,19 +97,30 @@ pub struct PromptBinding {
     pub sha256: Option<String>,
 }
 
+/// Slots in the prompt broadcast: the worker's cap on parked prompts
+/// (`nfqueue::MAX_PARKED_PROMPTS`), so a burst the worker accepts fits.
+const FEED_CAPACITY: usize = 512;
+
+/// A prompt waiting for its answer: what the persist path needs, and the
+/// event as it was broadcast, so a UI that subscribes later (or fell behind
+/// the broadcast) can still be shown it with its original deadline.
+struct Pending {
+    binding: PromptBinding,
+    event: pb::PromptEvent,
+}
+
 struct RouterInner {
     /// Prompts broadcast to the UI and not yet resolved, with what was known
     /// about each at prompt time. Present means "unresolved"; the first
     /// resolution path to remove an id sends the verdict.
-    pending: Mutex<HashMap<u64, PromptBinding>>,
+    pending: Mutex<HashMap<u64, Pending>>,
     broadcast_tx: broadcast::Sender<pb::PromptEvent>,
     /// Census of live *answering* `StreamPrompts` subscribers (root, or the
     /// official app and tray): peer uid -> how many streams that uid has
     /// open. Read-only watchers are not counted. Maintained by [`PromptSubscription`],
-    /// which registers on creation and deregisters on drop, so it tracks
-    /// the broadcast receivers exactly as closely as
-    /// `broadcast_tx.receiver_count()` did - a stream whose client has gone
-    /// away is only noticed when the next send to it fails.
+    /// which registers on creation and deregisters on drop. The stream task
+    /// in the `ipc` module drops its subscription as soon as its client hangs
+    /// up.
     subscribers: Mutex<HashMap<u32, usize>>,
     default_policy: SharedPolicy,
     stats: Stats,
@@ -146,13 +156,9 @@ impl RouterInner {
     }
 
     /// Copies the current shared policy. SIGHUP swaps it at runtime, so
-    /// each read observes the latest reload (poisoning is unrecoverable
-    /// only in theory: writers just store a Copy value, so recover it).
+    /// each read observes the latest reload.
     fn policy(&self) -> DefaultPolicy {
-        *self
-            .default_policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.default_policy.read()
     }
 
     /// Verbatim, so a policy of `reject` genuinely rejects rather than
@@ -164,7 +170,7 @@ impl RouterInner {
 
 impl PromptRouter {
     pub fn new(default_policy: SharedPolicy, stats: Stats, verdict_tx: VerdictTx) -> Self {
-        let (broadcast_tx, _) = broadcast::channel(64);
+        let (broadcast_tx, _) = broadcast::channel(FEED_CAPACITY);
         Self {
             inner: Arc::new(RouterInner {
                 pending: Mutex::new(HashMap::new()),
@@ -213,13 +219,27 @@ impl PromptRouter {
     /// which case the verdict is discarded.
     pub fn submit(&self, prompt_id: &str, verdict: Verdict) -> Option<PromptBinding> {
         let id = prompt_id.parse::<u64>().ok()?;
-        let binding = self.inner.pending.lock().remove(&id)?;
+        let pending = self.inner.pending.lock().remove(&id)?;
         self.inner.stats.prompts_dec();
         let _ = self.inner.verdict_tx.send(PromptVerdict {
             prompt_id: id,
             verdict,
         });
-        Some(binding)
+        Some(pending.binding)
+    }
+
+    /// Every prompt still waiting for an answer, oldest first, as it was
+    /// broadcast. A subscriber filters it like the live feed.
+    pub fn pending_events(&self) -> Vec<pb::PromptEvent> {
+        let pending = self.inner.pending.lock();
+        let mut ids: Vec<u64> = pending.keys().copied().collect();
+        ids.sort_unstable();
+        ids.iter().map(|id| pending[id].event.clone()).collect()
+    }
+
+    /// Whether `prompt_id` still waits for an answer.
+    pub fn is_pending(&self, prompt_id: u64) -> bool {
+        self.inner.pending.lock().contains_key(&prompt_id)
     }
 
     fn enqueue(&self, req: PromptRequest, binding: PromptBinding) {
@@ -251,14 +271,11 @@ impl PromptRouter {
             return;
         }
 
-        let mut process = convert::process_to_pb(&req.process);
-        if let Some(sha256) = &binding.sha256 {
-            process.sha256 = sha256.clone();
-        }
         let event = pb::PromptEvent {
             prompt_id: prompt_id.to_string(),
             connection: Some(convert::connection_to_pb(&req.connection)),
-            process: Some(process),
+            // The binding's digest, when there is one, is this process's own.
+            process: Some(convert::process_to_pb(&req.process)),
             deadline_unix_ms: chrono::Utc::now().timestamp_millis() + timeout.as_millis() as i64,
             // Said before the user answers, because "your allow will follow
             // the hash, not the path" changes what clicking Allow means.
@@ -266,7 +283,13 @@ impl PromptRouter {
             undecided_rule_id: req.undecided.map(|id| id.to_string()).unwrap_or_default(),
         };
 
-        self.inner.pending.lock().insert(prompt_id, binding);
+        self.inner.pending.lock().insert(
+            prompt_id,
+            Pending {
+                binding,
+                event: event.clone(),
+            },
+        );
         self.inner.stats.prompts_inc();
 
         if self.inner.broadcast_tx.send(event).is_err() {
@@ -347,10 +370,13 @@ pub async fn run_router_task(mut prompt_rx: mpsc::Receiver<PromptRequest>, route
 
 /// Preserve the identity snapshot recorded for the queued packet.
 ///
-/// The resolver's digest binds an unsealed path to that snapshot. A sealed path (root-owned,
-/// unwritable ancestors all the way up) keeps path-keyed rules meaningful; an
-/// unsealed one means anyone who can write the file inherits every allow its
-/// path has earned, which is what binding exists to stop. Denies never bind
+/// The resolver's digest binds an unsealed or unconfirmed path to that
+/// snapshot. A sealed path (root-owned, unwritable ancestors all the way up,
+/// on a host mount no user made) that the resolver confirmed names the
+/// running image keeps path-keyed rules meaningful. An unsealed one means
+/// anyone who can write the file inherits every allow its path has earned,
+/// which is what binding exists to stop; an unconfirmed one may name a host
+/// file the process never ran. Denies never bind
 /// (see the persist path): a hash-bound deny is one file swap away from not
 /// applying, while the path-bound one covers whatever bytes sit there next.
 fn compute_binding(process: &cfc_core::Process) -> PromptBinding {
@@ -362,9 +388,11 @@ fn compute_binding(process: &cfc_core::Process) -> PromptBinding {
     // certainly not root-sealed. Never re-read a PID here: it may have exec'd
     // or been recycled since the worker recorded this process.
     // The sealed check rejects symlinks instead of re-resolving this snapshot.
-    // The resolver publishes a path only if it names the mapped image here or
-    // names nothing here, so a sealed path is the host file that was running.
-    if cfc_core::exe_path::is_root_sealed(&exe).unwrap_or(false) {
+    // A sealed path is the host file that was running only when the resolver
+    // confirmed the path names the mapped image; an unconfirmed path (another
+    // mount namespace) may name a sealed host file the process never ran, so
+    // its Allow is bound to the digest of the image it did run.
+    if process.exe_confirmed && cfc_core::exe_path::is_root_sealed_image(&exe).unwrap_or(false) {
         return PromptBinding {
             exe: Some(exe),
             hash_expected: false,
@@ -376,8 +404,8 @@ fn compute_binding(process: &cfc_core::Process) -> PromptBinding {
         debug!(
             pid = process.pid,
             exe = %exe.display(),
-            "user-writable executable could not be hashed; a persisted allow \
-             cannot be persisted without its image hash"
+            "executable is user-writable or its path is unconfirmed, and could not \
+             be hashed; an allow cannot be persisted without its image hash"
         );
     }
     PromptBinding {
@@ -403,6 +431,7 @@ mod tests {
             crate::process_resolve::sha256_file(&exe, cfc_core::rule::SHA256_MAX_LEN).unwrap();
         let process = Process {
             exe: exe.clone(),
+            exe_confirmed: true,
             sha256: Some(original.clone()),
             ..Process::unknown(4242)
         };
@@ -423,6 +452,7 @@ mod tests {
         std::os::unix::fs::symlink(sealed, &exe).unwrap();
         let process = Process {
             exe: exe.clone(),
+            exe_confirmed: true,
             sha256: Some("ab".repeat(32)),
             ..Process::unknown(4242)
         };
@@ -442,11 +472,11 @@ mod tests {
     }
 
     fn shared(dp: DefaultPolicy) -> SharedPolicy {
-        Arc::new(std::sync::RwLock::new(dp))
+        Arc::new(parking_lot::RwLock::new(dp))
     }
 
-    /// A prompt about an *unattributed* process (uid `None`), which every
-    /// subscriber may see.
+    /// A prompt about an *unattributed* process (uid `None`), which only a
+    /// root subscriber may see.
     fn req(prompt_id: u64) -> PromptRequest {
         PromptRequest {
             prompt_id,
@@ -503,12 +533,30 @@ mod tests {
     }
 
     #[test]
-    fn unattributed_traffic_is_offered_to_everyone() {
-        // Deliberate: nobody owns it, so restricting it would mean nobody
-        // is ever asked about it.
+    fn kernel_socket_traffic_is_offered_to_root_only() {
+        // No socket owner means an in-kernel client: system traffic, which
+        // no ordinary session may answer for the whole host.
         assert!(should_deliver(None, 0));
-        assert!(should_deliver(None, 1000));
-        assert!(should_deliver(None, 65534));
+        assert!(!should_deliver(None, 1000));
+        assert!(!should_deliver(None, 65534));
+    }
+
+    #[tokio::test]
+    async fn an_unowned_prompt_with_only_a_user_ui_takes_no_ui_action() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stats = Stats::new();
+        let router = PromptRouter::new(shared(dp(3600)), stats.clone(), tx);
+        let _user_ui = router.subscribe(1000, true);
+        router.enqueue(req(12), PromptBinding::default());
+        let pv = rx.try_recv().expect("no_ui_action applies at once");
+        assert_eq!(pv.prompt_id, 12);
+        assert_eq!(pv.verdict.source, VerdictSource::DefaultPolicy);
+        assert_eq!(stats.prompts_pending(), 0);
+
+        let mut root_ui = router.subscribe(0, true);
+        router.enqueue(req(13), PromptBinding::default());
+        assert!(rx.try_recv().is_err(), "root's UI owes an answer");
+        assert_eq!(root_ui.recv().await.unwrap().prompt_id, "13");
     }
 
     #[tokio::test]
@@ -645,11 +693,11 @@ mod tests {
         router.enqueue(
             PromptRequest {
                 undecided: Some(rule),
-                ..req(3)
+                ..req_owned_by(3, 1000)
             },
             PromptBinding::default(),
         );
-        router.enqueue(req(4), PromptBinding::default());
+        router.enqueue(req_owned_by(4, 1000), PromptBinding::default());
         assert_eq!(ui.recv().await.unwrap().undecided_rule_id, rule.to_string());
         assert_eq!(ui.recv().await.unwrap().undecided_rule_id, "");
     }
@@ -678,7 +726,7 @@ mod tests {
         let router = PromptRouter::new(shared(dp(3600)), stats.clone(), tx);
         let mut sub = router.subscribe(1000, true);
 
-        router.enqueue(req(1), PromptBinding::default());
+        router.enqueue(req_owned_by(1, 1000), PromptBinding::default());
         let event = sub.recv().await.unwrap();
         assert_eq!(event.prompt_id, "1");
         assert_eq!(stats.prompts_pending(), 1);
@@ -713,7 +761,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().verdict.action, Action::Deny);
 
         // Swap the shared policy in place (what SIGHUP does in main).
-        policy.write().unwrap().no_ui_action = Action::Allow;
+        policy.write().no_ui_action = Action::Allow;
 
         router.enqueue(req(2), PromptBinding::default());
         assert_eq!(rx.try_recv().unwrap().verdict.action, Action::Allow);
@@ -726,7 +774,7 @@ mod tests {
         let router = PromptRouter::new(shared(dp(1)), stats.clone(), tx);
         let _sub = router.subscribe(1000, true); // keep a UI "connected"
 
-        router.enqueue(req(9), PromptBinding::default());
+        router.enqueue(req_owned_by(9, 1000), PromptBinding::default());
         assert_eq!(stats.prompts_pending(), 1);
 
         // Paused time auto-advances past the sweeper's deadline.
@@ -750,12 +798,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let exe = dir.path().join("tool");
         std::fs::write(&exe, b"#!/bin/sh\nexit 0\n").expect("write");
-        if cfc_core::exe_path::is_root_sealed(&exe).unwrap_or(false) {
+        if cfc_core::exe_path::is_root_sealed_image(&exe).unwrap_or(false) {
             return;
         }
         let proc = Process {
             pid: 4242,
             exe: exe.clone(),
+            exe_confirmed: true,
             sha256: crate::process_resolve::sha256_file(&exe, cfc_core::rule::SHA256_MAX_LEN),
             ..Process::unknown(4242)
         };
@@ -781,12 +830,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let exe = dir.path().join("tool");
         std::fs::write(&exe, b"x").expect("write");
-        if cfc_core::exe_path::is_root_sealed(&exe).unwrap_or(false) {
+        if cfc_core::exe_path::is_root_sealed_image(&exe).unwrap_or(false) {
             return;
         }
         let proc = Process {
             pid: 4242,
             exe: exe.clone(),
+            exe_confirmed: true,
             ..Process::unknown(4242)
         };
         let binding = compute_binding(&proc);
@@ -800,17 +850,39 @@ mod tests {
         // machine these tests run on; if this one is somehow not, the test
         // has nothing true to assert.
         let sealed = std::path::Path::new("/usr/bin/env");
-        if !cfc_core::exe_path::is_root_sealed(sealed).unwrap_or(false) {
+        if !cfc_core::exe_path::is_root_sealed_image(sealed).unwrap_or(false) {
             return;
         }
         let proc = Process {
             pid: std::process::id(),
             exe: sealed.to_path_buf(),
+            exe_confirmed: true,
             ..Process::unknown(std::process::id())
         };
         let binding = compute_binding(&proc);
         assert!(!binding.hash_expected);
         assert!(binding.sha256.is_none(), "sealed paths never hash");
+    }
+
+    #[test]
+    fn an_unconfirmed_sealed_path_is_hash_bound() {
+        // A process in its own mount namespace can report /usr/bin/env while
+        // running other bytes. The host file being sealed says nothing about
+        // that image, so a persisted Allow must carry the image's digest.
+        let sealed = std::path::Path::new("/usr/bin/env");
+        if !cfc_core::exe_path::is_root_sealed(sealed).unwrap_or(false) {
+            return;
+        }
+        let proc = Process {
+            exe: sealed.to_path_buf(),
+            exe_confirmed: false,
+            sha256: Some("cd".repeat(32)),
+            ..Process::unknown(4242)
+        };
+        let binding = compute_binding(&proc);
+        assert!(binding.hash_expected);
+        assert_eq!(binding.sha256, proc.sha256);
+        assert_eq!(binding.exe.as_deref(), Some(sealed));
     }
 
     #[test]

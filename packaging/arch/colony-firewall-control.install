@@ -9,7 +9,8 @@ post_install() {
        (colony-firewall-nft loads 'table inet colony_firewall'; it is
         fail-closed while loaded, except new loopback flows, and survives
         daemon restarts/stops. To remove filtering, run
-        'systemctl disable --now colony-firewalld colony-firewall-nft';
+        'systemctl disable --now colony-firewalld colony-firewall-nft',
+        adding colony-firewall-nft-inbound if you enabled inbound filtering;
         a plain stop also stops NetworkManager/systemd-networkd.)
 
     2. Seed sensible default rules right away (until they exist, unmatched

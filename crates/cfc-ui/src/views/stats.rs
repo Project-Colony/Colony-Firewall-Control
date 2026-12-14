@@ -1,7 +1,7 @@
 //! Daemon counters, the health signals that come with them, and two
 //! breakdowns computed from the live feed this session.
 
-use cfc_client::proto;
+use cfc_client::{convert, proto};
 use iced::widget::{column, container, row, scrollable, Space};
 use iced::{Element, Length};
 
@@ -160,12 +160,12 @@ fn stat_small<'a>(label: &'a str, value: String) -> Element<'a, Message> {
         .into()
 }
 
-/// `shorten_path` trims executables to their basename; destinations are
-/// already short enough to show whole.
+/// `programs` labels the keys with [`app_label`]; destinations are already
+/// display-safe and short enough to show whole.
 fn top_table<'a>(
     title: &'a str,
     rows: Vec<(&'a str, Counts)>,
-    shorten_path: bool,
+    programs: bool,
 ) -> Element<'a, Message> {
     let mut body: Vec<Element<'a, Message>> = vec![row![
         ui_text(title).size(sz(13)),
@@ -180,10 +180,14 @@ fn top_table<'a>(
     }
 
     for (key, counts) in rows {
-        let label = if shorten_path { basename(key) } else { key };
+        let label = if programs {
+            app_label(key)
+        } else {
+            key.to_string()
+        };
         body.push(
             row![
-                ui_text(label.to_string()).size(sz(11)).width(Length::Fill),
+                ui_text(label).size(sz(11)).width(Length::Fill),
                 ui_text(format!(
                     "{} / {} / {}",
                     counts.total, counts.allowed, counts.denied
@@ -203,11 +207,11 @@ fn top_table<'a>(
         .into()
 }
 
-fn basename(path: &str) -> &str {
-    match path.rsplit_once('/') {
-        Some((_, name)) if !name.is_empty() => name,
-        _ => path,
-    }
+/// The label of a Top apps row: the program's whole path, escaped like
+/// every other program name. A file name alone let `/tmp/firefox` pass for
+/// `/usr/bin/firefox`.
+fn app_label(key: &str) -> String {
+    convert::display_safe(key)
 }
 
 fn humanize_seconds(s: u64) -> String {
@@ -243,10 +247,11 @@ mod tests {
     }
 
     #[test]
-    fn basename_handles_bare_and_trailing_slash_names() {
-        assert_eq!(basename("/usr/bin/curl"), "curl");
-        assert_eq!(basename("curl"), "curl");
-        assert_eq!(basename("/usr/bin/"), "/usr/bin/");
-        assert_eq!(basename("unknown"), "unknown");
+    fn app_labels_show_the_whole_escaped_path() {
+        assert_eq!(app_label("/tmp/firefox"), "/tmp/firefox");
+        assert_eq!(app_label("unknown"), "unknown");
+        let label = app_label("/home/u/\u{202e}gpj.exe");
+        assert!(!label.contains('\u{202e}'), "{label}");
+        assert!(label.ends_with("gpj.exe"), "{label}");
     }
 }

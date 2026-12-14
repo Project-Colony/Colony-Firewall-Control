@@ -6,6 +6,27 @@ Open the GUI:
 colony-firewall
 ```
 
+In the app, `1` to `4` switch tabs. On the Prompts tab, `a` allows the top
+card's connection once and `d` blocks it once. `Shift+A` and `Shift+D` store
+an always-allow or always-block rule; they must be pressed twice within 3
+seconds on the same card (releasing Shift in between is fine), and they work
+only on a prompt that arrived while the window already had focus. For the
+prompt that raised the window, or one you switched back to, use the card's
+button. Held keys do not repeat an answer, and the verdict keys stay
+disarmed for a second after the window takes focus and after any other key
+press, so text typed for another window does not answer a prompt.
+
+A rule saved from a prompt's editor is named `user prompt <id>` by the
+daemon, so the name field is read-only there; rename the rule from the Rules
+tab afterwards. The Rules tab shows at most 200 rows (busiest first by
+default) and says how many matched; the search box reaches the rest, and
+`cfc rules list` lists them all. The editor will not change the program of a
+rule pinned to a sha256: add a new rule (`cfc rules add --exe ... --pin-hash`,
+or the app) and delete the old one. A stored protocol or action the editor
+does not offer (the legacy `other` protocol, an unset action) shows as
+"(not listed)", and Save sends it back unchanged. The Stats tab's Top apps
+table names each program by its full path.
+
 Or drive everything from the CLI:
 
 ```sh
@@ -32,6 +53,7 @@ cfc log --since 24h
 cfc log --exe firefox --action deny
 
 # Pause enforcement for a bounded window (the daemon auto-resumes).
+# --for takes at least 1s; leave it out for the daemon's default.
 # From the app or tray, Pause asks for an administrator password instead.
 sudo cfc pause --for 30m
 sudo cfc resume
@@ -54,13 +76,14 @@ or a daemon connection, so it also works over SSH or in a script.
 | who | read status, rules, logs, live view, prompts | answer prompts, add/edit/delete rules | pause, resume, import rules, Allow rules that name no program |
 |---|---|---|---|
 | root (`sudo cfc`) | yes | yes | yes |
-| the installed Colony Firewall app and tray, run by a `colony-firewall` group member | yes | yes | after an administrator password (polkit; asked for every pause or resume, kept a few minutes for the others) |
+| the installed Colony Firewall app and tray, run by a `colony-firewall` group member | yes | yes | after an administrator password (polkit; asked for every pause, resume and Allow that names no program); neither imports rules (use `sudo cfc rules import`) |
 | any other program of a group member, including `cfc` without sudo | yes | no | no |
 
 The daemon recognises the app and tray by the running image: it must be the
 installed, root-owned `/usr/bin/colony-firewall` or `colony-firewall-tray`,
 started normally (not traced, no seccomp filter, no library preloaded from
-your files). After an upgrade, restart both; until then they are read-only.
+your files or from a mount you made). After an upgrade, restart both; until
+then they are read-only.
 Details and limits are in [hardening](hardening.md).
 
 Executable rules require the canonical mapped target explicitly. An alias

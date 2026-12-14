@@ -23,7 +23,7 @@ pub const SLOT_GRACE_MS: i64 = 2_000;
 /// Floor for a prompt notification's expire timeout. A deadline that is
 /// already past still gets a brief, visible bubble rather than a 0ms
 /// ("never expire") or negative ("server default") timeout.
-pub const MIN_PROMPT_TIMEOUT_MS: u32 = 1_000;
+pub const MIN_PROMPT_TIMEOUT_MS: i32 = 1_000;
 
 /// Notification action keys. `default` is the freedesktop key invoked by
 /// clicking the notification body itself.
@@ -32,7 +32,8 @@ pub const KEY_ALLOW_ONCE: &str = "allow-once";
 pub const KEY_ALLOW: &str = "allow";
 pub const KEY_DENY: &str = "deny";
 pub const KEY_BLOCK: &str = "block";
-/// notify-rust reports dismissal/expiry as this pseudo-action key.
+/// Not a server key: [`crate::answers`] reports a closed bubble, or a wait
+/// that ended with no answer, as this key.
 pub const KEY_CLOSED: &str = "__closed";
 
 /// The pause durations offered by the submenu, as (label key, seconds). `0`
@@ -92,7 +93,7 @@ pub fn unreachable_hint(err: &ClientError) -> String {
         ClientError::SocketMissing { .. } => "hint_socket_missing",
         ClientError::PermissionDenied { .. } => "hint_permission_denied",
         ClientError::StaleSocket { .. } => "hint_stale_socket",
-        ClientError::Connect { .. } | ClientError::Transport(_) => "hint_connect_failed",
+        ClientError::Connect { .. } => "hint_connect_failed",
         ClientError::Denied(_) => "hint_read_only",
         ClientError::Rpc(_) | ClientError::StreamClosed => "hint_rpc_error",
     })
@@ -249,15 +250,43 @@ impl NotifyGate {
 }
 
 /// Whether the notification server can do per-prompt actionable
-/// notifications at all. Decided once at startup from
-/// `org.freedesktop.Notifications.GetCapabilities`; without "actions" the
-/// tray keeps the generic [`NotifyGate`]-driven count notification.
+/// notifications at all, from `org.freedesktop.Notifications.GetCapabilities`;
+/// without "actions" the tray keeps the generic [`NotifyGate`]-driven count
+/// notification.
 pub fn actions_supported(capabilities: &[String]) -> bool {
     capabilities.iter().any(|c| c == "actions")
 }
 
+/// What the tray knows about the notification server's buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notifications {
+    /// No server has answered GetCapabilities yet; the tray asks again.
+    Unknown,
+    /// The server has no "actions": the generic count notification.
+    Generic,
+    /// Per-prompt bubbles with buttons.
+    Actionable,
+}
+
+impl Notifications {
+    /// Takes one probe result, `None` when no server answered. The first
+    /// answer settles it for the run. Returns true when the tray should
+    /// subscribe to prompts now.
+    pub fn learn(&mut self, probe: Option<bool>) -> bool {
+        if *self != Self::Unknown {
+            return false;
+        }
+        *self = match probe {
+            None => Self::Unknown,
+            Some(false) => Self::Generic,
+            Some(true) => Self::Actionable,
+        };
+        *self == Self::Actionable
+    }
+}
+
 /// A pure description of one actionable prompt notification, mapped 1:1
-/// onto a notify-rust `Notification` by the tray.
+/// onto an [`crate::answers::Bubble`] by the tray.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptNotification {
     /// "<process> wants to connect" - the whole headline, so the bold
@@ -268,9 +297,10 @@ pub struct PromptNotification {
     /// [`body_markup`].
     pub body: String,
     /// Remaining time until the prompt's deadline, clamped to at least
-    /// [`MIN_PROMPT_TIMEOUT_MS`]. When it expires unanswered the daemon
+    /// [`MIN_PROMPT_TIMEOUT_MS`] and at most `i32::MAX`, the type of the
+    /// spec's `expire_timeout`. When it expires unanswered the daemon
     /// applies its timeout_action; the tray does nothing.
-    pub timeout_ms: u32,
+    pub timeout_ms: i32,
     /// Whether the persistent choices are offered. False when the prompt's
     /// executable cannot scope a rule - see
     /// [`cfc_client::convert::exe_is_rule_scopable`]. The case that bit: an
@@ -287,7 +317,7 @@ pub fn prompt_notification(ev: &proto::PromptEvent, now_unix_ms: i64) -> PromptN
         Some(p) => cfc_client::convert::process_display(p),
         None => t("notify_unknown_process").to_string(),
     };
-    let summary = t_fmt("notify_wants_to_connect", &[("name", &name)]);
+    let summary = t_fmt("notify_wants_to_connect", &[("name", &summary_safe(&name))]);
     let target = match ev.connection.as_ref() {
         Some(c) => {
             let ip = if c.dst_ip.is_empty() {
@@ -345,7 +375,7 @@ pub fn prompt_notification(ev: &proto::PromptEvent, now_unix_ms: i64) -> PromptN
         body.push_str(t("notify_undecided"));
     }
     let remaining = ev.deadline_unix_ms.saturating_sub(now_unix_ms);
-    let timeout_ms = remaining.clamp(i64::from(MIN_PROMPT_TIMEOUT_MS), i64::from(u32::MAX)) as u32;
+    let timeout_ms = remaining.clamp(i64::from(MIN_PROMPT_TIMEOUT_MS), i64::from(i32::MAX)) as i32;
     PromptNotification {
         summary,
         body: body_markup(&body),
@@ -419,6 +449,38 @@ pub fn verdict_for(
     }
 }
 
+/// The choice submitted for a button press. Only an answer the server sent
+/// to the tray alone may save a rule. A broadcast one may come from another
+/// program's relabelled copy of the bubble, so its persisted choices are
+/// applied once.
+pub fn answer_choice(pressed: PromptChoice, addressed: bool) -> PromptChoice {
+    match pressed {
+        PromptChoice::AllowAlways if !addressed => PromptChoice::AllowOnce,
+        PromptChoice::BlockAlways if !addressed => PromptChoice::DenyOnce,
+        other => other,
+    }
+}
+
+/// Said when a persisted choice was applied once (see [`answer_choice`]).
+pub fn answered_once(pressed: PromptChoice, exe: &str) -> String {
+    let key = match pressed {
+        PromptChoice::AllowAlways | PromptChoice::AllowOnce => "answered_once_allow",
+        PromptChoice::BlockAlways | PromptChoice::DenyOnce => "answered_once_block",
+    };
+    t_fmt(key, &[("name", &exe_display_name(exe))])
+}
+
+/// Whether `choice` asks for a standing rule that `exe` cannot scope (see
+/// [`cfc_client::convert::exe_is_rule_scopable`]). The bubble offers no such
+/// button, so only a server that invokes an action it was never given gets
+/// here, and the tray then submits nothing.
+pub fn rule_without_scope(choice: PromptChoice, exe: &str) -> bool {
+    matches!(
+        choice,
+        PromptChoice::AllowAlways | PromptChoice::BlockAlways
+    ) && !cfc_client::convert::exe_is_rule_scopable(exe)
+}
+
 /// Body of the brief confirmation after "Block app always" succeeded.
 pub fn block_confirmation(exe: &str) -> String {
     t_fmt("confirm_deny_always", &[("name", &exe_display_name(exe))])
@@ -448,22 +510,6 @@ pub fn allow_confirmation(exe: &str) -> String {
     t_fmt("confirm_allow_always", &[("name", &exe_display_name(exe))])
 }
 
-/// Said when a persisted choice fell back to a one-shot verdict because the
-/// prompt's executable cannot scope a rule (see [`verdict_for`]).
-///
-/// Distinct from [`rule_not_saved`], which is a rule that was asked for and
-/// failed: here no rule was ever requested, and announcing "Rule created"
-/// anyway - which is what keying the confirmation off the button pressed did -
-/// told the user a standing rule existed for a program the daemon could not
-/// even identify. The next prompt from it then looks like the firewall forgot.
-pub fn one_shot_fallback(choice: PromptChoice, exe: &str) -> String {
-    let key = match choice {
-        PromptChoice::AllowAlways | PromptChoice::AllowOnce => "fallback_allowed",
-        PromptChoice::BlockAlways | PromptChoice::DenyOnce => "fallback_denied",
-    };
-    t_fmt(key, &[("name", &exe_display_name(exe))])
-}
-
 /// The basename, for a message meant to be read at a glance.
 fn exe_display_name(exe: &str) -> String {
     cfc_client::convert::display_safe(
@@ -478,8 +524,8 @@ fn exe_display_name(exe: &str) -> String {
 /// The freedesktop spec lets a server that advertises `body-markup` read
 /// the body as a subset of HTML, and dunst and mako parse full Pango markup:
 /// a path segment like `<span alpha='1'>` hid the rest of the path right
-/// above "Always allow app". The summary is plain text by the spec and is
-/// left alone.
+/// above "Always allow app". The summary is plain text by the spec and gets
+/// [`summary_safe`] instead.
 ///
 /// ponytail: escaped whether or not the server advertises `body-markup`, so
 /// a server without it shows `&amp;` for a literal `&`. Only names that
@@ -490,6 +536,26 @@ pub fn body_markup(body: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Writes `<`, `>` and `&` in a program name as `\u{..}` escapes, the form
+/// [`cfc_client::convert::display_safe`] uses.
+///
+/// The summary is plain text by the spec, but some shells render it as rich
+/// text anyway (a Qt `Text` in its default AutoText format does), so a
+/// program named `firefox<span style="font-size:0px">-x` could hide part of
+/// its name there. Markup escaping would show a literal `&lt;` on every server
+/// that follows the spec; this form reads the same on both.
+fn summary_safe(name: &str) -> String {
+    let mut safe = String::with_capacity(name.len());
+    for character in name.chars() {
+        if matches!(character, '<' | '>' | '&') {
+            safe.extend(character.escape_unicode());
+        } else {
+            safe.push(character);
+        }
+    }
+    safe
+}
+
 /// One actionable prompt bubble the tray counts against
 /// [`MAX_ACTIONABLE_NOTIFICATIONS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -498,6 +564,29 @@ pub struct Slot {
     pub deadline_unix_ms: i64,
     /// The notification server's id for the bubble, once it is shown.
     pub server_id: Option<u32>,
+    /// Which bubble holds the slot. The daemon sends a still-pending prompt
+    /// again after a reconnect, and the old bubble's late answer must not
+    /// free the slot of the new one.
+    pub serial: u64,
+}
+
+/// Frees `prompt_id`'s slot when bubble `serial` holds it. False when the
+/// slot is gone (expired, or dropped with the prompt stream) or belongs to a
+/// newer bubble of the same prompt; that answer is then not submitted.
+pub fn take_slot(active: &mut HashMap<String, Slot>, prompt_id: &str, serial: u64) -> bool {
+    let held = active
+        .get(prompt_id)
+        .is_some_and(|slot| slot.serial == serial);
+    if held {
+        active.remove(prompt_id);
+    }
+    held
+}
+
+/// Whether a prompt with this deadline is over, [`SLOT_GRACE_MS`] included.
+/// A deadline of 0 (none attached) never passes.
+pub fn past_deadline(deadline_unix_ms: i64, now_unix_ms: i64) -> bool {
+    deadline_unix_ms > 0 && now_unix_ms > deadline_unix_ms.saturating_add(SLOT_GRACE_MS)
 }
 
 /// Frees the slots of prompts the daemon has already decided, and returns
@@ -511,8 +600,7 @@ pub struct Slot {
 pub fn reclaim_expired(active: &mut HashMap<String, Slot>, now_unix_ms: i64) -> Vec<u32> {
     let mut close = Vec::new();
     active.retain(|_, slot| {
-        let expired = slot.deadline_unix_ms > 0
-            && now_unix_ms > slot.deadline_unix_ms.saturating_add(SLOT_GRACE_MS);
+        let expired = past_deadline(slot.deadline_unix_ms, now_unix_ms);
         if expired {
             close.extend(slot.server_id);
         }
@@ -551,9 +639,8 @@ pub fn overflow_body(count: u64) -> String {
     } else {
         "overflow_many"
     };
-    // Not "open Colony Firewall to answer": a window opened now does not
-    // receive prompts that are already pending, only one already running
-    // has them.
+    // A window opened now can answer them too: the daemon sends a newly
+    // subscribed app the pending prompts it may answer.
     t_fmt(key, &[("count", &count.to_string())])
 }
 
@@ -939,6 +1026,7 @@ mod tests {
         let slot = |deadline_unix_ms, server_id| Slot {
             deadline_unix_ms,
             server_id,
+            serial: 0,
         };
         let mut active = HashMap::from([
             ("expired".to_string(), slot(1_000, Some(7))),
@@ -956,6 +1044,29 @@ mod tests {
             PromptPresentation::Actionable,
             "a freed slot takes the next prompt"
         );
+    }
+
+    #[test]
+    fn a_deadline_passes_after_the_grace_and_zero_never_does() {
+        assert!(!past_deadline(1_000, 1_000 + SLOT_GRACE_MS));
+        assert!(past_deadline(1_000, 1_000 + SLOT_GRACE_MS + 1));
+        assert!(!past_deadline(0, i64::MAX));
+    }
+
+    #[test]
+    fn a_late_answer_frees_only_its_own_bubble_slot() {
+        let slot = |serial| Slot {
+            deadline_unix_ms: 0,
+            server_id: Some(1),
+            serial,
+        };
+        // The prompt came back after a reconnect and has a new bubble (2).
+        let mut active = HashMap::from([("p".to_string(), slot(2))]);
+        assert!(!take_slot(&mut active, "p", 1), "the old bubble's answer");
+        assert!(active.contains_key("p"), "the new bubble keeps its slot");
+        assert!(!take_slot(&mut active, "gone", 2));
+        assert!(take_slot(&mut active, "p", 2));
+        assert!(active.is_empty());
     }
 
     #[test]
@@ -981,6 +1092,27 @@ mod tests {
         );
         let n = prompt_notification(&prompt_event("/tmp/\u{202e}fdp.sh", "", "1.2.3.4", 0), 0);
         assert!(n.summary.is_ascii() && n.body.is_ascii(), "{}", n.body);
+    }
+
+    #[test]
+    fn the_summary_carries_no_markup_from_the_program_name() {
+        let n = prompt_notification(
+            &prompt_event(
+                "/home/u/firefox<span style=\"font-size:0px\">-x",
+                "",
+                "1.2.3.4",
+                0,
+            ),
+            0,
+        );
+        assert_eq!(
+            n.summary,
+            "firefox\\u{3c}span style=\"font-size:0px\"\\u{3e}-x wants to connect"
+        );
+        let n = prompt_notification(&prompt_event("/opt/AT&T/sync", "", "1.2.3.4", 0), 0);
+        assert_eq!(n.summary, "sync wants to connect");
+        let n = prompt_notification(&prompt_event("/opt/x/AT&#8238;T", "", "1.2.3.4", 0), 0);
+        assert!(!n.summary.contains('&'), "{}", n.summary);
     }
 
     #[test]
@@ -1021,9 +1153,10 @@ mod tests {
             let n = prompt_notification(&prompt_event("/x", "h", "", deadline), now);
             assert_eq!(n.timeout_ms, MIN_PROMPT_TIMEOUT_MS, "deadline {deadline}");
         }
-        // And an absurdly far deadline still fits the u32 the server takes.
+        // And an absurdly far deadline still fits the i32 the server takes,
+        // instead of wrapping to a negative "server default".
         let n = prompt_notification(&prompt_event("/x", "h", "", i64::MAX), now);
-        assert_eq!(n.timeout_ms, u32::MAX);
+        assert_eq!(n.timeout_ms, i32::MAX);
     }
 
     // --- choice -> verdict mapping ------------------------------------------
@@ -1140,9 +1273,27 @@ mod tests {
     fn overflow_body_counts_and_pluralizes() {
         assert!(overflow_body(1).starts_with("1 more connection waiting."));
         assert!(overflow_body(4).starts_with("4 more connections waiting."));
+        // The button opens the app, which now gets the pending prompts.
+        assert!(overflow_body(2).contains("Open Colony Firewall to answer them"));
     }
 
     // --- capability fallback -------------------------------------------------
+
+    #[test]
+    fn the_first_server_to_answer_settles_the_strategy() {
+        let mut n = Notifications::Unknown;
+        assert!(!n.learn(None), "no server yet: keep asking");
+        assert_eq!(n, Notifications::Unknown);
+        assert!(n.learn(Some(true)), "a late server with actions");
+        assert_eq!(n, Notifications::Actionable);
+        assert!(!n.learn(Some(true)), "subscribed once only");
+
+        let mut n = Notifications::Unknown;
+        assert!(!n.learn(Some(false)));
+        assert_eq!(n, Notifications::Generic);
+        assert!(!n.learn(Some(true)), "an answer without actions is final");
+        assert_eq!(n, Notifications::Generic);
+    }
 
     #[test]
     fn actionable_mode_requires_the_actions_capability() {
@@ -1202,25 +1353,66 @@ mod tests {
             assert_eq!(scope.unwrap().exe_path, "/usr/bin/curl");
         }
 
-        /// The degraded verdict's message must never read as the confirmation
-        /// it replaces. The tray announced "Rule created: allow <unknown>
-        /// always" for a click that submitted no scope at all - and the user,
-        /// prompted again by the very next connection, concluded the firewall
-        /// forgot.
+        /// The relabelling route: another program re-posts the tray's bubble
+        /// under the same id with "allow" behind the "Deny" label, and a
+        /// server that broadcasts clicks hands the tray "allow". Such a click
+        /// must not become a standing rule.
         #[test]
-        fn the_fallback_message_does_not_claim_a_rule() {
-            for choice in [PromptChoice::AllowAlways, PromptChoice::BlockAlways] {
-                let m = one_shot_fallback(choice, cfc_client::convert::UNKNOWN_EXE);
-                assert!(
-                    !m.to_lowercase().contains("rule created"),
-                    "must not be mistakable for a confirmation: {m}"
-                );
-                assert!(m.contains("asked again"), "{m}");
-                assert!(m.contains(cfc_client::convert::UNKNOWN_EXE), "{m}");
+        fn only_an_addressed_answer_saves_a_rule() {
+            for pressed in [
+                PromptChoice::AllowOnce,
+                PromptChoice::AllowAlways,
+                PromptChoice::DenyOnce,
+                PromptChoice::BlockAlways,
+            ] {
+                assert_eq!(answer_choice(pressed, true), pressed);
             }
-            // The verb matches the verdict that actually applied.
-            assert!(one_shot_fallback(PromptChoice::AllowAlways, "curl").contains("Allowed"));
-            assert!(one_shot_fallback(PromptChoice::BlockAlways, "curl").contains("Denied"));
+            assert_eq!(
+                answer_choice(PromptChoice::AllowAlways, false),
+                PromptChoice::AllowOnce
+            );
+            assert_eq!(
+                answer_choice(PromptChoice::BlockAlways, false),
+                PromptChoice::DenyOnce
+            );
+            assert_eq!(
+                answer_choice(PromptChoice::AllowOnce, false),
+                PromptChoice::AllowOnce
+            );
+            assert_eq!(
+                answer_choice(PromptChoice::DenyOnce, false),
+                PromptChoice::DenyOnce
+            );
+
+            let m = answered_once(PromptChoice::AllowAlways, "/usr/bin/curl");
+            assert!(m.starts_with("Allowed once"), "{m}");
+            assert!(m.contains("allow curl always"), "{m}");
+            assert!(!m.to_lowercase().contains("rule created"), "{m}");
+            let m = answered_once(PromptChoice::BlockAlways, "/usr/bin/curl");
+            assert!(m.starts_with("Denied once"), "{m}");
+        }
+
+        /// A persisted choice for an exe that cannot scope a rule is not
+        /// submitted at all: an empty exe_path would be a rule for every
+        /// program on the machine.
+        #[test]
+        fn a_persisted_choice_needs_an_exe_that_scopes_a_rule() {
+            for exe in ["", cfc_client::convert::UNKNOWN_EXE, "curl"] {
+                for choice in [PromptChoice::AllowAlways, PromptChoice::BlockAlways] {
+                    assert!(rule_without_scope(choice, exe), "{choice:?} {exe:?}");
+                }
+                for choice in [PromptChoice::AllowOnce, PromptChoice::DenyOnce] {
+                    assert!(!rule_without_scope(choice, exe), "{choice:?} {exe:?}");
+                }
+            }
+            assert!(!rule_without_scope(
+                PromptChoice::AllowAlways,
+                "/usr/bin/curl"
+            ));
+            assert!(!rule_without_scope(
+                PromptChoice::BlockAlways,
+                "/usr/bin/curl"
+            ));
         }
     }
 }

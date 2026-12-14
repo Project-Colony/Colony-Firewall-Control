@@ -13,8 +13,8 @@
 //! verdicting, so a single unanswered prompt no longer stalls every flow
 //! behind it. Repeat SYNs and parallel connections of the same flow attach
 //! to the already-outstanding prompt instead of re-prompting -- up to
-//! [`MAX_PACKETS_PER_PROMPT`] of them; past that, extra packets take the
-//! prompt's fallback verdict rather than a kernel queue slot.
+//! [`MAX_PACKETS_PER_PROMPT`] of them; past that, extra packets are refused
+//! rather than given a kernel queue slot (see [`overflow_refusal`]).
 //!
 //! Channel topology:
 //!
@@ -55,13 +55,15 @@
 //! rather than inferred from the shape of a distribution, which is how this
 //! path has been misread before.
 //!
-//! It remains a far better trade than a minute and a half on every restart,
-//! and the fast path takes the whole round trip away for a process a lasting
-//! rule allows. If `nfq` ever exposes the netlink fd, move the idle wait to
-//! a `poll()` on it: that buys back the added latency *and* keeps the
-//! bounded stop.
+//! It remains a far better trade than a minute and a half on every restart.
+//! Every intercepted flow pays it, including one from a process a lasting
+//! rule allows: Fast Allow, which kept such processes out of the queue, has
+//! been off since 0.7.0 and is gone. If `nfq` ever exposes the netlink fd,
+//! move the idle wait to a `poll()` on it: that buys back the added latency
+//! *and* keeps the bounded stop.
 
 use crate::config::NfqConfig;
+use crate::confinement;
 use crate::decision::{Decision, Engine};
 use crate::dns::DnsCache;
 use crate::ipc::EventSink;
@@ -78,14 +80,18 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, trace, warn};
 
 /// Consecutive hard `recv` errors tolerated before the worker gives up and
-/// the daemon exits non-zero (transient errors reset the count).
+/// the daemon exits non-zero. Only a received packet resets the count.
 const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 100;
+
+/// How often a stale verdict ack is logged at info: the first one, then every
+/// this many. See [`Worker::note_stale_verdict`].
+const STALE_VERDICT_LOG_EVERY: u64 = 256;
 
 /// Backoff after a hard `recv` error, so a permanently broken socket drains
 /// the error budget over ~25s instead of spinning a core.
@@ -126,10 +132,43 @@ const MAX_PARKED_PROMPTS: usize = 512;
 /// or a couple of parallel connections - and it is chosen against the
 /// queue: one prompt pins at most 4 of 4096 slots, and even all 512
 /// prompts at this cap pin 2048, half the default queue, so parked packets
-/// can never starve live ones. Overflow takes the prompt's fallback
-/// instead of a slot; a dropped SYN is retransmitted, and the retry lands
-/// on whatever the answer produced.
+/// can never starve live ones. Overflow is refused instead of given a slot
+/// ([`overflow_refusal`]); a dropped SYN is retransmitted, and the retry
+/// lands on whatever the answer produced.
 const MAX_PACKETS_PER_PROMPT: usize = 4;
+
+/// How many of the [`MAX_PARKED_PROMPTS`] one owner uid may hold.
+///
+/// Without a share, one user's flood (a scan, a torrent client, a loop over
+/// distinct ports) filled the whole backlog, and every other user's new
+/// flows were refused without a prompt until those prompts timed out. A
+/// quarter keeps one uid from silencing the others while leaving a single
+/// desktop user far more open prompts than anyone answers. Flows with no
+/// known uid share one bucket.
+const MAX_PARKED_PROMPTS_PER_UID: usize = MAX_PARKED_PROMPTS / 4;
+
+/// The verdict for a packet that cannot park while a prompt may be on
+/// screen: a prompt at its packet cap, the backlog at its cap, an owner at
+/// its share, or a router whose channel is full.
+///
+/// Always Deny, never the configured policy. `no_ui_action` answers "nobody
+/// can be asked" and `timeout_action` answers "nobody answered", and an
+/// operator may set either to Allow. Neither is true here: a user may be
+/// looking at the prompt for this very flow, and an Allow here would let a
+/// program's fifth parallel connection through before the user answered for
+/// the first four.
+fn overflow_refusal() -> Verdict {
+    Verdict::from_policy(Action::Deny)
+}
+
+/// How long a fileless socket's 5-tuple whose owner the search did not find
+/// is not searched again. Covers a SYN's retransmits (1, 3, 7, 15 and 31 s
+/// after it) and kernel WireGuard's handshake retries every 5 s.
+const UNOWNED_TTL: Duration = Duration::from_secs(60);
+const UNOWNED_CAP: usize = 1024;
+
+/// A flow's protocol, local address and port, remote address and port.
+type SocketTuple = (Protocol, IpAddr, u16, IpAddr, u16);
 
 /// `NF_INET_LOCAL_IN` - a packet addressed to this machine.
 const NF_INET_LOCAL_IN: u8 = 1;
@@ -167,9 +206,7 @@ fn direction_for_hook(hook: u8) -> Direction {
 /// differences are compared, so occasional NTP steps are harmless at the
 /// minute-scale staleness threshold.
 pub fn unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
+    chrono::Utc::now().timestamp_millis()
 }
 
 pub type PromptTx = mpsc::Sender<PromptRequest>;
@@ -222,22 +259,85 @@ impl ObservedConnection {
     }
 }
 
-/// Logs a refusal to the journal, then publishes to the bounded, lossy live
-/// feed.
-pub fn publish_observation(tx: &broadcast::Sender<ObservedConnection>, obs: ObservedConnection) {
-    if obs.verdict.action != Action::Allow {
-        info!(
-            action = ?obs.verdict.action,
-            source = crate::convert::verdict_source_db_str(&obs.verdict.source),
-            exe = ?obs.process.exe,
-            pid = obs.process.pid,
-            uid = ?obs.process.uid,
-            dst = %format_args!("{}:{}", obs.connection.dst_ip, obs.connection.dst_port),
-            undecided_rule = ?obs.undecided,
+/// The "connection blocked" journal line for one refusal, at `$level`.
+macro_rules! refusal_line {
+    ($level:ident, $obs:expr) => {
+        $level!(
+            action = ?$obs.verdict.action,
+            source = crate::convert::verdict_source_db_str(&$obs.verdict.source),
+            exe = ?$obs.process.exe,
+            pid = $obs.process.pid,
+            uid = ?$obs.process.uid,
+            dst = %format_args!("{}:{}", $obs.connection.dst_ip, $obs.connection.dst_port),
+            undecided_rule = ?$obs.undecided,
             "connection blocked"
-        );
+        )
+    };
+}
+
+/// "connection blocked" lines written at info per [`REFUSAL_LOG_WINDOW`].
+///
+/// Each line is a synchronous write to journald from the only datapath
+/// thread, and a remote scan against the inbound chain or a local loop
+/// against a Deny rule chooses how many there are. Past the budget a
+/// refusal is logged at debug and counted, and one summary line per window
+/// says how many. 20 a second is about 600 per 30 s, far under journald's
+/// default per-unit limit of 10000, so a flood can no longer push the
+/// control-plane audit lines ("rule upserted", "authorized") out of the
+/// journal. Every refusal is still queued for the event log; rows a full
+/// queue could not take are counted in EventSink's own "events were not
+/// persisted" warning.
+const REFUSAL_LINES_PER_WINDOW: u32 = 20;
+const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(1);
+
+/// The worker's budget for "connection blocked" lines; see
+/// [`REFUSAL_LINES_PER_WINDOW`]. Owned by the worker thread, so no lock.
+#[derive(Debug)]
+struct RefusalLog {
+    window_start: Instant,
+    logged: u32,
+    suppressed: u64,
+}
+
+impl RefusalLog {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            logged: 0,
+            suppressed: 0,
+        }
     }
-    let _ = tx.send(obs);
+
+    /// Whether this refusal gets its own info line.
+    fn admit(&mut self, now: Instant) -> bool {
+        self.roll(now);
+        if self.logged < REFUSAL_LINES_PER_WINDOW {
+            self.logged += 1;
+            true
+        } else {
+            self.suppressed += 1;
+            false
+        }
+    }
+
+    /// Closes the window once it has run its length, writing the summary
+    /// line if anything was held back. Returns how many were. Called on
+    /// every loop turn too, so the summary comes out when a flood stops.
+    fn roll(&mut self, now: Instant) -> u64 {
+        if now.saturating_duration_since(self.window_start) < REFUSAL_LOG_WINDOW {
+            return 0;
+        }
+        let suppressed = std::mem::take(&mut self.suppressed);
+        if suppressed > 0 {
+            info!(
+                suppressed,
+                "connection blocked: {suppressed} more refused packets were counted but not logged one by one (journal budget); each was queued for the event log, and rows the queue could not take are reported as \"events were not persisted\""
+            );
+        }
+        self.window_start = now;
+        self.logged = 0;
+        suppressed
+    }
 }
 
 fn prompt_session_seed() -> u64 {
@@ -373,10 +473,6 @@ pub fn spawn(
     events: EventSink,
     dns_cache: DnsCache,
 ) -> anyhow::Result<NfqHandles> {
-    anyhow::ensure!(
-        !cfg.fail_open,
-        "NFQUEUE fail_open bypasses mandatory verdict auditing"
-    );
     // Interface metadata, rather than destination addresses, includes every
     // local host address routed over lo. A missing index cannot grant access.
     // SAFETY: the C string is terminated and valid for this read-only query.
@@ -418,20 +514,25 @@ pub fn spawn(
             "setting NFQUEUE max length failed (older kernel?): {e}"
         );
     }
-    if let Err(e) = queue.set_fail_open(queue_num, cfg.fail_open) {
-        warn!(
-            fail_open = cfg.fail_open,
-            "setting NFQUEUE fail-open failed (older kernel?): {e}"
-        );
+    // Fail-closed, always: config refuses `fail_open = true` at load, and
+    // this asks the kernel for the same thing whatever `cfg` holds.
+    if let Err(e) = queue.set_fail_open(queue_num, false) {
+        warn!("clearing NFQUEUE fail-open failed (older kernel?): {e}");
     }
-    if let Err(e) = queue.set_recv_uid_gid(queue_num, true) {
-        warn!("enabling NFQUEUE uid/gid reporting failed (older kernel?): {e}");
-    }
+    // Recorded, not only logged: once the kernel reports socket owners, a
+    // packet without one comes from a socket that has no file, and a failed
+    // owner search for it is not repeated (see `handle_packet`).
+    let uid_reported = match queue.set_recv_uid_gid(queue_num, true) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!("enabling NFQUEUE uid/gid reporting failed (older kernel?): {e}");
+            false
+        }
+    };
 
     info!(
         queue_num,
         queue_max_len = cfg.queue_max_len,
-        fail_open = cfg.fail_open,
         "NFQUEUE bound, entering recv loop"
     );
 
@@ -444,6 +545,7 @@ pub fn spawn(
     let worker = Worker {
         queue,
         loopback_ifindex,
+        uid_reported,
         engine,
         rejecter,
         prompt_tx,
@@ -452,12 +554,15 @@ pub fn spawn(
         stats,
         events,
         dns: Box::new(dns_cache),
-        resolver: Box::new(ProcfsResolver),
+        resolver: Box::new(ProcfsResolver::default()),
         waiters: HashMap::new(),
         pending_flows: HashMap::new(),
         next_prompt_id: prompt_session_seed(),
         verdict_channel_open: true,
         tuning: Tuning::default(),
+        stale_verdicts: 0,
+        refusal_log: RefusalLog::new(Instant::now()),
+        unowned: unowned_cache(),
         stop: stop.clone(),
         last_activity: last_activity.clone(),
     };
@@ -477,9 +582,16 @@ pub fn spawn(
 }
 
 /// Identity of a flow for prompt dedup: one outstanding prompt per
-/// (UID, executable image, destination, protocol). The source port is deliberately not
-/// part of the key so SYN retransmits *and* parallel connections from the
-/// same app to the same destination share a single prompt.
+/// (UID, process, executable image, destination, protocol). The source port
+/// is deliberately not part of the key so SYN retransmits *and* parallel
+/// connections from one process to the same destination share a single
+/// prompt.
+///
+/// The process (pid and start time) is part of the key because the prompt
+/// shows one process: its command line, working directory and pid. A user's
+/// answer is released to every packet parked on the prompt, so a packet
+/// from another process of the same image, which the user never saw, must
+/// not park there. Another process gets its own prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FlowKey {
     origin: FlowOrigin,
@@ -489,40 +601,53 @@ struct FlowKey {
     protocol: Protocol,
 }
 
-/// Only a known image may share a prompt; uncertain identities never do.
+/// Only one process of a known image may share a prompt; uncertain
+/// identities never do.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum FlowOrigin {
-    /// `sha256` is `None` only for a root-sealed path.
+    /// `sha256` is `None` only for a confirmed root-sealed path. `started_at`
+    /// tells a reused pid from the process the prompt showed.
     Exe {
         path: PathBuf,
         sha256: Option<String>,
+        pid: u32,
+        started_at: chrono::DateTime<chrono::Utc>,
     },
     Unattributed(uuid::Uuid),
 }
 
 impl FlowKey {
     fn for_flow(conn: &Connection, proc: &Process) -> Self {
-        let origin = match (&proc.sha256, proc.exe_is_known(), proc.uid) {
-            (Some(sha256), true, Some(_)) => FlowOrigin::Exe {
+        let origin = match (&proc.sha256, proc.exe_is_known(), proc.uid, proc.started_at) {
+            (Some(sha256), true, Some(_), Some(started_at)) => FlowOrigin::Exe {
                 path: proc.exe.clone(),
                 sha256: Some(sha256.clone()),
+                pid: proc.pid,
+                started_at,
             },
             // Images over 64 MiB (Chromium, Electron, VS Code) have no
-            // digest. A root-sealed path still names one image only root can
-            // change, and the resolver publishes it only when it names the
-            // mapped file here, which is why a standing Allow for it is
-            // path-only. Without this every packet, retransmits included,
-            // opened its own prompt.
-            (None, true, Some(_))
-                if cfc_core::exe_path::is_root_sealed(&proc.exe).unwrap_or(false) =>
+            // digest. A root-sealed image (on a mount no user made) still
+            // names one file only root can change, which is why a standing
+            // Allow for it is path-only - but only when the path is
+            // confirmed to name the mapped file here. A process in another
+            // mount namespace can report a host path that names a different
+            // file in its own. Without this every packet, retransmits
+            // included, opened its own prompt. The test is the prompt
+            // binding's, so the two agree on which paths identify an image.
+            (None, true, Some(_), Some(started_at))
+                if proc.exe_confirmed
+                    && cfc_core::exe_path::is_root_sealed_image(&proc.exe).unwrap_or(false) =>
             {
                 FlowOrigin::Exe {
                     path: proc.exe.clone(),
                     sha256: None,
+                    pid: proc.pid,
+                    started_at,
                 }
             }
-            // Neither a PID nor a path identifies an unknown execution.
-            // Such packets must receive independent authorization.
+            // Neither a PID without its start time nor a path identifies an
+            // unknown execution. Such packets must receive independent
+            // authorization.
             _ => FlowOrigin::Unattributed(uuid::Uuid::new_v4()),
         };
         Self {
@@ -588,6 +713,9 @@ impl Default for Tuning {
 struct Worker<Q: PacketQueue> {
     queue: Q,
     loopback_ifindex: u32,
+    /// The kernel accepted NFQA_CFG_F_UID_GID at bind time, so NFQA_UID is
+    /// absent only for a socket with no file. See [`PacketMeta::uid_reported`].
+    uid_reported: bool,
     engine: Engine,
     /// Injects the TCP RST / ICMP port-unreachable that makes
     /// [`Action::Reject`] differ from [`Action::Deny`]. Inert (drop-only)
@@ -611,6 +739,12 @@ struct Worker<Q: PacketQueue> {
     /// which would turn the idle wait into a busy loop.
     verdict_channel_open: bool,
     tuning: Tuning,
+    /// Verdicts the kernel answered with ENOENT; see
+    /// [`Worker::note_stale_verdict`].
+    stale_verdicts: u64,
+    refusal_log: RefusalLog,
+    /// Fileless sockets whose owner was not found; see [`handle_packet`].
+    unowned: std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>>,
     /// Set by main's shutdown path; observed at the top of every iteration.
     stop: Arc<AtomicBool>,
     /// Watchdog liveness cell shared with main's heartbeat task: the
@@ -646,6 +780,7 @@ impl<Q: PacketQueue> Worker<Q> {
             // Watchdog heartbeat source: one stamp per iteration. main's
             // heartbeat task withholds WATCHDOG=1 once this goes stale.
             self.stamp_activity();
+            self.refusal_log.roll(Instant::now());
             self.drain_verdicts()?;
 
             match self.queue.recv() {
@@ -656,6 +791,10 @@ impl<Q: PacketQueue> Worker<Q> {
                 // No packet ready: spend the beat waiting for a verdict.
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.idle_wait()?,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                // The kernel's answer to a verdict for a packet it no longer
+                // holds. Not a socket failure: no backoff, and the error
+                // budget is neither spent nor reset.
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => self.note_stale_verdict(),
                 Err(e) => {
                     consecutive_errors += 1;
                     error!("NFQUEUE recv error ({consecutive_errors} consecutive): {e}");
@@ -667,6 +806,32 @@ impl<Q: PacketQueue> Worker<Q> {
                     std::thread::sleep(self.tuning.error_backoff);
                 }
             }
+        }
+    }
+
+    /// Counts a verdict the kernel answered with ENOENT.
+    ///
+    /// nfq sends verdicts without NLM_F_ACK, but the kernel acks every
+    /// verdict that fails, and `nfqnl_recv_verdict` fails with ENOENT when the
+    /// packet id is gone. That happens when the kernel flushed its queue
+    /// entries without a verdict: a base chain was deleted (`systemctl reload
+    /// colony-firewall-nft`, a firewalld reload) or a parked packet's device
+    /// went down. The packet was already dropped, so nothing here can open a
+    /// flow. A recv on a netlink socket has no other source of ENOENT. Logged
+    /// at info on the first one and every [`STALE_VERDICT_LOG_EVERY`] after
+    /// it, so a real packet-id bug stays visible without a line per packet.
+    fn note_stale_verdict(&mut self) {
+        self.stale_verdicts += 1;
+        if self.stale_verdicts == 1 || self.stale_verdicts.is_multiple_of(STALE_VERDICT_LOG_EVERY) {
+            info!(
+                total = self.stale_verdicts,
+                "verdict for a packet the kernel no longer held (a ruleset reload or a device going down flushed it)"
+            );
+        } else {
+            debug!(
+                total = self.stale_verdicts,
+                "verdict for a packet the kernel already dropped"
+            );
         }
     }
 
@@ -763,10 +928,7 @@ impl<Q: PacketQueue> Worker<Q> {
                 // Deny. A user's own answer stands.
                 Decision::Resolved(current)
                     if matches!(current.source, VerdictSource::Rule(_))
-                        && matches!(
-                            pv.verdict.source,
-                            VerdictSource::DefaultPolicy | VerdictSource::Timeout
-                        ) =>
+                        && pv.verdict.source == VerdictSource::DefaultPolicy =>
                 {
                     current
                 }
@@ -798,6 +960,7 @@ impl<Q: PacketQueue> Worker<Q> {
     fn handle_message(&mut self, msg: Q::Msg) -> anyhow::Result<()> {
         let meta = PacketMeta {
             uid: msg.uid(),
+            uid_reported: self.uid_reported,
             gid: msg.gid(),
             direction: direction_for_hook(msg.hook()),
             loopback: msg.hook() == NF_INET_LOCAL_OUT
@@ -809,6 +972,7 @@ impl<Q: PacketQueue> Worker<Q> {
             stats: &self.stats,
             dns: self.dns.as_ref(),
             resolver: self.resolver.as_ref(),
+            unowned: &self.unowned,
         };
         match handle_packet(msg.payload(), &meta, &deps) {
             PacketOutcome::Silent(verdict) => self.send_verdict(msg, verdict),
@@ -816,13 +980,14 @@ impl<Q: PacketQueue> Worker<Q> {
                 connection,
                 process,
                 verdict,
+                undecided,
             } => self.deliver(
                 msg,
                 ObservedConnection {
                     connection,
                     process,
                     verdict,
-                    undecided: None,
+                    undecided,
                 },
             ),
             PacketOutcome::Prompt {
@@ -836,8 +1001,9 @@ impl<Q: PacketQueue> Worker<Q> {
 
     /// Parks a packet awaiting a user verdict. If the flow already has an
     /// outstanding prompt the packet rides it; otherwise a new prompt is
-    /// dispatched to the router. If the router can't take it (channel full
-    /// or closed), the fallback applies immediately.
+    /// dispatched to the router. A packet that cannot park is answered now:
+    /// with [`overflow_refusal`] while a prompt may be on screen, or with
+    /// `fallback` (`no_ui_action`) when the router is gone.
     fn park_for_prompt(
         &mut self,
         msg: Q::Msg,
@@ -856,15 +1022,20 @@ impl<Q: PacketQueue> Worker<Q> {
                 // parked here keeps a kernel queue slot until the verdict,
                 // so an unbounded ride let one unanswered prompt fill the
                 // queue and blackhole every new flow on the machine. Past
-                // the cap, overflow takes the same path as every other
-                // packet that cannot park.
+                // the cap, overflow is refused.
                 if pending.packets.len() >= MAX_PACKETS_PER_PROMPT {
                     trace!(
                         prompt_id,
                         parked = pending.packets.len(),
-                        "prompt already holds its packet cap; applying the fallback"
+                        "prompt already holds its packet cap; refusing the overflow"
                     );
-                    return self.deliver_fallback(msg, connection, process, fallback, undecided);
+                    return self.deliver_unparked(
+                        msg,
+                        connection,
+                        process,
+                        overflow_refusal(),
+                        undecided,
+                    );
                 }
                 trace!(
                     prompt_id,
@@ -897,16 +1068,29 @@ impl<Q: PacketQueue> Worker<Q> {
         // answers bubbles - a torrent client reaching for peers, a scan -
         // reaches that in seconds.
         //
-        // Over the cap, take the same branch as a saturated router below:
-        // apply `fallback`, which is the configured `no_ui_action`. That is
-        // fail-closed on every shipped profile, and it replaces an
-        // out-of-memory path with a verdict.
+        // Over the cap, refuse, like a saturated router below. That
+        // replaces an out-of-memory path with a verdict.
         if self.waiters.len() >= MAX_PARKED_PROMPTS {
             trace!(
                 parked = self.waiters.len(),
-                "prompt backlog at its cap; applying the fallback rather than parking"
+                "prompt backlog at its cap; refusing rather than parking"
             );
-            return self.deliver_fallback(msg, connection, process, fallback, undecided);
+            return self.deliver_unparked(msg, connection, process, overflow_refusal(), undecided);
+        }
+        // A linear count: at most 512 entries, and only when a new prompt
+        // would open.
+        let owned = self
+            .waiters
+            .values()
+            .filter(|p| p.flow.uid == flow.uid)
+            .count();
+        if owned >= MAX_PARKED_PROMPTS_PER_UID {
+            trace!(
+                uid = ?flow.uid,
+                parked = owned,
+                "this owner holds its share of the prompt backlog; refusing rather than parking"
+            );
+            return self.deliver_unparked(msg, connection, process, overflow_refusal(), undecided);
         }
 
         let prompt_id = self.next_prompt_id;
@@ -936,30 +1120,40 @@ impl<Q: PacketQueue> Worker<Q> {
                     },
                 );
             }
-            Err(e) => {
-                // Router saturated or gone: apply the default policy now
-                // rather than stranding the packet.
-                trace!("prompt channel unavailable ({e}); applying fallback");
-                return self.deliver_fallback(msg, connection, process, fallback, undecided);
+            // Saturated: the router is alive and a UI may be answering.
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                trace!("prompt channel full; refusing rather than parking");
+                return self.deliver_unparked(
+                    msg,
+                    connection,
+                    process,
+                    overflow_refusal(),
+                    undecided,
+                );
+            }
+            // Gone: nobody can be asked, which is what `no_ui_action` is for.
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                trace!("prompt router gone; applying no_ui_action");
+                return self.deliver_unparked(msg, connection, process, fallback, undecided);
             }
         }
         Ok(())
     }
 
-    /// Answers a packet with the prompt fallback right now, with everything
-    /// a resolved prompt would have produced: the verdict, the stats count
+    /// Answers a packet that cannot park right now, with everything a
+    /// resolved prompt would have produced: the verdict, the stats count
     /// and the feed entry. Every path that cannot park - a prompt at its
-    /// packet cap, the prompt backlog at its cap, a saturated or vanished
-    /// router - comes through here, because the backlog-cap branch once
-    /// applied only the verdict: the flood it existed for was denied with
-    /// nothing in the stats, nothing in the feed, and only a trace line to
-    /// say so.
-    fn deliver_fallback(
+    /// packet cap, the prompt backlog or an owner's share of it at its cap,
+    /// a saturated or vanished router - comes through here, because the
+    /// backlog-cap branch once applied only the verdict: the flood it
+    /// existed for was denied with nothing in the stats, nothing in the
+    /// feed, and only a trace line to say so.
+    fn deliver_unparked(
         &mut self,
         msg: Q::Msg,
         connection: Connection,
         process: Process,
-        fallback: Verdict,
+        verdict: Verdict,
         undecided: Option<uuid::Uuid>,
     ) -> anyhow::Result<()> {
         self.deliver(
@@ -967,7 +1161,7 @@ impl<Q: PacketQueue> Worker<Q> {
             ObservedConnection {
                 connection,
                 process,
-                verdict: fallback,
+                verdict,
                 undecided,
             },
         )
@@ -979,18 +1173,24 @@ impl<Q: PacketQueue> Worker<Q> {
     /// this single thread let a deny flood stall every new flow on the
     /// machine, and a failed commit used to end the worker, which took all
     /// networking down until systemd restarted the daemon. A row the queue
-    /// cannot take is counted and logged by [`EventSink`]; the journal line
-    /// from [`publish_observation`] still names the refusal.
+    /// cannot take is counted and logged by [`EventSink`]. The refusal is
+    /// also written to the journal as "connection blocked", within the
+    /// budget of [`RefusalLog`], then published to the lossy live feed.
     fn deliver(&mut self, msg: Q::Msg, obs: ObservedConnection) -> anyhow::Result<()> {
-        self.apply_action(msg, obs.verdict.action)?;
+        self.apply_action(msg, &obs.connection, obs.verdict.action)?;
         if obs.verdict.action == Action::Allow {
             self.dns.enqueue(obs.connection.dst_ip);
         } else {
             self.events
                 .push(crate::convert::event_row_from_observed(&obs));
+            if self.refusal_log.admit(Instant::now()) {
+                refusal_line!(info, obs);
+            } else {
+                refusal_line!(debug, obs);
+            }
         }
         record(&self.stats, obs.verdict.action);
-        publish_observation(&self.observed_tx, obs);
+        let _ = self.observed_tx.send(obs);
         Ok(())
     }
 
@@ -1002,30 +1202,21 @@ impl<Q: PacketQueue> Worker<Q> {
     /// unreachable) so the app fails immediately instead of retransmitting
     /// until its own timeout. The injection is best-effort: if it can't be
     /// sent the packet is still dropped, i.e. Reject degrades to Deny.
-    fn apply_action(&mut self, msg: Q::Msg, action: Action) -> anyhow::Result<()> {
+    ///
+    /// `conn` is this packet's own parse, so the addresses and ports are
+    /// this segment's; the per-segment fields (TCP sequence numbers, the
+    /// bytes an ICMP error quotes) come from the payload itself.
+    fn apply_action(
+        &mut self,
+        msg: Q::Msg,
+        conn: &Connection,
+        action: Action,
+    ) -> anyhow::Result<()> {
         if action == Action::Reject {
-            self.inject_refusal(&msg);
+            let outcome = self.rejecter.reject(conn, msg.payload());
+            trace!(?outcome, dst = %conn.dst_ip, "reject response");
         }
         self.send_verdict(msg, nfq_verdict_for(action))
-    }
-
-    /// Reparses this specific packet (cheap, and only on the Reject path)
-    /// because the refusal depends on per-segment fields the pipeline's
-    /// [`Connection`] does not carry - TCP sequence numbers and the bytes
-    /// quoted back in an ICMP error.
-    fn inject_refusal(&self, msg: &Q::Msg) {
-        let payload = msg.payload();
-        // The direction does not change the refusal - `reject` swaps the
-        // 5-tuple to answer whoever sent the packet, which is right both ways -
-        // but pass the true one anyway rather than a literal that happens not
-        // to be read yet.
-        match packet::parse(payload, direction_for_hook(msg.hook())) {
-            Ok(conn) => {
-                let outcome = self.rejecter.reject(&conn, payload);
-                trace!(?outcome, dst = %conn.dst_ip, "reject response");
-            }
-            Err(e) => trace!("reject: unparseable packet ({e}); dropping only"),
-        }
     }
 
     fn send_verdict(&mut self, mut msg: Q::Msg, verdict: NfqVerdict) -> anyhow::Result<()> {
@@ -1049,10 +1240,16 @@ trait ProcessResolver {
         uid: Option<u32>,
     ) -> Option<process_resolve::SocketOwner>;
     fn resolve(&self, owner: &process_resolve::SocketOwner) -> Process;
+    /// The `cfc applications run` tree the flow belongs to, if any: by the
+    /// cgroup of `pid`, else by the processes running as `uid`.
+    fn confined_tree(&self, pid: Option<u32>, uid: u32) -> Option<Arc<confinement::Tree>>;
 }
 
 /// Production resolver backed by /proc.
-struct ProcfsResolver;
+#[derive(Default)]
+struct ProcfsResolver {
+    trees: confinement::Trees,
+}
 
 impl ProcessResolver for ProcfsResolver {
     fn socket_owner(
@@ -1071,15 +1268,21 @@ impl ProcessResolver for ProcfsResolver {
     fn resolve(&self, owner: &process_resolve::SocketOwner) -> Process {
         owner.resolve()
     }
+
+    fn confined_tree(&self, pid: Option<u32>, uid: u32) -> Option<Arc<confinement::Tree>> {
+        pid.and_then(|pid| self.trees.of_pid(pid))
+            .or_else(|| self.trees.of_uid(uid))
+    }
 }
 
 /// Reverse-DNS / self-identification seam, backed by [`DnsCache`] in
 /// production.
 trait HostCache {
     fn is_self(&self, pid: u32) -> bool;
-    /// The name for this address, and whether it was confirmed to belong to
-    /// it. Both, because the packet path needs the name for the record and the
-    /// confirmation for the decision, and asking twice would race.
+    /// The name for this address, and whether a forward-confirmed PTR lookup
+    /// vouches for it (`false` for a name only observed in a DNS answer).
+    /// Both label the flow; no rule decides on them. One call, because asking
+    /// twice would race.
     fn cached_host(&self, ip: IpAddr) -> Option<(String, bool)>;
     fn enqueue(&self, ip: IpAddr);
 }
@@ -1103,6 +1306,12 @@ impl HostCache for DnsCache {
 struct PacketMeta {
     /// Socket owner from NFQA_UID; authoritative when present.
     uid: Option<u32>,
+    /// The queue was bound with uid reporting on. The kernel then omits
+    /// NFQA_UID only when the socket has no file (`sk_socket->file` is
+    /// NULL): a socket the kernel opened for itself (NFS, Ceph, kernel
+    /// WireGuard, VXLAN), or an MPTCP subflow, which reports the inode of
+    /// the MPTCP socket its process holds.
+    uid_reported: bool,
     /// Socket group from NFQA_GID; authoritative when present.
     gid: Option<u32>,
     /// Which way this packet is going, from the netfilter hook.
@@ -1117,6 +1326,11 @@ struct PipelineDeps<'a> {
     stats: &'a Stats,
     dns: &'a dyn HostCache,
     resolver: &'a dyn ProcessResolver,
+    unowned: &'a std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>>,
+}
+
+fn unowned_cache() -> std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>> {
+    std::cell::RefCell::new(process_resolve::TtlCache::new(UNOWNED_TTL, UNOWNED_CAP))
 }
 
 /// Outcome of the pure per-packet decision pipeline.
@@ -1126,13 +1340,16 @@ enum PacketOutcome {
     /// can't parse). Not counted in stats.
     Silent(NfqVerdict),
     /// Parsed decision, verdicted, recorded and counted by [`Worker::deliver`].
+    /// `undecided` names a rule that may apply but could not be decided.
     Deliver {
         connection: Connection,
         process: Process,
         verdict: Verdict,
+        undecided: Option<uuid::Uuid>,
     },
     /// No rule answered and prompting is enabled: ask the user, applying
-    /// `fallback` if no prompt can be delivered. Stats are recorded when
+    /// `fallback` if the prompt router is gone (a packet that cannot park
+    /// for any other reason is refused). Stats are recorded when
     /// the prompt resolves. `undecided` names the rule that may apply but
     /// could not be decided, if that is why.
     Prompt {
@@ -1180,10 +1397,29 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
     // one is silent: the verdict is identical either way, so nothing would
     // have failed - the firewall would just be fourteen times slower on the
     // inbound side and say nothing about it.
-    let owner = if conn.direction == Direction::Inbound {
+    //
+    // A packet queued without NFQA_UID, while uid reporting is on, has a
+    // socket with no file. Mostly the kernel opened it (NFS, Ceph, kernel
+    // WireGuard); no fd table holds it, and the search walked every
+    // process's fds until its 50 ms budget ran out. An MPTCP subflow is
+    // fileless too, but it carries its owner socket's inode, which the
+    // search does find. So the search runs once per 5-tuple, and a miss is
+    // remembered: retransmits and handshake retries do not pay again.
+    let fileless = meta.uid_reported && meta.uid.is_none();
+    let tuple = (
+        conn.protocol,
+        conn.src_ip,
+        conn.src_port,
+        conn.dst_ip,
+        conn.dst_port,
+    );
+    let now = Instant::now();
+    let owner = if conn.direction == Direction::Inbound
+        || (fileless && deps.unowned.borrow_mut().get(&tuple, now).is_some())
+    {
         None
     } else {
-        deps.resolver.socket_owner(
+        let owner = deps.resolver.socket_owner(
             conn.protocol,
             conn.direction,
             conn.src_ip,
@@ -1191,13 +1427,18 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
             conn.dst_ip,
             conn.dst_port,
             meta.uid,
-        )
+        );
+        if fileless && owner.is_none() {
+            deps.unowned.borrow_mut().insert(tuple, (), now);
+        }
+        owner
     };
     let pid_hint = owner.as_ref().map(process_resolve::SocketOwner::pid);
 
-    // Always allow our own traffic. Otherwise the daemon's reverse DNS
-    // resolver would itself be intercepted, deadlocking on a verdict
-    // we can't produce until the resolver returns.
+    // Always allow our own traffic: the daemon's reverse DNS lookups (with
+    // `[dns] reverse_lookups` on) would otherwise be judged like any
+    // program's, and with no rule for them be prompted or refused. The
+    // lookups run off this thread, so nothing here waits for them either way.
     if let Some(pid) = pid_hint {
         if deps.dns.is_self(pid) && meta.uid == Some(0) {
             return PacketOutcome::Silent(NfqVerdict::Accept);
@@ -1227,9 +1468,31 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
         conn.uid = proc.uid;
     }
 
-    // Cached policy names never cause network work for a refused flow.
+    // Cached names never cause network work for a refused flow.
     if let Some((host, verified)) = deps.dns.cached_host(conn.dst_ip) {
         conn = conn.with_host_verified(host, verified);
+    }
+
+    // A confined tree always runs as a DynamicUser uid, so no other flow
+    // pays for the cgroup read.
+    let tree = match proc.uid {
+        Some(uid) if confinement::DYNAMIC_UIDS.contains(&uid) => {
+            deps.resolver.confined_tree(pid_hint, uid)
+        }
+        _ => None,
+    };
+    if let Some(tree) = tree {
+        let (verdict, undecided) =
+            confined_verdict(&tree, &conn, &proc, meta.loopback, deps.engine);
+        if let VerdictSource::Rule(id) = verdict.source {
+            deps.engine.count_hit(id);
+        }
+        return PacketOutcome::Deliver {
+            connection: conn,
+            process: proc,
+            verdict,
+            undecided,
+        };
     }
 
     match deps.engine.evaluate(&conn, &proc) {
@@ -1237,10 +1500,12 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
             connection: conn,
             process: proc,
             verdict,
+            undecided: None,
         },
         Decision::NeedsPrompt {
             fallback,
             undecided,
+            ..
         } => {
             // Inbound never asks.
             //
@@ -1266,6 +1531,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
                     connection: conn,
                     process: proc,
                     verdict,
+                    undecided: None,
                 };
             }
             // Preserve desktop IPC for unmatched local flows after explicit
@@ -1276,6 +1542,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
                     connection: conn,
                     process: proc,
                     verdict: Verdict::default_allow(),
+                    undecided: None,
                 };
             }
             if deps.stats.is_paused() && undecided.is_none() {
@@ -1288,6 +1555,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
                     connection: conn,
                     process: proc,
                     verdict,
+                    undecided: None,
                 };
             }
             PacketOutcome::Prompt {
@@ -1297,6 +1565,46 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
                 undecided,
             }
         }
+    }
+}
+
+/// The verdict for a flow from a confined application tree, and the rule
+/// that could not be decided for it, if any.
+///
+/// The tree's manifest decides, and an ordinary rule can only narrow it: a
+/// rule's refusal applies, a rule's Allow only to an approved peer. Nothing
+/// here prompts or falls to the default policy. No desktop UI can see a
+/// prompt about a DynamicUser uid, so a prompt resolved to `no_ui_action`,
+/// which refused the approved peers too; and pause does not widen a tree. A
+/// route over lo is refused even to an approved address, as the unit's
+/// `RestrictNetworkInterfaces=~lo` refuses it. Rules that may apply but
+/// cannot be decided refuse the flow when they could end on a refusal (a
+/// hash-pinned Deny over an unhashed image), since a tree cannot be asked.
+/// When they could not, the manifest decides: a rule's Allow reaches no peer
+/// the manifest does not already allow.
+fn confined_verdict(
+    tree: &confinement::Tree,
+    conn: &Connection,
+    proc: &Process,
+    loopback: bool,
+    engine: &Engine,
+) -> (Verdict, Option<uuid::Uuid>) {
+    let approved = tree.approves(conn.dst_ip) && !loopback;
+    match engine.peek(conn, proc) {
+        Decision::Resolved(rule) if rule.action != Action::Allow || approved => (rule, None),
+        Decision::NeedsPrompt {
+            undecided: Some(id),
+            may_refuse: true,
+            ..
+        } => (Verdict::from_policy(Action::Deny), Some(id)),
+        _ => (
+            Verdict::from_policy(if approved {
+                Action::Allow
+            } else {
+                Action::Deny
+            }),
+            None,
+        ),
     }
 }
 

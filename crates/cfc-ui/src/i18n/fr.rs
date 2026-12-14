@@ -12,8 +12,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("hint_keys_title", "Touches pour la demande du haut :"),
     ("hint_allow_once", "A  autoriser une fois"),
     ("hint_block_once", "D  bloquer pour l'instant"),
-    ("hint_allow_program", "Maj+A  toujours autoriser"),
-    ("hint_block_program", "Maj+D  toujours bloquer"),
+    ("hint_allow_program", "Maj+A deux fois  toujours autoriser"),
+    ("hint_block_program", "Maj+D deux fois  toujours bloquer"),
     // Header and status log
     ("title_prompts", "Demandes en attente"),
     ("title_live", "Connexions en direct"),
@@ -62,12 +62,29 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "log_waiting_for_admin",
         "En attente de l'autorisation de l'administrateur...",
     ),
+    (
+        "log_confirm_allow_program",
+        "appuyez à nouveau sur Maj+A pour confirmer : {consequence}",
+    ),
+    (
+        "log_confirm_block_program",
+        "appuyez à nouveau sur Maj+D pour confirmer : {consequence}",
+    ),
+    (
+        "log_always_needs_button",
+        "{consequence} : la fenêtre a pris le focus après l'arrivée de cette demande, seul le \
+         bouton de la carte peut donc le faire",
+    ),
     ("log_enforcement_paused", "filtrage en pause : {resume}"),
     ("log_enforcement_resumed", "filtrage repris"),
     ("log_pause_failed", "échec de la pause : {error}"),
     (
         "log_save_rule_failed",
         "échec de l'enregistrement de la règle : {error}",
+    ),
+    (
+        "log_toggle_rule_failed",
+        "échec de la modification de la règle : {error}",
     ),
     (
         "log_rule_saved",
@@ -133,7 +150,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "prompts_empty_keys",
         "Clavier, sur la demande du haut : A autoriser une fois / D bloquer pour l'instant ; \
-         Maj+A toujours autoriser ce programme, Maj+D toujours le bloquer.",
+         Maj+A deux fois pour toujours autoriser ce programme, Maj+D deux fois pour toujours le \
+         bloquer, sur une demande arrivée pendant que cette fenêtre avait le focus.",
     ),
     ("prompt_row_program", "Programme"),
     ("prompt_row_path", "Chemin"),
@@ -219,6 +237,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("rules_search", "Rechercher par nom / exécutable / hôte"),
     ("rules_count", "{count} règles"),
     ("rules_count_filtered", "{shown}/{count} règles"),
+    (
+        "rules_truncated",
+        "Affichage des {shown} premières règles sur {count} correspondantes. Utilisez la \
+         recherche pour trouver les autres.",
+    ),
     ("rules_empty_title", "Aucune règle pour l'instant"),
     (
         "rules_empty_body",
@@ -247,10 +270,31 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("editor_keys", "Échap annuler · Entrée enregistrer"),
     ("editor_cancel", "Annuler"),
     ("editor_save", "Enregistrer"),
+    ("editor_saving", "Enregistrement..."),
     ("editor_name", "Nom"),
+    (
+        "editor_name_from_daemon",
+        "Nom (donné par le démon ; renommez la règle plus tard depuis la liste)",
+    ),
     ("editor_action", "Action"),
     ("editor_duration", "Durée"),
     ("editor_protocol", "Protocole"),
+    (
+        "editor_answers_prompt",
+        "Enregistrer répond aussi à la connexion en attente avec cette action, si cette règle \
+         la couvre. Sinon, la connexion reste sur sa carte.",
+    ),
+    (
+        "editor_rule_misses_prompt",
+        "cette règle ne couvre pas la connexion en attente ({prompt}), donc Enregistrer n'y \
+         répondra pas : répondez-y sur sa carte, puis enregistrez à nouveau pour créer cette \
+         règle",
+    ),
+    (
+        "editor_prompt_expired_in_flight",
+        "la demande a expiré avant que l'enregistrement n'atteigne le démon, donc aucune \
+         règle n'a été créée ; enregistrez à nouveau pour créer cette règle",
+    ),
     (
         "editor_scope_intro",
         "Au moins un critère ci-dessous est requis :",
@@ -279,11 +323,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "également limitée à {scope} : conservé à l'enregistrement, modifiable avec cfc",
     ),
     ("protocol_any", "Tous"),
+    ("protocol_tcp", "TCP"),
+    ("protocol_udp", "UDP"),
+    ("protocol_icmp", "ICMP"),
+    ("editor_not_listed", "(non proposé)"),
     ("option_allow", "Autoriser"),
     ("option_deny", "Refuser"),
     ("option_reject", "Rejeter"),
     ("option_timed", "Temporisée (durée conservée)"),
-    ("option_once", "Une fois"),
     ("option_until_restart", "Jusqu'au redémarrage"),
     ("option_always", "Toujours"),
     ("scope_inbound", "entrant"),
@@ -311,6 +358,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "error_hash_required",
         "le binaire de la demande n'a pas pu être haché ; seule une autorisation ponctuelle \
          est possible",
+    ),
+    (
+        "error_pinned_program",
+        "cette règle est liée à l'empreinte sha256 d'un binaire, son programme ne peut donc \
+         pas changer ; ajoutez plutôt une nouvelle règle pour l'autre programme",
     ),
     (
         "error_scope_empty",

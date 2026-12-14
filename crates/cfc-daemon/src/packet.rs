@@ -39,19 +39,45 @@ const IPPROTO_DSTOPTS: u8 = 60;
 const MAX_EXT_HEADERS: usize = 8;
 
 pub fn parse(payload: &[u8], direction: Direction) -> Result<Connection, ParseError> {
-    if payload.is_empty() {
+    let (proto_num, offset) = upper_layer(payload)?;
+    // `upper_layer` checked the version nibble and the fixed header length.
+    let (src, dst) = if payload[0] >> 4 == 4 {
+        let src: [u8; 4] = payload[12..16].try_into().unwrap();
+        let dst: [u8; 4] = payload[16..20].try_into().unwrap();
+        (
+            IpAddr::V4(Ipv4Addr::from(src)),
+            IpAddr::V4(Ipv4Addr::from(dst)),
+        )
+    } else {
+        let src: [u8; 16] = payload[8..24].try_into().unwrap();
+        let dst: [u8; 16] = payload[24..40].try_into().unwrap();
+        (
+            IpAddr::V6(Ipv6Addr::from(src)),
+            IpAddr::V6(Ipv6Addr::from(dst)),
+        )
+    };
+    finalize(src, dst, proto_num, &payload[offset..], direction)
+}
+
+/// The upper-layer protocol number of an IP packet and the offset of its
+/// header. The parser and the rejecter (`crate::reject`) both use it, so they
+/// agree on where L4 starts.
+///
+/// A non-first IPv6 fragment reports protocol 44 (fragment) at the fragment
+/// header: only the first fragment carries the L4 header, so its ports are
+/// unknowable.
+pub(crate) fn upper_layer(buf: &[u8]) -> Result<(u8, usize), ParseError> {
+    let Some(&first) = buf.first() else {
         return Err(ParseError::Truncated("ip version byte"));
-    }
-    let version = payload[0] >> 4;
-    match version {
-        4 => parse_ipv4(payload, direction),
-        6 => parse_ipv6(payload, direction),
+    };
+    match first >> 4 {
+        4 => ipv4_upper_layer(buf),
+        6 => ipv6_upper_layer(buf),
         v => Err(ParseError::UnsupportedVersion(v)),
     }
 }
 
-fn parse_ipv4(buf: &[u8], direction: Direction) -> Result<Connection, ParseError> {
-    // The version nibble was already validated by `parse` before dispatch.
+fn ipv4_upper_layer(buf: &[u8]) -> Result<(u8, usize), ParseError> {
     if buf.len() < 20 {
         return Err(ParseError::Truncated("ipv4 header"));
     }
@@ -65,28 +91,13 @@ fn parse_ipv4(buf: &[u8], direction: Direction) -> Result<Connection, ParseError
     if buf.len() < ihl {
         return Err(ParseError::Truncated("ipv4 header (ihl)"));
     }
-    let proto_num = buf[9];
-    let src = Ipv4Addr::new(buf[12], buf[13], buf[14], buf[15]);
-    let dst = Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]);
-    let payload = &buf[ihl..];
-    finalize(
-        IpAddr::V4(src),
-        IpAddr::V4(dst),
-        proto_num,
-        payload,
-        direction,
-    )
+    Ok((buf[9], ihl))
 }
 
-fn parse_ipv6(buf: &[u8], direction: Direction) -> Result<Connection, ParseError> {
+fn ipv6_upper_layer(buf: &[u8]) -> Result<(u8, usize), ParseError> {
     if buf.len() < 40 {
         return Err(ParseError::Truncated("ipv6 header"));
     }
-    let src_bytes: [u8; 16] = buf[8..24].try_into().unwrap();
-    let dst_bytes: [u8; 16] = buf[24..40].try_into().unwrap();
-    let src = IpAddr::V6(Ipv6Addr::from(src_bytes));
-    let dst = IpAddr::V6(Ipv6Addr::from(dst_bytes));
-
     // Walk the extension-header chain (RFC 8200) until we reach the upper
     // layer. Skipping this walk would let TCP/UDP hidden behind e.g. a
     // Hop-by-Hop header be misclassified as Protocol::Other with zero
@@ -114,8 +125,8 @@ fn parse_ipv6(buf: &[u8], direction: Direction) -> Result<Connection, ParseError
             // encoding: 4-octet units, not counting the first 8 octets, i.e.
             // (len + 2) * 4 total. AH authenticates but does not encrypt, so
             // the real L4 header follows and we keep walking. (ESP, by
-            // contrast, encrypts its payload; it falls through to `finalize`
-            // below and is classified Protocol::Other(50).)
+            // contrast, encrypts its payload; it ends the walk and
+            // `finalize` classifies it Protocol::Other(50).)
             IPPROTO_AH => {
                 let hdr = buf
                     .get(offset..offset + 2)
@@ -138,21 +149,14 @@ fn parse_ipv6(buf: &[u8], direction: Direction) -> Result<Connection, ParseError
                     .ok_or(ParseError::Truncated("ipv6 fragment header"))?;
                 let frag_offset = u16::from_be_bytes([hdr[2], hdr[3]]) >> 3;
                 if frag_offset != 0 {
-                    return Ok(Connection::new(
-                        Protocol::Other(IPPROTO_FRAGMENT),
-                        direction,
-                        src,
-                        0,
-                        dst,
-                        0,
-                    ));
+                    return Ok((IPPROTO_FRAGMENT, offset));
                 }
                 next_header = hdr[0];
                 offset += 8;
             }
             // Anything else is an upper-layer protocol (TCP/UDP/ICMPv6/
             // ESP/No-Next-Header/...) and terminates the chain.
-            _ => return finalize(src, dst, next_header, &buf[offset..], direction),
+            _ => return Ok((next_header, offset)),
         }
     }
     Err(ParseError::TooManyExtensions)

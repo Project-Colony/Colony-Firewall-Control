@@ -33,8 +33,10 @@ pub enum Resolved {
     /// Carries the original so a caller can tell the user what changed -
     /// silently rewriting what someone typed is its own kind of surprise.
     Rewritten { from: PathBuf, to: PathBuf },
-    /// Nothing is there to resolve. The path is kept verbatim; a rule using it
-    /// will not match until the file exists, and may not match then either.
+    /// Nothing is there to resolve. The path is kept in its component form
+    /// (trailing and repeated separators and interior `.` removed); a rule
+    /// using it will not match until the file exists, and may not match then
+    /// either.
     Missing(PathBuf),
     /// The directories exist and resolve, but the file itself does not.
     ///
@@ -86,8 +88,9 @@ impl Resolved {
 
 /// Resolves an executable path the way `/proc/<pid>/exe` reports it.
 ///
-/// Touches the filesystem. Never fails: an unresolvable path comes back
-/// verbatim, classified, for the caller to comment on.
+/// Touches the filesystem. Never fails: an unresolvable path comes back in
+/// its component form (trailing and repeated separators and interior `.`
+/// removed), classified, for the caller to comment on.
 pub fn resolve(path: &Path) -> Resolved {
     if !path.is_absolute() {
         return Resolved::Relative(path.to_path_buf());
@@ -97,22 +100,10 @@ pub fn resolve(path: &Path) -> Resolved {
     // `Path` comparison is component-wise, so `/usr/bin/curl/` matches
     // `/usr/bin/curl` at packet time regardless. Strip it before asking the
     // filesystem anything, so the diagnostics describe the file rather than
-    // the spelling.
-    let trimmed;
-    let path = {
-        let raw = path.as_os_str().as_encoded_bytes();
-        if raw.len() > 1 && raw.ends_with(b"/") {
-            let end = raw.iter().rposition(|b| *b != b'/').map_or(1, |i| i + 1);
-            // SAFETY: the slice ends on a component boundary of a valid
-            // `OsStr`, since `/` is never part of a multi-byte sequence.
-            trimmed = PathBuf::from(unsafe {
-                std::ffi::OsStr::from_encoded_bytes_unchecked(&raw[..end])
-            });
-            trimmed.as_path()
-        } else {
-            path
-        }
-    };
+    // the spelling. Rebuilding from components drops it (and repeated `/`
+    // and interior `.`, which the comparison ignores anyway).
+    let normalized: PathBuf = path.components().collect();
+    let path = normalized.as_path();
     match std::fs::canonicalize(path) {
         Ok(real) if real == path => Resolved::Unchanged(real),
         Ok(real) => Resolved::Rewritten {
@@ -265,11 +256,11 @@ pub fn file_is_sealed(uid: u32, mode: u32) -> bool {
 /// Symlinks do not qualify: following a replacement link could judge a
 /// different image while granting trust to the original pathname.
 ///
-/// Two callers, two consequences:
-/// * the daemon binds a prompt-created **allow** to the binary's hash when
-///   this says false - a path anyone can rewrite must not carry a standing
-///   path-keyed allow;
-/// * the CLI suggests `--pin-hash` for the same reason.
+/// Owner and mode bits only. A program image the daemon will trust by its
+/// path also needs [`is_root_sealed_image`], which refuses files on mounts a
+/// user can make. Callers: the CLI's confinement gate and the daemon's
+/// `confinement::read_manifest`, for manifests under `/run` (a `nosuid`
+/// tmpfs), and the CLI's launcher-binary check.
 ///
 /// Errors are the caller's to interpret: a path that cannot even be stat'd
 /// is certainly not sealed, but *why* it cannot matters differently to a
@@ -291,6 +282,114 @@ pub fn is_root_sealed(path: &std::path::Path) -> std::io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// The mount table of init's mount namespace.
+///
+/// The daemon's own table cannot answer "could a user have mounted this": in
+/// the private namespace of a `NoNewPrivileges=` unit, systemd mounts every
+/// filesystem `nosuid` (systemd.exec(5)). The unit's namespace is a copy of
+/// init's, so a path names the same mount point in both.
+pub const HOST_MOUNTINFO: &str = "/proc/1/mountinfo";
+
+/// The mount that holds a path, from one line of a `mountinfo` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mount {
+    /// `major:minor` of the filesystem: the pair `/proc/<pid>/maps` shows for
+    /// a file mapped from it, btrfs subvolumes included.
+    pub dev: (u32, u32),
+    /// Mounted `nosuid`. Every mount a non-root user can make has it
+    /// (udisks, fstab `user` entries, fusermount), and on such a mount the
+    /// owner and mode bits are whatever the user wrote into the image.
+    pub nosuid: bool,
+    /// An overlayfs mount. A file mapped from one shows the device of the
+    /// layer that holds it, not the overlay's.
+    pub overlay: bool,
+}
+
+/// The mount in `mountinfo` (the text of a `/proc/<pid>/mountinfo`) that
+/// holds the absolute, resolved `path`: the longest mount point that is a
+/// prefix of it, and of several mounts stacked there the top one. `None`
+/// when no line covers the path.
+pub fn mount_holding(mountinfo: &str, path: &Path) -> Option<Mount> {
+    struct Line<'a> {
+        id: &'a str,
+        parent: &'a str,
+        point: PathBuf,
+        mount: Mount,
+    }
+    let lines: Vec<Line> = mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (fields, fs) = line.split_once(" - ")?;
+            let mut fields = fields.split(' ');
+            let (id, parent) = (fields.next()?, fields.next()?);
+            let (major, minor) = fields.next()?.split_once(':')?;
+            let point = unescape_mount_field(fields.nth(1)?);
+            let nosuid = fields.next()?.split(',').any(|option| option == "nosuid");
+            Some(Line {
+                id,
+                parent,
+                point,
+                mount: Mount {
+                    dev: (major.parse().ok()?, minor.parse().ok()?),
+                    nosuid,
+                    overlay: fs.split(' ').next() == Some("overlay"),
+                },
+            })
+        })
+        .filter(|line| path.starts_with(&line.point))
+        .collect();
+    let depth = lines.iter().map(|l| l.point.components().count()).max()?;
+    let stack: Vec<&Line> = lines
+        .iter()
+        .filter(|l| l.point.components().count() == depth)
+        .collect();
+    // The top of a stack is the one no other mount there sits on.
+    stack
+        .iter()
+        .rev()
+        .find(|l| !stack.iter().any(|other| other.parent == l.id))
+        .map(|l| l.mount)
+}
+
+/// A mount point as `mountinfo` prints it, with space, tab, newline and
+/// backslash written as three-digit octal escapes.
+fn unescape_mount_field(field: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt as _;
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'\\')
+            .then(|| bytes.get(i + 1..i + 4))
+            .flatten()
+            .and_then(|digits| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok());
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                i += 4;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(out))
+}
+
+/// [`is_root_sealed`], and the host mounts the file without `nosuid`, so no
+/// user mounted it. For a program image whose path the daemon will trust:
+/// the prompt binding's choice between a path-keyed and a hash-bound Allow,
+/// and the packet worker's flow key for an image with no digest. An
+/// unreadable mount table reads as an error.
+pub fn is_root_sealed_image(path: &Path) -> std::io::Result<bool> {
+    if !is_root_sealed(path)? {
+        return Ok(false);
+    }
+    let mounts = std::fs::read_to_string(HOST_MOUNTINFO)?;
+    Ok(mount_holding(&mounts, path).is_some_and(|mount| !mount.nosuid))
 }
 
 #[cfg(test)]
@@ -392,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_path_is_kept_verbatim_and_flagged() {
+    fn a_missing_path_is_kept_and_flagged() {
         // Writing a rule for a program you are about to install is legitimate;
         // refusing it would be worse than storing it. But it is inert until the
         // file exists, and the caller has to be able to say so.
@@ -519,6 +618,11 @@ mod tests {
             outcome.into_path(),
             std::fs::canonicalize(&f).expect("canon")
         );
+        // A missing path is kept in its component form.
+        assert_eq!(
+            resolve(Path::new("/nonexistent-77c1//./curl/")),
+            Resolved::Missing(PathBuf::from("/nonexistent-77c1/curl"))
+        );
     }
 
     #[test]
@@ -579,6 +683,72 @@ mod seal_tests {
     #[test]
     fn a_missing_path_is_an_error_not_a_verdict() {
         assert!(is_root_sealed(std::path::Path::new("/nonexistent/cfc-x")).is_err());
+    }
+
+    #[test]
+    fn a_root_owned_file_on_a_nosuid_mount_is_sealed_but_not_an_image() {
+        // /proc/version is a root-owned 0444 regular file under root-owned
+        // 0555 /proc, and procfs is mounted nosuid: the CLI's manifests on
+        // the /run tmpfs have the same shape and must stay sealed.
+        let file = std::path::Path::new("/proc/version");
+        assert!(is_root_sealed(file).expect("stat succeeds"));
+        assert!(!is_root_sealed_image(file).expect("mount table readable"));
+        let usr = std::path::Path::new("/usr/bin/env");
+        if is_root_sealed(usr).unwrap_or(false) {
+            assert!(
+                is_root_sealed_image(usr).unwrap(),
+                "/usr/bin is not nosuid on the host"
+            );
+        }
+    }
+
+    /// Lines in the shape of `/proc/<pid>/mountinfo`, as init sees them.
+    const HOST: &str = "\
+33 2 0:30 /@ / rw,relatime shared:1 - btrfs /dev/nvme1n1p2 rw,subvol=/@
+31 33 0:28 / /run rw,nosuid,nodev,relatime shared:12 - tmpfs run rw,mode=755
+90 31 0:61 / /run/media/u/My\\040Disk rw,nosuid,nodev,relatime shared:50 - ext4 /dev/loop0 rw
+91 33 7:0 / /data rw,relatime shared:51 - ext4 /dev/sdb1 rw
+92 91 0:70 / /data rw,nosuid,nodev,relatime shared:52 - fuse.sshfs u@h: rw,user_id=1000
+";
+
+    #[test]
+    fn the_mount_holding_a_path_is_the_longest_prefix_and_the_top_of_its_stack() {
+        let at = |path: &str| mount_holding(HOST, std::path::Path::new(path)).unwrap();
+        let root = Mount {
+            dev: (0, 30),
+            nosuid: false,
+            overlay: false,
+        };
+        assert_eq!(at("/usr/bin/env"), root);
+        assert_eq!(at("/"), root);
+        assert_eq!(at("/runner/x"), root, "a prefix is whole components");
+        assert!(at("/run/colony-firewall-apps/x/manifest.json").nosuid);
+        // A mount point with a space is printed as \040.
+        let disk = at("/run/media/u/My Disk/usr/lib/libz.so.1");
+        assert_eq!(disk.dev, (0, 61));
+        assert!(disk.nosuid);
+        // The user's sshfs sits on top of root's /data mount.
+        let data = at("/data/lib/x.so");
+        assert_eq!(data.dev, (0, 70));
+        assert!(data.nosuid);
+        assert!(mount_holding(HOST, std::path::Path::new("relative")).is_none());
+        let overlay = "1 0 0:40 / / rw - overlay overlay rw,lowerdir=/a\n";
+        assert!(
+            mount_holding(overlay, std::path::Path::new("/usr"))
+                .unwrap()
+                .overlay
+        );
+    }
+
+    #[test]
+    fn the_host_table_decides_not_the_unit_namespace() {
+        // Inside a NoNewPrivileges= unit every mount reads nosuid; that view
+        // would refuse /usr/bin. The host's view is the one consulted.
+        let unit_view = HOST.replace("/ rw,relatime", "/ ro,nosuid,relatime");
+        let usr = std::path::Path::new("/usr/bin/env");
+        assert!(mount_holding(&unit_view, usr).unwrap().nosuid);
+        assert!(!mount_holding(HOST, usr).unwrap().nosuid);
+        assert_eq!(HOST_MOUNTINFO, "/proc/1/mountinfo");
     }
 
     /// From /proc/self/status - no libc dependency for one call.

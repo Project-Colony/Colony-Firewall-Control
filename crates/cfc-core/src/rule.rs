@@ -27,7 +27,13 @@ pub enum Duration {
 /// Every predicate is optional; `#[serde(default)]` on each field keeps old
 /// readers compatible with scopes serialized by newer versions that add
 /// fields (unknown fields are ignored, missing fields fall back to `None`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// An ignored field is usually a predicate, so ignoring it widens the rule.
+/// The daemon's rule store quarantines a stored Allow that carries one, but
+/// only from the build that added that check: daemons up to 0.9.3 load the
+/// rule without the field. If downgrades to those versions must stay safe,
+/// adding a narrowing predicate needs a bump of the rule store's
+/// `SCHEMA_VERSION`, and those daemons then refuse to open the database.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleScope {
     /// Which way the flow goes. `None` means **outbound**, not both.
     ///
@@ -117,20 +123,9 @@ pub fn canonical_exe_sha256(hex: &str) -> Result<String, String> {
 }
 
 impl RuleScope {
+    /// The scope with no predicate set.
     pub fn any() -> Self {
-        Self {
-            direction: None,
-            src_net: None,
-            src_port: None,
-            exe_path: None,
-            exe_sha256: None,
-            parent_exe: None,
-            uid: None,
-            dst_host: None,
-            dst_net: None,
-            dst_port: None,
-            protocol: None,
-        }
+        Self::default()
     }
 
     /// Number of populated (`Some`) predicates. Higher means more specific;
@@ -423,23 +418,10 @@ impl RuleScope {
         true
     }
 
+    /// A legacy hostname rule never definitely matches: no lookup can
+    /// establish the name.
     pub fn matches(&self, conn: &crate::Connection, proc: &crate::Process) -> bool {
-        self.matches_process(proc) && self.matches_connection(conn)
-    }
-
-    /// The connection half of [`Self::matches`], on its own.
-    ///
-    /// The mirror of [`Self::matches_process`], and split out for the mirror
-    /// reason: a caller that has a connection needs to ask "could this rule
-    /// be about this flow at all?" *before* asking whether the process half
-    /// can be decided. Without that order, a rule undecidable for the process
-    /// would stop the search for every flow, including the ones its own
-    /// destination predicates exclude - `deny --exe X --sha256 H
-    /// --dst-port 25` would abstain on a connection to port 80, which it can
-    /// never be about. [`Self::matches`] is defined in terms of both halves,
-    /// so none of the three can drift.
-    pub fn matches_connection(&self, conn: &crate::Connection) -> bool {
-        self.dst_host.is_none() && self.matches_known_connection(conn)
+        self.matches_process(proc) && self.dst_host.is_none() && self.matches_known_connection(conn)
     }
 
     /// Checks the numeric scope while preserving an unevaluable legacy name.
@@ -506,7 +488,8 @@ impl RuleScope {
 /// required; `enabled` (true), `duration` (`Always`), and `hit_count` (0)
 /// default when absent so older snapshots keep parsing after fields grow
 /// defaults. Unknown fields are ignored (no `deny_unknown_fields`), so newer
-/// writers do not break older readers. Frozen v0.1.0 wire-format fixtures
+/// writers do not break older readers; see [`RuleScope`] for what the
+/// daemon's store does with them. Frozen v0.1.0 wire-format fixtures
 /// live in `crates/cfc-core/testdata/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
@@ -541,16 +524,40 @@ impl Rule {
         }
     }
 
+    /// True when this is an Allow scoped to an executable path alone, and
+    /// `proc` reports that path without it being confirmed to name the
+    /// running image (see [`crate::Process::exe_confirmed`]).
+    ///
+    /// Such a process could be anything: a user can mount their own bytes at
+    /// an absent path in a mount namespace of their own and run them from
+    /// there. A path-only Allow is not evidence about it, so the rule cannot
+    /// be decided and the flow is asked about. A hash-pinned Allow still
+    /// matches, because the digest is of the mapped image. A Deny is applied
+    /// on the path as reported: refusing a lookalike costs nothing.
+    pub fn is_unconfirmed_path_allow(&self, proc: &crate::Process) -> bool {
+        self.action == Action::Allow
+            && self.scope.exe_path.is_some()
+            && self.scope.exe_sha256.is_none()
+            && proc.exe_is_known()
+            && !proc.exe_confirmed
+            && self.scope.matches_process(proc)
+    }
+
     /// True when this rule should no longer match at `now_unix_ms`.
     ///
     /// Only `Duration::Seconds(n)` expires here, at `created_at + n` seconds.
     /// Startup purges `UntilRestart` and `Once` rules separately.
     pub fn is_expired(&self, now_unix_ms: i64) -> bool {
+        self.expires_at_unix_ms()
+            .is_some_and(|deadline| deadline <= now_unix_ms)
+    }
+
+    /// The wall-clock instant [`Self::is_expired`] turns true, for a
+    /// `Duration::Seconds` rule. The daemon schedules its expiry pass on it.
+    pub fn expires_at_unix_ms(&self) -> Option<i64> {
         match self.duration {
-            Duration::Seconds(n) => {
-                self.created_at.timestamp_millis() + (n as i64) * 1000 <= now_unix_ms
-            }
-            Duration::Once | Duration::UntilRestart | Duration::Always => false,
+            Duration::Seconds(n) => Some(self.created_at.timestamp_millis() + i64::from(n) * 1000),
+            Duration::Once | Duration::UntilRestart | Duration::Always => None,
         }
     }
 }
@@ -663,7 +670,8 @@ impl RuleSet {
             if !rule.scope.matches_known_connection(conn) {
                 continue;
             }
-            let missing_process = rule.scope.undecidable_for(proc);
+            let missing_process =
+                rule.scope.undecidable_for(proc) || rule.is_unconfirmed_path_allow(proc);
             if !missing_process && !rule.scope.matches_process(proc) {
                 continue;
             }
@@ -697,7 +705,7 @@ impl RuleSet {
             break;
         }
         let Some(winner) = winner.or(generic_allow) else {
-            return undecided.map_or(Match::None, Match::Undecidable);
+            return undecided.map_or(Match::None, |u| Match::Undecidable(u, maybe_closed));
         };
         // Every resolution of the undecided rules gives the winner's action.
         let settled = if winner.action == Action::Allow {
@@ -706,7 +714,9 @@ impl RuleSet {
             !maybe_allow
         };
         match undecided {
-            Some(first) if !settled => Match::Undecidable(first),
+            Some(first) if !settled => {
+                Match::Undecidable(first, maybe_closed || winner.action != Action::Allow)
+            }
             _ => Match::Rule(winner),
         }
     }
@@ -738,7 +748,14 @@ pub enum Match<'a> {
     /// disagree. The caller asks the user, with the identity shown as unknown;
     /// a legacy hostname rule (`dst_host`) is refused instead, since no answer
     /// can establish the name.
-    Undecidable(&'a Rule),
+    Undecidable(
+        &'a Rule,
+        /// Whether some resolution of the undecided rules ends on a Deny or
+        /// Reject rule, one of theirs or the definite winner. `false` only
+        /// when every undecided rule is an Allow and no rule answered, so
+        /// each resolution is an Allow rule or no rule at all.
+        bool,
+    ),
     /// No rule is about this flow.
     None,
 }
@@ -813,7 +830,7 @@ mod tests {
                         );
                     } else {
                         assert!(
-                            matches!(result, Match::Undecidable(r) if r.name == "legacy-name"),
+                            matches!(result, Match::Undecidable(r, true) if r.name == "legacy-name"),
                             "{action:?} {host:?} verified={verified}"
                         );
                     }
@@ -852,12 +869,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_path_only_allow_needs_a_confirmed_path_and_a_deny_does_not() {
+        let allow = Rule::new(
+            "allow-path",
+            Action::Allow,
+            RuleScope {
+                exe_path: Some("/usr/bin/teams".into()),
+                ..RuleScope::any()
+            },
+        );
+        let pinned = Rule::new(
+            "allow-pinned",
+            Action::Allow,
+            RuleScope {
+                exe_path: Some("/usr/bin/teams".into()),
+                exe_sha256: Some("ab".repeat(32)),
+                ..RuleScope::any()
+            },
+        );
+        let deny = Rule::new(
+            "deny-path",
+            Action::Deny,
+            RuleScope {
+                exe_path: Some("/usr/bin/teams".into()),
+                ..RuleScope::any()
+            },
+        );
+        // A path reported from another mount namespace that names nothing on
+        // the host: anyone can produce it.
+        let lookalike = Process {
+            exe_confirmed: false,
+            sha256: Some("cd".repeat(32)),
+            ..mk_proc("/usr/bin/teams")
+        };
+        let set = RuleSet {
+            rules: vec![allow.clone()],
+        };
+        assert!(allow.is_unconfirmed_path_allow(&lookalike));
+        assert!(matches!(
+            set.lookup(&mk_conn(), &lookalike, now()),
+            Match::Undecidable(r, false) if r.name == "allow-path"
+        ));
+        assert!(matches!(
+            set.lookup(&mk_conn(), &mk_proc("/usr/bin/teams"), now()),
+            Match::Rule(r) if r.name == "allow-path"
+        ));
+
+        // The digest is of the mapped image, so a pin still decides.
+        let pinned_image = Process {
+            sha256: Some("ab".repeat(32)),
+            ..lookalike.clone()
+        };
+        let set = RuleSet {
+            rules: vec![pinned.clone()],
+        };
+        assert!(!pinned.is_unconfirmed_path_allow(&pinned_image));
+        assert!(matches!(
+            set.lookup(&mk_conn(), &pinned_image, now()),
+            Match::Rule(r) if r.name == "allow-pinned"
+        ));
+
+        // A refusal applies to the reported path as it is.
+        let set = RuleSet { rules: vec![deny] };
+        assert!(matches!(
+            set.lookup(&mk_conn(), &lookalike, now()),
+            Match::Rule(r) if r.name == "deny-path"
+        ));
+    }
+
     fn mk_proc(exe: &str) -> Process {
         Process {
             ppid: Some(1),
             uid: Some(1000),
             gid: Some(1000),
             exe: PathBuf::from(exe),
+            exe_confirmed: true,
             cmdline: vec![exe.to_string()],
             ..Process::unknown(100)
         }
@@ -876,7 +963,7 @@ mod tests {
         let mut conn = mk_conn();
         for host in [None, Some("example.com"), Some("another.example.com")] {
             conn.dst_host = host.map(str::to_owned);
-            assert!(!scope.matches_connection(&conn));
+            assert!(!scope.matches(&conn, &mk_proc("/usr/bin/curl")));
         }
     }
 
@@ -907,7 +994,7 @@ mod tests {
             let proc = mk_proc("/usr/bin/curl");
             assert_eq!(set.rules[0].scope.specificity(), 4);
             assert!(
-                matches!(set.lookup(&mk_conn(), &proc, now()), Match::Undecidable(r) if r.name == "legacy-name")
+                matches!(set.lookup(&mk_conn(), &proc, now()), Match::Undecidable(r, _) if r.name == "legacy-name")
             );
             let other_port = Connection {
                 dst_port: 80,
@@ -995,7 +1082,7 @@ mod tests {
         let unhashed = mk_proc("/usr/bin/curl");
         assert_eq!(unhashed.sha256, None);
         match set.lookup(&conn, &unhashed, now()) {
-            Match::Undecidable(r) => assert_eq!(r.name, "deny-that-binary"),
+            Match::Undecidable(r, true) => assert_eq!(r.name, "deny-that-binary"),
             other => panic!("expected an abstention, got {other:?}"),
         }
         assert!(
@@ -1027,49 +1114,8 @@ mod tests {
         smtp.dst_port = 25;
         assert!(matches!(
             set.lookup(&smtp, &unhashed, now()),
-            Match::Undecidable(_)
+            Match::Undecidable(_, true)
         ));
-    }
-
-    #[test]
-    fn matches_is_still_exactly_its_two_halves() {
-        // The split must not have changed what `matches` means.
-        let conn = mk_conn();
-        let proc = mk_proc("/usr/bin/curl");
-        for scope in [
-            RuleScope::any(),
-            {
-                let mut s = RuleScope::any();
-                s.exe_path = Some(PathBuf::from("/usr/bin/curl"));
-                s
-            },
-            {
-                let mut s = RuleScope::any();
-                s.dst_port = Some(443);
-                s
-            },
-            {
-                let mut s = RuleScope::any();
-                s.dst_port = Some(80);
-                s
-            },
-            {
-                let mut s = RuleScope::any();
-                s.exe_path = Some(PathBuf::from("/usr/bin/wget"));
-                s
-            },
-            {
-                let mut s = RuleScope::any();
-                s.direction = Some(Direction::Inbound);
-                s
-            },
-        ] {
-            assert_eq!(
-                scope.matches(&conn, &proc),
-                scope.matches_process(&proc) && scope.matches_connection(&conn),
-                "the halves must recompose into the whole for {scope:?}"
-            );
-        }
     }
 
     #[test]
@@ -1524,7 +1570,17 @@ mod tests {
         ]);
         assert!(matches!(
             set.lookup(&mk_conn(), &Process::unknown(0), now()),
-            Match::Undecidable(r) if r.name == "allow-firefox"
+            Match::Undecidable(r, true) if r.name == "allow-firefox"
+        ));
+        // With no Deny beneath it, no resolution refuses.
+        let allow_only = sorted(vec![scoped(
+            "allow-firefox",
+            Action::Allow,
+            exe("/usr/bin/firefox"),
+        )]);
+        assert!(matches!(
+            allow_only.lookup(&mk_conn(), &Process::unknown(0), now()),
+            Match::Undecidable(r, false) if r.name == "allow-firefox"
         ));
     }
 
@@ -1543,7 +1599,7 @@ mod tests {
         ]);
         assert!(matches!(
             set.lookup(&mk_conn(), &Process::unknown(0), now()),
-            Match::Undecidable(r) if r.name == "deny-x"
+            Match::Undecidable(r, true) if r.name == "deny-x"
         ));
         // With no rule that disagrees, the refusal is settled either way.
         let deny_only = sorted(vec![
@@ -1595,7 +1651,7 @@ mod tests {
         let unhashed = mk_proc("/usr/bin/y");
         assert!(matches!(
             set.lookup(&mk_conn(), &unhashed, now()),
-            Match::Undecidable(r) if r.name == "allow-h"
+            Match::Undecidable(r, true) if r.name == "allow-h"
         ));
         let mut hashed = mk_proc("/usr/bin/y");
         hashed.sha256 = Some("aa".repeat(32));
@@ -1629,7 +1685,7 @@ mod tests {
         ]);
         assert!(matches!(
             set.lookup(&mk_conn(), &Process::unknown(0), now()),
-            Match::Undecidable(r) if r.name == "deny-x"
+            Match::Undecidable(r, true) if r.name == "deny-x"
         ));
         // A known other program is decided: the Deny cannot be about it.
         assert_eq!(
@@ -1664,7 +1720,7 @@ mod tests {
         ]);
         assert!(matches!(
             digest_only.lookup(&mk_conn(), &chromium, now()),
-            Match::Undecidable(r) if r.name == "deny-tool"
+            Match::Undecidable(r, true) if r.name == "deny-tool"
         ));
         let with_exe = sorted(vec![
             scoped("allow-https", Action::Allow, https),
@@ -2183,6 +2239,7 @@ mod content_binding_tests {
     fn hashed(exe: &str, sha: Option<&str>) -> Process {
         Process {
             exe: PathBuf::from(exe),
+            exe_confirmed: true,
             sha256: sha.map(str::to_string),
             ..Process::unknown(1)
         }
@@ -2252,6 +2309,7 @@ mod parent_exe_tests {
         // The trap, demonstrated: it matches a process bash never launched.
         let unrelated = Process {
             exe: PathBuf::from("/usr/bin/curl"),
+            exe_confirmed: true,
             ..Process::unknown(1)
         };
         assert!(

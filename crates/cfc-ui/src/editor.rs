@@ -22,6 +22,11 @@ pub struct RuleEditor {
     pub dst_port: String,
     pub protocol: Option<proto::Protocol>,
     pub validation: Option<String>,
+    /// The save on its way to the daemon, possibly waiting on the
+    /// administrator password dialog, by its number (see
+    /// `App::saving_editor`). Save stays disabled meanwhile: a new rule
+    /// has no id yet, so a second click stored a second copy.
+    pub saving: Option<u64>,
     /// Metadata of the rule being edited, carried through untouched.
     ///
     /// `UpsertRule` overwrites the stored row wholesale, so emitting zeroes
@@ -41,8 +46,12 @@ pub struct RuleEditor {
     /// a sha256-pinned allow would lose its binary pin, and an inbound rule
     /// (unset direction means outbound) would turn outbound with its source
     /// scope gone. Its visible fields are stale once the form is edited, so
-    /// only [`hidden_scope_is_set`], [`hidden_scope_summary`] and the
-    /// unchanged-path check read it, and saving overwrites them from the form.
+    /// only [`hidden_scope_is_set`], [`hidden_scope_summary`], the
+    /// unchanged-path check and the prompted-image pin read it, and saving
+    /// overwrites them from the form.
+    ///
+    /// Seeded from a hash-bound prompt, it holds the prompted path and its
+    /// digest.
     pub carried_scope: proto::RuleScope,
 }
 
@@ -71,8 +80,11 @@ pub fn hidden_scope_summary(scope: &proto::RuleScope) -> String {
             .to_string(),
         );
     }
+    // Rule fields may come from an imported ruleset: escape them like any
+    // other untrusted string.
+    let safe = cfc_client::convert::display_safe;
     if !scope.src_net.is_empty() {
-        parts.push(t_fmt("scope_from", &[("net", &scope.src_net)]));
+        parts.push(t_fmt("scope_from", &[("net", &safe(&scope.src_net))]));
     }
     if scope.has_src_port {
         parts.push(t_fmt(
@@ -84,10 +96,10 @@ pub fn hidden_scope_summary(scope: &proto::RuleScope) -> String {
         parts.push(t_fmt("scope_uid", &[("uid", &scope.uid.to_string())]));
     }
     if !scope.parent_exe.is_empty() {
-        parts.push(t_fmt("scope_parent", &[("exe", &scope.parent_exe)]));
+        parts.push(t_fmt("scope_parent", &[("exe", &safe(&scope.parent_exe))]));
     }
     if !scope.exe_sha256.is_empty() {
-        let short: String = scope.exe_sha256.chars().take(12).collect();
+        let short: String = safe(&scope.exe_sha256).chars().take(12).collect();
         parts.push(t_fmt("scope_sha256", &[("digest", &short)]));
     }
     parts.join(", ")
@@ -109,6 +121,7 @@ impl Default for RuleEditor {
             dst_port: String::new(),
             protocol: None,
             validation: None,
+            saving: None,
             created_at_unix_ms: 0,
             hit_count: 0,
             enabled: true,
@@ -118,6 +131,25 @@ impl Default for RuleEditor {
 }
 
 impl RuleEditor {
+    /// Whether a rule saved with `exe` is an Allow for the image the prompt
+    /// was about.
+    fn pins_prompted_image(&self, exe: &str) -> bool {
+        self.action == proto::Action::Allow && exe == self.carried_scope.exe_path
+    }
+
+    /// The digest a save with `exe` stores. An edited rule keeps its own
+    /// (`build_rule_from_editor` refuses to move it to another program). A
+    /// new rule keeps the prompted image's digest only as an Allow for that
+    /// image: a Deny pinned to it stops matching once the file changes, and
+    /// the digest of one program never matches another typed in its place.
+    pub fn saved_digest(&self, exe: &str) -> String {
+        if self.editing_id.is_some() || self.pins_prompted_image(exe) {
+            self.carried_scope.exe_sha256.clone()
+        } else {
+            String::new()
+        }
+    }
+
     pub fn from_existing(rule: &proto::RuleInfo) -> Self {
         let scope = rule.scope.as_ref();
         let protocol = scope
@@ -141,6 +173,7 @@ impl RuleEditor {
                 .unwrap_or_default(),
             protocol,
             validation: None,
+            saving: None,
             created_at_unix_ms: rule.created_at_unix_ms,
             hit_count: rule.hit_count,
             enabled: rule.enabled,
@@ -154,6 +187,9 @@ impl RuleEditor {
     /// The connection remains pending until Save submits an explicit verdict,
     /// or the daemon applies its timeout policy. In that second case the
     /// editor stays open as a new rule (see `App::detach_orphaned_editor`).
+    /// Save answers the connection only when the rule covers it (see
+    /// `scope_covers_prompt`); otherwise the editor also becomes a new rule
+    /// and the card keeps waiting for its own answer.
     pub fn from_prompt(ev: &proto::PromptEvent) -> Self {
         let exe = ev
             .process
@@ -174,6 +210,9 @@ impl RuleEditor {
         editor.prompt_id = Some(ev.prompt_id.clone());
         editor.prompt_hash_required = ev.binds_to_hash;
         if ev.binds_to_hash {
+            // The prompted image: its digest is kept only for an Allow that
+            // still names this path (see `build_rule_from_editor`).
+            editor.carried_scope.exe_path = exe.to_string();
             editor.carried_scope.exe_sha256 = ev
                 .process
                 .as_ref()
@@ -320,22 +359,19 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
         return Err(t("error_timed").into());
     }
 
-    if ed.prompt_hash_required
-        && ed.action == proto::Action::Allow
-        && ed.carried_scope.exe_sha256.is_empty()
-    {
-        return Err(t("error_hash_required").into());
-    }
-
     // Need at least one scope predicate, else the rule would match
     // everything. Carried predicates count: a uid-only rule created from
     // the CLI is narrow, and refusing to save it would make it uneditable.
+    // A digest the save drops does not count (the exe is empty by then).
     let scope_empty = ed.exe.trim().is_empty()
         && ed.dst_host.trim().is_empty()
         && dst_net.is_empty()
         && dst_port.is_none()
         && ed.protocol.is_none()
-        && !hidden_scope_is_set(&ed.carried_scope);
+        && !hidden_scope_is_set(&proto::RuleScope {
+            exe_sha256: ed.saved_digest(""),
+            ..ed.carried_scope.clone()
+        });
     if scope_empty {
         return Err(t("error_scope_empty").into());
     }
@@ -359,10 +395,27 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
             .into_owned()
     };
 
+    // A digest names one binary: kept on another program, a Deny would never
+    // fire and an Allow would never match.
+    if ed.editing_id.is_some()
+        && !ed.carried_scope.exe_sha256.is_empty()
+        && exe != ed.carried_scope.exe_path
+    {
+        return Err(t("error_pinned_program").into());
+    }
+
+    if ed.prompt_hash_required
+        && ed.pins_prompted_image(&exe)
+        && ed.carried_scope.exe_sha256.is_empty()
+    {
+        return Err(t("error_hash_required").into());
+    }
+
     // Every field this form shows is rebuilt from it; everything else is
     // carried, so a predicate the editor cannot show is never dropped and the
     // rule never widens on save.
     let scope = proto::RuleScope {
+        exe_sha256: ed.saved_digest(&exe),
         exe_path: exe,
         dst_host: ed.dst_host.trim().to_string(),
         dst_net: dst_net.to_string(),
@@ -388,6 +441,54 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
     })
 }
 
+/// Whether a rule with `scope` certainly matches the flow `ev` holds open.
+///
+/// Mirrors `cfc_core::RuleScope::matches`, including "no direction means
+/// outbound". A predicate the prompt cannot decide (a parent program, a
+/// legacy host name, a uid the daemon could not attribute, an address that
+/// does not parse) counts as not covered, so the answer errs towards leaving
+/// the flow to its card.
+pub fn scope_covers_prompt(scope: &proto::RuleScope, ev: &proto::PromptEvent) -> bool {
+    let Some(conn) = ev.connection.as_ref() else {
+        return false;
+    };
+    let unknown = proto::ProcessInfo::default();
+    let process = ev.process.as_ref().unwrap_or(&unknown);
+    let in_net = |net: &str, ip: &str| {
+        net.is_empty()
+            || matches!(
+                (net.parse::<ipnet::IpNet>(), ip.parse::<std::net::IpAddr>()),
+                (Ok(net), Ok(ip)) if net.contains(&ip)
+            )
+    };
+    let outbound = proto::Direction::Outbound as i32;
+    let inbound = proto::Direction::Inbound as i32;
+    // The cards read anything but Inbound as outgoing; so does this.
+    let flow_direction = if conn.direction == inbound {
+        inbound
+    } else {
+        outbound
+    };
+    let rule_direction = if scope.has_direction {
+        scope.direction
+    } else {
+        outbound
+    };
+    (scope.exe_path.is_empty()
+        || (cfc_client::convert::exe_is_rule_scopable(&process.exe)
+            && scope.exe_path == process.exe))
+        && (scope.exe_sha256.is_empty() || scope.exe_sha256 == process.sha256)
+        && scope.parent_exe.is_empty()
+        && (!scope.has_uid || process.uid == Some(scope.uid))
+        && scope.dst_host.is_empty()
+        && rule_direction == flow_direction
+        && in_net(&scope.src_net, &conn.src_ip)
+        && (!scope.has_src_port || scope.src_port == conn.src_port)
+        && in_net(&scope.dst_net, &conn.dst_ip)
+        && (!scope.has_dst_port || scope.dst_port == conn.dst_port)
+        && (!scope.has_protocol || scope.protocol == conn.protocol)
+}
+
 /// The rule to send for an enable/disable toggle: exactly what the daemon
 /// last reported, with only `enabled` flipped. Anything reconstructed here
 /// would write the UI's stale view of `hit_count` / `created_at` back over
@@ -403,7 +504,7 @@ pub fn toggled_rule(rule: &proto::RuleInfo) -> proto::RuleInfo {
 pub(crate) mod tests {
     use super::*;
 
-    fn editor_with_scope() -> RuleEditor {
+    pub(crate) fn editor_with_scope() -> RuleEditor {
         RuleEditor {
             exe: "/usr/bin/curl".into(),
             ..RuleEditor::default()
@@ -625,6 +726,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pinned_rule_keeps_its_digest_only_for_its_own_program() {
+        let mut editor = RuleEditor::from_existing(&rule_with_hidden_scope());
+        let digest = &editor.carried_scope.exe_sha256.clone();
+        let saved = build_rule_from_editor(&editor).unwrap().scope.unwrap();
+        assert_eq!(&saved.exe_sha256, digest, "unchanged program");
+
+        for other in ["/usr/bin/cfc-test-other", ""] {
+            editor.exe = other.into();
+            editor.dst_port = "443".into();
+            let err = build_rule_from_editor(&editor).unwrap_err();
+            assert!(err.contains("pinned"), "{other:?}: {err}");
+        }
+    }
+
+    #[test]
     fn hidden_scope_summary_names_each_predicate() {
         let ed = RuleEditor::from_existing(&rule_with_hidden_scope());
         let summary = hidden_scope_summary(&ed.carried_scope);
@@ -632,6 +748,14 @@ pub(crate) mod tests {
         assert!(summary.contains("/usr/bin/bash"), "{summary}");
         assert!(summary.contains("sha256 abc123def456"), "{summary}");
         assert!(!hidden_scope_is_set(&proto::RuleScope::default()));
+
+        let bidi = proto::RuleScope {
+            parent_exe: "/home/u/\u{202e}hs.exe".into(),
+            src_net: "\u{2066}10.0.0.0/8".into(),
+            ..Default::default()
+        };
+        let summary = hidden_scope_summary(&bidi);
+        assert!(!summary.contains(['\u{202e}', '\u{2066}']), "{summary}");
     }
 
     #[test]
@@ -739,6 +863,40 @@ pub(crate) mod tests {
         );
     }
 
+    /// A blocked self-updating program must stay blocked after its file
+    /// changes, so a customized Deny is a path rule like the card's own.
+    #[test]
+    fn only_an_allow_for_the_prompted_image_keeps_its_digest() {
+        let mut event = prompt_event();
+        event.binds_to_hash = true;
+        event.process.as_mut().unwrap().sha256 = "a".repeat(64);
+        let mut editor = RuleEditor::from_prompt(&event);
+        let digest = |ed: &RuleEditor| {
+            build_rule_from_editor(ed)
+                .unwrap()
+                .scope
+                .unwrap()
+                .exe_sha256
+        };
+        for action in [proto::Action::Deny, proto::Action::Reject] {
+            editor.action = action;
+            assert!(digest(&editor).is_empty(), "{action:?}");
+        }
+        editor.action = proto::Action::Allow;
+        assert_eq!(digest(&editor), "a".repeat(64));
+        // Another program typed in its place is not pinned to this one's
+        // digest, and is not held to the prompted image's hash either.
+        editor.exe = "/usr/bin/cfc-test-other".into();
+        assert!(digest(&editor).is_empty());
+
+        // A dropped digest does not count as a predicate.
+        editor.action = proto::Action::Deny;
+        editor.exe.clear();
+        editor.dst_port.clear();
+        editor.protocol = None;
+        assert!(build_rule_from_editor(&editor).is_err());
+    }
+
     #[test]
     fn customizing_a_prompt_seeds_a_new_rule_from_it() {
         let ed = RuleEditor::from_prompt(&prompt_event());
@@ -766,5 +924,68 @@ pub(crate) mod tests {
         // Nothing to scope on, so saving is refused rather than silently
         // writing a rule that matches every program.
         assert!(build_rule_from_editor(&ed).is_err());
+    }
+
+    #[test]
+    fn coverage_needs_every_predicate_of_the_rule_to_hold() {
+        let ev = prompt_event();
+        let base = proto::RuleScope {
+            exe_path: "/usr/bin/curl".into(),
+            dst_port: 443,
+            has_dst_port: true,
+            protocol: proto::Protocol::Tcp as i32,
+            has_protocol: true,
+            ..Default::default()
+        };
+        let covers = |edit: fn(&mut proto::RuleScope)| {
+            let mut scope = base.clone();
+            edit(&mut scope);
+            scope_covers_prompt(&scope, &ev)
+        };
+        assert!(covers(|_| {}));
+        assert!(covers(|s| s.exe_path.clear()));
+        assert!(covers(|s| s.dst_net = "93.184.216.34/32".into()));
+        assert!(!covers(|s| s.dst_net = "10.0.0.0/8".into()));
+        assert!(!covers(|s| s.dst_net = "not a net".into()));
+        assert!(!covers(|s| s.dst_port = 80));
+        assert!(!covers(|s| s.protocol = proto::Protocol::Udp as i32));
+        assert!(!covers(|s| s.exe_path = "/usr/bin/wget".into()));
+        assert!(!covers(|s| {
+            s.has_direction = true;
+            s.direction = proto::Direction::Inbound as i32;
+        }));
+        assert!(!covers(|s| {
+            s.has_src_port = true;
+            s.src_port = 1;
+        }));
+        // Predicates the prompt cannot decide.
+        assert!(!covers(|s| s.parent_exe = "/usr/bin/bash".into()));
+        assert!(!covers(|s| s.dst_host = "example.com".into()));
+        assert!(!covers(|s| {
+            s.has_uid = true;
+            s.uid = 1000;
+        }));
+        assert!(!covers(|s| s.exe_sha256 = "a".repeat(64)));
+
+        let mut attributed = ev.clone();
+        let process = attributed.process.as_mut().unwrap();
+        process.uid = Some(1000);
+        process.sha256 = "a".repeat(64);
+        let mut scope = base.clone();
+        scope.has_uid = true;
+        scope.uid = 1000;
+        scope.exe_sha256 = "a".repeat(64);
+        assert!(scope_covers_prompt(&scope, &attributed));
+
+        // An unidentified process satisfies no program rule.
+        attributed.process.as_mut().unwrap().exe = cfc_client::convert::UNKNOWN_EXE.into();
+        assert!(!scope_covers_prompt(&base, &attributed));
+        assert!(!scope_covers_prompt(
+            &base,
+            &proto::PromptEvent {
+                connection: None,
+                ..ev
+            }
+        ));
     }
 }

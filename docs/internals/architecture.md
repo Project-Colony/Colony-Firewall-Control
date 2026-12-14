@@ -14,7 +14,11 @@ Two long-running processes, plus an optional third:
 
 3. **`colony-firewall-tray`** (per user session, optional) - a
    StatusNotifierItem with the status, a pending-prompt badge, prompt
-   notifications and pause/resume. It opens the GUI on demand.
+   notifications and pause/resume. It opens the GUI on demand. Prompt and
+   overflow bubbles are sent with direct D-Bus `Notify` calls and answered
+   over the same session-bus connection, because dunst and GNOME Shell send
+   a click only to the connection that showed the bubble; `notify-rust`
+   still sends the plain count notification and the short follow-ups.
 
 The CLI tool `cfc` shares the same gRPC client path as the UI, and covers
 the same surface: it can answer prompts (`sudo cfc prompts`), which is how a
@@ -42,7 +46,7 @@ headless machine gets a say. Run without sudo it is read-only (see
 |          +-- process resolution                   |
 |          |     sock_diag -> /proc, TTL caches     |
 |          +-- reject injection (raw sockets)       |
-|          +-- reverse DNS cache (forward-confirmed)|
+|          +-- hostname cache (observed, opt-in PTR)|
 |          +-- observed feed --> event writer       |
 |                                                   |
 |   storage: sqlite (rules + events)                |
@@ -106,12 +110,19 @@ asset and publishes the release. Details in
 ## Packet flow
 
 ```
-kernel (nftables OUTPUT hook)
+kernel (nftables OUTPUT hook), in rule order
    |
-   |  established,related / daemon refusal packets accepted
-   |  oifname lo ct state new   queue num 0 bypass  (accepted if no daemon)
-   |  ct state new   queue num 0
-   |  all other traffic dropped
+   |  1. meta mark 0xcfc00002 oifname != "lo"  drop
+   |  2. ct state established                   accept
+   |  3. ct state related, ICMP/ICMPv6 errors   accept
+   |  4. daemon refusal packets (root socket, RST or port-unreachable only):
+   |       mark 0xcfc00001 on any interface, 0xcfc00002 on lo only  accept
+   |  5. link control: ND, MLD, IGMP           accept
+   |  6. oifname lo, helper-expected  queue num 0 bypass  (accepted if no daemon)
+   |  7. oifname lo, ct state new     queue num 0 bypass  (accepted if no daemon)
+   |  8. helper-expected              queue num 0
+   |  9. ct state new                 queue num 0
+   | 10. everything else              dropped
    v
 NFQUEUE 0
    |
@@ -120,6 +131,7 @@ colony-firewalld worker thread
    |  parse 5-tuple (IPv4 ihl check, IPv6 ext-header walk)
    |  resolve pid: sock_diag fast path, /proc fallback, TTL caches
    |  kernel-supplied uid/gid (NFQA_UID/NFQA_GID) override /proc
+   |  DynamicUser uid in a cfc-app tree? --> the tree's manifest decides
    |  decision::Engine::evaluate(conn, proc)
    |
    +--> Resolved (rule hit)      --> ACCEPT, or DROP (+ reject response)
@@ -129,7 +141,9 @@ colony-firewalld worker thread
           +-- paused?  --> ACCEPT without prompting
           |
           +-- flow already has a prompt outstanding?
-          |      --> park this packet on the existing prompt
+          |      --> park this packet on the existing prompt (4 at most)
+          |
+          +-- no room to park --> DROP (Deny, source "default")
           |
           +-- new prompt --> park packet, push to subscribers
                               |
@@ -179,13 +193,31 @@ boot. These are historical measurements, not a current performance guarantee.
 Fast Allow was removed, so allowed flows also pay the queue round trip.
 
 **Prompt deduplication** requires the same UID, executable path, image digest,
-destination IP, destination port and protocol. Source address and port are
-excluded, so equivalent parallel connections may share a prompt. An image over
-64 MiB has no digest; it shares by its path when that path is root-sealed, the
-same identity a path-only Allow for it uses. Any other incomplete identity
-never shares authorization. Persistent prompt Allows use the queued
-image digest; they never rehash a later image at a reused PID. A retargeted
-pathname cannot suppress the required hash binding.
+process (pid and start time from `/proc/<pid>/stat`), destination IP,
+destination port and protocol. Source address and port are excluded, so the
+retransmits and parallel connections of one process share a prompt; another
+process of the same image gets its own. A process whose start time could not
+be read never shares. An image over 64 MiB has no digest; it shares by its
+path when that path is root-sealed and confirmed to name the mapped image
+(`Process::exe_confirmed`), the same identity a path-only Allow for it uses.
+Any other incomplete identity never shares authorization. Persistent prompt
+Allows use the queued image digest; they never rehash a later image at a
+reused PID. A retargeted pathname cannot suppress the required hash binding.
+
+**Bounded parking.** One prompt holds at most 4 packets, at most 512 prompts
+wait at once, and one owner uid holds at most 128 of them (flows with no
+known uid share one bucket of 128). A packet that cannot park (its prompt is
+full, the backlog is full, its owner is at its share, or the prompt router's
+channel is full) is refused with Deny, recorded with source `default`. It
+never takes `no_ui_action` or `timeout_action`: a user may be looking at the
+prompt for this very flow, and either can be set to Allow. `no_ui_action`
+applies when no UI may see the prompt, or the prompt router is gone.
+
+**Prompt replay.** An answering UI that subscribes while prompts are pending
+is sent them with their original deadline, and a UI that fell behind the
+broadcast is sent the prompts it missed again. Clients key prompts by
+`prompt_id`, since a client that subscribes again gets the pending ones
+again.
 
 **Exactly-once resolution.** Four paths can resolve a prompt: the user
 answers, the timeout fires, there was no subscriber to begin with, or the
@@ -200,7 +232,11 @@ only the prompt is skipped, and only for flows that no rule is about. An
 explicit Deny or Reject rule keeps blocking, and a flow that a rule may be
 about but cannot be decided (see below) is still prompted. Pause has a deadline: the
 daemon clamps the requested duration (24h maximum), reports the real resume
-time, and auto-resumes.
+time, and auto-resumes at that wall-clock time, checked every second, even
+across a suspend. If the wall clock was set back, the pause ends after the
+granted awake time. A pause and a resume that arrive together cannot leave
+the firewall paused with no deadline: the flag and its generation are one
+atomic value.
 
 **Malformed packets** never reach the rule engine. The parser rejects an
 IPv4 header claiming `ihl < 5` (which would otherwise make it read "ports"
@@ -217,10 +253,21 @@ hundred microseconds before the packet's latency becomes visible.
    returns the socket inode directly. It works unprivileged and avoids
    reading the whole `/proc/net` table.
 2. **`/proc/net/{tcp,udp}{,6}` fallback**, silently, whenever the fast path
-   misses. UDP always reads all relevant tables first and requires one unique
-   compatible inode: exact or wildcard local address, with exact or zero
-   remote address. An unreadable table, an exhausted lookup budget or
-   several compatible inodes leave attribution unknown (with `--debug` the
+   misses. With the eBPF socket-cookie map loaded, UDP also takes one
+   `sock_diag` request per flow, in the kernel's orientation, for the sending
+   socket's cookie. UDP always reads all relevant tables. Every UDP socket
+   of the packet's uid on the flow's source port is a candidate sender,
+   whatever its bound address or remote: a connected UDP socket can still `sendto()` anywhere, and
+   `IP_PKTINFO` sets any local source address. Attribution needs one process
+   that holds every candidate, so one program with separate IPv4 and IPv6
+   sockets on a port (avahi, systemd-resolved on 5353) is attributed, while
+   sockets of two processes of one uid on the port are ambiguous. A sender
+   that closes its socket before the daemon reads the tables can still be
+   attributed to another process holding the port: the closed socket has
+   already left `/proc/net/udp` and `udp_diag`, and only a socket cookie
+   recorded at egress would close that. An unreadable table, an exhausted
+   lookup budget or an ambiguous port leave attribution unknown (with
+   `--debug` the
    journal says which: "table unreadable", "attribution budget expired",
    "udp attribution ambiguous"); an absent table (`udp6` under
    `ipv6.disable=1`) counts as empty. An unknown owner is judged like any
@@ -234,7 +281,21 @@ hundred microseconds before the packet's latency becomes visible.
    orphans) are dropped first so they cannot shadow a live socket.
 3. **inode -> pid** via the diagnostic cookie when available, otherwise by
    walking `/proc/*/fd` for a `socket:[inode]` link. A shared or passed socket
-   descriptor still does not identify which holder sent a packet.
+   descriptor still does not identify which holder sent a packet. One walk of
+   a process's descriptor table reads at most 6000 entries (about 20 ms). A
+   process whose walk passes that count is skipped for 10 s by searches for
+   other processes' sockets; when the eBPF connect cookie names it as the
+   connecting process, it is still walked up to 6000 entries, and the search
+   stops if the socket is not there. A socket whose descriptor lies past 6000
+   entries is not found, and its flow is prompted as an unknown process.
+
+An outbound packet the kernel queues without `NFQA_UID`, while uid reporting
+is on, comes from a socket with no file: a kernel socket (NFS, Ceph, kernel
+WireGuard, VXLAN) or an MPTCP subflow. The owner search still runs, and an
+MPTCP subflow is attributed to the process holding the MPTCP socket. When it
+finds no owner, the 5-tuple is not searched again for 60 s (at most 1024
+tuples remembered), and its later packets are judged as an unknown process
+with no uid; the prompt goes to root subscribers only.
 
 Two bounded caches avoid repeated socket walks and image hashing:
 
@@ -243,10 +304,15 @@ Two bounded caches avoid repeated socket walks and image hashing:
 | inode -> pid   | socket inode                                | 2s       |
 | exe digest     | dev, inode, length, mtime and ctime with nanoseconds | key change or eviction |
 
-A complete process record is read on every resolution: exec changes policy
-identity without changing pid or start time. A cache hit on the inode cache
+A resolved process record is reused for up to 1 s while `/proc/<pid>/exe`
+maps the same image (device, inode, size, mtime and ctime); an exec of a
+different image misses it. For that second it can serve stale credentials
+after `setuid()`, stale arguments, working directory, mount namespace and
+package data, and the old path and arguments after an exec of the same file
+through another name (a hard link or a bind mount). The descriptor and start
+time checks still run on every packet. A cache hit on the inode cache
 is re-verified by reading the `/proc/<pid>/fd` link back before it is trusted.
-The socket lookup has a 50ms budget.
+The socket lookup has a 50ms budget per flow.
 
 The binary's SHA-256 is read through `/proc/<pid>/exe`, so it hashes the
 image actually running even if the file on disk was replaced or deleted.
@@ -257,14 +323,34 @@ the process's own mount namespace, so a path that names a different file in
 the daemon's view leaves the executable unknown. A deleted image's
 `" (deleted)"` suffix is dropped only for a process in the daemon's user
 namespace whose image sits on a mount of its own mount namespace; elsewhere
-the former path cannot be checked. A digest is cached only
+the former path cannot be checked.
+
+`Process::exe_confirmed` records whether the path names the mapped image on
+the host: true when the daemon could stat the path and found that image, or
+when the path is hidden from the daemon's sandbox (`ProtectHome`,
+`PrivateTmp`, a Flatpak `/app`, a container's own file) while the process
+shares pid 1's mount namespace (`/proc/<pid>/ns/mnt` equals
+`/proc/1/ns/mnt`) and its image sits on one of that namespace's mounts, read
+from `/proc/<pid>/mountinfo`. An Allow scoped to a path alone needs a
+confirmed path; Deny rules and hash-pinned rules match the reported path
+either way. An unconfirmed path makes such an Allow undecidable, so the flow
+is prompted, and an Allow answered there is bound to the image's digest.
+
+A digest is cached only
 when the image's ctime was at least 2 seconds old as hashing began. Userspace
 cannot set ctime and any write moves it, so a changed image misses the cache;
 an unchanged one is never rehashed per packet on the single worker. The
 exception is a store through a shared writable mapping, which moves ctime only
 when the page is first dirtied; it needs write access to the file. Files over
-64 MiB retain their path but have no digest. This remains a read-time snapshot: an exec after the final check can
-change the process before the queued packet receives its verdict.
+64 MiB retain their path but have no digest. On the packet thread an image
+whose ctime changed in the last 2 s is not hashed at all, and a settled image
+with no cached digest is charged to a byte budget for its owner class
+(root-owned images, or all others): 32 MiB/s, up to 256 MiB at once, at least
+1 MiB per hash. While a budget is spent, or the image is unsettled, the
+process has no digest for that flow: rules pinned to a digest prompt,
+provenance reads unknown, and a prompt Allow cannot be bound to a hash.
+This remains a read-time snapshot: an exec after the final check can change
+the process before the queued packet receives its verdict.
 
 The kernel also reports the originating uid and gid with each queued packet
 (`NFQA_UID` / `NFQA_GID`). Those are authoritative and override whatever
@@ -274,18 +360,22 @@ uid-scoped rules.
 
 ### With the eBPF layer on
 
-A table fed by the exec/exit tracepoints is consulted *before* `/proc`:
+A table fed by the exec/exit tracepoints fills in what `/proc` can no longer
+give:
 
-| field | from `/proc` | from the exec table |
+| field | while the process runs | once `/proc` is gone |
 |---|---|---|
-| `ppid` | `/proc/<pid>/stat` field 4 | exec event |
+| `ppid` | `/proc/<pid>/status` `PPid` | exec event |
 | `uid`, `gid` | `/proc/<pid>/status` | exec event, i.e. the values at `execve()` |
-| `exe` | `/proc/<pid>/exe` | unchanged; raw exec arguments cannot attest the mapped path |
-| `cmdline`, `cwd`, digest, package | `/proc` | unchanged |
+| `exe` | `/proc/<pid>/exe` | unknown; raw exec arguments cannot attest the mapped path |
+| `cmdline`, `cwd`, digest, package | `/proc` | unknown |
 
-Two `/proc` file parses disappear per resolve. When the process has already
-exited, the record can preserve uid/gid/ppid. Its executable and digest stay
-unknown without a readable, consistent mapped image.
+`/proc/<pid>/status` is read as bytes and decoded lossily, so a process whose
+name is not valid UTF-8 keeps its credentials and start time. When the
+process has already exited, the record can preserve uid/gid/ppid. Its
+executable and digest stay unknown without a readable, consistent mapped
+image. Packet decisions still use the socket owner from
+`NFQA_UID` when the kernel reports it.
 
 It does **not** remove the socket -> pid step - NFQUEUE gives the daemon a
 packet, not a pid - and it does not override a readable `/proc/<pid>/exe`,
@@ -297,6 +387,40 @@ Pid reuse is handled exactly, not heuristically: each exec record is bound to
 `/proc/<pid>/stat`'s start time, captured by the ring-buffer consumer right
 after the event arrives, and a lookup presenting a different start time drops
 the record and falls back to `/proc`.
+
+## Confined application trees
+
+`cfc applications run` (`crates/cfc/src/confinement/`) starts a tree in a
+`cfc-app-<id>.service` unit with a DynamicUser uid (61184-65519) in the host
+network namespace, and writes the peers an administrator approved into a
+root-sealed manifest, `/run/colony-firewall-apps/<id>/manifest.json`. The
+unit's own cgroup filter (`IPAddressAllow=`) enforces that list after the
+OUTPUT hook, so the tree's new flows still reach the queue first.
+
+`crates/cfc-daemon/src/confinement.rs` is the daemon's side. For an outbound
+flow with a DynamicUser uid, the worker looks for the tree: by
+`/proc/<pid>/cgroup` of the process holding the socket, or, when no process
+was found or its cgroup names no tree, by the uid, through the live unit
+cgroup under `/sys/fs/cgroup/system.slice` that holds a process of that uid
+(at most 16
+pids read per tree, from `/proc/<pid>/status`). It reads the manifest with
+the CLI gate's checks (root-sealed, at most 1 MiB, naming the same tree) and
+caches up to 64 of them. The manifest then decides the flow, and nothing
+prompts: no desktop UI can see a prompt about a DynamicUser uid, so a prompt
+would always take `no_ui_action`. An approved peer is allowed and anything
+else is refused, whatever the pause state or default policy. A rule refusal
+still applies, a rule Allow only to an approved peer, and a route over `lo`
+is refused even to an approved address, as the unit's
+`RestrictNetworkInterfaces=~lo` refuses it. A Deny or Reject that may apply
+but cannot be decided refuses, and so does a legacy hostname rule
+(`dst_host`) that cannot be decided, Allow or not. An Allow left undecided
+by incomplete identity leaves the manifest's answer.
+A manifest that cannot be read or fails its checks approves nothing. A flow
+with neither a pid nor a uid takes the ordinary path. The manifest's own
+verdicts (approved peer allowed, any other peer refused, an undecidable Deny,
+Reject or legacy hostname rule refused) are recorded with source `default`,
+as there is no dedicated source for them yet; a verdict from a matching CFC
+rule keeps source `rule`.
 
 ## Rule evaluation
 
@@ -337,11 +461,20 @@ keeps a lower program Deny from winning). The
 relation is not a total order (program Allow 3 > program Deny 2 > generic
 Allow 5 > generic Deny 4 > program Allow 3), so no sort key could express
 it. The in-kernel precompute (`Engine::process_wide_action`) walks the same
-way, and every kernel writer (exec, both resync sweeps, the exe table) asks
+way, and every kernel writer (exec, the resync, the exe table) asks
 `Engine::denies_process_wide`, so the connect hooks refuse a process only when
-the packet path would refuse every flow of it. When the walk abstains (a rule
-the hash-blind kernel side cannot decide), the kernel entry is cleared and
-the packet path decides, prompting if the identity stays incomplete.
+the packet path would refuse every flow of it. The kernel writers have no
+digest, so a rule pinned to one cannot be decided there. An undecidable Allow
+ends the walk with no answer: the kernel entry is cleared and the packet path
+decides, prompting if the identity stays incomplete. An undecidable Deny or
+Reject (an exe-less `deny --sha256`) is walked past, and so is a Deny or
+Reject that names a destination, since it refuses the flows it covers: a
+program-wide refusal found below either still answers for the kernel, and an
+Allow found below makes the walk abstain. So `reject --protocol udp
+--dst-port 9999` ranked above `deny --exe X` keeps X refused in the kernel,
+while an Allow above it that names a destination or a digest
+(`allow --exe X --dst-port 443`, `allow --exe X --sha256 H`) keeps X out of
+the kernel's table (the packet path still applies the Deny).
 
 **Incomplete identity is asked, not refused.** When the process's
 executable, uid or digest is unknown (an unattributed socket, a binary over
@@ -353,8 +486,11 @@ refuse), it answers. Otherwise the flow is prompted, the prompt names the
 first rule that could not be decided (`PromptEvent.undecided_rule_id`), and
 the UIs show the identity as unknown. The user's answer applies to that
 connection; an "always" answer for an unknown program is refused as before.
-With no answering UI connected the flow takes `no_ui_action`, and the prompt
-caps send overflow to the same fallback. Neither pause nor the loopback
+With no answering UI connected the flow takes `no_ui_action`; a packet that
+cannot park on a prompt is refused (see
+[bounded parking](#the-datapath-is-non-blocking)). A path-only Allow for a
+process whose path is not confirmed (`Process::exe_confirmed`) is undecidable
+the same way. Neither pause nor the loopback
 allowance lifts such a flow. The recorded event and the live feed carry the
 undecided rule's id in `rule_id` with a source other than `rule`. A legacy
 hostname rule (`dst_host`) that cannot be decided is still refused, since no
@@ -362,8 +498,25 @@ answer can establish the name.
 
 Disabled and expired rules are filtered at lookup, so a `Seconds(n)` rule
 stops matching the instant it expires rather than when the reaper next runs.
-A 30-second maintenance task flushes hit counts to disk and deletes expired
-rows.
+The maintenance task is scheduled on the next expiry
+(`Engine::next_expiry_unix_ms`), so an expired rule also leaves the store and
+the kernel's table at its deadline; it flushes hit counts to disk every 30
+seconds, and retries a flush that failed (a database locked by another
+writer) at the next one and at shutdown. Both run on the blocking pool, not
+on the async workers. An edit that changes a rule's number of seconds starts
+its lifetime again at the edit; one that keeps it keeps the original start.
+
+Stored rules are checked again at load. A row that no longer passes the
+API's gates is quarantined: kept on disk, not applied, named in the journal.
+Some are corrected in memory instead (a refusal's ignored `parent_exe` or
+`other` protocol dropped, a digest lowercased). A stored Allow with a field
+this version does not know, written by a newer one, is quarantined, since
+without it the rule could match more than it says; a Deny or Reject loads
+without the field. The hit-count flush writes counts only, so it does not
+erase such fields. Versions 0.9.3 and earlier still load such an Allow
+without the field. Every daemon since 0.2.0 refuses a database whose schema
+version is above its own, so a new narrowing predicate needs a
+`SCHEMA_VERSION` bump if downgrades to those versions must stay safe.
 
 ## Rejecting, as opposed to dropping
 
@@ -376,6 +529,21 @@ immediately:
   A segment carrying RST is never answered with a RST.
 - **UDP**: an ICMP (v4) or ICMPv6 (v6) port-unreachable quoting the
   offending datagram, with the correct pseudo-header checksum.
+
+Refusals for inbound flows and for outbound flows go through separate raw
+sockets. Inbound refusals carry mark `0xcfc00001` and may leave the host.
+Outbound refusals answer a local program and carry `0xcfc00002`, which the
+snippet drops on any interface but `lo` (its first output rule, ahead of the
+conntrack accepts) and accepts only with `oifname "lo"`. The daemon also
+sends a refusal only when the flow's address on this host is one the host
+holds (`getifaddrs`, re-read at most once a second; loopback always counts),
+never from a subnet-directed broadcast address, and sends an IPv6 link-local
+refusal out of the interface that holds the host's own link-local address,
+or not at all when that cannot be told. The ICMP refusal sockets set
+`ICMP_FILTER`/`ICMPV6_FILTER` with every type blocked (IPv4 filters types
+below 32), so incoming ICMP costs them nothing. The raw TCP refusal sockets
+still receive a clone of each incoming TCP segment, which their socket filter
+drops.
 
 The raw sockets are opened once at startup, not per packet, so a missing
 `CAP_NET_RAW` is reported exactly once. Without it the daemon warns and
@@ -391,16 +559,21 @@ merged at the very last step, when the kernel is told to DROP.
 ## Event log
 
 Every verdict is persisted off the packet path. The worker verdicts a parsed
-refusal first, logs it to the journal, then queues its row straight into the
-event writer's bounded queue with `try_send`. Allow rows reach the same queue
+refusal first, queues its row straight into the event writer's bounded queue
+with `try_send`, then logs it to the journal. Allow rows reach the same queue
 through a feeder on the live feed. The writer commits in batches with WAL and
 synchronous=FULL.
 
 ```
-parsed Deny/Reject --> verdict --> journal --> bounded queue --> async writer
-                                   \-> live feed
+parsed Deny/Reject --> verdict --> bounded queue --> async writer
+                                   \-> journal (20 lines/s) -> live feed
 Allow             --> verdict --> live feed --> bounded queue --> async writer
 ```
+
+The journal line is budgeted on the packet thread: 20 `connection blocked`
+lines a second at info level, then debug lines and one info summary a second
+with the count, so a refusal flood cannot push the control-plane audit lines
+past journald's per-unit rate limit.
 
 Nothing on the worker thread waits for the database. An fsync per refusal
 there let a flood of refused packets stall every new flow on the machine, and
@@ -408,14 +581,22 @@ a failed or slow commit used to end the worker, which dropped all new
 non-loopback traffic until systemd restarted the daemon. Now a full queue,
 feeder lag or a failed batch commit (full disk, I/O error) costs rows instead:
 they are counted and logged ("events were not persisted", "event log write
-failed"), and the journal line still names each refusal. Rows still in the
+failed"), and the journal names each refusal within its budget. Rows still in the
 writer's batch, at most about a second of them, are lost on a crash, a power
 cut or a stop. This does not audit malformed packets, nftables drops or
 kernel-ring refusals. It is not a lossless audit or protection against root
 rewriting the database.
 The table is pruned to `[events] max_rows` every 60 seconds. `ListEvents`
 queries it with executable-substring, action and since filters; `cfc log` is
-the front end.
+the front end. The action and start-time filters use the index
+`idx_events_action_ts` on `events(action, ts_unix_ms)`, created when the
+daemon opens the database (an existing one included, so the first start
+after an upgrade builds it; the schema version stays 1). A substring filter
+on the executable still scans the table. Queries run on the blocking pool,
+two at a time. Event sources are `rule`, `user` and `default`: timed-out
+prompts are recorded as `default`, like `no_ui_action`, `inbound_action`,
+refused overflow and undecidable legacy hostname rules. A row stores a
+destination host name only when it was confirmed by a reverse lookup.
 
 ## IPC and the trust model
 
@@ -437,9 +618,12 @@ the entire attack surface. Two layers:
    no seccomp filter (one can fake the prologue's `close_range`), has sealed
    itself (`cfc_client::seal_official_process`: inherited descriptors closed,
    non-dumpable), runs one of the root-sealed `[ipc] official_clients`
-   binaries by device and inode, holds this connection's client end itself
-   (`UNIX_DIAG` names it) and mapped no executable file from outside sealed
-   directories. The check runs on the blocking pool.
+   binaries by device and inode on a host mount without `nosuid`, holds this
+   connection's client end itself (`UNIX_DIAG` names it) and mapped no
+   executable file that is not, by device and inode, a root-owned file in
+   sealed directories on such a mount. `nosuid` is judged from
+   `/proc/1/mountinfo`, not the unit's own mount namespace; on an overlayfs
+   root the device is not compared. The check runs on the blocking pool.
 3. **polkit.** `SetPaused` (pause and resume), `ApplyRules`, and an
    `UpsertRule` (or a customized prompt answer) storing an enabled Allow that
    names no program, from the app or tray, also need `CheckAuthorization`
@@ -447,7 +631,9 @@ the entire attack surface. Two layers:
    `org.projectcolony.firewall.import-rules` or
    `org.projectcolony.firewall.allow-every-program`
    (`polkit.rs`, one system-bus connection per call, 120 s timeout, the
-   dialog cancelled on expiry). Root is never asked.
+   dialog cancelled on expiry). The policy keeps an authorization for a few
+   minutes only for rule import; pause and every-program Allows ask every
+   time. Root is never asked.
 
 Every other peer is read-only. Its prompt subscription is not counted in the
 router's census, so `no_ui_action` still applies when only such peers
@@ -457,15 +643,38 @@ tray whose binary an upgrade replaced) ends with the reason, which drops it
 from the census. Prompt ownership comes on
 top: the daemon records which answering subscriber uids actually received
 each prompt and refuses a verdict from anyone else, so one desktop session
-cannot answer another's. Root is exempt.
+cannot answer another's. Root is exempt. A prompt with no owner uid (a kernel
+socket) is delivered to root subscribers only. A closed UI leaves the census
+at once, so the next prompt takes `no_ui_action` instead of waiting out the
+timeout.
+
+The feeds are scoped too. In `StreamConnections` and `ListEvents` a non-root
+peer sees its own uid's flows in full; for other flows it gets the
+addresses, ports, protocol, verdict and owner uid, with the process shown as
+`<unknown>`, pid 0, and no command line, working directory, digest, package,
+host name or rule id. A non-root executable filter searches only the caller's
+own rows.
+
+Resource limits apply to non-root peers only (root and the daemon's own uid
+take no share): 32 connections, 16 `StreamPrompts`/`StreamConnections`
+subscriptions and 2 `ListEvents` calls in flight per uid, and 256, 256 and 32
+for all non-root uids together. Past a limit a call gets
+`RESOURCE_EXHAUSTED` and an extra connection is closed at accept. One
+connection carries at most 32 concurrent HTTP/2 streams, a connection that
+sends no HTTP/2 preface within 10 s is closed, and running out of
+descriptors pauses the accept loop for 100 ms instead of spinning it.
 
 Values arriving over the wire are decoded strictly. An unspecified or
 out-of-range action or duration is an `InvalidArgument` error, not a silent
 fall-through to the zero value - which happened to be Allow.
 
 Every change RPC (allowed or refused, with the official image and the polkit
-action) and every Deny/Reject verdict is logged to the journal with the
-calling uid and pid. See [hardening](../guide/hardening.md).
+action) and every Deny/Reject verdict (within the journal budget above) is
+logged to the journal with the calling uid and pid. A prompt answer is logged
+as `verdict submitted` before any await, and its standing rule as
+`prompt rule stored` or `prompt rule not stored`; `rule delete` is logged
+with the store write. A client that hangs up during a polkit dialog cannot
+drop these lines. See [hardening](../guide/hardening.md).
 
 ## Threading model
 
@@ -486,7 +695,9 @@ calling uid and pid. See [hardening](../guide/hardening.md).
   it; rows it cannot take are counted and logged.
 - **storage** - sqlite behind a mutex. Reads are served from the in-memory
   `RuleSet`. Production startup requires WAL with synchronous=FULL. The packet
-  path never touches it.
+  path never touches it. Event-log queries, rule writes, the hit-count flush,
+  rule expiry and the in-kernel resync run on the blocking pool, never on the
+  async runtime workers.
 
 ## Lifecycle and systemd integration
 
@@ -512,10 +723,13 @@ Signals:
 - **SIGHUP** - reloads `profile`, `[default_policy]` and `[provenance]`
   in place, without dropping a packet. The policy lives behind a shared
   `RwLock` that the engine and the prompt router read per decision, so the
-  next prompt uses the new timeout. A config file that fails to parse is rejected and the
-  running policy is kept. Everything else - the queue number and tuning, the
-  database path, the socket path, the event cap, the pause default, the IPC
-  settings, the eBPF layer - is bound at startup and needs a restart.
+  next prompt uses the new timeout. A config file that fails to parse, or is
+  missing when the signal arrives, is rejected with an error and the running
+  policy is kept: SIGHUP reads through `Config::load`, where a missing file
+  is an error, while startup uses `Config::load_or_default`. Everything else
+  (the queue number and tuning, the database path, the socket path, the
+  event cap, the pause default, the IPC settings, the eBPF layer, `[dns]`)
+  is bound at startup and needs a restart.
 
 ## The eBPF layer
 
@@ -531,25 +745,81 @@ inert as one built with `--no-default-features`.
 |---|---|---|
 | `tracepoint/sched/sched_process_exec` | `sched:sched_process_exec` | fills a pid -> (exe, comm, uid, gid, ppid) table |
 | `tracepoint/sched/sched_process_exit` | `sched:sched_process_exit` | evicts only on confirmed thread-group death |
-| `cgroup_skb/ingress` | cgroup v2 root | copies received DNS response payloads for diagnostics, never policy identity |
+| `cgroup_skb/ingress` | cgroup v2 root | copies received DNS response payloads; the names label flows as unverified and never decide a rule |
 | `cgroup/connect4`, `cgroup/connect6` | cgroup v2 root, link **pinned** | refuse `connect()` for pids the daemon has denied outright, before a packet exists |
 
 **In-kernel denials.** The connect hooks refuse an executable denied
 process-wide with `EPERM`. Pinned denials outlive the daemon. Conditional rules,
-prompts and Allow decisions remain on the normal NFQUEUE path.
+prompts and Allow decisions remain on the normal NFQUEUE path. The pins live
+under `/sys/fs/bpf/colony-firewall/v<ABI>`, now `v5`; the first start of a
+new ABI removes the other versions' directories. When one cannot be removed,
+that version's connect pair stays attached beside the new one and keeps
+refusing by a map nothing steers, and an error in the journal is the only
+sign: a cgroup link attach always stacks (`BPF_F_ALLOW_MULTI`), whatever the
+attach mode, and detaching a link the daemon holds no pin for needs
+`CAP_SYS_ADMIN`, which the unit does not grant. Remove
+`/sys/fs/bpf/colony-firewall` by hand, or reboot.
+
+A daemon that does not run the layer (`[ebpf] enabled = false`, the object
+missing, untrusted or unreadable, or a failed load) removes
+`/sys/fs/bpf/colony-firewall` at start, so a previous daemon's denials do not
+keep refusing with nothing to lift them. It warns only when a link pin
+(`connect4`, `connect6`, `exec`, `exit`) was there; an empty version
+directory goes with a debug line. Under `--dry-run` nothing is removed, and
+`cfc status` reports the in-kernel level `unsteered`: a previous daemon's
+pins are attached and refusing, and this daemon does not steer them (also
+after a failed removal).
+
+A rule change reaches every running process, including ones started before
+the daemon: the resync judges every pid in
+`/proc` plus every pid already in `VERDICTS`. It runs on the blocking pool
+after the change is committed, and a burst of changes costs one or two runs.
+A deny is written only while its process still runs, and a rule change does
+not overwrite the verdict of a process that exec'd another program
+meanwhile. In-kernel denials need exit eviction (the exit consumer, or an
+exit program that reads `group_dead`). Without it the daemon writes no deny,
+the exec program's precommit gate stays shut, existing entries are only
+cleared, and the packet path enforces every rule; the startup notes say
+"process exits are not tracked".
+
+The daemon's in-kernel verdicts (`on_exec` and the resync) take a
+process's identity from the same checks as the packet path: a process whose
+`/proc/<pid>/exe` names a different file in the daemon's view (a container,
+`unshare -rm`), or whose image the daemon cannot open (FUSE without
+`allow_other`, an LSM denial), is unknown, so the daemon writes no deny for
+it from a host path rule. `" (deleted)"` is stripped only for an image on
+the process's own mount in the daemon's user namespace. The exec program's
+precommit has no such check. It hashes the `execve()` string, so a
+container's `/usr/bin/curl` started while `EXE_RULES` holds a host
+`deny --exe /usr/bin/curl` is refused in the kernel: until `on_exec`
+corrects the verdict while the daemon runs, until the process exits or the
+next resync if the exec record is lost, and for the process's lifetime while
+no daemon runs.
+
+`EXE_RULES` lets the exec program refuse a program started while no daemon
+runs. It hashes the string `execve()` was handed, so the daemon compiles only
+rules whose path is a canonical ELF regular file shorter than 255 bytes, the
+one case where that string and the image `/proc` reports agree. A path the
+daemon cannot resolve or open (under `/home` or `/tmp`, hidden by the unit's
+sandbox) is compiled without these checks. Scripts, symlink aliases, FIFOs
+and devices, and longer paths are left out; while the
+daemon runs, it still installs their denies from `/proc`, on exec and on rule
+changes. With no daemon, any other spelling of a denied program's path
+(`/bin/curl` on a merged `/usr`, `//`, `..`, a symlink, `fexecve()`) starts it
+unrefused.
 
 **Fast Allow was removed.** It marked the sockets of a process a lasting Allow
 covered so that nftables accepted them ahead of the queue. A socket mark cannot
 prove the current sender's identity, and lifecycle checks do not repair that
 property, so it opened bypasses; it was disabled in 0.7.0 and its userspace
 side is gone. The `[ebpf] fast_allow` keys still parse and only log a warning.
-The kernel object still carries the Fast Allow maps until an ABI bump, so
-startup flushes the legacy nft set once and, when the eBPF layer loads,
-disarms the pinned maps (unarmed mark, zero deadline, no grants) and removes
-the old `sendmsg4`/`sendmsg6` link pins, which detaches those hooks. With the
-layer off, without the object or after a failed load, the old pins stay until
-reboot; they can strip a socket mark equal to the old random value, but the
-snippet accepts no packet on an application-set mark, so they open nothing. The nft snippet has no mark-set accept rule, and
+ABI v5 drops the rest from the kernel object: the `FAST_ALLOW`,
+`FAST_ALLOW_UNTIL`, `FAST_ALLOW_MARK` and `ALLOW_EVENTS` maps, the mark logic
+and the unread `PROCS` map. A v5 daemon needs a v5 `cfc-ebpf.o`; an older
+object fails the ABI check and the layer stays off, so the two are upgraded
+together. Startup still flushes the legacy nft `fast_allow` set once, in
+tables loaded by older snippets (the current snippet no longer declares it).
+The nft snippet has no mark-set accept rule for application marks, and
 package upgrades reload active nft units with one atomic transaction. A failed
 flush emits an error and requires operator action before filtering can be
 relied upon.
@@ -614,19 +884,23 @@ struct layouts, same parsing code on both sides - which is the point.
 
 #### What lives here
 
-**The wire format.** `ExecEvent`, `ExitEvent`, `DnsPacket`, `DnsAnswer` and
+**The wire format.** `ExecEvent`, `ExitEvent`, `DnsPacket` and
 `ConnectReport` are the exact byte layout of the BPF ring buffers and hash-map
 values. All of them are `#[repr(C)]` POD with **explicit** padding fields, so
 `size_of` is stable and the kernel never copies uninitialised padding into a
-ring buffer. The sizes are frozen by tests:
+ring buffer. The sizes are frozen by compile-time ABI assertions and tests:
 
 | type | size |
 |---|---|
 | `ExecEvent` | 292 |
 | `DnsPacket` | 514 |
-| `DnsAnswer` | 276 |
 | `ConnectReport` | 24 |
 | `ExitEvent` | 4 |
+
+`DnsAnswer` (276 bytes) is the parser's output in the daemon and never crosses
+the kernel boundary, so it is not part of the ABI assertions. The counters in
+`ENFORCE_STATS` are slots `DENIED` (0), `UNKNOWN` (1) and `REPORT_DROPPED`
+(2).
 
 **The parsers.** `dns` and `net` hold the arithmetic half of the
 `cgroup_skb/ingress` program: DNS header/question/answer walking with
@@ -669,11 +943,9 @@ Fires on every successful `execve`. For each one it:
 * resolves the executable path from the tracepoint's `__data_loc filename`
   field (see below);
 * best-effort resolves `ppid` (see [ppid](#ppid-and-the-absence-of-co-re));
-* **inserts** the resulting `ExecEvent` into the `PROCS` hash map keyed by tgid,
-  **then** pushes the same event to the `EXEC_EVENTS` ring buffer.
-
-Insert-before-publish is intentional: by the time userspace sees the ring-buffer
-record, the corresponding `PROCS` lookup is already guaranteed to succeed.
+* checks the path against `EXE_RULES` and writes or clears the pid's entry in
+  `VERDICTS` (see [In-kernel denials](#the-ebpf-layer));
+* pushes the resulting `ExecEvent` to the `EXEC_EVENTS` ring buffer.
 
 #### The `__data_loc` dance
 
@@ -786,13 +1058,16 @@ verifier's complexity budget. See
 What the kernel half does, in order:
 
 1. `skb->len >= 40` (the shortest possible IPv4 + UDP + DNS header);
-2. copy up to 80 bytes - the worst-case header stack - into `PKT_SCRATCH`;
-3. `cfc_ebpf_proto::net::udp_payload_from_l3` to confirm IPv4/IPv6 + UDP,
+2. read the first 10 bytes onto the stack and check the IP protocol byte for
+   UDP, so the TCP traffic that makes up most of what a host receives costs
+   no map lookup and no copy;
+3. copy up to 80 bytes - the worst-case header stack - into `PKT_SCRATCH`;
+4. `cfc_ebpf_proto::net::udp_payload_from_l3` to confirm IPv4/IPv6 + UDP,
    unfragmented, and to locate the payload;
-4. source port == 53;
-5. payload length >= 12 and the **QR bit** set (`payload[2] & 0x80`) - one byte
+5. source port == 53;
+6. payload length >= 12 and the **QR bit** set (`payload[2] & 0x80`) - one byte
    of sanity so a stray port-53 datagram does not cost a 514-byte record;
-6. reserve a `DnsPacket`, copy the payload straight from the skb into it, write
+7. reserve a `DnsPacket`, copy the payload straight from the skb into it, write
    the length, submit.
 
 Everything past that - opcode, rcode, section counts, questions, answers,
@@ -851,7 +1126,6 @@ caps are set for correctness rather than for a budget.
 
 | name | type | shape | purpose |
 |---|---|---|---|
-| `PROCS` | `HASH` | `u32 → ExecEvent` (10240) | live processes by tgid |
 | `VERDICTS` | `HASH` | `u32 → u32` (10240) | process-wide verdicts by tgid, read by the connect hooks |
 | `EXE_RULES` | `HASH` | `u64 → u32` (4096) | process-wide rules by executable path hash, so a process started while no daemon runs still gets an answer |
 | `EXE_RULES_ON` | `ARRAY` | 1 × `u32` | whether `EXE_RULES` holds anything, so an empty table costs no hashing on every execve |
@@ -863,7 +1137,6 @@ caps are set for correctness rather than for a budget.
 | `DNS_PACKETS` | `RINGBUF` | 256 KiB | DNS response payloads (514-byte records) |
 | `EXEC_SCRATCH` | `PERCPU_ARRAY` | 1 × `ExecEvent` | see below |
 | `PKT_SCRATCH` | `PERCPU_ARRAY` | 1 × `[u8; 80]` | copied header prefix |
-| `FAST_ALLOW`, `FAST_ALLOW_UNTIL`, `FAST_ALLOW_MARK`, `ALLOW_EVENTS` | | | legacy Fast Allow state, kept until an ABI bump and disarmed at startup (see above) |
 
 The scratch maps exist because **a BPF program gets 512 bytes of stack in
 total**, and `ExecEvent` alone is 292 bytes. Per-CPU array slots are the
@@ -1051,6 +1324,8 @@ Requirements:
 cargo xtask build-ebpf                       # release (default)
 cargo xtask build-ebpf --debug
 cargo xtask ebpf-path                         # print the object path
+# --debug is the only option; anything else, --target and --release
+# included, is an error. The target is always bpfel-unknown-none.
 
 # or, equivalently, from crates/cfc-ebpf
 cargo build --release
@@ -1133,6 +1408,10 @@ Kernel requirements:
   disabled as every modern distro does.
 * cgroup v2 mounted (unified hierarchy) for the DNS program.
 
+The unit starts on a kernel without `/sys/fs/bpf` (no `CONFIG_BPF_SYSCALL`):
+its `ReadWritePaths=-/sys/fs/bpf` tolerates the missing directory, and the
+eBPF layer reports itself unavailable.
+
 **The daemon must degrade gracefully when any of this is unavailable.** Missing
 `CAP_BPF`, a kernel without BTF, a verifier rejection, or a cgroup v2 path that
 does not exist are all expected conditions on some machines, not errors: the
@@ -1159,11 +1438,6 @@ reasons the marker trait would have asserted: all three types are `#[repr(C)]`,
 contain no pointers, no `Drop` and no niches, and carry explicit padding fields
 that the kernel side always writes.
 
-`PROCS` is therefore never read from userspace at all. It stays because the
-insert-before-publish ordering is what makes an `EXEC_EVENTS` record imply a
-live map entry, and because a future in-kernel consumer (a whitelist fast path)
-would want it.
-
 #### What the loader actually does
 
 Implemented in `crates/cfc-daemon/src/ebpf/`, behind the daemon's `ebpf` cargo
@@ -1185,6 +1459,12 @@ feature (**on** by default) and `[ebpf] enabled` in `daemon.toml` (default
 3. attaches each program independently; any failure is a warning.
 4. drains each ring buffer from a tokio task built on
    `AsyncFd<RingBuf<MapData>>`.
+5. logs one startup line naming the sources that came up, with
+   `exec_offset`; tracefs notes are logged once, at the mode's level (info
+   under `auto`, or warning when the layer came up only partly or the
+   verifier rejected a program; error when forced on). With
+   `[dns] reverse_lookups = false`, the default, host names come from
+   observed DNS answers only.
 
 Programs are addressed by their **ELF symbol** (`cfc_sched_process_exec`,
 `cfc_sched_process_exit`, `cfc_dns_ingress`), not by section name.

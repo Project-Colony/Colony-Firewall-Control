@@ -32,52 +32,96 @@ const NFT_PRESENCE_INTERVAL: Duration = Duration::from_secs(60);
 /// mtime moved.
 const PROVENANCE_WARM_INTERVAL: Duration = Duration::from_secs(120);
 
+/// How often hit-count deltas are merged into the store.
+const HIT_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Periodic maintenance: flush hit-count deltas so the persisted
 /// rule.hit_count reflects recent matches even if the daemon crashes,
-/// and prune expired Seconds-duration rules (lookup already skips them;
-/// this reclaims the rows while the daemon runs).
+/// and retire expired Seconds-duration rules at their deadline.
 pub fn spawn_hit_flush(
     engine: decision::Engine,
     store: storage::RuleStore,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(30));
-        tick.tick().await; // skip immediate fire
-        loop {
-            tick.tick().await;
-            // The whole tick: a rule write between the drain and the merge
-            // would count the drained hits twice (see `lock_mutations`).
-            let _mutation = engine.lock_mutations();
-            let deltas = engine.drain_hits();
-            if !deltas.is_empty() {
-                if let Err(e) = store.merge_hit_counts(&deltas) {
-                    tracing::warn!("hit-count flush failed: {e}");
-                }
-            }
-            // Only scan when there is something to find. `purge_expired`
-            // reads every row and JSON-deserializes it; the in-memory rule
-            // set already knows whether any rule has a deadline that has
-            // passed, and on a machine whose rules are all `always` - which
-            // is every machine most of the time - the answer is no.
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            let any_expired = engine.snapshot().rules.iter().any(|r| r.is_expired(now_ms));
-            if !any_expired {
-                continue;
-            }
-            // Something's deadline has passed. Rebuild the kernel's rule table
-            // before dropping the rows: expiry is not a rule edit, so nothing
-            // else would tell it.
-            engine.notify_rules_expired();
-            match store.purge_expired(now_ms) {
-                Ok(n) if n > 0 => tracing::debug!(removed = n, "purged expired rules"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("expired-rule purge failed: {e}"),
-            }
-            // Persisted events are pruned to [events] max_rows by the
-            // event-writer task (ipc::spawn_event_pipeline), which owns
-            // that table's whole lifecycle.
+    tokio::spawn(rule_maintenance(engine, store))
+}
+
+/// The hit-flush and rule-expiry task. Never returns.
+///
+/// Hits are flushed every [`HIT_FLUSH_INTERVAL`]. Expiry runs at the
+/// earliest `--for` deadline rather than on that tick: lookup skips an
+/// expired rule at its deadline, but the kernel's rule table is only rebuilt
+/// by [`maintain_rules`], and until then the kernel kept refusing `connect()`
+/// for a program the packet path would now ask about - up to 30 s late. A
+/// rule change wakes the loop, so a rule with a nearer deadline is seen at
+/// once. The deadline is wall-clock and the sleep is monotonic, so a
+/// suspend can only make the wake late; the flush tick bounds how late.
+async fn rule_maintenance(engine: decision::Engine, store: storage::RuleStore) {
+    let mut tick = tokio::time::interval(HIT_FLUSH_INTERVAL);
+    tick.tick().await; // skip immediate fire
+    loop {
+        let until_expiry = engine.next_expiry_unix_ms().map(|deadline| {
+            let ms = deadline.saturating_sub(chrono::Utc::now().timestamp_millis());
+            Duration::from_millis(u64::try_from(ms).unwrap_or(0))
+        });
+        let flush_hits = tokio::select! {
+            _ = tick.tick() => true,
+            _ = tokio::time::sleep(until_expiry.unwrap_or(Duration::MAX)), if until_expiry.is_some() => false,
+            () = engine.rules_changed() => continue,
+        };
+        let (engine, store) = (engine.clone(), store.clone());
+        // On the blocking pool: sqlite commits with synchronous=FULL, and
+        // expiry resyncs the in-kernel tables (bpf(2) calls and /proc reads).
+        // On an async worker, that stalled the other tasks sharing it.
+        match tokio::task::spawn_blocking(move || maintain_rules(&engine, &store, flush_hits)).await
+        {
+            Ok(()) => {}
+            // A panic still ends this task, and through `main`'s select the
+            // daemon, as it did when the pass ran here.
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => tracing::warn!("rule maintenance pass did not run: {e}"),
         }
-    })
+    }
+}
+
+/// One maintenance pass: the hit flush when `flush_hits`, then expiry.
+///
+/// Holds [`decision::Engine::lock_mutations`] for the whole pass: a rule
+/// write between the drain and the merge would count the drained hits
+/// twice.
+fn maintain_rules(engine: &decision::Engine, store: &storage::RuleStore, flush_hits: bool) {
+    let _mutation = engine.lock_mutations();
+    if flush_hits {
+        // Called with no new hits too: it retries what a failed flush still
+        // owes, and returns at once when there is nothing.
+        let deltas = engine.drain_hits();
+        if let Err(e) = store.merge_hit_counts(&deltas) {
+            tracing::warn!("hit-count flush failed: {e}");
+        }
+    }
+    // Only scan when there is something to find. `purge_expired` reads every
+    // row and JSON-deserializes it; the in-memory rule set already knows
+    // whether any rule has a deadline that has passed, and on a machine whose
+    // rules are all `always` - which is every machine most of the time - the
+    // answer is no.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if !engine
+        .next_expiry_unix_ms()
+        .is_some_and(|deadline| deadline <= now_ms)
+    {
+        return;
+    }
+    // Something's deadline has passed. Rebuild the kernel's rule table before
+    // dropping the rows: expiry is not a rule edit, so nothing else would
+    // tell it.
+    engine.notify_rules_expired();
+    match store.purge_expired(now_ms) {
+        Ok(n) if n > 0 => tracing::debug!(removed = n, "purged expired rules"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("expired-rule purge failed: {e}"),
+    }
+    // Persisted events are pruned to [events] max_rows by the event-writer
+    // task (ipc::spawn_event_pipeline), which owns that table's whole
+    // lifecycle.
 }
 
 /// Package-index warmer.
@@ -171,19 +215,15 @@ pub fn spawn_watchdog(last_activity: Arc<AtomicI64>, dry_run: bool) {
 /// policy in place.
 ///
 /// - On read/parse errors the running policy is kept: a bad edit must
-///   never take down or degrade a live firewall.
-/// - Only `profile` / `[default_policy]` hot-reload. `[nfqueue]`
-///   (queue_num, queue_max_len, fail_open), `[storage]` and the IPC
-///   socket path are bound at startup and require a restart to change.
+///   never take down or degrade a live firewall. A missing file is such an
+///   error here, not "use the built-in defaults".
+/// - `profile`, every `[default_policy]` field and `[provenance] enabled`
+///   hot-reload. `[nfqueue]` (queue_num, queue_max_len), `[storage]` and the
+///   IPC socket path are bound at startup and require a restart to change.
 pub fn reload_policy(path: &std::path::Path, policy: &decision::SharedPolicy) {
-    match config::Config::load_or_default(path) {
+    match config::Config::load(path) {
         Ok(new_cfg) => {
-            let old = {
-                let mut guard = policy
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::mem::replace(&mut *guard, new_cfg.default_policy)
-            };
+            let old = std::mem::replace(&mut *policy.write(), new_cfg.default_policy);
             info!(
                 profile = new_cfg.profile.as_deref().unwrap_or("<none>"),
                 old = ?old,
@@ -194,5 +234,94 @@ pub fn reload_policy(path: &std::path::Path, policy: &decision::SharedPolicy) {
         Err(e) => {
             error!("config reload failed; keeping current policy: {e:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cfc_core::{Action, Rule, RuleScope, RuleSet};
+
+    fn timed_rule(expires_in: Duration) -> Rule {
+        let mut scope = RuleScope::any();
+        scope.dst_port = Some(443);
+        let mut rule = Rule::new("timed".to_string(), Action::Deny, scope);
+        // `--for` counts whole seconds from creation; back-date it so the
+        // deadline lands `expires_in` from now.
+        rule.duration = cfc_core::Duration::Seconds(1);
+        rule.created_at = chrono::Utc::now() - chrono::Duration::seconds(1)
+            + chrono::Duration::from_std(expires_in).unwrap();
+        rule
+    }
+
+    fn engine(store: &storage::RuleStore) -> decision::Engine {
+        decision::Engine::new(
+            store.snapshot().unwrap(),
+            Arc::new(parking_lot::RwLock::new(
+                config::Config::default().default_policy,
+            )),
+        )
+    }
+
+    async fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..500 {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// An expired `--for` rule leaves the engine and the store at its
+    /// deadline, not at the next 30 s tick - including a rule that arrives
+    /// while the task already sleeps.
+    #[tokio::test]
+    async fn a_timed_rule_is_retired_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = storage::RuleStore::open(&dir.path().join("rules.db")).unwrap();
+        let first = timed_rule(Duration::from_millis(200));
+        store.upsert(&first).unwrap();
+        let engine = engine(&store);
+        assert_eq!(engine.rule_count(), 1);
+        let task = spawn_hit_flush(engine.clone(), store.clone());
+
+        assert!(
+            wait_for(|| engine.rule_count() == 0).await,
+            "the rule outlived its deadline by seconds"
+        );
+        assert!(store.snapshot().unwrap().rules.is_empty(), "row purged");
+
+        // Added while the task waits for nothing in particular.
+        let second = timed_rule(Duration::from_millis(200));
+        store.upsert(&second).unwrap();
+        engine.upsert_rule(second);
+        assert!(
+            wait_for(|| engine.rule_count() == 0).await,
+            "a rule added later was not scheduled"
+        );
+        task.abort();
+    }
+
+    #[test]
+    fn a_pass_flushes_hits_and_keeps_live_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = storage::RuleStore::open(&dir.path().join("rules.db")).unwrap();
+        let mut scope = RuleScope::any();
+        scope.dst_port = Some(80);
+        let rule = Rule::new("always".to_string(), Action::Allow, scope);
+        store.upsert(&rule).unwrap();
+        let engine = decision::Engine::new(
+            RuleSet {
+                rules: vec![rule.clone()],
+            },
+            Arc::new(parking_lot::RwLock::new(
+                config::Config::default().default_policy,
+            )),
+        );
+        engine.count_hit(rule.id);
+        maintain_rules(&engine, &store, true);
+        assert_eq!(store.snapshot().unwrap().rules[0].hit_count, 1);
+        assert_eq!(engine.rule_count(), 1);
     }
 }

@@ -14,19 +14,18 @@ use cfc_proto::v1 as pb;
 /// pass for an escaped newline. Escape once: a second pass doubles every
 /// backslash. Only for display; rules and copies keep the raw value.
 pub fn display_safe(value: &str) -> String {
-    value
-        .chars()
-        .flat_map(|character| {
-            if character.is_control()
-                || character == '\\'
-                || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            {
-                character.escape_default().collect::<Vec<_>>()
-            } else {
-                vec![character]
-            }
-        })
-        .collect()
+    let mut safe = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control()
+            || character == '\\'
+            || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            safe.extend(character.escape_default());
+        } else {
+            safe.push(character);
+        }
+    }
+    safe
 }
 
 pub fn action_label(a: i32) -> &'static str {
@@ -147,10 +146,7 @@ pub fn exe_is_rule_scopable(exe: &str) -> bool {
 /// proto carries explicit presence precisely so that case does not render
 /// as uid 0, i.e. as root.
 pub fn uid_label(uid: Option<u32>) -> String {
-    match uid {
-        Some(u) => u.to_string(),
-        None => "unknown".to_string(),
-    }
+    uid.map_or_else(|| "unknown".to_string(), |u| u.to_string())
 }
 
 /// The program's basename for display, made [`display_safe`].

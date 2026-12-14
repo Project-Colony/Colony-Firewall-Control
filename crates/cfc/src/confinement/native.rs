@@ -1,4 +1,5 @@
-//! Attest the native systemd cgroup filters before releasing the application.
+//! Attest the native systemd cgroup filters before releasing the application,
+//! and re-attest them from the launcher while the tree runs.
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
@@ -77,7 +78,7 @@ fn program_set(direct: &[u32], effective: &[u32]) -> Result<()> {
     Ok(())
 }
 
-pub(super) use platform::verify;
+pub(super) use platform::{verify, Watch};
 
 mod platform {
     use super::*;
@@ -413,6 +414,121 @@ mod platform {
             assert_ne!(&frame[60..62], &[0, 0]);
         }
 
+        // Every property the gate attests is pinned: changing or dropping any
+        // one of them must refuse the launch.
+        #[test]
+        fn service_attestation_refuses_any_changed_or_missing_property() {
+            let unit = "cfc-app-0123456789abcdef0123456789abcdef.service";
+            let user = "cfc_0123456789abcdef0123456789a";
+            let exe = fs::read_link("/proc/self/exe").unwrap();
+            let exe = exe.to_str().unwrap();
+            let mut fixture = Map::new();
+            let mut set = |name: &str, kind: &str, data: Value| {
+                fixture.insert(name.to_owned(), json!({ "type": kind, "data": data }));
+            };
+            for (name, value) in [
+                ("Type", "exec"),
+                ("User", user),
+                ("Group", user),
+                ("PAMName", ""),
+                ("RootDirectory", ""),
+                ("RootImage", ""),
+                ("NetworkNamespacePath", ""),
+                ("StandardInput", "null"),
+                ("StandardOutput", "null"),
+                ("StandardError", "journal"),
+                ("KillMode", "control-group"),
+                ("Restart", "no"),
+                ("NotifyAccess", "none"),
+                ("Slice", "system.slice"),
+                ("StandardInputFileDescriptorName", ""),
+                ("StandardOutputFileDescriptorName", ""),
+                ("StandardErrorFileDescriptorName", ""),
+            ] {
+                set(name, "s", json!(value));
+            }
+            set("ControlGroup", "s", json!(format!("/system.slice/{unit}")));
+            for (name, value) in [
+                ("DynamicUser", true),
+                ("NoNewPrivileges", true),
+                ("PrivateNetwork", false),
+            ] {
+                set(name, "b", json!(value));
+            }
+            for name in [
+                "SupplementaryGroups",
+                "ExtraFileDescriptorNames",
+                "PassEnvironment",
+                "Environment",
+            ] {
+                set(name, "as", json!([]));
+            }
+            set("OpenFile", "a(sst)", json!([]));
+            set("EnvironmentFiles", "a(sb)", json!([]));
+            for name in [
+                "ExecStartPre",
+                "ExecStartPost",
+                "ExecReload",
+                "ExecStop",
+                "ExecStopPost",
+            ] {
+                set(name, "a(sasbttttuii)", json!([]));
+            }
+            set("FileDescriptorStoreMax", "u", json!(0));
+            set("NFileDescriptorStore", "u", json!(0));
+            set("UMask", "u", json!(0o77));
+            set("TimeoutStopUSec", "t", json!(5_000_000));
+            set("MainPID", "u", json!(std::process::id()));
+            set(
+                "ExecStartEx",
+                "a(sasasttttuii)",
+                json!([[
+                    exe,
+                    [
+                        exe,
+                        "__cfc_application_gate",
+                        "0123456789abcdef0123456789abcdef"
+                    ],
+                    ["privileged", "no-env-expand"],
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ]]),
+            );
+            assert!(service_properties(&fixture, user, unit).is_ok());
+            for name in fixture.keys() {
+                let mut changed = fixture.clone();
+                let data = &mut changed[name]["data"];
+                *data = match data.take() {
+                    Value::String(s) => json!(format!("{s}x")),
+                    Value::Bool(b) => json!(!b),
+                    Value::Number(n) => json!(n.as_u64().unwrap() + 1),
+                    Value::Array(mut a) => {
+                        a.push(json!("x"));
+                        json!(a)
+                    }
+                    other => panic!("{name}: {other}"),
+                };
+                assert!(service_properties(&changed, user, unit).is_err(), "{name}");
+                let mut missing = fixture.clone();
+                missing.remove(name);
+                assert!(service_properties(&missing, user, unit).is_err(), "{name}");
+            }
+        }
+
+        #[test]
+        fn denial_controls_never_probe_an_allowed_peer() {
+            let defaults = denial_controls(&[]);
+            assert_eq!(defaults[0], "192.0.2.254".parse::<IpAddr>().unwrap());
+            let controls = denial_controls(&defaults);
+            assert_eq!(controls[0], "192.0.2.255".parse::<IpAddr>().unwrap());
+            assert_eq!(controls[1], "2001:db8::ffff".parse::<IpAddr>().unwrap());
+        }
+
         #[test]
         fn accepts_documented_native_gate_tuple_without_extra_commands() {
             let unit = "cfc-app-0123456789abcdef0123456789abcdef.service";
@@ -511,6 +627,10 @@ mod platform {
         let service = properties(&object, SERVICE)?;
         service_properties(&service, user, unit)?;
         cgroup_properties(&service, allowed, true)?;
+        ancestors()
+    }
+
+    fn ancestors() -> Result<()> {
         // systemd folds all ancestor allow prefixes into the service's own native map.
         for (ancestor, path, slice) in [
             ("system.slice", "/system.slice", "-.slice"),
@@ -551,6 +671,10 @@ mod platform {
                 && after.split_whitespace().next() == Some("cgroup2"),
             "expected a complete cgroup v2 mount"
         );
+        open_cgroup(unit)
+    }
+
+    fn open_cgroup(unit: &str) -> Result<File> {
         let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -965,7 +1089,7 @@ mod platform {
         Ok(())
     }
 
-    fn interfaces() -> Result<(u32, u32)> {
+    fn interfaces() -> Result<(u32, Option<u32>)> {
         let loopback = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
         ensure!(loopback != 0, "missing loopback interface");
         for entry in fs::read_dir("/sys/class/net")? {
@@ -976,10 +1100,28 @@ mod platform {
             let name = CString::new(entry.file_name().as_encoded_bytes())?;
             let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
             if index != 0 && index != loopback {
-                return Ok((loopback, index));
+                return Ok((loopback, Some(index)));
             }
         }
-        bail!("no non-loopback interface for native filter attestation")
+        Ok((loopback, None))
+    }
+
+    /// The interface the IP filter's controls run on, and the one the
+    /// interface filter must pass. The launch gate needs an external
+    /// interface. A running tree can lose its only one (a dock unplugged):
+    /// the IP controls then run on loopback, where a filter that let
+    /// loopback traffic through would fail the denial controls, and only the
+    /// interface filter's pass control is skipped.
+    fn control_interfaces(
+        loopback: u32,
+        external: Option<u32>,
+        launch: bool,
+    ) -> Result<(u32, Option<u32>)> {
+        match external {
+            Some(external) => Ok((external, Some(external))),
+            None if launch => bail!("no non-loopback interface for native filter attestation"),
+            None => Ok((loopback, None)),
+        }
     }
 
     fn denial_controls(allowed: &[IpAddr]) -> [IpAddr; 2] {
@@ -997,8 +1139,9 @@ mod platform {
         ]
     }
 
-    fn filters(cgroup: &File, allowed: &[IpAddr]) -> Result<()> {
+    fn filters(cgroup: &File, allowed: &[IpAddr], launch: bool) -> Result<()> {
         let (loopback, external) = interfaces()?;
+        let (ip_interface, external) = control_interfaces(loopback, external, launch)?;
         for direction in [0, 1] {
             let direct = query(cgroup, direction, false)?;
             let effective = query(cgroup, direction, true)?;
@@ -1010,16 +1153,18 @@ mod platform {
                 native_maps(&fd, ip, allowed, loopback)?;
                 if ip {
                     for peer in allowed {
-                        test_run(&fd, &packet(*peer, direction == 0), external, 1)?;
+                        test_run(&fd, &packet(*peer, direction == 0), ip_interface, 1)?;
                     }
                     for peer in denial_controls(allowed) {
-                        test_run(&fd, &packet(peer, direction == 0), external, 0)?;
+                        test_run(&fd, &packet(peer, direction == 0), ip_interface, 0)?;
                     }
                 } else {
                     for peer in denial_controls(allowed) {
                         let packet = packet(peer, direction == 0);
                         test_run(&fd, &packet, loopback, 0)?;
-                        test_run(&fd, &packet, external, 1)?;
+                        if let Some(external) = external {
+                            test_run(&fd, &packet, external, 1)?;
+                        }
                     }
                 }
                 native_maps(&fd, ip, allowed, loopback)?;
@@ -1069,15 +1214,12 @@ mod platform {
             version >= 262,
             "application confinement requires systemd 262 or newer"
         );
-        let allowed: BTreeSet<_> = allow
-            .iter()
-            .map(|ip| (*ip, if ip.is_ipv4() { 32 } else { 128 }))
-            .collect();
+        let allowed = host_prefixes(allow);
         ensure!(allowed.len() == allow.len(), "duplicate application peer");
         let cgroup = cgroup(unit)?;
         attest_properties(unit, user, &allowed)?;
         let uid = identity(user)?;
-        filters(&cgroup, allow)?;
+        filters(&cgroup, allow, true)?;
         attest_properties(unit, user, &allowed)?;
         ensure!(
             identity(user)? == uid,
@@ -1085,6 +1227,84 @@ mod platform {
         );
         // Native DynamicUser creates its primary group with the same numerical ID.
         Ok((uid, uid))
+    }
+
+    fn host_prefixes(allow: &[IpAddr]) -> BTreeSet<(IpAddr, u32)> {
+        allow
+            .iter()
+            .map(|ip| (*ip, if ip.is_ipv4() { 32 } else { 128 }))
+            .collect()
+    }
+
+    /// Launcher polls between two full re-attestations of unchanged programs.
+    const REATTEST_EVERY: u32 = 30;
+
+    /// Re-attests a running tree from the launcher. The gate attests once,
+    /// before the application starts. systemd may recompile and re-attach a
+    /// running unit's programs on daemon-reload or daemon-reexec, and fold a
+    /// later slice allowance into the unit's map (not checked against
+    /// systemd 262's source). The periodic check also catches a map changed
+    /// in place.
+    #[derive(Default)]
+    pub(in crate::confinement) struct Watch {
+        attested: Option<Vec<Vec<u32>>>,
+        polls: u32,
+    }
+
+    impl Watch {
+        /// Reads the attached program ids, a few syscalls, and re-runs the
+        /// cgroup policy and filter checks when they changed or every
+        /// [`REATTEST_EVERY`] calls.
+        pub(in crate::confinement) fn check(&mut self, unit: &str, allow: &[IpAddr]) -> Result<()> {
+            let cgroup = open_cgroup(unit)?;
+            let mut ids = Vec::with_capacity(4);
+            for direction in [0, 1] {
+                ids.push(query(&cgroup, direction, false)?);
+                ids.push(query(&cgroup, direction, true)?);
+            }
+            self.polls += 1;
+            if !due(self.attested.as_deref(), &ids, self.polls) {
+                return Ok(());
+            }
+            let service = properties(&get_unit(unit)?, SERVICE)?;
+            cgroup_properties(&service, &host_prefixes(allow), true)?;
+            ancestors()?;
+            filters(&cgroup, allow, false)?;
+            self.attested = Some(ids);
+            self.polls = 0;
+            Ok(())
+        }
+    }
+
+    fn due(attested: Option<&[Vec<u32>]>, ids: &[Vec<u32>], polls: u32) -> bool {
+        attested != Some(ids) || polls >= REATTEST_EVERY
+    }
+
+    #[cfg(test)]
+    mod watch_tests {
+        use super::*;
+
+        #[test]
+        fn reattests_first_on_change_and_periodically() {
+            let ids = vec![vec![7, 9], vec![7, 9, 10], vec![8, 11], vec![8, 11]];
+            assert!(due(None, &ids, 1));
+            assert!(!due(Some(&ids), &ids, 1));
+            assert!(!due(Some(&ids), &ids, REATTEST_EVERY - 1));
+            assert!(due(Some(&ids), &ids, REATTEST_EVERY));
+            // systemd re-attached the egress pair with new program ids.
+            let mut moved = ids.clone();
+            moved[2] = vec![12, 13];
+            assert!(due(Some(&ids), &moved, 1));
+        }
+
+        #[test]
+        fn only_the_launch_needs_an_external_interface() {
+            assert_eq!(control_interfaces(1, Some(3), true).unwrap(), (3, Some(3)));
+            assert_eq!(control_interfaces(1, Some(3), false).unwrap(), (3, Some(3)));
+            assert!(control_interfaces(1, None, true).is_err());
+            // The re-attestation keeps the IP and loopback-deny controls.
+            assert_eq!(control_interfaces(1, None, false).unwrap(), (1, None));
+        }
     }
 }
 

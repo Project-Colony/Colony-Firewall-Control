@@ -11,10 +11,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Default policy shared between the decision engine, the prompt router
-/// and the SIGHUP reload path in `main`. std `RwLock` (not parking_lot):
-/// reads are cheap and uncontended, writes happen only on config reload,
-/// and no new dependency is pulled into the hot path.
-pub type SharedPolicy = Arc<std::sync::RwLock<DefaultPolicy>>;
+/// and the SIGHUP reload path in `main`. Reads are cheap and uncontended;
+/// writes happen only on config reload.
+pub type SharedPolicy = Arc<RwLock<DefaultPolicy>>;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -45,6 +44,8 @@ struct EngineInner {
     /// Serializes every write that touches both the store and these rules.
     /// See [`Engine::lock_mutations`].
     mutations: Mutex<()>,
+    /// Woken after every rule-set change; see [`Engine::rules_changed`].
+    changed: tokio::sync::Notify,
 }
 
 pub enum Decision {
@@ -58,6 +59,9 @@ pub enum Decision {
         /// identity (exe, uid or digest) is incomplete. `None` when no rule is
         /// about this flow.
         undecided: Option<uuid::Uuid>,
+        /// Whether the rules left open could end on a Deny or Reject rule.
+        /// See [`cfc_core::rule::Match::Undecidable`].
+        may_refuse: bool,
     },
 }
 
@@ -74,6 +78,7 @@ impl Engine {
                 hits: Mutex::new(HashMap::new()),
                 on_change: RwLock::new(None),
                 mutations: Mutex::new(()),
+                changed: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -112,20 +117,17 @@ impl Engine {
     /// refusing on its own, which overstates the denial and, worse, keeps doing
     /// it after the daemon is gone.
     ///
-    /// Called from the flush task, which already knows whether anything has
-    /// expired. Reuses the ordinary change path, so the recompute is the same
-    /// one a rule edit triggers - and its "nothing moved" check means a tick
-    /// with no real change still costs no syscalls.
+    /// Called from the flush task once it has seen a deadline pass. Reuses
+    /// the ordinary change path, so the recompute is the same one a rule
+    /// edit triggers.
     ///
     /// The expired rules are also *removed* from the in-memory set here, not
     /// only from sqlite (`purge_expired` handles the rows). Before this
     /// dropped them, the flush task's own is-anything-expired check kept
-    /// finding the same dead rule in the snapshot forever - so one lapsed
-    /// `deny --for 60s` bought a resync (a bpf(2) call per tracked process
-    /// plus a /proc walk of every orphan pid) and a full-table sqlite scan
-    /// every thirty seconds until the daemon restarted. The "still costs no
-    /// syscalls" sentence above was false for the whole time the corpse
-    /// stayed loaded.
+    /// finding the same dead rule forever - so one lapsed `deny --for 60s`
+    /// bought a resync (a bpf(2) call per tracked process plus a /proc walk
+    /// of every orphan pid) and a full-table sqlite scan every thirty
+    /// seconds until the daemon restarted.
     pub fn notify_rules_expired(&self) {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         self.inner
@@ -140,6 +142,28 @@ impl Engine {
         if let Some(f) = self.inner.on_change.read().as_ref() {
             f();
         }
+        self.inner.changed.notify_one();
+    }
+
+    /// Resolves after the next rule-set change, or at once if one happened
+    /// since the last call. For one waiter: the daemon's expiry scheduler,
+    /// which must re-read [`Self::next_expiry_unix_ms`] when a rule with a
+    /// nearer deadline arrives.
+    pub async fn rules_changed(&self) {
+        self.inner.changed.notified().await;
+    }
+
+    /// The earliest deadline among the loaded `Duration::Seconds` rules,
+    /// read under the lock: the scheduler's question is "when does anything
+    /// expire", and `snapshot()` would clone every rule to answer it.
+    pub fn next_expiry_unix_ms(&self) -> Option<i64> {
+        self.inner
+            .rules
+            .read()
+            .rules
+            .iter()
+            .filter_map(Rule::expires_at_unix_ms)
+            .min()
     }
 
     /// Evaluate without blocking. Returns `Resolved` if a rule matches,
@@ -167,32 +191,33 @@ impl Engine {
     pub fn peek(&self, conn: &Connection, proc: &Process) -> Decision {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let rules = self.inner.rules.read();
-        let undecided = match rules.lookup(conn, proc, now_unix_ms) {
+        let (undecided, may_refuse) = match rules.lookup(conn, proc, now_unix_ms) {
             // Verbatim: a Reject rule must reach the datapath as Reject so
             // the refusal is actually injected, not silently downgraded.
             cfc_core::rule::Match::Rule(r) => {
                 return Decision::Resolved(Verdict::from_rule(r.action, r.id));
             }
             // No answer can establish a legacy hostname, so it stays refused.
-            cfc_core::rule::Match::Undecidable(r) if r.scope.dst_host.is_some() => {
+            cfc_core::rule::Match::Undecidable(r, _) if r.scope.dst_host.is_some() => {
                 tracing::debug!(rule = %r.name, "legacy hostname rule cannot be decided; refusing this flow");
                 return Decision::Resolved(Verdict::from_policy(cfc_core::Action::Deny));
             }
             // Incomplete identity is uncertainty, not a refusal: ask the user.
-            cfc_core::rule::Match::Undecidable(r) => {
+            cfc_core::rule::Match::Undecidable(r, may_refuse) => {
                 tracing::debug!(
                     rule = %r.name,
                     exe = %proc.exe.display(),
                     "process identity is incomplete; prompting for this flow"
                 );
-                Some(r.id)
+                (Some(r.id), may_refuse)
             }
-            cfc_core::rule::Match::None => None,
+            cfc_core::rule::Match::None => (None, false),
         };
         drop(rules);
         Decision::NeedsPrompt {
             fallback: self.fallback_verdict(),
             undecided,
+            may_refuse,
         }
     }
 
@@ -208,16 +233,27 @@ impl Engine {
     /// (most-specific first, deny before allow), and the walk stops at the
     /// *first* rule that could apply to this process:
     ///
-    /// * if that rule constrains a destination, there is no process-wide
-    ///   answer - a higher-precedence conditional rule would be overridden by
-    ///   anything precomputed from a lower one, so the packet path keeps the
-    ///   decision;
+    /// * if that rule is an Allow that constrains a destination, there is no
+    ///   process-wide answer - a higher-precedence conditional Allow would be
+    ///   overridden by anything precomputed from a lower one, so the packet
+    ///   path keeps the decision;
+    /// * if it is a Deny or Reject that constrains a destination, it refuses
+    ///   the flows it covers and the walk goes on: a refusal found below
+    ///   answers for every flow, anything else gives `None`. A generic
+    ///   `reject --protocol udp --dst-port 9999` used to switch off in-kernel
+    ///   enforcement of every program Deny ranked below it;
     /// * otherwise its action is the answer, because nothing above it can
     ///   match and it matches everything below it would have.
     ///
     /// A rule the caller cannot evaluate - see
-    /// [`RuleScope::undecidable_for`] - also ends the walk with `None`, for
-    /// the same reason: it might have been the one that mattered.
+    /// [`RuleScope::undecidable_for`] - is handled the way `lookup` handles
+    /// it. An undecidable Allow ends the walk with `None`: it might have
+    /// been the one that mattered. An undecidable Deny or Reject is walked
+    /// past and remembered; a refusal found below it answers, since either
+    /// way the process is refused, and anything else gives `None`. Every
+    /// kernel writer evaluates without a digest, so returning `None` on an
+    /// exe-less `deny --sha256` (a hash blocklist entry) switched off
+    /// in-kernel enforcement of every program Deny ranked below it.
     ///
     /// An Allow that names no program is walked past, because `lookup` lets a
     /// program Deny or Reject below it win anyway. The first other rule that
@@ -231,6 +267,7 @@ impl Engine {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let rules = self.inner.rules.read();
         let mut saw_generic_allow = false;
+        let mut maybe_closed = false;
         for rule in rules
             .rules
             .iter()
@@ -252,8 +289,12 @@ impl Engine {
             if rule.scope.direction == Some(cfc_core::Direction::Inbound) {
                 continue;
             }
-            if rule.scope.undecidable_for(proc) {
-                return None;
+            if rule.scope.undecidable_for(proc) || rule.is_unconfirmed_path_allow(proc) {
+                if rule.action == cfc_core::Action::Allow {
+                    return None;
+                }
+                maybe_closed = true;
+                continue;
             }
             if !rule.scope.matches_process(proc) {
                 continue;
@@ -265,7 +306,20 @@ impl Engine {
             if saw_generic_allow && !is_program_refusal(rule) {
                 return None;
             }
-            return (!rule.scope.constrains_destination()).then_some(rule.action);
+            if rule.scope.constrains_destination() {
+                // A conditional Allow decides some flows open: only the
+                // packet path can tell which. A conditional refusal refuses
+                // the flows it covers, so it is walked past like an
+                // undecidable one, and a refusal below it still answers for
+                // every flow.
+                if rule.action == cfc_core::Action::Allow {
+                    return None;
+                }
+                maybe_closed = true;
+                continue;
+            }
+            // A refusal passed above could override an Allow found here.
+            return Some(rule.action).filter(|a| *a != cfc_core::Action::Allow || !maybe_closed);
         }
         None
     }
@@ -273,8 +327,8 @@ impl Engine {
     /// Whether the kernel should refuse every `connect()` of this process:
     /// exactly when [`Self::process_wide_action`] answers Deny or Reject.
     ///
-    /// The one question every in-kernel writer asks (exec, both resync
-    /// sweeps, the exe table), so they cannot disagree. An abstention is not
+    /// The one question every in-kernel writer asks (exec, the resync, the
+    /// exe table), so they cannot disagree. An abstention is not
     /// a refusal: the packet path decides that flow, with the digest in hand
     /// when it can hash the image, and prompts when the identity stays
     /// incomplete. Keeping a kernel entry there instead (what the sweeps did
@@ -312,8 +366,8 @@ impl Engine {
     ///
     /// Returns owned paths and evaluates nothing under the lock: the caller
     /// re-enters through `process_wide_action`, which takes its own read lock,
-    /// and nesting reads on a `std::sync::RwLock` can deadlock against a
-    /// waiting writer.
+    /// and nesting reads on the rules lock can deadlock against a waiting
+    /// writer.
     pub fn compilable_exe_paths(&self) -> Option<std::collections::BTreeSet<std::path::PathBuf>> {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let rules = self.inner.rules.read();
@@ -356,27 +410,14 @@ impl Engine {
     /// for. `Reject` rather than `Deny` is offered because on a LAN an
     /// immediate refusal is kinder than a timeout, but it is still a refusal.
     pub fn inbound_default(&self) -> cfc_core::Action {
-        self.inner
-            .default_policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .inbound_action
+        self.inner.default_policy.read().inbound_action
     }
 
     /// The verdict applied when no rule matches and prompting is
-    /// impossible (no UI connected, prompt channel saturated, unparseable
+    /// impossible (no UI connected, prompt router gone, unparseable
     /// packet): the configured `no_ui_action`.
     pub fn fallback_verdict(&self) -> Verdict {
-        // A poisoned lock can only mean a writer panicked mid-store of a
-        // Copy value; recover the value rather than poisoning the packet
-        // path.
-        let no_ui_action = self
-            .inner
-            .default_policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .no_ui_action;
-        Verdict::from_policy(no_ui_action)
+        Verdict::from_policy(self.inner.default_policy.read().no_ui_action)
     }
 
     /// Restores the fields the daemon owns onto an incoming rule.
@@ -393,15 +434,33 @@ impl Engine {
     ///
     /// A rule id the daemon does not know is left untouched: it is a new
     /// rule, and `convert::rule_from_pb` stamps its creation time.
+    ///
+    /// One exception for `created_at`: it is also where a `Seconds(n)` rule's
+    /// window starts. An edit that makes a rule timed, or changes its `n`,
+    /// starts the window now. Keeping the stored date made `always` turned
+    /// into "one more day" on a rule three months old expire on the spot,
+    /// and the flush task then deleted its row. The client's own date is not
+    /// used either: a read-modify-write client echoes the stored one.
     pub fn preserve_server_owned(&self, rule: &mut Rule) {
         let rules = self.inner.rules.read();
         if let Some(existing) = rules.rules.iter().find(|r| r.id == rule.id) {
             rule.hit_count = existing.hit_count;
-            rule.created_at = existing.created_at;
+            let new_window = matches!(rule.duration, cfc_core::Duration::Seconds(_))
+                && rule.duration != existing.duration;
+            rule.created_at = if new_window {
+                chrono::Utc::now()
+            } else {
+                existing.created_at
+            };
         }
     }
 
     /// Publish an already committed batch with one policy transition.
+    ///
+    /// Each rule must already have passed [`Self::preserve_server_owned`]
+    /// (or come from this engine), so its `created_at` is the stored one.
+    /// Only `hit_count` is restored here: a rule read back through
+    /// `snapshot()` carries unflushed deltas that are still pending.
     pub fn replace_rules(&self, rules: Vec<Rule>) {
         let mut replacement = RuleSet { rules };
         replacement.sort_deterministic();
@@ -411,7 +470,6 @@ impl Engine {
             for rule in &mut replacement.rules {
                 if let Some(old) = existing.get(&rule.id) {
                     rule.hit_count = old.hit_count;
-                    rule.created_at = old.created_at;
                 }
             }
             self.inner
@@ -504,7 +562,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn shared(dp: DefaultPolicy) -> SharedPolicy {
-        Arc::new(std::sync::RwLock::new(dp))
+        Arc::new(parking_lot::RwLock::new(dp))
     }
 
     fn dp_allow() -> DefaultPolicy {
@@ -542,6 +600,7 @@ mod tests {
             uid: Some(1000),
             gid: Some(1000),
             exe: PathBuf::from(exe),
+            exe_confirmed: true,
             cmdline: vec![exe.to_string()],
             ..Process::unknown(100)
         }
@@ -632,6 +691,46 @@ mod tests {
     }
 
     #[test]
+    fn an_older_digest_blocklist_does_not_switch_off_kernel_program_denies() {
+        // The blocklist entry was imported first, so it ranks ahead of
+        // `deny --exe slack` at equal specificity. The kernel writers never
+        // have a digest, so it is undecidable for every process.
+        let slack = "/usr/lib/slack/slack";
+        let mut digest = RuleScope::any();
+        digest.exe_sha256 = Some("bb".repeat(32));
+        let blocklist = Rule::new("blocklist".to_string(), Action::Deny, digest);
+        let mut deny_slack = exe_rule("deny-slack", slack, Action::Deny);
+        deny_slack.created_at = blocklist.created_at + chrono::Duration::seconds(1);
+        let p = proc(slack);
+        let engine = engine_with(vec![blocklist.clone(), deny_slack.clone()]);
+        assert_eq!(engine.inner.rules.read().rules[0].id, blocklist.id);
+        assert!(engine.denies_process_wide(&p));
+        // The packet path agrees.
+        assert!(matches!(
+            engine.peek(&conn(443), &p),
+            Decision::Resolved(v) if v.source == VerdictSource::Rule(deny_slack.id)
+        ));
+
+        // The same holds under a generic Allow ranked above both.
+        let engine = engine_with(vec![
+            blocklist.clone(),
+            allow_tcp_port_rule(443),
+            deny_slack.clone(),
+        ]);
+        assert!(engine.denies_process_wide(&p));
+
+        // A program Allow below the undecided refusal does not answer: if
+        // the digest matched, the process is refused.
+        let mut allow_slack = exe_rule("allow-slack", slack, Action::Allow);
+        allow_slack.created_at = deny_slack.created_at;
+        let engine = engine_with(vec![blocklist.clone(), allow_slack]);
+        assert_eq!(engine.process_wide_action(&p), None);
+
+        // Nothing below it: no answer.
+        assert_eq!(engine_with(vec![blocklist]).process_wide_action(&p), None);
+    }
+
+    #[test]
     fn an_undecidable_allow_over_a_deny_installs_no_kernel_refusal() {
         // Whether the deny below fires depends on a digest the sweep does
         // not read, so the packet path owns the flow (it hashes the image,
@@ -660,6 +759,7 @@ mod tests {
 
         let no_hash = Process {
             exe: PathBuf::from("/usr/bin/curl"),
+            exe_confirmed: true,
             ..Process::unknown(1)
         };
         assert_eq!(engine.process_wide_action(&no_hash), None);
@@ -686,11 +786,13 @@ mod tests {
 
         let with_uid = Process {
             exe: PathBuf::from("/usr/bin/curl"),
+            exe_confirmed: true,
             uid: Some(1000),
             ..Process::unknown(1)
         };
         let without = Process {
             exe: PathBuf::from("/usr/bin/curl"),
+            exe_confirmed: true,
             ..Process::unknown(1)
         };
         assert_eq!(engine.process_wide_action(&with_uid), Some(Action::Allow));
@@ -711,6 +813,7 @@ mod tests {
         let exe = PathBuf::from("/usr/bin/curl");
         let proc = Process {
             exe: exe.clone(),
+            exe_confirmed: true,
             ..Process::unknown(1)
         };
 
@@ -795,6 +898,7 @@ mod tests {
         // synthetic process it asks about carries an exe and no uid.
         let uidless = Process {
             exe: PathBuf::from("/usr/bin/curl"),
+            exe_confirmed: true,
             ..Process::unknown(0)
         };
         assert_eq!(
@@ -963,6 +1067,33 @@ mod tests {
     }
 
     #[test]
+    fn a_conditional_refusal_above_a_program_deny_keeps_the_kernel_refusal() {
+        // Found by the armed VM smoke test: a generic `reject udp 9999`
+        // outranks `deny --exe pydenied` and switched its kernel refusal off,
+        // though every flow of that program is refused either way.
+        let mut reject_udp = Rule::new("reject-udp-9999", Action::Reject, RuleScope::any());
+        reject_udp.scope.dst_port = Some(9999);
+        reject_udp.scope.protocol = Some(cfc_core::Protocol::Udp);
+        let engine = engine_with(vec![
+            reject_udp.clone(),
+            exe_rule("deny-curl", "/usr/bin/curl", Action::Deny),
+        ]);
+        assert_eq!(
+            engine.process_wide_action(&proc("/usr/bin/curl")),
+            Some(Action::Deny)
+        );
+        assert!(engine.denies_process_wide(&proc("/usr/bin/curl")));
+
+        // Above an Allow it still answers nothing: the Allow opens the flows
+        // the refusal does not cover.
+        let engine = engine_with(vec![
+            reject_udp,
+            exe_rule("allow-curl", "/usr/bin/curl", Action::Allow),
+        ]);
+        assert_eq!(engine.process_wide_action(&proc("/usr/bin/curl")), None);
+    }
+
+    #[test]
     fn a_conditional_rule_for_another_process_does_not_block_the_answer() {
         // Same shape as above, but the conditional rule names a different
         // binary, so it can be ruled out without a destination.
@@ -1101,8 +1232,10 @@ mod tests {
             Decision::NeedsPrompt {
                 fallback,
                 undecided,
+                may_refuse,
             } => {
                 assert_eq!(undecided, Some(id));
+                assert!(may_refuse);
                 assert_eq!(fallback, Verdict::from_policy(Action::Allow));
             }
             _ => panic!("expected NeedsPrompt"),
@@ -1233,7 +1366,7 @@ mod tests {
         let engine = Engine::new(RuleSet::default(), policy.clone());
         assert_eq!(engine.fallback_verdict().action, Action::Allow);
 
-        *policy.write().unwrap() = dp_deny();
+        *policy.write() = dp_deny();
         assert_eq!(engine.fallback_verdict().action, Action::Deny);
         match engine.evaluate(&conn(443), &proc("/usr/bin/curl")) {
             Decision::NeedsPrompt { fallback, .. } => {
@@ -1324,6 +1457,48 @@ mod tests {
         assert_eq!(deltas.get(&id).copied().unwrap_or(0), 2);
         assert_eq!(engine.snapshot().rules[0].hit_count, 2);
         assert!(!engine.snapshot().rules[0].enabled);
+    }
+
+    #[test]
+    fn a_rule_that_becomes_timed_gets_its_full_window() {
+        // `deny --exe foo`, created three months ago, re-imported as "one
+        // more day". The client echoes the old created_at, as every
+        // read-modify-write client does.
+        let mut old = exe_rule("deny-foo", "/usr/bin/foo", Action::Deny);
+        old.created_at = chrono::Utc::now() - chrono::Duration::days(90);
+        let engine = engine_with(vec![old.clone()]);
+        let mut timed = old.clone();
+        timed.duration = cfc_core::Duration::Seconds(86_400);
+
+        // The ApplyRules path: preserve, then publish the batch.
+        engine.preserve_server_owned(&mut timed);
+        engine.replace_rules(vec![timed.clone()]);
+        let now = chrono::Utc::now().timestamp_millis();
+        let stored = engine.snapshot().rules[0].clone();
+        assert_eq!(
+            stored.created_at, timed.created_at,
+            "memory matches what was stored"
+        );
+        assert!(now - stored.created_at.timestamp_millis() < 60_000);
+        assert!(!stored.is_expired(now));
+        assert!(matches!(
+            engine.peek(&conn(443), &proc("/usr/bin/foo")),
+            Decision::Resolved(v) if v.action == Action::Deny
+        ));
+
+        // A new lifetime on a timed rule also starts now.
+        let mut shorter = stored.clone();
+        shorter.created_at = old.created_at;
+        shorter.duration = cfc_core::Duration::Seconds(3_600);
+        engine.preserve_server_owned(&mut shorter);
+        assert!(!shorter.is_expired(chrono::Utc::now().timestamp_millis()));
+
+        // An edit that keeps the lifetime does not extend it.
+        let mut echoed = stored.clone();
+        echoed.enabled = false;
+        echoed.created_at = chrono::Utc::now();
+        engine.preserve_server_owned(&mut echoed);
+        assert_eq!(echoed.created_at, stored.created_at);
     }
 
     #[test]

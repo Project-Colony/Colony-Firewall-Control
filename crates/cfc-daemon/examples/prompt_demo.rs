@@ -56,7 +56,7 @@ async fn main() -> anyhow::Result<()> {
     // 45s per prompt: enough time to read a notification and pick a
     // button. Timeout denies, like every shipped profile - an unanswered
     // question is not consent.
-    let policy: SharedPolicy = Arc::new(std::sync::RwLock::new(DefaultPolicy {
+    let policy: SharedPolicy = Arc::new(parking_lot::RwLock::new(DefaultPolicy {
         no_ui_action: Action::Allow,
         timeout_action: Action::Deny,
         inbound_action: cfc_core::Action::Deny,
@@ -124,7 +124,7 @@ async fn main() -> anyhow::Result<()> {
             IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
             port,
         )
-        .with_host(host);
+        .with_host_verified(host, false);
 
         tracing::info!(prompt_id, exe, host, "emitting demo prompt");
         if prompt_tx

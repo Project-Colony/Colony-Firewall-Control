@@ -84,8 +84,8 @@ fn payload_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn runtime_kind(uid: u32, mode: u32, directory: bool) -> bool {
-    uid == 0
+fn runtime_kind(owned: bool, mode: u32, directory: bool) -> bool {
+    owned
         && mode & 0o022 == 0
         && mode & libc::S_IFMT
             == if directory {
@@ -178,11 +178,18 @@ fn check_runtime(runtime: &Path, command: &[String]) -> Result<()> {
         "runtime must name its absolute canonical directory"
     );
     sealed_directory(runtime)?;
+    runtime_tree(runtime, command, 0)
+}
+
+/// The runtime's content: `owner`'s sealed directories and regular files,
+/// the empty mount points, and an executable command. `owner` is root
+/// outside tests.
+fn runtime_tree(runtime: &Path, command: &[String], owner: u32) -> Result<()> {
     let mut pending = vec![runtime.to_path_buf()];
     while let Some(path) = pending.pop() {
         let meta = fs::symlink_metadata(&path)?;
         ensure!(
-            runtime_kind(meta.uid(), meta.mode(), meta.is_dir()),
+            runtime_kind(meta.uid() == owner, meta.mode(), meta.is_dir()),
             "runtime must contain only sealed root-owned directories and regular files: {}",
             path.display()
         );
@@ -320,7 +327,63 @@ fn stop(id: &str) -> Result<()> {
     }
     cleanup_files(id)?;
     manager(&["daemon-reload"])?;
+    // A failed unit stays listed as `not-found failed` once its file is gone,
+    // and every launch has a fresh id. Its journal survives this. An inactive
+    // unit is already unloaded, so "not loaded" is the expected error.
+    let _ = manager(&["reset-failed", &unit(id)]);
     Ok(())
+}
+
+fn peers(mut allow: Vec<IpAddr>) -> Result<Vec<IpAddr>> {
+    allow.sort();
+    allow.dedup();
+    ensure!(
+        allow.len() <= 64,
+        "at most 64 exact peer addresses are supported"
+    );
+    ensure!(
+        allow
+            .iter()
+            .all(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback()),
+        "peer addresses must be unicast and non-loopback"
+    );
+    Ok(allow)
+}
+
+/// Time between two looks at a running tree. Signals end the wait at once.
+const POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Consecutive failed checks after which the launcher stops the tree.
+/// `systemctl daemon-reexec`, run by systemd upgrades, drops the manager
+/// connection for a moment.
+const STRIKES: u32 = 3;
+
+/// Whether an `ActiveState` means the tree has ended.
+fn ended(state: &str) -> Result<bool> {
+    match state {
+        "inactive" | "failed" => Ok(true),
+        "active" | "activating" | "deactivating" => Ok(false),
+        other => bail!("unexpected application state: {other}"),
+    }
+}
+
+/// Passes a check through, and tolerates a failed one until [`STRIKES`]
+/// have failed in a row.
+fn strike(strikes: &mut u32, check: Result<bool>) -> Result<bool> {
+    match check {
+        Ok(ended) => {
+            *strikes = 0;
+            Ok(ended)
+        }
+        Err(error) => {
+            *strikes += 1;
+            if *strikes >= STRIKES {
+                return Err(error.context(format!(
+                    "{STRIKES} consecutive checks of the application failed"
+                )));
+            }
+            Ok(false)
+        }
+    }
 }
 
 pub(super) async fn run(command: ApplicationsCmd, format: OutputFormat) -> Result<()> {
@@ -332,24 +395,13 @@ pub(super) async fn run(command: ApplicationsCmd, format: OutputFormat) -> Resul
         }
         ApplicationsCmd::Run {
             runtime,
-            mut allow,
+            allow,
             command,
         } => {
             check_runtime(&runtime, &command)?;
             trusted_binary(Path::new("/usr/bin/bwrap"))?;
             trusted_binary(Path::new("/usr/bin/busctl"))?;
-            allow.sort();
-            allow.dedup();
-            ensure!(
-                allow.len() <= 64,
-                "at most 64 exact peer addresses are supported"
-            );
-            ensure!(
-                allow
-                    .iter()
-                    .all(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback()),
-                "peer addresses must be unicast and non-loopback"
-            );
+            let allow = peers(allow)?;
             let launcher = trusted_binary(&std::env::current_exe()?)?;
             fs::create_dir_all(CONTROL)?;
             sealed_directory(Path::new(CONTROL))?;
@@ -388,10 +440,9 @@ pub(super) async fn run(command: ApplicationsCmd, format: OutputFormat) -> Resul
                 )));
             }
             // Before the start job, so the identity is known even if this
-            // process is killed outright while the tree runs.
-            if matches!(format, OutputFormat::Human) {
-                eprintln!("Confined application: {}", manifest.id);
-            }
+            // process is killed outright while the tree runs. stderr in both
+            // formats, so JSON stdout stays a single document.
+            eprintln!("Confined application: {}", manifest.id);
             let application = unit(&manifest.id);
             let started =
                 manager(&["daemon-reload"]).and_then(|_| manager(&["start", &application]));
@@ -402,30 +453,36 @@ pub(super) async fn run(command: ApplicationsCmd, format: OutputFormat) -> Resul
                 );
             }
             let outcome = async {
+                let mut strikes = 0;
+                #[cfg(target_arch = "x86_64")]
+                let mut watch = native::Watch::default();
                 let completed = loop {
                     if !directory(&manifest.id).exists() {
                         break false;
                     }
-                    let state =
-                        match manager(&["show", "--value", "--property=ActiveState", &application])
-                        {
-                            Ok(state) => state,
-                            Err(_) if !directory(&manifest.id).exists() => break false,
-                            Err(error) => return Err(error),
-                        };
-                    if state == "inactive" || state == "failed" {
+                    let check =
+                        manager(&["show", "--value", "--property=ActiveState", &application])
+                            .and_then(|state| {
+                                // Filters that drift from the attested policy
+                                // fail checks until the tree is stopped.
+                                #[cfg(target_arch = "x86_64")]
+                                if state == "active" {
+                                    watch.check(&application, &manifest.allow)?;
+                                }
+                                ended(&state)
+                            });
+                    if check.is_err() && !directory(&manifest.id).exists() {
+                        break false;
+                    }
+                    if strike(&mut strikes, check)? {
                         break true;
                     }
-                    ensure!(
-                        state == "active" || state == "activating" || state == "deactivating",
-                        "unexpected application state: {state}"
-                    );
                     tokio::select! {
                         _ = interrupt.recv() => break false,
                         _ = terminate.recv() => break false,
                         _ = hangup.recv() => break false,
                         _ = quit.recv() => break false,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {},
+                        _ = tokio::time::sleep(POLL) => {},
                     }
                 };
                 let status = if directory(&manifest.id).exists() {
@@ -657,19 +714,110 @@ mod tests {
     }
 
     #[test]
-    fn runtime_requires_regular_root_sealed_content() {
-        assert!(runtime_kind(0, 0o100755, false));
-        assert!(runtime_kind(0, 0o040755, true));
-        for (uid, mode, directory) in [
-            (1000, 0o100755, false),
-            (0, 0o100775, false),
-            (0, 0o140644, false),
-            (0, 0o010644, false),
-            (0, 0o120777, false),
-            (0, 0o041777, true),
-        ] {
-            assert!(!runtime_kind(uid, mode, directory));
+    fn observation_ends_on_exit_and_survives_a_brief_manager_outage() {
+        assert!(ended("inactive").unwrap() && ended("failed").unwrap());
+        for state in ["active", "activating", "deactivating"] {
+            assert!(!ended(state).unwrap(), "{state}");
         }
+        assert!(ended("maintenance").is_err());
+
+        // A daemon-reexec drops one or two `systemctl show` calls.
+        let mut strikes = 0;
+        for _ in 1..STRIKES {
+            assert!(!strike(&mut strikes, Err(anyhow::anyhow!("reset"))).unwrap());
+        }
+        assert!(!strike(&mut strikes, Ok(false)).unwrap());
+        assert_eq!(strikes, 0);
+        for _ in 1..STRIKES {
+            strike(&mut strikes, Err(anyhow::anyhow!("reset"))).unwrap();
+        }
+        let error = strike(&mut strikes, Err(anyhow::anyhow!("reset"))).unwrap_err();
+        assert!(format!("{error:#}").contains("reset"), "{error:#}");
+        assert!(strike(&mut 0, Ok(true)).unwrap());
+    }
+
+    #[test]
+    fn runtime_requires_regular_root_sealed_content() {
+        assert!(runtime_kind(true, 0o100755, false));
+        assert!(runtime_kind(true, 0o040755, true));
+        for (owned, mode, directory) in [
+            (false, 0o100755, false),
+            (true, 0o100775, false),
+            (true, 0o140644, false),
+            (true, 0o010644, false),
+            (true, 0o120777, false),
+            (true, 0o041777, true),
+        ] {
+            assert!(!runtime_kind(owned, mode, directory));
+        }
+    }
+
+    // The walk itself, on a real tree owned by the test user instead of root.
+    #[test]
+    fn runtime_tree_walk_accepts_only_a_sealed_tree_with_empty_mount_points() {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        let root = std::env::temp_dir().join(format!("cfc-runtime-{}", uuid::Uuid::new_v4()));
+        for dir in ["", "dev", "proc", "sys", "tmp", "run", "home", "app"] {
+            fs::create_dir(root.join(dir)).unwrap();
+            set(&root.join(dir), 0o755).unwrap();
+        }
+        let program = root.join("app/program");
+        fs::write(&program, b"\x7fELF").unwrap();
+        set(&program, 0o755).unwrap();
+        let owner = unsafe { libc::geteuid() };
+        let command = [String::from("/app/program")];
+        let walk = |command: &[String], owner| runtime_tree(&root, command, owner);
+        assert!(walk(&command, owner).is_ok());
+
+        assert!(walk(&command, owner.wrapping_add(1)).is_err(), "owner");
+        assert!(walk(&[String::from("/app/missing")], owner).is_err());
+        set(&program, 0o644).unwrap();
+        assert!(walk(&command, owner).is_err(), "not executable");
+        set(&program, 0o755).unwrap();
+        set(&root.join("app"), 0o775).unwrap();
+        assert!(walk(&command, owner).is_err(), "group-writable directory");
+        set(&root.join("app"), 0o755).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", root.join("app/alias")).unwrap();
+        assert!(walk(&command, owner).is_err(), "symlink");
+        fs::remove_file(root.join("app/alias")).unwrap();
+        fs::write(root.join("tmp/left"), b"").unwrap();
+        set(&root.join("tmp/left"), 0o644).unwrap();
+        assert!(walk(&command, owner).is_err(), "populated /tmp");
+        fs::remove_file(root.join("tmp/left")).unwrap();
+        fs::remove_dir(root.join("run")).unwrap();
+        assert!(walk(&command, owner).is_err(), "missing /run");
+        fs::create_dir(root.join("run")).unwrap();
+        set(&root.join("run"), 0o755).unwrap();
+        assert!(walk(&command, owner).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn peers_are_deduplicated_bounded_unicast_addresses() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(
+            peers(vec![
+                ip("203.0.113.7"),
+                ip("2001:db8::7"),
+                ip("203.0.113.7")
+            ])
+            .unwrap(),
+            [ip("203.0.113.7"), ip("2001:db8::7")]
+        );
+        for refused in [
+            "0.0.0.0",
+            "::",
+            "224.0.0.251",
+            "ff02::fb",
+            "127.0.0.1",
+            "::1",
+        ] {
+            assert!(peers(vec![ip(refused)]).is_err(), "{refused}");
+        }
+        let many: Vec<_> = (0..65u8).map(|n| IpAddr::from([198, 51, 100, n])).collect();
+        assert!(peers(many[..64].to_vec()).is_ok());
+        assert!(peers(many).is_err());
     }
 
     #[test]

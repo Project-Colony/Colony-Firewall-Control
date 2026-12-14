@@ -29,6 +29,14 @@ assert "colony-firewall-nft.service" in daemon["Unit"].get("After", "").split()
 assert "colony-firewalld.service" not in outbound["Unit"].get("After", "").split()
 assert "colony-firewalld.service" not in outbound["Unit"].get("Requires", "").split()
 
+# A missing path without "-" fails the daemon at 226/NAMESPACE, with the
+# fail-closed table already loaded and nothing listening on its queue.
+for line in (ROOT / "packaging/systemd/colony-firewalld.service").read_text().splitlines():
+    key, _, paths = line.partition("=")
+    if key in ("ReadWritePaths", "ReadOnlyPaths"):
+        for path in paths.split():
+            assert path.startswith("-"), f"{key} {path} must be optional ('-')"
+
 # %systemd_preun stops with --no-reload, under the managers' loaded Requires=,
 # which would stop NetworkManager on erase. A reload-first disable must run
 # before it.
@@ -116,7 +124,7 @@ with tempfile.TemporaryDirectory(prefix="cfc-startup-check-") as directory:
     config = stage / "daemon.toml"
     config.write_text('[storage]\npath = ' + json.dumps(str(db)) + '\n')
     environment = dict(os.environ, PATH=str(binaries) + ":" + os.environ["PATH"],
-                       CFC_CONFIG=str(config), CFC_BIN="/no/live/daemon/client")
+                       CFC_CONFIG=str(config))
     environment.pop("CFC_INBOUND_FORCE", None)
     environment.pop("CFC_RULES_DB", None)
 
@@ -134,9 +142,17 @@ with tempfile.TemporaryDirectory(prefix="cfc-startup-check-") as directory:
             "action": "Allow", "duration": "UntilRestart", "enabled": True,
             "scope": {"direction": "In", "dst_port": 22},
         }),))
-    assert guard().returncode != 0, "Transient rules cannot admit persistent inbound filtering"
+    refused = guard()
+    assert refused.returncode != 0, "Transient rules cannot admit persistent inbound filtering"
+    # enable --now keeps the unit enabled after this refusal, and the next boot
+    # passes the check with no session to see.
+    assert "systemctl disable colony-firewall-nft-inbound" in refused.stderr, \
+        "A refusal must say the unit stays enabled and how to disable it"
     db.write_bytes(b"unreadable rule database")
-    assert guard().returncode != 0, "Unreadable saved rules cannot vouch for remote access"
+    unreadable = guard()
+    assert unreadable.returncode != 0, "Unreadable saved rules cannot vouch for remote access"
+    assert "systemctl disable colony-firewall-nft-inbound" in unreadable.stderr, \
+        "An unreadable-rules refusal must also say how to disable the enabled unit"
     ss.write_text("#!/bin/sh\nexit 0\n")
     assert guard().returncode == 0, "Boot filtering must not require a live daemon or rule database"
 

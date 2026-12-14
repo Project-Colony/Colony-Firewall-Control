@@ -15,7 +15,10 @@
 //!
 //! 2. **Per-RPC peer identity.** Reading (status, rules, the live feed,
 //!    the event log, receiving prompts) is open to every peer that could
-//!    connect. Changing the firewall (answering a prompt, writing or deleting
+//!    connect. In the live feed and the event log a non-root peer sees its
+//!    own uid's flows in full and other flows without what the kernel hides
+//!    from it ([`convert::redact_connection_event`]).
+//!    Changing the firewall (answering a prompt, writing or deleting
 //!    rules, pause and resume, importing rules) is open to:
 //!    - **root**, and the daemon's own uid (root in production; a process
 //!      with the daemon's uid could ptrace it anyway);
@@ -52,8 +55,8 @@
 //! 1. **Delivery is uid-scoped.** Each subscriber stream drops events it is
 //!    not entitled to see ([`should_deliver`]): a prompt goes to the
 //!    session that owns the process it is about, plus root (which sees
-//!    everything), plus - when the process could not be attributed at all -
-//!    everyone. So another user's UI never even learns the prompt id.
+//!    everything). A flow with no socket owner (an in-kernel client) goes to
+//!    root only. So another user's UI never even learns the prompt id.
 //! 2. **Answers are checked against who was told.** A stream records
 //!    `prompt_id -> peer uid` as it hands an event to its client
 //!    ([`PromptAudience`]) - only for a stream that may answer; `SubmitVerdict`
@@ -68,13 +71,14 @@ use crate::config::IpcConfig;
 use crate::convert;
 use crate::decision::{Engine, SharedPolicy};
 use crate::nfqueue::{ObservedConnection, PromptRequest, PromptTx};
-use crate::prompts::{should_deliver, PromptRouter};
+use crate::prompts::{should_deliver, PromptRouter, PromptSubscription};
 use crate::stats::Stats;
 use crate::storage::{EventFilter, EventRow, RuleStore};
 use anyhow::Context;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::ControlFlow;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -84,7 +88,7 @@ use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
-use tonic::transport::server::{Connected, UdsConnectInfo};
+use tonic::transport::server::Connected;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
@@ -142,6 +146,24 @@ fn keeps_stored_exe(stored: &cfc_core::RuleSet, rule: &cfc_core::Rule) -> bool {
             .any(|old| old.id == rule.id && old.scope.exe_path == rule.scope.exe_path)
 }
 
+/// Refuses to turn a stored timed rule into an `Always` one under the same
+/// id.
+fn refuse_timed_to_always(
+    existing: &cfc_core::RuleSet,
+    rule: &cfc_core::Rule,
+) -> Result<(), Status> {
+    let was_timed = existing
+        .rules
+        .iter()
+        .any(|old| old.id == rule.id && matches!(old.duration, cfc_core::Duration::Seconds(_)));
+    if rule.duration == cfc_core::Duration::Always && was_timed {
+        return Err(Status::invalid_argument(
+            "a timed rule cannot become Always in place; delete it and create a new rule",
+        ));
+    }
+    Ok(())
+}
+
 /// Logs a rule write the daemon refused, with its reason.
 ///
 /// Without it the journal held only successful writes and authorization
@@ -166,12 +188,18 @@ fn opens_for_every_program(rule: &cfc_core::Rule) -> bool {
     rule.enabled && rule.action == cfc_core::Action::Allow && !rule.scope.names_program()
 }
 
+/// Pins a prompt's Allow to the prompted image when the prompt promised a
+/// hash binding; `Ok(true)` when it did. An Allow that names no program is
+/// not about the image: [`opens_for_every_program`] gates it instead.
 fn bind_prompt_allow(
     rule: &mut cfc_core::Rule,
     binding: &crate::prompts::PromptBinding,
-) -> Result<(), String> {
-    if rule.action != cfc_core::Action::Allow || !binding.hash_expected {
-        return Ok(());
+) -> Result<bool, String> {
+    if rule.action != cfc_core::Action::Allow
+        || !binding.hash_expected
+        || !rule.scope.names_program()
+    {
+        return Ok(false);
     }
     if rule.scope.exe_path != binding.exe || binding.exe.is_none() {
         return Err(
@@ -191,7 +219,7 @@ fn bind_prompt_allow(
         return Err("the persisted Allow hash differs from the prompted image".into());
     }
     rule.scope.exe_sha256 = Some(hash.clone());
-    Ok(())
+    Ok(true)
 }
 
 use cfc_proto::v1::{
@@ -205,6 +233,9 @@ use cfc_proto::v1::{
 /// Hard ceiling on a pause, regardless of what a client asks for. A pause
 /// is "stop filtering", so it must always end by itself.
 const MAX_PAUSE_SECS: u64 = 24 * 60 * 60;
+
+/// How often a running pause compares the wall clock with its deadline.
+const PAUSE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long the daemon may see zero packets before `enforcing` flips false.
 const ENFORCING_GRACE_SECS: u64 = 60;
@@ -234,9 +265,131 @@ const EVENT_PRUNE_INTERVAL_SECS: u64 = 60;
 /// Emit a warning every N dropped events rather than once per drop.
 const EVENT_DROP_LOG_EVERY: u64 = 1000;
 
-/// Bound on remembered prompt audiences. Prompts resolve within seconds, so
-/// this only ever holds live entries plus a little slack.
+/// Bound on remembered prompt audiences. An answer drops its prompt's entry;
+/// a prompt that timed out keeps it until this FIFO cap evicts it (one that
+/// took `no_ui_action` was never shown, so it has none). That is on purpose: the owner's late click on an expired
+/// card then reads as "too late" (`accepted = false`), while a session that
+/// was never told the id still gets PERMISSION_DENIED and so cannot tell a
+/// pending id from a resolved one.
 const AUDIENCE_CAP: usize = 4096;
+
+/// Open control connections one non-root uid may hold, and all non-root uids
+/// together. The unit runs with the default soft limit of 1024 descriptors;
+/// the total leaves most of them to the datapath, the store and `/proc`
+/// reads. An app, a tray and a few `cfc` calls need well under ten.
+const MAX_CONNECTIONS_PER_UID: usize = 32;
+const MAX_CONNECTIONS: usize = 256;
+/// Open `StreamPrompts` and `StreamConnections` subscriptions one non-root
+/// uid may hold, and all non-root uids together. Each holds a task, a queue
+/// of up to 256 events and an HTTP/2 send buffer.
+const MAX_STREAMS_PER_UID: usize = 16;
+const MAX_STREAMS: usize = 256;
+/// `ListEvents` calls one non-root uid may have waiting or running, and all
+/// non-root uids together. A query that matches nothing scans the whole
+/// table (about 20 ms at the default 100 000 rows).
+const MAX_EVENT_QUERIES_PER_UID: usize = 2;
+const MAX_EVENT_QUERIES: usize = 32;
+/// `ListEvents` queries running at once, on the blocking pool. The pool
+/// (16 threads) also serves the packet worker, DNS and rule validation.
+const EVENT_READERS: usize = 2;
+/// Concurrent HTTP/2 streams on one connection. tonic leaves it unlimited.
+const MAX_STREAMS_PER_CONNECTION: u32 = 32;
+/// A client must send the HTTP/2 connection preface (24 bytes) within this
+/// time, or its connection is closed. Otherwise a socket that connects and
+/// says nothing holds a descriptor and a slot for good.
+const GREETING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const GREETING_BYTES: usize = 24;
+/// Pause before accepting again when the daemon is out of descriptors. The
+/// listener stays readable while connections wait in the backlog, so an
+/// immediate retry fails at once and spins a worker.
+const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+// ---------------------------------------------------------------------------
+// Per-uid resource caps
+// ---------------------------------------------------------------------------
+
+/// Counts something the daemon holds for its peers (connections, streams),
+/// capped per uid and in total. Callers do not take a slot for root or the
+/// daemon's own uid (see [`privileged`]), so the root CLI always gets in.
+///
+/// The caps bound the daemon's descriptors and memory. The per-uid share
+/// keeps one uid from locking other users out, but that uid can still use
+/// up its own share and lock its user's app out. Someone who controls
+/// several uids (rootless containers whose subuids keep the socket group,
+/// for example) can use up the totals and lock out every other non-root
+/// user; root stays reachable.
+struct Quota {
+    what: &'static str,
+    per_uid: usize,
+    total: usize,
+    /// Slots held per uid, and their sum.
+    held: Mutex<(HashMap<u32, usize>, usize)>,
+    refused: AtomicU64,
+}
+
+impl Quota {
+    fn new(what: &'static str, per_uid: usize, total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            what,
+            per_uid,
+            total,
+            held: Mutex::new((HashMap::new(), 0)),
+            refused: AtomicU64::new(0),
+        })
+    }
+
+    /// A slot for `uid`, or `None` (logged) when its share or the total is
+    /// used up.
+    fn acquire(self: &Arc<Self>, uid: u32) -> Option<QuotaSlot> {
+        let mut held = self.held.lock();
+        let (by_uid, total) = &mut *held;
+        let mine = by_uid.get(&uid).copied().unwrap_or(0);
+        if mine >= self.per_uid || *total >= self.total {
+            drop(held);
+            // Every 100th, not every one: a refusal loop must not flood the
+            // journal.
+            let refused = self.refused.fetch_add(1, Ordering::Relaxed);
+            if refused.is_multiple_of(100) {
+                warn!(
+                    peer_uid = uid,
+                    held_by_uid = mine,
+                    per_uid = self.per_uid,
+                    total = self.total,
+                    refused = refused + 1,
+                    "refusing a {}: the cap is reached",
+                    self.what
+                );
+            }
+            return None;
+        }
+        by_uid.insert(uid, mine + 1);
+        *total += 1;
+        Some(QuotaSlot {
+            quota: self.clone(),
+            uid,
+        })
+    }
+}
+
+/// One slot of a [`Quota`], given back on drop.
+struct QuotaSlot {
+    quota: Arc<Quota>,
+    uid: u32,
+}
+
+impl Drop for QuotaSlot {
+    fn drop(&mut self) {
+        let mut held = self.quota.held.lock();
+        let (by_uid, total) = &mut *held;
+        if let Some(n) = by_uid.get_mut(&self.uid) {
+            *n -= 1;
+            if *n == 0 {
+                by_uid.remove(&self.uid);
+            }
+        }
+        *total -= 1;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Peer identity and authorization
@@ -281,13 +434,18 @@ enum Gate {
 }
 
 fn gate(peer_uid: u32, own_uid: u32, group_ok: bool) -> Gate {
-    if peer_uid == 0 || peer_uid == own_uid {
+    if privileged(peer_uid, own_uid) {
         Gate::Privileged
     } else if group_ok {
         Gate::NeedOfficial
     } else {
         Gate::DenyGroup
     }
+}
+
+/// Root, or the daemon's own uid: see [`Gate::Privileged`].
+fn privileged(peer_uid: u32, own_uid: u32) -> bool {
+    peer_uid == 0 || peer_uid == own_uid
 }
 
 /// The official-client check: `official::check` in production, a stub in
@@ -304,58 +462,85 @@ type PolkitCheck =
 struct SocketAuth {
     group: String,
     group_gid: Option<u32>,
-    /// True only when the socket really is `root:<group>` mode 0660, i.e.
-    /// the kernel is enforcing group membership on `connect(2)`.
-    group_gated: bool,
     require_group: bool,
 }
 
-/// Extracts kernel-reported peer credentials from a request.
+/// Extracts kernel-reported peer credentials from a request. The server
+/// only serves [`PeerStream`], whose connect info is the [`PeerId`] read at
+/// accept.
 fn peer_of<T>(req: &Request<T>) -> Result<PeerId, Status> {
-    if let Some(peer) = req.extensions().get::<PeerId>() {
-        return Ok(*peer);
-    }
-    let info = req
-        .extensions()
-        .get::<UdsConnectInfo>()
-        .ok_or_else(|| Status::permission_denied("connection carries no peer credentials"))?;
-    let cred = info
-        .peer_cred
-        .ok_or_else(|| Status::permission_denied("peer credentials unavailable"))?;
-    Ok(PeerId {
-        uid: cred.uid(),
-        gid: cred.gid(),
-        pid: cred.pid(),
-        starttime: cred
-            .pid()
-            .and_then(|pid| u32::try_from(pid).ok())
-            .and_then(crate::process_resolve::read_starttime),
-        sock_ino: None,
-    })
+    req.extensions()
+        .get::<PeerId>()
+        .copied()
+        .ok_or_else(|| Status::permission_denied("connection carries no peer credentials"))
 }
 
 struct PeerStream {
     stream: tokio::net::UnixStream,
     peer: PeerId,
+    /// This connection's share of [`MAX_CONNECTIONS_PER_UID`]; `None` for a
+    /// privileged peer.
+    _slot: Option<QuotaSlot>,
+    /// Runs until the client has sent [`GREETING_BYTES`]; `None` after.
+    greeting: Option<Pin<Box<tokio::time::Sleep>>>,
+    received: usize,
 }
 
 impl PeerStream {
-    fn new(stream: tokio::net::UnixStream) -> std::io::Result<Self> {
+    /// `Ok(None)` when the peer's uid has used up its connections.
+    fn new(
+        stream: tokio::net::UnixStream,
+        connections: &Arc<Quota>,
+        own_uid: u32,
+    ) -> std::io::Result<Option<Self>> {
         let credentials = stream.peer_cred()?;
+        let uid = credentials.uid();
+        let slot = if privileged(uid, own_uid) {
+            None
+        } else {
+            match connections.acquire(uid) {
+                Some(slot) => Some(slot),
+                None => return Ok(None),
+            }
+        };
         let pid = credentials.pid();
         let starttime = pid
             .and_then(|pid| u32::try_from(pid).ok())
             .and_then(crate::process_resolve::read_starttime);
-        Ok(Self {
+        Ok(Some(Self {
             peer: PeerId {
-                uid: credentials.uid(),
+                uid,
                 gid: credentials.gid(),
                 pid,
                 starttime,
                 sock_ino: socket_inode(&stream),
             },
             stream,
-        })
+            _slot: slot,
+            greeting: Some(Box::pin(tokio::time::sleep(GREETING_TIMEOUT))),
+            received: 0,
+        }))
+    }
+}
+
+/// One accepted connection, as the server should see it: served, dropped
+/// (cap reached, or out of descriptors after a pause), or an error to skip.
+async fn admit(
+    accepted: std::io::Result<tokio::net::UnixStream>,
+    connections: &Arc<Quota>,
+    own_uid: u32,
+) -> Option<std::io::Result<PeerStream>> {
+    match accepted {
+        Ok(stream) => PeerStream::new(stream, connections, own_uid).transpose(),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+            static STARVED: AtomicU64 = AtomicU64::new(0);
+            if STARVED.fetch_add(1, Ordering::Relaxed).is_multiple_of(100) {
+                warn!("control socket accept failed ({error}); pausing accepts briefly");
+            }
+            tokio::time::sleep(ACCEPT_BACKOFF).await;
+            None
+        }
+        Err(error) => Some(Err(error)),
     }
 }
 fn socket_inode(stream: &tokio::net::UnixStream) -> Option<u64> {
@@ -378,7 +563,31 @@ impl AsyncRead for PeerStream {
         context: &mut TaskContext<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(context, buffer)
+        let this = &mut *self;
+        let before = buffer.filled().len();
+        let read = Pin::new(&mut this.stream).poll_read(context, buffer);
+        if this.greeting.is_some() {
+            match &read {
+                Poll::Ready(Ok(())) => {
+                    this.received += buffer.filled().len() - before;
+                    if this.received >= GREETING_BYTES {
+                        this.greeting = None;
+                    }
+                }
+                Poll::Pending => {
+                    if let Some(deadline) = this.greeting.as_mut() {
+                        if std::future::Future::poll(deadline.as_mut(), context).is_ready() {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "the client sent no HTTP/2 preface in time",
+                            )));
+                        }
+                    }
+                }
+                Poll::Ready(Err(_)) => {}
+            }
+        }
+        read
     }
 }
 impl AsyncWrite for PeerStream {
@@ -493,6 +702,127 @@ impl PromptAudience {
     }
 }
 
+/// How long an answering prompt stream trusts its last official-client
+/// check. The full check reads `/proc` and stats every mapped library, and
+/// a burst of prompts paid it once each; an upgrade is caught at the first
+/// prompt after this interval, and `SubmitVerdict` still checks every
+/// answer in full.
+const PROMPT_RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A prompt stream forgets the ids it has shown once it remembers this
+/// many, keeping the ones still pending.
+const SHOWN_PRUNE_AT: usize = 1024;
+
+/// One client's `StreamPrompts` task.
+///
+/// Besides the live broadcast it shows the client every prompt still
+/// pending when an answering client subscribes (a GUI opened from a tray
+/// bubble) and again after the client fell behind the broadcast, so a
+/// prompt is not lost to the timeout because the UI was late. `shown`
+/// keeps the client from getting the same prompt twice.
+struct PromptStream {
+    peer: PeerId,
+    answering: bool,
+    /// The control check to repeat and when it last passed; `None` for a
+    /// read-only stream.
+    recheck: Option<(Control, Option<std::time::Instant>)>,
+    shown: HashSet<u64>,
+    audience: Arc<PromptAudience>,
+    router: PromptRouter,
+    tx: mpsc::Sender<Result<PromptEvent, Status>>,
+    _slot: Option<QuotaSlot>,
+}
+
+impl PromptStream {
+    async fn run(mut self, mut sub: PromptSubscription) {
+        if self.answering && self.replay().await.is_break() {
+            return;
+        }
+        loop {
+            // A client that hung up must leave the census now, not at the
+            // next prompt: that prompt would otherwise wait out the timeout
+            // for a UI that is gone instead of taking `no_ui_action`.
+            let received = tokio::select! {
+                () = self.tx.closed() => break,
+                received = sub.recv() => received,
+            };
+            let flow = match received {
+                Ok(event) => self.offer(event).await,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!(
+                        peer_uid = self.peer.uid,
+                        "prompt stream client lagged by {n} prompts; resending the pending ones"
+                    );
+                    if self.answering {
+                        self.replay().await
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            if flow.is_break() {
+                break;
+            }
+        }
+    }
+
+    /// Offers every prompt still pending, oldest first.
+    async fn replay(&mut self) -> ControlFlow<()> {
+        for event in self.router.pending_events() {
+            self.offer(event).await?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Hands `event` to the client when this peer may see it and has not
+    /// been shown it yet. `Break` ends the stream.
+    async fn offer(&mut self, event: PromptEvent) -> ControlFlow<()> {
+        // Addressing: the feed is shared, this stream is not. Skip prompts
+        // about another session's process, so this peer never learns the id
+        // and never enters the prompt's audience. A prompt with no process
+        // info at all (the router always fills it in, so: never) counts as
+        // unowned and reaches root only.
+        let owner_uid = event.process.as_ref().and_then(|p| p.uid);
+        if !should_deliver(owner_uid, self.peer.uid) {
+            return ControlFlow::Continue(());
+        }
+        // The router's ids are always numeric.
+        let Ok(id) = event.prompt_id.parse::<u64>() else {
+            return ControlFlow::Continue(());
+        };
+        if self.shown.contains(&id) {
+            return ControlFlow::Continue(());
+        }
+        if let Some((control, checked_at)) = &mut self.recheck {
+            if checked_at.is_none_or(|at| at.elapsed() >= PROMPT_RECHECK_EVERY) {
+                if let Err(status) = control.standing(self.peer).await {
+                    // Ending the stream drops this census entry; the client
+                    // resubscribes read-only and is told why.
+                    let _ = self.tx.send(Err(status)).await;
+                    return ControlFlow::Break(());
+                }
+                *checked_at = Some(std::time::Instant::now());
+            }
+        }
+        // Record before handing the event over: this subscriber is about to
+        // learn the prompt id, so it must be entitled to answer it by the
+        // time it can.
+        if self.answering {
+            self.audience.record(id, self.peer.uid);
+        }
+        if self.tx.send(Ok(event)).await.is_err() {
+            return ControlFlow::Break(());
+        }
+        self.shown.insert(id);
+        if self.shown.len() > SHOWN_PRUNE_AT {
+            let router = &self.router;
+            self.shown.retain(|id| router.is_pending(*id));
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Service
 // ---------------------------------------------------------------------------
@@ -552,6 +882,12 @@ struct FirewallService {
     control: Control,
     polkit: PolkitCheck,
     audience: Arc<PromptAudience>,
+    /// Open subscriptions per non-root uid ([`MAX_STREAMS_PER_UID`]).
+    streams: Arc<Quota>,
+    /// `ListEvents` calls per non-root uid ([`MAX_EVENT_QUERIES_PER_UID`]).
+    event_queries: Arc<Quota>,
+    /// Permits to run an event query ([`EVENT_READERS`]).
+    event_readers: Arc<tokio::sync::Semaphore>,
     /// Wall-clock deadline of the current pause, 0 when not paused. Held
     /// here rather than in `Stats` so the pause timer and `GetStatus` agree.
     resume_at_ms: Arc<AtomicI64>,
@@ -560,6 +896,21 @@ struct FirewallService {
 }
 
 impl FirewallService {
+    /// A subscription slot for `peer`: `Ok(None)` for a privileged peer,
+    /// RESOURCE_EXHAUSTED once its uid holds [`MAX_STREAMS_PER_UID`].
+    fn stream_slot(&self, peer: PeerId) -> Result<Option<QuotaSlot>, Status> {
+        if privileged(peer.uid, self.control.own_uid) {
+            return Ok(None);
+        }
+        self.streams.acquire(peer.uid).map(Some).ok_or_else(|| {
+            Status::resource_exhausted(format!(
+                "uid {} already holds {MAX_STREAMS_PER_UID} prompt and connection \
+                 subscriptions (or the daemon holds {MAX_STREAMS}); close one first",
+                peer.uid
+            ))
+        })
+    }
+
     /// Resolves the caller of `rpc` and checks it may perform `level`.
     async fn authorize<T>(
         &self,
@@ -621,7 +972,6 @@ impl FirewallService {
             .rule
             .ok_or_else(|| Status::invalid_argument("rule required"))?;
         let mut rule = convert::rule_from_pb(&proto).map_err(Status::invalid_argument)?;
-        convert::reject_unpersistable_duration(rule.duration).map_err(Status::invalid_argument)?;
         self.confirm_generic_allow(peer, &rule)
             .await
             .map_err(Status::permission_denied)?;
@@ -630,41 +980,32 @@ impl FirewallService {
         if !keeps_stored_exe(&self.engine.snapshot(), &rule) {
             resolve_exe_off_thread(&mut rule.scope).await?;
         }
-        // hit_count and created_at belong to the daemon: a client editing a
-        // rule must not be able to rewrite its history, deliberately or (as
-        // every read-modify-write client did) by echoing back a count that
-        // already included an unflushed delta.
-        let _mutation = self.engine.lock_mutations();
-        if rule.duration == cfc_core::Duration::Always
-            && self.engine.snapshot().rules.iter().any(|old| {
-                old.id == rule.id && matches!(old.duration, cfc_core::Duration::Seconds(_))
-            })
-        {
-            return Err(Status::invalid_argument(
-                "a timed rule cannot become Always in place; delete it and create a new rule",
-            ));
-        }
-        self.engine.preserve_server_owned(&mut rule);
-        self.store
-            .upsert(&rule)
-            .map_err(|e| Status::internal(format!("storage: {e}")))?;
-        let id = rule.id.to_string();
-        info!(
-            rpc = "UpsertRule",
-            peer_uid = peer.uid,
-            peer_pid = ?peer.pid,
-            rule_id = %id,
-            action = ?rule.action,
-            duration = ?rule.duration,
-            enabled = rule.enabled,
-            outcome = "ok",
-            "rule upserted"
-        );
-        self.engine.upsert_rule(rule);
-        Ok(UpsertRuleResponse {
-            id,
-            error: String::new(),
+        self.mutate(move |engine, store| {
+            // hit_count and created_at belong to the daemon: a client editing
+            // a rule must not be able to rewrite its history, deliberately or
+            // (as every read-modify-write client did) by echoing back a count
+            // that already included an unflushed delta.
+            refuse_timed_to_always(&engine.snapshot(), &rule)?;
+            engine.preserve_server_owned(&mut rule);
+            store
+                .upsert(&rule)
+                .map_err(|e| Status::internal(format!("storage: {e}")))?;
+            let id = rule.id.to_string();
+            info!(
+                rpc = "UpsertRule",
+                peer_uid = peer.uid,
+                peer_pid = ?peer.pid,
+                rule_id = %id,
+                action = ?rule.action,
+                duration = ?rule.duration,
+                enabled = rule.enabled,
+                outcome = "ok",
+                "rule upserted"
+            );
+            engine.upsert_rule(rule);
+            Ok(UpsertRuleResponse { id })
         })
+        .await
     }
 
     async fn apply_rules_checked(
@@ -680,8 +1021,6 @@ impl FirewallService {
         let stored = self.engine.snapshot();
         for proto in req.rules {
             let mut rule = convert::rule_from_pb(&proto).map_err(Status::invalid_argument)?;
-            convert::reject_unpersistable_duration(rule.duration)
-                .map_err(Status::invalid_argument)?;
             if !ids.insert(rule.id) {
                 return Err(Status::invalid_argument("duplicate rule id"));
             }
@@ -690,48 +1029,133 @@ impl FirewallService {
             }
             pending.push(rule);
         }
-        let _mutation = self.engine.lock_mutations();
-        let existing = self.engine.snapshot();
-        for rule in &mut pending {
-            if rule.duration == cfc_core::Duration::Always
-                && existing.rules.iter().any(|old| {
-                    old.id == rule.id && matches!(old.duration, cfc_core::Duration::Seconds(_))
-                })
-            {
-                return Err(Status::invalid_argument(
-                    "a timed rule cannot become Always in place; delete it and create a new rule",
-                ));
+        let replace = req.replace;
+        self.mutate(move |engine, store| {
+            let existing = engine.snapshot();
+            for rule in &mut pending {
+                refuse_timed_to_always(&existing, rule)?;
+                engine.preserve_server_owned(rule);
             }
-            self.engine.preserve_server_owned(rule);
-        }
-        let removed = self
-            .store
-            .apply_rules(&pending, req.replace)
-            .map_err(|e| Status::internal(format!("storage: {e}")))?;
-        let assigned: Vec<String> = pending.iter().map(|rule| rule.id.to_string()).collect();
-        info!(
-            rpc = "ApplyRules",
-            peer_uid = peer.uid,
-            peer_pid = ?peer.pid,
-            replace = req.replace,
-            applied = assigned.len(),
-            removed,
-            rule_ids = ?assigned,
-            outcome = "ok",
-            "rules applied"
-        );
-        let mut final_rules = if req.replace {
-            Vec::new()
-        } else {
-            self.engine.snapshot().rules
-        };
-        final_rules.retain(|rule| !ids.contains(&rule.id));
-        final_rules.extend(pending);
-        self.engine.replace_rules(final_rules);
-        Ok(ApplyRulesResponse {
-            ids: assigned,
-            removed: u32::try_from(removed).unwrap_or(u32::MAX),
+            let removed = store
+                .apply_rules(&pending, replace)
+                .map_err(|e| Status::internal(format!("storage: {e}")))?;
+            let assigned: Vec<String> = pending.iter().map(|rule| rule.id.to_string()).collect();
+            info!(
+                rpc = "ApplyRules",
+                peer_uid = peer.uid,
+                peer_pid = ?peer.pid,
+                replace,
+                applied = assigned.len(),
+                removed,
+                rule_ids = ?assigned,
+                outcome = "ok",
+                "rules applied"
+            );
+            let mut final_rules = if replace {
+                Vec::new()
+            } else {
+                engine.snapshot().rules
+            };
+            final_rules.retain(|rule| !ids.contains(&rule.id));
+            final_rules.extend(pending);
+            engine.replace_rules(final_rules);
+            Ok(ApplyRulesResponse {
+                ids: assigned,
+                removed: u32::try_from(removed).unwrap_or(u32::MAX),
+            })
         })
+        .await
+    }
+
+    /// Runs a rule-set change on the blocking pool, under the engine's
+    /// mutation lock.
+    ///
+    /// The store commits with `synchronous=FULL`, and a rule change resyncs
+    /// the in-kernel layer, which reads `/proc` for every live process.
+    /// Neither belongs on the four runtime workers, and a worker waiting for
+    /// a parking_lot lock is a worker lost to prompt delivery.
+    async fn mutate<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Engine, &RuleStore) -> Result<T, Status> + Send + 'static,
+    ) -> Result<T, Status> {
+        let (engine, store) = (self.engine.clone(), self.store.clone());
+        tokio::task::spawn_blocking(move || {
+            let _mutation = engine.lock_mutations();
+            work(&engine, &store)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("rule write worker failed: {error}")))?
+    }
+
+    /// Stores the standing rule a prompt answer asked for. `Ok` carries the
+    /// rule id and a note for the user, `Err` the reason no rule was stored.
+    /// The verdict itself has already been applied either way.
+    async fn persist_prompt_rule(
+        &self,
+        peer: PeerId,
+        req: &VerdictRequest,
+        scope: cfc_proto::v1::RuleScope,
+        binding: &crate::prompts::PromptBinding,
+    ) -> Result<(uuid::Uuid, String), String> {
+        // One authority on what a storable rule is: `rule_from_pb`, the same
+        // conversion the UpsertRule path runs, gates and all. This path used
+        // to replicate a single gate of the list by hand (`reject_unscoped`),
+        // so the *higher volume* of the two paths - every "Allow always"
+        // click in the tray, every prompt answered in the GUI - happily
+        // persisted scopes UpsertRule refuses: a parent_exe-only scope that
+        // matches every process, or the `<unknown>` placeholder as an exe. A
+        // copied gate list would just drift again the next time one is added.
+        let rule_pb = RuleInfo {
+            id: String::new(),
+            name: format!("user prompt {}", req.prompt_id),
+            enabled: true,
+            action: req.action,
+            duration: req.duration,
+            scope: Some(scope),
+            created_at_unix_ms: 0,
+            hit_count: 0,
+            duration_seconds: 0,
+        };
+        let mut rule = convert::rule_from_pb(&rule_pb)?;
+        // Persist only an explicit mapped target. Checked first, so a
+        // refusal here never costs the user a polkit dialog.
+        let bound = bind_prompt_allow(&mut rule, binding)?;
+        // "Customize" in the app can turn the answer into a rule for every
+        // program; that needs what UpsertRule needs.
+        self.confirm_generic_allow(peer, &rule).await?;
+        resolve_exe_off_thread(&mut rule.scope)
+            .await
+            .map_err(|status| status.message().to_string())?;
+        let note = if bound {
+            "the allow is bound to the prompted binary's sha256; a changed file will prompt again"
+                .to_string()
+        } else {
+            String::new()
+        };
+        let id = rule.id;
+        let prompt_id = req.prompt_id.clone();
+        self.mutate(move |engine, store| {
+            store
+                .upsert(&rule)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            // Logged with the write: a client that hangs up now drops the
+            // handler, not this blocking task.
+            info!(
+                rpc = "SubmitVerdict",
+                peer_uid = peer.uid,
+                peer_pid = ?peer.pid,
+                prompt_id = %prompt_id,
+                rule_id = %rule.id,
+                action = ?rule.action,
+                duration = ?rule.duration,
+                "prompt rule stored"
+            );
+            engine.upsert_rule(rule);
+            Ok(())
+        })
+        .await
+        .map_err(|status| status.message().to_string())?;
+        Ok((id, note))
     }
 
     /// From the app or tray, an Allow that applies to every program needs
@@ -754,10 +1178,7 @@ impl FirewallService {
     }
 
     fn policy(&self) -> crate::config::DefaultPolicy {
-        *self
-            .policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.policy.read()
     }
 }
 
@@ -772,6 +1193,7 @@ impl Firewall for FirewallService {
         let peer = self
             .authorize(&req, "StreamPrompts", Access::ReadOnly)
             .await?;
+        let slot = self.stream_slot(peer)?;
         // Every peer is shown the prompts addressed to it; only one that may
         // answer them is counted as a UI and enters their audience.
         let answering = match self.control.standing(peer).await {
@@ -787,59 +1209,24 @@ impl Firewall for FirewallService {
             }
         };
         let (tx, rx) = mpsc::channel(64);
-        let mut sub = self.router.subscribe(peer.uid, answering);
-        let audience = self.audience.clone();
-        let uid = peer.uid;
-        // Asked again before each prompt: an upgrade replaces the binary
-        // under a running app or tray, whose answers are then refused. Left
-        // counted as a UI, it would hold every prompt for the full timeout.
-        let recheck = answering.then(|| self.control.clone());
-        tokio::spawn(async move {
-            loop {
-                match sub.recv().await {
-                    Ok(event) => {
-                        // Addressing: the feed is shared, this stream is
-                        // not. Skip prompts about another session's
-                        // process, so this peer never learns the id and
-                        // never enters the prompt's audience. A prompt
-                        // with no process info at all (the router always
-                        // fills it in, so: never) counts as unattributed
-                        // rather than being dropped on the floor.
-                        let owner_uid = event.process.as_ref().and_then(|p| p.uid);
-                        if !should_deliver(owner_uid, uid) {
-                            if tx.is_closed() {
-                                break;
-                            }
-                            continue;
-                        }
-                        if let Some(control) = &recheck {
-                            if let Err(status) = control.standing(peer).await {
-                                // Ending the stream drops this census entry;
-                                // the client resubscribes read-only and is
-                                // told why.
-                                let _ = tx.send(Err(status)).await;
-                                break;
-                            }
-                        }
-                        // Record before handing the event over: this
-                        // subscriber is about to learn the prompt id, so it
-                        // must be entitled to answer it by the time it can.
-                        if let Ok(id) = event.prompt_id.parse::<u64>() {
-                            if answering {
-                                audience.record(id, uid);
-                            }
-                        }
-                        if tx.send(Ok(event)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!("prompt stream client lagged by {n} prompts");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
+        // Subscribed before the replay reads the pending set, so a prompt
+        // enqueued in between arrives one way or the other.
+        let sub = self.router.subscribe(peer.uid, answering);
+        let stream = PromptStream {
+            peer,
+            answering,
+            // Asked again before prompts: an upgrade replaces the binary
+            // under a running app or tray, whose answers are then refused.
+            // Left counted as a UI, it would hold every prompt for the full
+            // timeout.
+            recheck: answering.then(|| (self.control.clone(), None)),
+            shown: HashSet::new(),
+            audience: self.audience.clone(),
+            router: self.router.clone(),
+            tx,
+            _slot: slot,
+        };
+        tokio::spawn(stream.run(sub));
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             rx,
         )))
@@ -852,7 +1239,7 @@ impl Firewall for FirewallService {
         let peer = self
             .authorize(&req, "SubmitVerdict", Access::Control)
             .await?;
-        let req = req.into_inner();
+        let mut req = req.into_inner();
 
         // Ownership: only a peer this prompt was actually delivered to may
         // answer it. Root is exempt (it can do everything anyway).
@@ -869,7 +1256,7 @@ impl Firewall for FirewallService {
                     "verdict rejected: prompt was not delivered to this peer"
                 );
                 return Err(Status::permission_denied(
-                    "this prompt was not delivered to you",
+                    cfc_proto::PROMPT_NOT_DELIVERED_DENIAL,
                 ));
             }
         }
@@ -896,135 +1283,63 @@ impl Firewall for FirewallService {
         if let Some(id) = numeric_id {
             self.audience.forget(id);
         }
-
-        let mut persisted_rule = None;
-        let mut persist_error = String::new();
-        let mut persist_note = String::new();
-        if let (Some(binding), Some(scope_pb)) = (binding, req.persist_scope.clone()) {
-            // One authority on what a storable rule is: `rule_from_pb`, the
-            // same conversion the UpsertRule path runs, gates and all. This
-            // path used to replicate a single gate of the list by hand
-            // (`reject_unscoped`), so the *higher volume* of the two paths -
-            // every "Allow always" click in the tray, every prompt answered in
-            // the GUI - happily persisted scopes UpsertRule refuses: a
-            // parent_exe-only scope that matches every process, or the
-            // `<unknown>` placeholder as an exe. A copied gate list would just
-            // drift again the next time one is added.
-            let rule_pb = RuleInfo {
-                id: String::new(),
-                name: format!("user prompt {}", req.prompt_id),
-                enabled: true,
-                action: req.action,
-                duration: req.duration,
-                scope: Some(scope_pb),
-                created_at_unix_ms: 0,
-                hit_count: 0,
-                duration_seconds: 0,
-            };
-            match convert::rule_from_pb(&rule_pb).and_then(|rule| {
-                convert::reject_unpersistable_duration(rule.duration)?;
-                Ok(rule)
-            }) {
-                Ok(mut rule) => {
-                    // "Customize" in the app can turn the answer into a rule
-                    // for every program; that needs what UpsertRule needs.
-                    if let Err(error) = self.confirm_generic_allow(peer, &rule).await {
-                        persist_error = format!("the verdict was applied, but the standing rule could not be saved: {error}");
-                        return Ok(Response::new(VerdictResponse {
-                            accepted,
-                            persisted_rule_id: String::new(),
-                            persist_error,
-                            persist_note,
-                            error: String::new(),
-                        }));
-                    }
-                    // Persist only an explicit mapped target. The one-time
-                    // verdict is already applied, so report a rejected standing
-                    // policy through persist_error rather than retrying it.
-                    if let Err(error) = bind_prompt_allow(&mut rule, &binding) {
-                        persist_error = format!("the verdict was applied, but the standing rule could not be saved: {error}");
-                        return Ok(Response::new(VerdictResponse {
-                            accepted,
-                            persisted_rule_id: String::new(),
-                            persist_error,
-                            persist_note,
-                            error: String::new(),
-                        }));
-                    }
-                    if let Err(error) = resolve_exe_off_thread(&mut rule.scope).await {
-                        persist_error = format!("the verdict was applied, but the standing rule could not be saved: {error}");
-                        return Ok(Response::new(VerdictResponse {
-                            accepted,
-                            persisted_rule_id: String::new(),
-                            persist_error,
-                            persist_note,
-                            error: String::new(),
-                        }));
-                    }
-                    if rule.action == cfc_core::Action::Allow && binding.hash_expected {
-                        persist_note = "the allow is bound to the prompted binary's sha256; a changed file will prompt again".into();
-                    }
-                    let _mutation = self.engine.lock_mutations();
-                    match self.store.upsert(&rule) {
-                        Ok(()) => {
-                            persisted_rule = Some(rule.id);
-                            self.engine.upsert_rule(rule);
-                        }
-                        Err(e) => {
-                            // Reported to the caller, not only to the journal.
-                            // The verdict itself is still valid and still
-                            // applies to the waiting connection - only the
-                            // standing rule failed - so this must not turn
-                            // into `accepted = false`. But a client that says
-                            // "Rule created" on the strength of `accepted`
-                            // alone is telling the user something untrue,
-                            // which for a firewall is the worst kind of wrong.
-                            warn!("failed to persist rule from prompt verdict: {e}");
-                            persist_error = format!(
-                                "the verdict was applied, but the \
-                                 standing rule could not be saved: {e}"
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    // NOT a Status error: the verdict was already submitted
-                    // above and reached the waiting connection, so failing the
-                    // RPC now would tell the client nothing happened when half
-                    // of it did - and the client would invite a retry of a
-                    // prompt that no longer exists. The rule degrades to a
-                    // one-shot answer instead, and the reason travels back so
-                    // the client can say why no standing rule exists.
-                    warn!("refusing to persist rule from prompt verdict: {e}");
-                    persist_error = format!(
-                        "the verdict was applied, but the \
-                         standing rule could not be saved: {e}"
-                    );
-                }
-            }
-        }
-
+        // Logged before any await: the persist below can wait minutes on a
+        // polkit dialog, and a client that hangs up meanwhile drops this
+        // handler. The standing rule gets its own line.
         info!(
             rpc = "SubmitVerdict",
             peer_uid = peer.uid,
             peer_pid = ?peer.pid,
             prompt_id = %req.prompt_id,
             action = ?action,
-            persisted_rule = ?persisted_rule,
+            persist_requested = req.persist_scope.is_some(),
             outcome = if accepted { "accepted" } else { "no-such-prompt" },
             "verdict submitted"
         );
+
+        let persisted = match (binding, req.persist_scope.take()) {
+            (Some(binding), Some(scope)) => {
+                Some(self.persist_prompt_rule(peer, &req, scope, &binding).await)
+            }
+            _ => None,
+        };
+        // NOT a Status error when the rule fails: the verdict was already
+        // submitted above and reached the waiting connection, so failing the
+        // RPC now would tell the client nothing happened when half of it did -
+        // and the client would invite a retry of a prompt that no longer
+        // exists. The rule degrades to a one-shot answer instead, and the
+        // reason travels back so the client can say why no standing rule
+        // exists. Nor may it turn into `accepted = false`: a client that says
+        // "Rule created" on the strength of `accepted` alone is telling the
+        // user something untrue, which for a firewall is the worst kind of
+        // wrong.
+        let (persisted_rule, persist_note, persist_error) = match persisted {
+            Some(Ok((id, note))) => (Some(id), note, String::new()),
+            Some(Err(error)) => {
+                warn!(
+                    rpc = "SubmitVerdict",
+                    peer_uid = peer.uid,
+                    peer_pid = ?peer.pid,
+                    prompt_id = %req.prompt_id,
+                    persist_error = error.as_str(),
+                    "prompt rule not stored"
+                );
+                (
+                    None,
+                    String::new(),
+                    format!(
+                        "the verdict was applied, but the standing rule could not be saved: {error}"
+                    ),
+                )
+            }
+            None => (None, String::new(), String::new()),
+        };
 
         Ok(Response::new(VerdictResponse {
             accepted,
             persisted_rule_id: persisted_rule.map(|id| id.to_string()).unwrap_or_default(),
             persist_error,
             persist_note,
-            error: if accepted {
-                String::new()
-            } else {
-                format!("no pending prompt with id {}", req.prompt_id)
-            },
         }))
     }
 
@@ -1074,22 +1389,27 @@ impl Firewall for FirewallService {
         let id_str = req.into_inner().id;
         let id = uuid::Uuid::parse_str(&id_str)
             .map_err(|e| Status::invalid_argument(format!("bad uuid: {e}")))?;
-        let _mutation = self.engine.lock_mutations();
         let deleted = self
-            .store
-            .delete(id)
-            .map_err(|e| Status::internal(format!("storage: {e}")))?;
-        if deleted {
-            self.engine.remove_rule(id);
-        }
-        info!(
-            rpc = "DeleteRule",
-            peer_uid = peer.uid,
-            peer_pid = ?peer.pid,
-            rule_id = %id_str,
-            outcome = if deleted { "deleted" } else { "not-found" },
-            "rule delete"
-        );
+            .mutate(move |engine, store| {
+                let deleted = store
+                    .delete(id)
+                    .map_err(|e| Status::internal(format!("storage: {e}")))?;
+                if deleted {
+                    engine.remove_rule(id);
+                }
+                // Logged with the write: a client that hangs up now drops the
+                // handler, not this blocking task.
+                info!(
+                    rpc = "DeleteRule",
+                    peer_uid = peer.uid,
+                    peer_pid = ?peer.pid,
+                    rule_id = %id_str,
+                    outcome = if deleted { "deleted" } else { "not-found" },
+                    "rule delete"
+                );
+                Ok(deleted)
+            })
+            .await?;
         Ok(Response::new(DeleteRuleResponse { deleted }))
     }
 
@@ -1100,20 +1420,34 @@ impl Firewall for FirewallService {
         &self,
         req: Request<SubscribeRequest>,
     ) -> Result<Response<Self::StreamConnectionsStream>, Status> {
-        self.authorize(&req, "StreamConnections", Access::ReadOnly)
+        let peer = self
+            .authorize(&req, "StreamConnections", Access::ReadOnly)
             .await?;
+        let slot = self.stream_slot(peer)?;
+        // Root sees every flow in full; any other peer sees its own uid's
+        // flows in full and the rest as the kernel shows them to it.
+        let sees_all = privileged(peer.uid, self.control.own_uid);
         let (tx, rx) = mpsc::channel(256);
         let mut sub = self.observed_tx.subscribe();
         tokio::spawn(async move {
+            let _slot = slot;
             loop {
-                match sub.recv().await {
+                // Leave as soon as the client hangs up, which frees the slot.
+                let received = tokio::select! {
+                    () = tx.closed() => break,
+                    received = sub.recv() => received,
+                };
+                match received {
                     Ok(obs) => {
-                        let ev = ConnectionEvent {
+                        let mut ev = ConnectionEvent {
                             connection: Some(convert::connection_to_pb(&obs.connection)),
                             process: Some(convert::process_to_pb(&obs.process)),
-                            verdict: convert::verdict_to_pb_action(&obs.verdict) as i32,
+                            verdict: convert::action_to_pb(obs.verdict.action) as i32,
                             rule_id: obs.rule_id().map(|id| id.to_string()).unwrap_or_default(),
                         };
+                        if !sees_all && obs.process.uid != Some(peer.uid) {
+                            convert::redact_connection_event(&mut ev);
+                        }
                         if tx.send(Ok(ev)).await.is_err() {
                             break;
                         }
@@ -1226,17 +1560,38 @@ impl Firewall for FirewallService {
 
         // Safety net: a pause must always end. The generation check makes
         // this a no-op if the user toggles again before the timer fires.
+        //
+        // tokio's clock stops while the machine is suspended, so one sleep
+        // for the whole pause outlived the deadline clients were shown by
+        // the time spent asleep: a laptop closed two minutes into a ten
+        // minute pause woke up still paused. The timer wakes every second
+        // and ends the pause at the wall-clock deadline, or once the granted
+        // awake time has passed, which bounds a wall clock set back.
         let stats = self.stats.clone();
         let resume_cell = self.resume_at_ms.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-            if stats.pause_generation() == generation && stats.is_paused() {
-                stats.set_paused(false);
-                resume_cell.store(0, Ordering::Relaxed);
-                info!(
-                    after_secs = secs,
-                    generation, "auto-resumed enforcing after pause expired"
-                );
+            let started = tokio::time::Instant::now();
+            let granted = std::time::Duration::from_secs(secs);
+            loop {
+                let left = granted.saturating_sub(started.elapsed());
+                tokio::time::sleep(left.min(PAUSE_CHECK_EVERY)).await;
+                if stats.pause_generation() != generation || !stats.is_paused() {
+                    return;
+                }
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let deadline_ms = resume_cell.load(Ordering::Relaxed);
+                if pause_is_over(now_ms, deadline_ms, started.elapsed(), granted) {
+                    // One compare-and-swap: a pause or resume that lands
+                    // between the check above and here keeps its own state.
+                    if stats.resume_if_current(generation) {
+                        resume_cell.store(0, Ordering::Relaxed);
+                        info!(
+                            after_secs = secs,
+                            generation, "auto-resumed enforcing after pause expired"
+                        );
+                    }
+                    return;
+                }
             }
         });
 
@@ -1250,18 +1605,56 @@ impl Firewall for FirewallService {
         &self,
         req: Request<ListEventsRequest>,
     ) -> Result<Response<ListEventsResponse>, Status> {
-        self.authorize(&req, "ListEvents", Access::ReadOnly).await?;
-        let (limit, offset, filter) =
+        let peer = self.authorize(&req, "ListEvents", Access::ReadOnly).await?;
+        let (limit, offset, mut filter) =
             event_query_from_pb(&req.into_inner()).map_err(Status::invalid_argument)?;
-        let rows = self
-            .store
-            .query_events(limit, offset, filter)
-            .map_err(|e| Status::internal(format!("storage: {e}")))?;
-        let events: Vec<_> = rows.iter().map(convert::event_row_to_pb).collect();
-        Ok(Response::new(ListEventsResponse {
-            total_returned: events.len() as u64,
-            events,
-        }))
+        // As the live feed: root sees every row in full, any other peer its
+        // own uid's rows in full and the rest without the fields the kernel
+        // hides from it. A search by executable would tell which hidden rows
+        // match, so it only looks at the peer's own rows.
+        let sees_all = privileged(peer.uid, self.control.own_uid);
+        if !sees_all && filter.exe_contains.is_some() {
+            filter.uid = Some(peer.uid);
+        }
+        // The scan runs on the blocking pool, at most EVENT_READERS at a time,
+        // and one uid can only queue a couple: a flood of slow queries from a
+        // read-only peer must not hold the runtime workers or the pool.
+        let _queued = if sees_all {
+            None
+        } else {
+            Some(self.event_queries.acquire(peer.uid).ok_or_else(|| {
+                Status::resource_exhausted(format!(
+                    "uid {} already has {MAX_EVENT_QUERIES_PER_UID} event queries in flight \
+                     (or the daemon has {MAX_EVENT_QUERIES}); retry when one returns",
+                    peer.uid
+                ))
+            })?)
+        };
+        let reader = self
+            .event_readers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Status::unavailable("the event log is shutting down"))?;
+        let store = self.store.clone();
+        let rows = tokio::task::spawn_blocking(move || {
+            let _reader = reader;
+            store.query_events(limit, offset, filter)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("event query worker failed: {error}")))?
+        .map_err(|e| Status::internal(format!("storage: {e}")))?;
+        let events: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let mut event = convert::event_row_to_pb(row);
+                if !sees_all && row.uid != Some(peer.uid) {
+                    convert::redact_event(&mut event);
+                }
+                event
+            })
+            .collect();
+        Ok(Response::new(ListEventsResponse { events }))
     }
 }
 
@@ -1277,6 +1670,17 @@ fn requested_pause_secs(duration_secs: u32, default_secs: u64) -> u64 {
     } else {
         duration_secs as u64
     }
+}
+
+/// Whether a pause has ended: its wall-clock deadline has passed, or it has
+/// had all the awake time it was granted.
+fn pause_is_over(
+    now_ms: i64,
+    deadline_ms: i64,
+    awake: std::time::Duration,
+    granted: std::time::Duration,
+) -> bool {
+    now_ms >= deadline_ms || awake >= granted
 }
 
 /// Effective pause length. 0 means "daemon default"; a zero or absurd
@@ -1339,6 +1743,7 @@ fn event_query_from_pb(req: &ListEventsRequest) -> Result<(u32, u32, EventFilter
         exe_contains: (!req.exe_contains.is_empty()).then(|| req.exe_contains.clone()),
         action,
         since_ts_unix_ms: (req.since_unix_ms > 0).then_some(req.since_unix_ms),
+        uid: None,
     };
     Ok((limit, req.offset.min(MAX_EVENT_OFFSET), filter))
 }
@@ -1367,9 +1772,11 @@ fn secure_socket(path: &Path, ipc: &IpcConfig) -> SocketAuth {
     let mut auth = SocketAuth {
         group: ipc.group.clone(),
         group_gid: None,
-        group_gated: false,
         require_group: ipc.require_group,
     };
+    // True only when the socket really is `root:<group>` mode 0660, i.e. the
+    // kernel is enforcing group membership on `connect(2)`.
+    let mut group_gated = false;
 
     let gid = match resolve_group_gid(&ipc.group) {
         Ok(Some(gid)) => Some(gid),
@@ -1399,7 +1806,7 @@ fn secure_socket(path: &Path, ipc: &IpcConfig) -> SocketAuth {
     auth.group_gid = gid;
     if let Some(gid) = gid {
         match std::os::unix::fs::chown(path, Some(0), Some(gid)) {
-            Ok(()) => auth.group_gated = true,
+            Ok(()) => group_gated = true,
             Err(e) => warn!(
                 group = %ipc.group,
                 gid,
@@ -1410,17 +1817,17 @@ fn secure_socket(path: &Path, ipc: &IpcConfig) -> SocketAuth {
 
     // chmod after chown so the socket is never group-readable by the wrong
     // group, not even briefly.
-    let mode = if auth.group_gated { 0o660 } else { 0o600 };
+    let mode = if group_gated { 0o660 } else { 0o600 };
     if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
         warn!(
             socket = %path.display(),
             "chmod {mode:o} of the control socket failed: {e}"
         );
         // The mode is unknown now; do not claim the kernel is gating access.
-        auth.group_gated = false;
+        group_gated = false;
     }
 
-    if auth.group_gated {
+    if group_gated {
         info!(
             socket = %path.display(),
             group = %ipc.group,
@@ -1439,8 +1846,9 @@ fn secure_socket(path: &Path, ipc: &IpcConfig) -> SocketAuth {
 /// `push` never waits. The packet worker delivers its verdict first and
 /// records it second, so a slow fsync, a long `ListEvents` holding the store
 /// mutex or a full disk costs audit rows - counted and logged - and never
-/// stalls or ends the datapath. Every refusal is also logged to the journal
-/// as "connection blocked" before it is queued.
+/// stalls or ends the datapath. Refusals are also logged to the journal as
+/// "connection blocked", one line each up to a per-second budget and counted
+/// past it (see `nfqueue::REFUSAL_LINES_PER_WINDOW`).
 #[derive(Clone)]
 pub struct EventSink {
     tx: mpsc::Sender<EventRow>,
@@ -1551,38 +1959,52 @@ async fn event_writer_task(
                 Some(row) => {
                     batch.push(row);
                     if batch.len() >= EVENT_BATCH_ROWS {
-                        write_batch(&store, &mut batch, &dropped);
+                        write_batch(&store, &mut batch, &dropped).await;
                     }
                 }
                 None => {
-                    write_batch(&store, &mut batch, &dropped);
+                    write_batch(&store, &mut batch, &dropped).await;
                     info!("event log writer stopped: queue closed");
                     return;
                 }
             },
-            _ = flush.tick() => write_batch(&store, &mut batch, &dropped),
-            _ = prune.tick() => match store.prune_events(max_rows) {
-                Ok(n) if n > 0 => tracing::debug!(removed = n, cap = max_rows, "pruned old events"),
-                Ok(_) => {}
-                Err(e) => warn!("event prune failed: {e}"),
-            },
+            _ = flush.tick() => write_batch(&store, &mut batch, &dropped).await,
+            _ = prune.tick() => {
+                let store = store.clone();
+                match tokio::task::spawn_blocking(move || store.prune_events(max_rows)).await {
+                    Ok(Ok(n)) if n > 0 => {
+                        tracing::debug!(removed = n, cap = max_rows, "pruned old events");
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => warn!("event prune failed: {e}"),
+                    Err(e) => warn!("event prune worker failed: {e}"),
+                }
+            }
         }
     }
 }
 
-fn write_batch(store: &RuleStore, batch: &mut Vec<EventRow>, dropped: &AtomicU64) {
+/// Commits `batch` on the blocking pool (a FULL-sync sqlite transaction has
+/// no place on a runtime worker) and empties it. A failed commit counts its
+/// rows as dropped.
+async fn write_batch(store: &RuleStore, batch: &mut Vec<EventRow>, dropped: &Arc<AtomicU64>) {
     if batch.is_empty() {
         return;
     }
-    if let Err(e) = store.insert_events(batch) {
-        let total = dropped.fetch_add(batch.len() as u64, Ordering::Relaxed) + batch.len() as u64;
-        warn!(
-            rows = batch.len(),
-            dropped = total,
-            "event log write failed: {e:#}"
-        );
-    }
-    batch.clear();
+    let rows = std::mem::replace(batch, Vec::with_capacity(EVENT_BATCH_ROWS));
+    let count = rows.len() as u64;
+    let store = store.clone();
+    let failure = match tokio::task::spawn_blocking(move || store.insert_events(&rows)).await {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(e) => format!("worker failed: {e}"),
+    };
+    let total = dropped.fetch_add(count, Ordering::Relaxed) + count;
+    warn!(
+        rows = count,
+        dropped = total,
+        "event log write failed: {failure}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1630,7 +2052,11 @@ pub async fn spawn(
         crate::prompts::run_router_task(prompt_rx, router_for_pump).await;
     });
 
-    // Establish restrictive creation permissions before the listening inode exists.
+    // Establish restrictive creation permissions before the listening inode
+    // exists. The umask is process-wide and stays: whatever the daemon
+    // creates later without an explicit mode is private to root too.
+    // SAFETY: umask(2) takes a plain mode value, cannot fail and touches no
+    // memory of ours.
     unsafe {
         libc::umask(0o077);
     }
@@ -1647,8 +2073,13 @@ pub async fn spawn(
             warn!("{warning}");
         }
     }
-    let incoming = tokio_stream::wrappers::UnixListenerStream::new(uds)
-        .map(|stream| stream.and_then(PeerStream::new));
+    let own_uid = nix::unistd::geteuid().as_raw();
+    let connections = Quota::new("connection", MAX_CONNECTIONS_PER_UID, MAX_CONNECTIONS);
+    let incoming =
+        tokio_stream::wrappers::UnixListenerStream::new(uds).filter_map(move |accepted| {
+            let connections = connections.clone();
+            async move { admit(accepted, &connections, own_uid).await }
+        });
 
     let service = FirewallService {
         engine,
@@ -1659,12 +2090,19 @@ pub async fn spawn(
         policy,
         control: Control {
             auth,
-            own_uid: nix::unistd::geteuid().as_raw(),
+            own_uid,
             official_clients: opts.ipc.official_clients.clone().into(),
             official: crate::official::check,
         },
         polkit: |peer, action| Box::pin(crate::polkit::check(peer, action)),
         audience: Arc::new(PromptAudience::default()),
+        streams: Quota::new("subscription", MAX_STREAMS_PER_UID, MAX_STREAMS),
+        event_queries: Quota::new(
+            "ListEvents call",
+            MAX_EVENT_QUERIES_PER_UID,
+            MAX_EVENT_QUERIES,
+        ),
+        event_readers: Arc::new(tokio::sync::Semaphore::new(EVENT_READERS)),
         resume_at_ms: Arc::new(AtomicI64::new(0)),
         pause_default_secs: opts.pause_default_secs,
         dry_run: opts.dry_run,
@@ -1674,6 +2112,7 @@ pub async fn spawn(
 
     let handle = tokio::spawn(async move {
         let result = tonic::transport::Server::builder()
+            .max_concurrent_streams(MAX_STREAMS_PER_CONNECTION)
             .add_service(FirewallServer::new(service))
             .serve_with_incoming(incoming)
             .await;

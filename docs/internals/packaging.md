@@ -45,8 +45,9 @@ Key design points:
   programs or from `sudo cfc`.
 - **`org.projectcolony.firewall.policy`** declares the polkit actions the
   daemon asks about when the app or tray pauses, resumes, imports rules or
-  stores an Allow rule that names no program (`auth_admin` for pause and
-  resume, `auth_admin_keep` for the others). Installed to
+  stores an Allow rule that names no program (`auth_admin` for pause,
+  resume and every-program Allows, `auth_admin_keep` for rule import).
+  Installed to
   `/usr/share/polkit-1/actions/`; polkit is an optional dependency, and
   without it only `sudo cfc` can do those.
 - **XDG autostart** launches the GUI in every desktop session so prompts

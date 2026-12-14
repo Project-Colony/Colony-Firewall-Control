@@ -18,7 +18,8 @@ desktop, not what's theoretically pure.
 
 On a headless machine, substitute `sudo cfc prompts` for "leave the UI
 running" throughout - it subscribes the same way the GUI does. Without sudo
-it only watches (see [the control socket](#the-control-socket-and-who-can-talk-to-it)).
+the daemon refuses its first answer and it only watches from then on (see
+[the control socket](#the-control-socket-and-who-can-talk-to-it)).
 
 ## Choosing a profile
 
@@ -80,8 +81,12 @@ System services that *must* always work:
 - `/usr/lib/systemd/systemd-timesyncd` or `/usr/bin/chronyd` to port 123 (NTP)
 - `/usr/lib/systemd/systemd-networkd`, NetworkManager or dhcpcd (DHCP to UDP
   67, DHCPv6 to UDP 547)
-- Your VPN client if any (WireGuard usually doesn't traverse NFQUEUE,
-  but split-DNS resolvers might)
+- Your VPN client if any. Kernel WireGuard sends its encrypted UDP from a
+  socket with no owning process, so that traffic reaches the queue with no
+  uid: only a root UI is asked about it, and with none connected it takes
+  `no_ui_action`. Add a rule for the peer's address and UDP port
+  (`--dst-net <peer>/32 --dst-port <port> --protocol udp`), or answer it with
+  `sudo cfc prompts`. Split-DNS resolvers need their own rules too.
 
 User-side conveniences that hit the network constantly:
 
@@ -125,19 +130,35 @@ legacy hostname rule in a warning at startup.
 
 CLI and GUI destination presets use the observed numeric endpoint, as `/32`
 for IPv4 or `/128` for IPv6, and label it as an IP. They do not turn a domain
-into a permanent IP rule. DNS enrichment starts only after an Allow; explicit
-Deny/Reject decisions start no lookup. Eight permits bound resolver jobs.
+into a permanent IP rule.
+
+Host names only label flows in prompts, the live feed and the log. They come
+from two places:
+
+- **Reverse lookups, off by default.** With `[dns] reverse_lookups = true`
+  in `daemon.toml` (restart to apply), the daemon looks up the PTR name of a
+  newly allowed destination and keeps it only when a forward lookup of that
+  name returns the same address. Each lookup is two or three queries the
+  daemon sends to the system resolver in clear text, even when the program
+  itself used encrypted DNS. Refused flows start no lookup, an address that
+  already has a fresh observed name (below) is not looked up, and at most
+  eight lookups run at once. A confirmed name wins over an observed one.
+- **Observed answers**, with the eBPF layer up (next section).
 
 #### Observed answers, with the eBPF layer up
 
 The ingress hook copies DNS-shaped UDP responses received from source port 53.
-It does not validate a resolver transaction, sender or question. These records
-remain untrusted diagnostics in a separate cache. They cannot satisfy a
-policy rule. Observations and forward-confirmed PTR diagnostics use separate caches. Diagnostic entries
-retain the record TTL, clamped to 60s..1h; the policy cache remains separate.
-A name with anything but ASCII letters, digits, `-`, `_` and `.` is dropped,
-so a crafted answer cannot print text that looks like the address or trust
-label shown beside it.
+It does not validate a resolver transaction, sender or question, so any host
+that answers from port 53 can plant a name. When no confirmed PTR name exists,
+an observed name labels the flow, sent with `dst_host_verified = false`, and
+it never decides a rule. The GUI marks it "(unverified name)" in prompts, the
+live feed and the Stats tab; `cfc prompts` and the tray's bubbles say
+"unverified hostname"; `cfc live` shows the address in its table, and its
+`--json` output carries `dst_host` and `dst_host_verified`. The event log
+(`cfc log`, `ListEvents`) stores confirmed names only. Observed entries keep
+the record's TTL, clamped to 60s..1h. A name with anything but ASCII letters,
+digits, `-`, `_` and `.` is dropped, so a crafted answer cannot print text
+that looks like the address or trust label shown beside it.
 
 ## Deny or Reject?
 
@@ -174,6 +195,33 @@ Two caveats, both real:
   datapath, so a stored Reject rule refuses exactly like an interactive
   one.
 
+**Where a refusal may go.** The refusal packets carry a socket mark that the
+snippet accepts only from root's raw sockets. A refusal for an inbound flow
+carries `0xcfc00001` and goes back to the remote peer. A refusal for an
+outbound flow goes to a local program and carries `0xcfc00002`: the first
+rule of the output chain drops that mark on any interface but `lo`, before
+any conntrack accept, and the later accept rules take it only with
+`oifname "lo"`. On top of that, the daemon sends a refusal only when the
+flow's address on this host is one the host holds (read with `getifaddrs` at
+most once a second; loopback always counts); otherwise the packet is dropped
+as with Deny. Without both, an unprivileged IPv6 program could bind a source
+address the host does not hold (`IPV6_FREEBIND`) and have the daemon send the
+refusal, with up to 1232 bytes of its datagram quoted, to that address.
+
+Reject therefore acts like Deny in these cases:
+
+- an outbound refusal on a host with VRF devices, where local delivery goes
+  through the VRF device and not `lo`;
+- addresses served only by a local route (AnyIP);
+- an address added less than a second ago;
+- an inbound refusal to a link-local peer that addressed one of the host's
+  global addresses, or a link-local address held on two interfaces (an IPv6
+  link-local refusal leaves through the interface that holds the host's own
+  link-local address, and is dropped when that cannot be told);
+- `127.0.0.1` reached from off the host with `route_localnet` set;
+- a datagram addressed to a subnet-directed broadcast such as
+  `192.168.1.255:137`, which gets no refusal at all.
+
 ## Rule design principles
 
 **Prefer narrow scopes.** A rule that only matches `exe + dst_port +
@@ -187,7 +235,37 @@ program, however many other predicates that Allow carries: `deny --exe
 rules that name a program the more specific one still wins, so an
 `allow --exe X --dst-port 443` carves an exception out of `deny --exe X`.
 A `/0` network (`--dst-net 0.0.0.0/0`) does not count as a predicate when
-rules are ranked.
+rules are ranked, and a new enabled Allow scoped only by one (`--direction in
+--src-net 0.0.0.0/0`) is refused: add a port, a protocol or a narrower
+network. An outbound rule may also name a uid or a program; an inbound rule
+cannot name either.
+
+With the eBPF layer up, a program Deny is also enforced in the kernel, where
+`connect()` fails with `EPERM` (see the [architecture](../internals/architecture.md#the-ebpf-layer)).
+A Deny or Reject that names a destination, ranked above it, does not switch
+that off: every flow of the program is refused either way. An Allow that
+names the program and is ranked above the Deny does keep the program out of
+the kernel's table. That covers one that names a destination (the
+`allow --exe X --dst-port 443` exception above), since only the packet path
+can tell which flows it opens. It also covers one pinned to a digest
+(`allow --exe X --sha256 H`), because the kernel side has no digest to
+compare. While the daemon runs, the packet path still applies the Deny to
+every flow the Allow does not cover.
+
+**A rule's uid is the filesystem uid.** The packet path matches `--uid`
+against the uid the kernel reports with each queued packet: the filesystem
+uid of the process that created the socket, taken when it was created.
+The in-kernel verdicts read the process's filesystem uid too (the fourth
+field of the `Uid:` line in `/proc/<pid>/status`), so a setuid-root program
+a user runs, such as `mount.nfs` or `sudo`, counts as uid 0 on both paths.
+A privilege drop still separates them. The kernel's verdict for a process
+is written at exec and on each rule change, from the uid the process has at
+that moment, while a socket keeps the uid of its creator. A daemon that
+opens a socket as root and then calls `setresuid()` sends from it as uid 0
+on the packet path, but after the next rule change the in-kernel verdict
+uses its new uid. A Deny that names the new uid can then make that socket's
+`connect()` fail in the kernel, although the packet path, which sees uid 0,
+does not apply that Deny.
 
 **Watch the hit counter.** `cfc rules list` shows `hits` per rule. A rule
 with zero hits after weeks of use is probably obsolete or wrong.
@@ -203,11 +281,16 @@ before alias validation existed, or whose target a package update later
 turned into a symlink, stays inert until it is edited to name the target.
 
 **Prompts bind an Allow to the binary where its path cannot be trusted.**
-"Allow always" for a program on a path a non-root user can write is saved
+"Allow always" is saved by path only when the daemon confirmed that the path
+names the running image (see [Mount namespaces](#in-detail) below) and the
+file is root-sealed on a host mount without `nosuid`. Any other Allow is saved
 with the SHA-256 of the image the prompt showed, so replacing the file does
-not inherit the rule; on a root-sealed path it is saved by path. The prompt
-says which, and the answer says what was stored. Two boundaries are drawn on
-purpose. Denies never bind to a hash: a hash-bound Deny is one file swap away
+not inherit the rule. That includes a program on a path a non-root user can
+write, one that runs in a mount namespace of its own (Flatpak, a container),
+and every program under `/opt` or `/usr/local` on layouts that mount them
+`nosuid`. The prompt says which, and the answer says what was stored. Two
+boundaries are drawn on purpose. Denies never bind to a hash: a hash-bound
+Deny is one file swap away
 from covering nothing, while a path-bound one covers whatever sits there
 next. And `cfc rules add` does not bind on its own: an explicit command
 stores what it says, and `--pin-hash` asks for the binding, since a package
@@ -227,13 +310,25 @@ usually past it. For such a program:
   (any of them could be the denied one); give it `--exe` too, so other
   programs are decided by path.
 - On a root-sealed path (root-owned, with root-owned ancestors, as a package
-  installs it) nothing else changes: "Allow always" saves a path-only rule.
-- On any other path (under a home directory, a user-writable `/opt`
-  tree), an Allow cannot be bound to the image, so "Allow always" applies
-  once and saves no rule (the UI says why), and every new flow, each
-  retransmit included, opens its own prompt. A hand-written path-only rule
-  (`sudo cfc rules add --exe <path>`) works, but whoever can write that file
-  inherits it. Installing the program root-owned is the better fix.
+  installs it, on a host mount without `nosuid`), confirmed to name the
+  running image, nothing else changes: "Allow always" saves a path-only rule.
+- Anywhere else (under a home directory, a user-writable `/opt` tree, a
+  `nosuid` mount, a path the daemon could not confirm), an Allow cannot be
+  bound to the image, so "Allow always" applies once and saves no rule (the
+  UI says why), and every new flow, each
+  retransmit included, opens its own prompt. On a path the daemon confirmed,
+  a hand-written path-only rule (`sudo cfc rules add --exe <path>`) works,
+  but whoever can write that file inherits it. Installing the program
+  root-owned is the better fix.
+- On a path the daemon could not confirm (a Flatpak `/app` path, for
+  one), neither of those works: a path-only Allow is never applied to an
+  unconfirmed path, and the image has no digest to pin. The only Allow that
+  applies is one that names no program, scoped by destination and port
+  (`sudo cfc rules add --action allow --dst-net <server>/32 --dst-port 443 --protocol tcp`,
+  or the app's rule editor after polkit authorization). It opens that
+  destination to every program, or to every program of one user with
+  `--uid`. A program run in the host's mount namespace, from one of its
+  mounts, has a path the daemon can confirm.
 
 **Incomplete identity is asked, not refused.** A flow whose executable,
 uid or digest is unknown (unattributed UDP, an expired attribution budget,
@@ -246,6 +341,20 @@ nobody is watching: a program can make its own UDP attribution ambiguous
 (binding a port another of its user's sockets shares) or exit before
 `/proc` is read, and its flow then gets the permissive fallback. Keep
 `no_ui_action` at Deny where program denies matter.
+
+A flow the daemon traces to a
+[confined application tree](first-run.md#explicit-application-confinement)
+is never prompted. When its program cannot be identified, a rule that could
+refuse it (a program-scoped Deny or Reject that may match) refuses the flow,
+even to a peer the tree's manifest approves. An Allow that cannot be decided
+because the identity is incomplete changes nothing there: the manifest
+decides. A legacy hostname rule that cannot be decided still refuses, Allow
+or not. The program is the executable of the process holding the socket:
+the command, or a program it runs, a script's interpreter included. When
+that executable's path names a different file on the host (the runtime's
+`/usr/bin/python3` while the host has its own), the program is unidentified.
+Keep the tree's executables, interpreters included, at paths that do not
+exist on the host, such as `/app/program`.
 
 ## What this firewall does *not* protect against
 
@@ -264,10 +373,11 @@ stated here before anyone relies on the product, because the failure mode of
 **CFC is a detection and consent layer. It is not a containment boundary.**
 SELinux is a containment boundary. The two are not substitutes.
 
-CFC decides new tracked outbound flows when its table is loaded. This scope
-excludes established/related traffic, local relays, inherited or passed
-sockets, and packet-layer traffic. It is application consent, not domain or
-process containment.
+CFC decides new tracked outbound flows when its table is loaded, including
+connections a conntrack helper expects (see below). This scope excludes
+established traffic and ICMP errors about it, local relays, inherited or
+passed sockets, and packet-layer traffic. It is application consent, not
+domain or process containment.
 
 What defeats it completely:
 
@@ -276,8 +386,9 @@ What defeats it completely:
 | **Root** | Narrower than it was, and still open. `nft delete table` no longer lifts the denials the eBPF layer holds in the kernel (programs denied outright): those need `rm -rf /sys/fs/bpf/colony-firewall` as well. Rules that name a destination, port or protocol, and anything not yet decided, still fall through to a ruleset root can flush. CFC *is* root; it cannot confine root. |
 | **Code inside an allowed process** | A browser extension, a script under an allowed interpreter, `ptrace`/`LD_PRELOAD` injection. Structural to every application firewall. Making Allow persistent (`72964b5`) improved usability and widened this. |
 | **Loopback** | `oifname "lo" ct state new queue num 0 bypass`: the daemon judges new loopback flows while it runs (unmatched local IPC is allowed without prompting), and they are allowed unfiltered while no daemon listens, so local IPC survives a dead daemon (the systemd-resolved stub answers from its cache; its upstream queries are not loopback). In that window explicit loopback Deny rules are not enforced, nothing is logged, and a loopback connection opened then keeps its authorization once the daemon is back. Anything that can reach a local service which egresses is attributed to that service. |
-| **DNS tunnelling** | The resolver must be allowed for anything to work. CFC *observes* answers, as diagnostics that never satisfy a rule; it does not inspect or block queries. |
+| **DNS tunnelling** | The resolver must be allowed for anything to work. CFC *observes* answers and shows them as unverified names, which never satisfy a rule; it does not inspect or block queries. |
 | **Inherited or passed socket descriptors** | Existing connection authorization is not rechecked for each sending executable; socket attribution is ambiguous when ownership is shared. |
+| **A reused UDP or ICMP tuple** | Conntrack keys on addresses and ports, not on the socket. Within the conntrack timeout (30 s for UDP, 120 s once it is a stream) any process of any user can bind the source port an allowed program just closed and send to the same peer: its packets are established traffic and never reach the daemon. The peer is still one an allowed program contacted; the program and user are not checked. |
 | **CAP_NET_RAW packet sockets** | Packet-layer egress can bypass the IP OUTPUT hook. Layer-2 confinement is outside the shipped rules. Docker grants `CAP_NET_RAW` to containers by default. |
 | **Code inside the official app or tray** | The daemon accepts changes only from root and the installed, sealed app and tray, checking the running process. Code already running inside them is the app: a self-unmapping `LD_PRELOAD` payload living in anonymous memory, synthetic input clicking the GUI (X11, XWayland, and Wayland compositors that offer virtual-keyboard to every client), a same-user program that takes over the notification server and answers the tray's prompts, a connection handed back into the app over D-Bus (a race, repeatable), and code patched in by a parent tracing it from exec before it seals itself (deterministic under the default Yama `ptrace_scope = 1`; scope 2 closes it, the daemon warns at startup). Setgid binaries trusted by connect-time gid would close the preloaded payload, the handed-back socket and the tracing route; not done. See [what this still trusts](#the-control-socket-and-who-can-talk-to-it). |
 | **Prompt fatigue** | Seen in real use: ten Firefox prompts in a row, all denied, browser lost. A malicious installer generating thirty prompts trains the user to click Allow. |
@@ -296,6 +407,15 @@ programs while the daemon is down, so a crash no longer converts a deny into a
 maybe. It converts everything else into a drop, which is the same tradeoff as
 before.
 
+The kernel only recognizes a denied program started after the daemon died by
+the exact path string passed to `execve()`, which has to be the canonical path
+the rule names. Another spelling of the same file starts it without a refusal:
+`/bin/curl` on a merged-`/usr` host, `/usr//bin/curl`, `../bin/curl`, a
+symlink, `./curl` or `fexecve()`. With the nftables table still loaded, such a
+process can reach only loopback services (the `lo` rule's `bypass`); with the
+table deleted as well, it reaches anything. While the daemon runs it judges
+every process by the image `/proc` shows, so no spelling gets past it.
+
 ### In detail
 
 Each limit above in more detail, and the ones the table does not list:
@@ -304,7 +424,9 @@ Each limit above in more detail, and the ones the table does not list:
   and so is any other root process. Use this firewall alongside, not
   instead of, traditional access controls. Denials the eBPF layer holds in
   the kernel (programs denied outright) survive `nft delete table` and a
-  killed daemon; removing them also takes `rm -rf /sys/fs/bpf/colony-firewall`.
+  killed daemon; removing them also takes `rm -rf /sys/fs/bpf/colony-firewall`
+  with the daemon stopped (a daemon that starts with the layer on pins them
+  again, and one that starts with `[ebpf] enabled = false` removes them).
   Rules that name a destination, port or protocol live only in the nftables
   path, so flushing the ruleset lifts them.
 - **Code inside an allowed process**: a browser extension, a script under an
@@ -333,20 +455,65 @@ Each limit above in more detail, and the ones the table does not list:
   default) a connection a remote peer opens is never queued: its replies are
   established traffic. A program that outbound rules deny still answers on
   any port it listens on. Enable inbound filtering to decide those flows.
-- **Inherited or passed sockets**: established/related traffic keeps its
-  connection-wide authorization. An inherited or passed descriptor is not
-  reauthorized for each sending executable. Current descriptor ownership
-  and validated eBPF hints reduce false attribution; neither proves which
-  process sent a packet.
+- **Inherited or passed sockets**: established traffic, and ICMP errors
+  about a judged flow, keep that flow's authorization. An inherited or passed
+  descriptor is not reauthorized for each sending executable. Current
+  descriptor ownership and validated eBPF hints reduce false attribution;
+  neither proves which process sent a packet. For UDP, every socket of the
+  packet's uid on the flow's source port is a candidate sender, whatever its
+  bound address or peer (a connected socket can still `sendto()` anywhere,
+  and `IP_PKTINFO` sets any local source address), and one process must hold all
+  of them. A program that sends a datagram and closes its socket before the
+  daemon reads the socket tables can still be attributed to another process
+  of its user that holds the same port: the closed socket has already left
+  `/proc/net/udp` and `udp_diag`.
+- **A reused UDP or ICMP tuple**: conntrack keys a UDP flow on its addresses
+  and ports, and an echo on its addresses and id, not on the socket. After an
+  allowed program closes its socket, the entry stays established for 30 s by
+  default (`nf_conntrack_udp_timeout`), or 120 s once it counts as a stream.
+  A process of any user that binds the freed port (1024 or above needs no
+  privilege) and sends to the same peer in that window matches the entry:
+  no attribution, no rule, no prompt and no event row, and its traffic keeps
+  the entry alive. It cannot reach a peer no allowed program just talked to.
+  ICMP echo should behave the same, for a ping socket that binds a chosen
+  echo id where `net.ipv4.ping_group_range` admits its group; that variant
+  has not been tested.
+- **Connections a conntrack helper expects**: the first packets of an FTP
+  data connection, SIP media, TFTP or PPTP GRE that a helper set up are
+  queued and judged like a new flow, in both tables. Helpers come from other
+  tables (firewalld's `ftp`, `sip` and `tftp` services, an administrator's
+  `ct helper set`, or `net.netfilter.nf_conntrack_helper=1` on kernels before
+  6.0). With one attached, those connections need a rule or a prompt answer:
+  outbound, one that covers the program and the data port; inbound, with the
+  inbound table on, an inbound rule. While the daemon is down they drop, except
+  outbound loopback ones.
 - **Mount namespaces and same-user code**: a process reports its executable
   path as its own mount namespace sees it. When that path names a different
   file in the daemon's view (a container's or `unshare -rm` user's
   `/usr/bin/curl`), the executable is reported as unknown, so path rules for
-  the host's file do not match it. A path the daemon cannot see at all (a
-  Flatpak `/app` path, anything under `/home`, hidden by `ProtectHome`) is
-  taken as reported: a hand-written path-only rule for such a path can be
-  matched from a mount namespace, so pin its hash. Code already running as a
-  user can also borrow an allowed program's identity by running it with
+  the host's file do not match it on the packet path, and the daemon writes
+  no in-kernel deny for it. The kernel's connect hooks can still refuse it.
+  With the eBPF layer up, the exec program judges a new process by the path
+  string passed to `execve()`, with no namespace check, and refuses it when
+  the kernel's table holds a host Deny for that path. While the daemon runs,
+  it clears that refusal when it reads the exec record, so only a
+  `connect()` made before then fails. If the record is lost (the exec ring
+  overflowed), the refusal stays until the process exits or a rule changes.
+  While no daemon runs, it lasts as long as the process. A path the daemon
+  cannot stat (a Flatpak `/app` path, a path that exists only in a
+  container, a path a user mounted
+  in a namespace of their own, or a path under `/home`, `/root`, `/run/user`
+  or `/tmp` hidden by the daemon's `ProtectHome` and `PrivateTmp`) counts as
+  confirmed only when the process shares pid 1's mount namespace and its image
+  sits on a mount of that namespace. Otherwise the path is shown, and Deny
+  rules and hash-pinned rules still match it, but a path-only Allow does not:
+  the flow is prompted. An Allow answered at that prompt is bound to the
+  image's digest, so it is asked again after each update of the program. To
+  allow such a program without prompts, pin its hash. An image over 64 MiB
+  has no digest to bind or pin, so only an Allow that names no program
+  applies to it (see the 64 MiB limit under
+  [rule design principles](#rule-design-principles)). Code already running as
+  a user can also borrow an allowed program's identity by running it with
   chosen arguments or with `LD_PRELOAD`, which a hash pin does not prevent.
   An image deleted while it runs is matched by the path it had (an upgraded
   program keeps its rules), which the daemon cannot check against anything.
@@ -356,7 +523,15 @@ Each limit above in more detail, and the ones the table does not list:
   through another namespace's mount (`/proc/<pid>/root`, a passed
   descriptor), keeps the `" (deleted)"` suffix, so its rules stop matching
   until it restarts. A setuid mount helper such as setuid `bwrap` lets a
-  user present a path that way too. Digests and the root-sealed test trust
+  user present a path that way too. Path-only Allows keep matching a deleted
+  image only for a process in pid 1's mount namespace. A systemd service with
+  a mount namespace of its own (`ProtectSystem`, `PrivateTmp`, `ProtectHome`;
+  on Arch this includes systemd-resolved, systemd-timesyncd, NetworkManager
+  and avahi-daemon) that keeps running its old image after an upgrade keeps
+  its path, but the path is unconfirmed until the service restarts: its
+  path-only Allows stop deciding, and its flows are prompted or take
+  `no_ui_action`. Deny and hash-pinned rules still apply. Restart the service
+  after the upgrade, or pin its hash. Digests and the root-sealed test trust
   what the filesystem reports: on a FUSE filesystem the daemon can read
   (`user_allow_other` in `/etc/fuse.conf`), the user who mounted it controls
   both. An image the daemon cannot open at all, such as
@@ -428,6 +603,32 @@ and the daemon checks the caller per RPC:
 There is no RPC that changes `[default_policy]`: that is root editing
 `daemon.toml` and sending `SIGHUP`.
 
+In `StreamConnections` and `ListEvents` a non-root peer sees its own uid's
+flows in full. For other flows (other users, root, kernel sockets) it sees the
+addresses, ports, protocol, verdict and owner uid; the process shows as
+`<unknown>` with pid 0 and no command line, working directory, sha256 or
+package, and the host name and rule id are empty. A non-root
+`cfc log --exe X` searches only the caller's own rows. Root (`sudo cfc live`,
+`sudo cfc log`) sees everything. `ListRules` is not scoped: every peer gets
+every rule, with the program paths, digests and destinations that other
+users' prompt answers stored. After the user with uid 1000 answers "Allow
+always" for a program under their home directory, any other member of
+`colony-firewall` can read that path with `cfc rules list`. Hit counts also rise when another
+user's flow matches a rule.
+
+A non-root uid may hold 32 control connections, 16 `StreamPrompts` or
+`StreamConnections` subscriptions and 2 `ListEvents` calls in flight; all
+non-root uids together may hold 256 connections, 256 subscriptions and 32
+`ListEvents` calls. Past a limit, a subscription or `ListEvents` call gets
+`RESOURCE_EXHAUSTED` and an extra connection is closed at accept. One
+connection carries at most 32 concurrent HTTP/2 streams, and a connection that
+sends no HTTP/2 preface within 10 s is closed. Root and the daemon's own uid
+take no share, so `sudo cfc` always gets in. A program running as the desktop
+user can still use up that user's share and lock its own app and tray out,
+and someone who controls several uids (rootless containers whose subuids keep
+the socket group) can use up the totals and lock out every other non-root
+user.
+
 **Group membership no longer grants control.** It lets your session connect
 and read, and lets the installed app and tray connect. Everything else of
 yours, a non-root `cfc` included, is read-only: a change is refused with the
@@ -451,17 +652,25 @@ of it between two reads of that process's start time (so a reused pid fails):
 - its running image is, by device and inode, one of `[ipc] official_clients`
   (default `/usr/bin/colony-firewall` and `/usr/bin/colony-firewall-tray`),
   and that file is root-owned, unwritable by group and other, in root-owned
-  directories nobody else can write. Re-checked every time, so after an
-  upgrade a process still running the replaced binary is read-only until it
+  directories nobody else can write, on a mount the host does not mount
+  `nosuid` (every mount a non-root user can make is). Re-checked every time,
+  so after an upgrade a process still running the replaced binary is
+  read-only until it
   is restarted. Its prompt subscription is checked again before each prompt
   and ends at the first one after the upgrade (which still waits out the
   timeout), so it stops counting as a UI and later prompts take
   `no_ui_action`; the tray says it must be restarted;
 - it holds the client end of this very connection itself, on a descriptor
   above stderr (found through sock_diag's `UNIX_DIAG`);
-- every executable file it mapped comes from such sealed directories, so an
-  `LD_PRELOAD` or `LD_AUDIT` library from your home directory makes it
-  read-only, with the library named.
+- every executable file it mapped is, by device and inode, a root-owned file
+  in such sealed directories on a host mount without `nosuid` (judged from
+  `/proc/1/mountinfo`, not the unit's own namespace). An `LD_PRELOAD` or
+  `LD_AUDIT` library from your home directory, from a disk image or FUSE tree
+  you mounted, or from such a mount detached since, makes it read-only, with
+  the library named. On an overlayfs root (a live ISO, composefs) the device
+  is not compared. A deleted library is judged by its directory and device
+  only, so one deleted from a same-filesystem bind mount in a private
+  namespace is not caught.
 
 The prologue and the descriptor check are what stop the obvious trick:
 connect, write a whole request into the socket, then `exec` the installed app
@@ -484,20 +693,30 @@ asks polkit and your session's polkit agent shows the dialog:
 |--------|-----|---------|
 | `org.projectcolony.firewall.pause` | `SetPaused`, pause and resume | `auth_admin`, a password every time |
 | `org.projectcolony.firewall.import-rules` | `ApplyRules` (import, replace, bundles) | `auth_admin_keep`, one password covers a few minutes |
-| `org.projectcolony.firewall.allow-every-program` | `UpsertRule` storing an enabled Allow that names no program, or a prompt answer customized into one | `auth_admin_keep` |
+| `org.projectcolony.firewall.allow-every-program` | `UpsertRule` storing an enabled Allow that names no program, or a prompt answer customized into one | `auth_admin`, a password every time |
 
 Pause is never kept because the tray's menu is a D-Bus object any program of
 yours can click (`com.canonical.dbusmenu` `Event`): polkit, not the tray,
 stands between such a click and a pause, and a kept authorization would let
 it through for five minutes after your last pause or resume. Such a click
-still raises a genuine password dialog you did not ask for; cancel it.
+still raises a genuine password dialog you did not ask for; cancel it. An
+Allow for every program is not kept either: it is a pause for the traffic it
+matches, and a kept authorization would let synthetic input into the GUI
+(below) save another one without a dialog for minutes after a legitimate
+one. Only rule import keeps the authorization; the app and tray never send
+`ApplyRules` themselves.
 
 Without an agent (start one, e.g. `hyprpolkitagent` or `polkit-gnome`) or
 without polkit, the request is refused with that reason and `sudo cfc` still
 works. The daemon waits 120 s for an answer, then cancels the dialog.
 Answering a prompt and editing a rule that names a program, or a Deny,
 never ask. A customized prompt answer that polkit refuses still applies
-once; only its standing rule is not saved.
+once; only its standing rule is not saved. Save in a prompt's rule editor
+answers the waiting connection only when the saved rule covers it (same
+program, address inside the destination network, same port, protocol and
+direction). Otherwise the app sends no verdict: the editor turns into a plain
+new rule, a second Save stores it, and the connection waits on its card for
+an explicit answer or the timeout.
 
 **What this still trusts.** The check is about the *process*, so code that
 runs inside the installed app is the app:
@@ -523,12 +742,30 @@ runs inside the installed app is the app:
   through. The tray takes an answer only from the connection that owns
   `org.freedesktop.Notifications` (a button signal any other program emits
   is ignored), but a same-user program that stops the notification daemon
-  and takes that name answers for you, "Always allow app" included;
+  and takes that name answers for you, "Always allow app" included. Any
+  same-user client can also call `Notify` with the tray's bubble id as
+  `replaces_id` and put its own buttons under the tray's text. dunst and
+  current GNOME Shell send the click on such a relabelled bubble only to the
+  client that called `Notify` last, so the tray gets nothing and the prompt
+  times out into `timeout_action`. Servers that broadcast clicks (mako, by a
+  reading of its source; xfce4-notifyd, swaync and KDE Plasma are not
+  checked) let the relabelled click reach the tray. When a click was
+  broadcast rather than addressed to the tray's own connection, the tray
+  applies "Always allow app" as Allow once and "Block app" as Deny once,
+  saves no rule, and says so in a short notification; a relabelled click can
+  still give a one-time allow. On those desktops, make standing rules in the
+  Colony Firewall window;
 - synthetic input into the GUI can click its buttons: under X11 or
   XWayland, and on Wayland compositors that offer the virtual-keyboard
   protocol to every client (Hyprland and sway do; `wtype` uses it). That
   reaches every rule a program-scoped edit can make, not the polkit-guarded
-  ones above;
+  ones above: from the app, pause, resume and an Allow for every program ask
+  for a password every time, and the app never imports rules.
+  The always-rule keys (Shift+A, Shift+D) must be pressed twice on the same
+  card and work only on a prompt that arrived while the window had focus, and
+  the verdict keys stay disarmed for a second after the window takes focus or
+  after any other key press, so text typed for another window does not answer
+  prompts;
 - a socket handed back into the app: a same-user program that started the
   app itself (connect first, then exec the installed binary, keeping a copy
   of the connection in a child) can pass that copy into the sealed app as a
@@ -568,7 +805,7 @@ all, see above):
 |------------------------------------|------------------------|------------------------|
 | uid 1000                           | uid 1000, root         | uid 1000's app or tray, root |
 | uid 0 (a system daemon)            | root only              | root only              |
-| nobody - attribution failed        | every subscriber       | every app, tray or root subscriber that received it |
+| nobody - a kernel socket           | root only              | root only              |
 
 Two deliberate consequences:
 
@@ -580,11 +817,20 @@ Two deliberate consequences:
   it immediately with `no_ui_action` rather than stalling the packet until
   `prompt_timeout_secs` expires. Run `sudo cfc prompts` if you want to be
   asked about system daemons.
-- **Unattributed flows are offered to everyone.** When the process exited
-  before `/proc` could be read the daemon has no owner uid to match. It
-  prompts every session rather than none: nobody can claim such a flow, and
-  restricting it would mean these connections are silently resolved by
-  policy in exactly the case where a human should look.
+- **Flows with no socket owner go to root only.** The kernel reports the
+  socket owner's uid with each queued packet, even when the process exited
+  before `/proc` was read. A flow with no owner uid comes from an in-kernel
+  client: the WireGuard or VXLAN underlay, NFS/SUNRPC, CIFS or Ceph. Like a
+  system daemon's, it is offered to root subscribers only, and with no root
+  UI connected it takes `no_ui_action` at once. Run `sudo cfc prompts`, or
+  write a rule, to decide such traffic. The daemon searches for an owner of
+  such a socket once (an MPTCP subflow is attributed to the process holding
+  the MPTCP socket); when it finds none, the same 5-tuple is not searched
+  again for 60 seconds.
+
+A UI that subscribes while prompts are pending, such as the window the tray
+opens from a bubble, is sent those prompts with their original deadline and
+may answer them. A UI that fell behind is sent the prompts it missed again.
 
 This is prompt-level isolation between sessions, not a privilege boundary:
 any group member's app can still write rules that affect the whole host.
@@ -592,9 +838,10 @@ any group member's app can still write rules that affect the whole host.
 ## What hot-reloads and what needs a restart
 
 `systemctl reload` is not wired up; send `SIGHUP` (or
-`systemctl kill -s HUP colony-firewalld`). A reload never drops a packet,
-and a config file that fails to parse is rejected with the running policy
-left in place.
+`systemctl kill -s HUP colony-firewalld`). A reload never drops a packet.
+A config file that fails to parse, or is missing when the signal arrives
+(moved aside, or replaced by unlink-then-write), is rejected with the running
+policy left in place and an error in the journal.
 
 | Setting                                            | On SIGHUP |
 |----------------------------------------------------|-----------|
@@ -608,6 +855,7 @@ left in place.
 | `[pause] default_secs`                             | Restart   |
 | `[ipc] group` / `require_group` / `official_clients` | Restart |
 | `[ebpf] enabled` / `object_path`                   | Restart   |
+| `[dns] reverse_lookups`                            | Restart   |
 
 Rules are not read from the config file at all - they live in the
 database and every change takes effect immediately.
@@ -620,11 +868,17 @@ Three places record what the firewall did:
 logged with the calling uid and pid, the target, and the outcome:
 
 ```sh
-journalctl -u colony-firewalld -g 'rule upserted|rules applied|rule delete|verdict submitted|paused'
+journalctl -u colony-firewalld -g 'rule upserted|rules applied|rule delete|verdict submitted|prompt rule|paused'
 ```
 
 so "who deleted the rule blocking that telemetry endpoint" is answerable
-after the fact.
+after the fact. When a prompt answer reaches a waiting connection, the
+daemon writes `verdict submitted` at once (prompt id, action, outcome,
+whether a standing rule was asked for). A standing rule from that answer then
+writes `prompt rule stored` with the rule id, or `prompt rule not stored`
+with the reason. `DeleteRule` writes `rule delete` together with the store
+write. These lines are written even when the client hangs up during a polkit
+dialog or a write.
 
 **2. journald, for parsed NFQUEUE refusals.** Deny and Reject verdicts
 log the action, its source, the executable, pid, uid and destination:
@@ -633,8 +887,12 @@ log the action, its source, the executable, pid, uid and destination:
 journalctl -u colony-firewalld -g 'connection blocked'
 ```
 
-This line is emitted once the verdict is delivered, before the row is queued
-for the database.
+At most 20 such lines are written per second. Past that, refusals are logged
+at debug level only, and one info line per second gives the count:
+`connection blocked: N more refused packets were counted but not logged one
+by one (journal budget); ...`. The pattern above matches both kinds of line.
+The packet's row is queued for the event log first, then the line is
+written.
 
 **3. The events table.** Every verdict is written by an asynchronous writer
 that commits in batches; no packet waits for it. Query with `cfc log`:
@@ -658,12 +916,14 @@ a power cut or a stop. Malformed packets, nftables drops and in-kernel refusals
 are not recorded at all.
 
 Both journal sources share journald's per-unit rate limit (by default 10000
-messages per 30 seconds). A sustained flood of refused packets can exceed it,
-and journald then drops this unit's lines for the rest of that interval,
-including the mutating-RPC lines above; it logs how many it suppressed. Raise
-`LogRateLimitIntervalSec=`/`LogRateLimitBurst=` in a drop-in for the unit if
-that trail matters more than journal volume. The same flood fills the events
-table, whose oldest rows the row cap below evicts.
+messages per 30 seconds). Refusal lines top out at about 21 a second, about
+630 per 30 seconds, so a refusal flood alone cannot push the mutating-RPC
+lines above past the limit. Other sources still count against the same
+limit; raise `LogRateLimitIntervalSec=`/`LogRateLimitBurst=` in a drop-in
+for the unit if that trail matters more than journal volume. A refusal
+flood can still fill the event writer's 4096-row queue: the rows it drops are counted in the
+`events were not persisted` warning. What reaches the events table is evicted
+oldest first by the row cap below.
 
 Retention is a row cap, not a time window:
 `[events] max_rows` (default 100000), pruned every 60 seconds. Raise it
@@ -710,7 +970,10 @@ unit, do not "harden" either of these.
 ### `CAP_BPF`, `CAP_PERFMON` and the seccomp filter
 
 These are granted unconditionally, because the eBPF layer comes up by
-default wherever it can (`[ebpf] enabled` defaults to `"auto"`). Setting
+default wherever it can (`[ebpf] enabled` defaults to `"auto"`). Only the
+release tarball ships the object (`cfc-ebpf.o`): the AUR and RPM packages do
+not, so on those installs the layer reports the object missing, nothing is
+attached, and there are no in-kernel denials to outlive the daemon. Setting
 it to `false` is the one switch between a stock install and a ring-0
 attach: keeping that switch in one place beats making operators edit a unit
 file, and a capability nothing exercises is not an attack surface.
@@ -760,7 +1023,7 @@ Read it before enabling enforcement on a machine you only reach over SSH.
 `[nfqueue] fail_open` must be `false`; `true` is rejected. Queue overflow
 must drop traffic instead of bypassing policy and refusal auditing.
 The nftables `bypass` keyword governs missing listeners; the shipped snippet
-uses it only on the loopback rule (`oifname "lo"`).
+uses it only on the two loopback queue rules (`oifname "lo"`).
 
 ## When something stops working
 

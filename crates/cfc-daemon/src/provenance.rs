@@ -29,15 +29,16 @@
 //! [`Provenance::Unknown`]. That pairing - `package: Some(..)` with
 //! `Unknown` - is the honest encoding of "owned, but unverifiable here".
 //!
-//! # Cost, and why it is never on the hot path
+//! # Cost on the packet thread
 //!
-//! [`describe`] is called once per `Process` *construction*, which the
-//! process cache in [`crate::process_resolve`] already collapses to roughly
-//! once per (pid, starttime). Underneath, two more caches: the path ->
-//! package index is built once and reused until the package database's
-//! mtime changes, and per-executable lookups are memoized by
-//! (dev, inode, mtime) with a TTL. A steady-state packet does zero I/O
-//! here.
+//! [`describe`] is called once per `Process` *construction*.
+//! [`crate::process_resolve`] reuses a resolved record for up to a second
+//! while the process maps the same image, so a busy flow costs about one call
+//! per second per process. Each call stats the executable once. Underneath,
+//! two caches: the path -> package index is built once and reused until the
+//! package database's mtime changes, and per-executable lookups are memoized
+//! by (dev, inode, mtime) with a TTL. The packet thread never builds the
+//! index (see [`mark_datapath_thread`]).
 
 use anyhow::Context as _;
 use cfc_core::Provenance;
@@ -88,7 +89,8 @@ pub struct NotReady;
 
 /// A distribution package database, viewed as a path -> record lookup.
 pub trait PackageDb: Send + Sync {
-    /// Human-readable backend name, for logs.
+    /// Backend name, which tests use to check what [`detect`] picked.
+    #[cfg(test)]
     fn name(&self) -> &'static str;
 
     /// The package record for an absolute path, `Ok(None)` when no installed
@@ -100,7 +102,8 @@ pub trait PackageDb: Send + Sync {
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/// Set by [`crate::config::Config::load_or_default`], so the knob follows
+/// Set by every config load
+/// ([`crate::config::Config::apply_runtime_switches`]), so the knob follows
 /// the config file's lifecycle (including SIGHUP reload) without every
 /// caller having to thread it down the packet path.
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -114,6 +117,16 @@ pub fn set_enabled(on: bool) {
 
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// Held by every test that writes [`ENABLED`] through a config load. The flag
+/// is process-wide and the test harness runs tests on parallel threads, so a
+/// load of the defaults in one test flipped it under another.
+#[cfg(test)]
+pub(crate) fn enabled_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The detected backend for this host, resolved once. `None` on a system
@@ -371,9 +384,6 @@ struct IndexCache {
     index: RwLock<Option<Index>>,
     /// One warn per process for a slow build, not one per rebuild.
     warned_slow: AtomicBool,
-    /// Set by a datapath caller that found the index stale and refused to
-    /// build it. [`warm`] reads and clears it.
-    wanted: AtomicBool,
 }
 
 thread_local! {
@@ -394,7 +404,8 @@ thread_local! {
 ///
 /// Call once, from the worker itself. After this, a provenance lookup on this
 /// thread that finds the package index stale or locked for a rebuild answers
-/// [`NotReady`] instead of building or waiting, and leaves a note for [`warm`].
+/// [`NotReady`] instead of building or waiting; [`warm`] rebuilds it on its
+/// next tick.
 pub fn mark_datapath_thread() {
     ON_DATAPATH.with(|c| c.set(true));
 }
@@ -406,10 +417,6 @@ pub fn mark_datapath_thread() {
 /// just quietly goes back to building the index under the packets.
 pub fn is_datapath_thread() -> bool {
     ON_DATAPATH.with(|c| c.get())
-}
-
-fn may_build() -> bool {
-    !is_datapath_thread()
 }
 
 /// Build the package index if it is missing or stale.
@@ -471,7 +478,6 @@ impl IndexCache {
             backend,
             index: RwLock::new(None),
             warned_slow: AtomicBool::new(false),
-            wanted: AtomicBool::new(false),
         }
     }
 
@@ -492,7 +498,7 @@ impl IndexCache {
         exe: &Path,
         build: impl FnOnce(Option<SystemTime>) -> Index,
     ) -> Result<Option<String>, NotReady> {
-        Ok(self.record_of(exe, build, may_build())?.map(|(pkg, _)| pkg))
+        Ok(self.record_of(exe, build)?.map(|(pkg, _)| pkg))
     }
 
     /// The package owning `exe` *and* the digest the index carries for it, for
@@ -502,8 +508,8 @@ impl IndexCache {
         &self,
         exe: &Path,
         build: impl FnOnce(Option<SystemTime>) -> Index,
-        may_build: bool,
     ) -> Result<Option<(String, Option<String>)>, NotReady> {
+        let may_build = !is_datapath_thread();
         let stamp = self.stamp();
         let key = path_hash(exe);
 
@@ -528,12 +534,11 @@ impl IndexCache {
         // a tenth of a second. Measured cold: the second connection after a
         // restart took 21 ms while the rest took 0.6 ms.
         //
-        // So a caller that cannot afford to build says so, gets `NotReady`,
-        // and leaves a note. Provenance is not a rule predicate - it decorates
+        // So a caller that cannot afford to build gets `NotReady`, and the
+        // periodic `warm` builds it. Provenance is not a rule predicate - it decorates
         // prompts and events - so nothing is enforced differently while the
         // index is a few seconds late; the record shows `Unknown` meanwhile.
         if !may_build {
-            self.wanted.store(true, Ordering::Relaxed);
             return Err(NotReady);
         }
 
@@ -561,7 +566,6 @@ impl IndexCache {
             }
             *guard = Some(idx);
             release_index_scratch();
-            self.wanted.store(false, Ordering::Relaxed);
         }
         Ok(guard
             .as_ref()
@@ -613,6 +617,7 @@ impl Pacman {
 }
 
 impl PackageDb for Pacman {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "pacman"
     }
@@ -800,9 +805,9 @@ pub const RPM_DB: &str = "/var/lib/rpm";
 
 /// Digs an errno out of an error chain.
 ///
-/// Local rather than shared with the eBPF loader's copy: that one lives behind
-/// the `ebpf` cargo feature, and provenance has to work in every build.
-fn errno_of(err: &anyhow::Error) -> Option<i32> {
+/// Also the eBPF loader's: this module is compiled in every build, the loader
+/// only with the `ebpf` feature.
+pub(crate) fn errno_of(err: &anyhow::Error) -> Option<i32> {
     err.chain()
         .find_map(|c| c.downcast_ref::<std::io::Error>())
         .and_then(std::io::Error::raw_os_error)
@@ -819,9 +824,31 @@ fn errno_of(err: &anyhow::Error) -> Option<i32> {
 /// package transaction.
 const RPM_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How often the timeout is re-checked while waiting. Small enough that the
-/// deadline means something, large enough not to spin.
-const RPM_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How often a child's deadline is re-checked while waiting. Small enough
+/// that the deadline means something, large enough not to spin.
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Waits for `child` until `timeout` has passed, then kills and reaps it.
+/// `Ok(None)` means the deadline passed and the child was killed.
+///
+/// Also the eBPF backend's nft runner, for the same reason as [`errno_of`].
+pub(crate) fn wait_with_deadline(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(CHILD_POLL_INTERVAL);
+    }
+}
 
 /// RHEL, Rocky, Fedora, SUSE - and the only backend here that can actually
 /// verify a binary.
@@ -961,23 +988,15 @@ impl Rpm {
             stdout.read_to_string(&mut buf).map(|_| buf)
         });
 
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {}
-                Err(e) => return Err(anyhow::Error::new(e).context("waiting for rpm")),
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                anyhow::bail!(
-                    "rpm did not answer within {:?} (a package transaction may hold \
-                     the database); leaving the provenance index empty",
-                    self.timeout
-                );
-            }
-            std::thread::sleep(RPM_POLL_INTERVAL);
+        if wait_with_deadline(&mut child, self.timeout)
+            .context("waiting for rpm")?
+            .is_none()
+        {
+            anyhow::bail!(
+                "rpm did not answer within {:?} (a package transaction may hold \
+                 the database); leaving the provenance index empty",
+                self.timeout
+            );
         }
         reader
             .join()
@@ -1051,6 +1070,7 @@ fn parse_sha256_hex(s: &str) -> Option<[u8; 32]> {
 }
 
 impl PackageDb for Rpm {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "rpm"
     }
@@ -1058,7 +1078,7 @@ impl PackageDb for Rpm {
     fn lookup(&self, exe: &Path) -> Result<Option<PackageFile>, NotReady> {
         Ok(self
             .cache
-            .record_of(exe, |s| self.build_index(s), may_build())?
+            .record_of(exe, |s| self.build_index(s))?
             .map(|(package, sha256)| PackageFile { package, sha256 }))
     }
 }
@@ -1129,6 +1149,7 @@ fn parse_dpkg_list(text: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 impl PackageDb for Dpkg {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "dpkg"
     }
@@ -1439,10 +1460,6 @@ mod tests {
                 db.lookup(Path::new("/usr/bin/curl")),
                 Err(NotReady),
                 "the packet worker built the package index"
-            );
-            assert!(
-                db.cache.wanted.load(Ordering::Relaxed),
-                "it must at least leave a note that a build is due"
             );
 
             // The same lookup from any other thread still builds and answers,
@@ -1903,6 +1920,7 @@ mod tests {
     fn real_machine_curl_is_verified_and_a_tmp_copy_is_not() {
         // ENABLED is process-wide and config.rs's tests toggle it; pin it
         // so this test cannot be raced into a false pass.
+        let _switch = enabled_test_lock();
         set_enabled(true);
         let backend = BACKEND.as_ref().expect("a package database on this host");
         println!("backend: {}", backend.name());

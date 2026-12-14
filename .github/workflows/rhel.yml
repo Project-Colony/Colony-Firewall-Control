@@ -9,7 +9,8 @@
 #      each release. That proves every type and interface it names exists
 #      there - `bpf_t`, `rpm_exec_t`, `stream_connect_pattern` and the rest -
 #      which is the failure mode a policy written away from the platform
-#      actually has.
+#      actually has. The compiled policy is then queried for the reads that
+#      process attribution needs on program images.
 #   2. the spec parses and produces a source RPM, with `rpmlint` on top.
 #   3. the package builds, installs and verifies end to end - in a Fedora
 #      container, not on Rocky 9, because the workspace's MSRV is 1.100 and
@@ -74,10 +75,6 @@ jobs:
         run: |
           set -eux
           cd packaging/selinux
-          # Ground truth first: if the build below fails, this output is what
-          # ends four rounds of guessing what these headers actually define.
-          grep -n "interface(\`files_search_pids\|interface(\`files_search_runtime\|interface(\`files_pid_filetrans\|interface(\`files_runtime_filetrans" \
-            /usr/share/selinux/devel/include/kernel/files.if || true
           make -f /usr/share/selinux/devel/Makefile colony_firewall.pp
           ls -l colony_firewall.pp
 
@@ -93,20 +90,29 @@ jobs:
             xmllint --noout --nonet packaging/linux/org.projectcolony.firewall.policy
           fi
 
-      - name: Show what the source declares
-        # Nothing in this job LOADS the module: a container has no policy
-        # store for `semodule` to install into, and `sedismod`/`sedispol` are
-        # not packaged here. What is proven is the step above - the .pp
-        # compiles and links against this release's headers - and nothing
-        # more; loading and AVC behavior stay untested, exactly as the file
-        # header says. This step only prints the source's type and allow
-        # lines so a widened policy shows in a review diff. Grants that come
-        # from interface macros expand only in the compiled .pp, so they are
-        # not visible here either.
+      - name: Attribution can open the images it hashes
+        # The daemon opens /proc/<pid>/exe to hash the image, and SELinux
+        # checks that open against the image's own label. The step installs
+        # the targeted store itself (selinux-policy-devel accepts any store
+        # provider), so `semodule -n` can link the module into it and rebuild
+        # the binary policy without loading it; sesearch then reads the rules
+        # with every interface expanded. Loading and AVC behavior stay
+        # untested, as the header says. The types are the ones
+        # bootstrap-defaults names (chronyd, NetworkManager), plus /opt, home
+        # and /tmp images, and var_run_t for the confined-tree manifests.
         run: |
           set -eux
-          cd packaging/selinux
-          grep -E '^\s*(type|allow)' colony_firewall.te | sed 's/^\s*//' | sort
+          dnf -y install setools-console selinux-policy-targeted
+          semodule -n -s targeted -i packaging/selinux/colony_firewall.pp
+          policy="$(ls /etc/selinux/targeted/policy/policy.* | sort -V | tail -n1)"
+          for target in bin_t chronyd_exec_t NetworkManager_exec_t usr_t user_home_t home_bin_t user_tmp_t tmp_t data_home_t cache_home_t gconf_home_t var_run_t; do
+            for perm in open read; do
+              if ! sesearch -A -s colony_firewalld_t -t "$target" -c file -p "$perm" "$policy" | grep -q allow; then
+                echo "::error file=packaging/selinux/colony_firewall.te::colony_firewalld_t lacks file:$perm on $target"
+                exit 1
+              fi
+            done
+          done
 
       - name: Refuse a permissive escape hatch
         # A `permissive colony_firewalld_t` line would make this file look like
