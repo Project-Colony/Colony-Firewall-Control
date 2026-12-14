@@ -29,15 +29,16 @@
 //! [`Provenance::Unknown`]. That pairing - `package: Some(..)` with
 //! `Unknown` - is the honest encoding of "owned, but unverifiable here".
 //!
-//! # Cost, and why it is never on the hot path
+//! # Cost on the packet thread
 //!
-//! [`describe`] is called once per `Process` *construction*, which the
-//! process cache in [`crate::process_resolve`] already collapses to roughly
-//! once per (pid, starttime). Underneath, two more caches: the path ->
-//! package index is built once and reused until the package database's
-//! mtime changes, and per-executable lookups are memoized by
-//! (dev, inode, mtime) with a TTL. A steady-state packet does zero I/O
-//! here.
+//! [`describe`] is called once per `Process` *construction*.
+//! [`crate::process_resolve`] reuses a resolved record for up to a second
+//! while the process maps the same image, so a busy flow costs about one call
+//! per second per process. Each call stats the executable once. Underneath,
+//! two caches: the path -> package index is built once and reused until the
+//! package database's mtime changes, and per-executable lookups are memoized
+//! by (dev, inode, mtime) with a TTL. The packet thread never builds the
+//! index (see [`mark_datapath_thread`]).
 
 use anyhow::Context as _;
 use cfc_core::Provenance;
@@ -88,7 +89,8 @@ pub struct NotReady;
 
 /// A distribution package database, viewed as a path -> record lookup.
 pub trait PackageDb: Send + Sync {
-    /// Human-readable backend name, for logs.
+    /// Backend name, which tests use to check what [`detect`] picked.
+    #[cfg(test)]
     fn name(&self) -> &'static str;
 
     /// The package record for an absolute path, `Ok(None)` when no installed
@@ -371,9 +373,6 @@ struct IndexCache {
     index: RwLock<Option<Index>>,
     /// One warn per process for a slow build, not one per rebuild.
     warned_slow: AtomicBool,
-    /// Set by a datapath caller that found the index stale and refused to
-    /// build it. [`warm`] reads and clears it.
-    wanted: AtomicBool,
 }
 
 thread_local! {
@@ -394,7 +393,8 @@ thread_local! {
 ///
 /// Call once, from the worker itself. After this, a provenance lookup on this
 /// thread that finds the package index stale or locked for a rebuild answers
-/// [`NotReady`] instead of building or waiting, and leaves a note for [`warm`].
+/// [`NotReady`] instead of building or waiting; [`warm`] rebuilds it on its
+/// next tick.
 pub fn mark_datapath_thread() {
     ON_DATAPATH.with(|c| c.set(true));
 }
@@ -406,10 +406,6 @@ pub fn mark_datapath_thread() {
 /// just quietly goes back to building the index under the packets.
 pub fn is_datapath_thread() -> bool {
     ON_DATAPATH.with(|c| c.get())
-}
-
-fn may_build() -> bool {
-    !is_datapath_thread()
 }
 
 /// Build the package index if it is missing or stale.
@@ -471,7 +467,6 @@ impl IndexCache {
             backend,
             index: RwLock::new(None),
             warned_slow: AtomicBool::new(false),
-            wanted: AtomicBool::new(false),
         }
     }
 
@@ -492,7 +487,7 @@ impl IndexCache {
         exe: &Path,
         build: impl FnOnce(Option<SystemTime>) -> Index,
     ) -> Result<Option<String>, NotReady> {
-        Ok(self.record_of(exe, build, may_build())?.map(|(pkg, _)| pkg))
+        Ok(self.record_of(exe, build)?.map(|(pkg, _)| pkg))
     }
 
     /// The package owning `exe` *and* the digest the index carries for it, for
@@ -502,8 +497,8 @@ impl IndexCache {
         &self,
         exe: &Path,
         build: impl FnOnce(Option<SystemTime>) -> Index,
-        may_build: bool,
     ) -> Result<Option<(String, Option<String>)>, NotReady> {
+        let may_build = !is_datapath_thread();
         let stamp = self.stamp();
         let key = path_hash(exe);
 
@@ -528,12 +523,11 @@ impl IndexCache {
         // a tenth of a second. Measured cold: the second connection after a
         // restart took 21 ms while the rest took 0.6 ms.
         //
-        // So a caller that cannot afford to build says so, gets `NotReady`,
-        // and leaves a note. Provenance is not a rule predicate - it decorates
+        // So a caller that cannot afford to build gets `NotReady`, and the
+        // periodic `warm` builds it. Provenance is not a rule predicate - it decorates
         // prompts and events - so nothing is enforced differently while the
         // index is a few seconds late; the record shows `Unknown` meanwhile.
         if !may_build {
-            self.wanted.store(true, Ordering::Relaxed);
             return Err(NotReady);
         }
 
@@ -561,7 +555,6 @@ impl IndexCache {
             }
             *guard = Some(idx);
             release_index_scratch();
-            self.wanted.store(false, Ordering::Relaxed);
         }
         Ok(guard
             .as_ref()
@@ -613,6 +606,7 @@ impl Pacman {
 }
 
 impl PackageDb for Pacman {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "pacman"
     }
@@ -1051,6 +1045,7 @@ fn parse_sha256_hex(s: &str) -> Option<[u8; 32]> {
 }
 
 impl PackageDb for Rpm {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "rpm"
     }
@@ -1058,7 +1053,7 @@ impl PackageDb for Rpm {
     fn lookup(&self, exe: &Path) -> Result<Option<PackageFile>, NotReady> {
         Ok(self
             .cache
-            .record_of(exe, |s| self.build_index(s), may_build())?
+            .record_of(exe, |s| self.build_index(s))?
             .map(|(package, sha256)| PackageFile { package, sha256 }))
     }
 }
@@ -1129,6 +1124,7 @@ fn parse_dpkg_list(text: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 impl PackageDb for Dpkg {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "dpkg"
     }
@@ -1439,10 +1435,6 @@ mod tests {
                 db.lookup(Path::new("/usr/bin/curl")),
                 Err(NotReady),
                 "the packet worker built the package index"
-            );
-            assert!(
-                db.cache.wanted.load(Ordering::Relaxed),
-                "it must at least leave a note that a build is due"
             );
 
             // The same lookup from any other thread still builds and answers,
