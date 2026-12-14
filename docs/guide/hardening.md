@@ -264,8 +264,8 @@ that moment, while a socket keeps the uid of its creator. A daemon that
 opens a socket as root and then calls `setresuid()` sends from it as uid 0
 on the packet path, but after the next rule change the in-kernel verdict
 uses its new uid. A Deny that names the new uid can then make that socket's
-`connect()` fail in the kernel although the packet path would allow the
-flow.
+`connect()` fail in the kernel, although the packet path, which sees uid 0,
+does not apply that Deny.
 
 **Watch the hit counter.** `cfc rules list` shows `hits` per rule. A rule
 with zero hits after weeks of use is probably obsolete or wrong.
@@ -324,7 +324,7 @@ usually past it. For such a program:
   one), neither of those works: a path-only Allow is never applied to an
   unconfirmed path, and the image has no digest to pin. The only Allow that
   applies is one that names no program, scoped by destination and port
-  (`sudo cfc rules add --action allow --dst-net <server> --dst-port 443 --protocol tcp`,
+  (`sudo cfc rules add --action allow --dst-net <server>/32 --dst-port 443 --protocol tcp`,
   or the app's rule editor after polkit authorization). It opens that
   destination to every program, or to every program of one user with
   `--uid`. A program run in the host's mount namespace, from one of its
@@ -342,14 +342,19 @@ nobody is watching: a program can make its own UDP attribution ambiguous
 `/proc` is read, and its flow then gets the permissive fallback. Keep
 `no_ui_action` at Deny where program denies matter.
 
-A flow from a [confined application tree](first-run.md#explicit-application-confinement)
+A flow the daemon traces to a
+[confined application tree](first-run.md#explicit-application-confinement)
 is never prompted. When its program cannot be identified, a rule that could
 refuse it (a program-scoped Deny or Reject that may match) refuses the flow,
 even to a peer the tree's manifest approves. An Allow that cannot be decided
-changes nothing there: the manifest decides. A tree launched with a command
-path that names another file on the host (`-- /usr/bin/tool` while the host
-has its own) has an unidentified program, so launch it with a path that
-does not exist on the host, such as `/app/program`.
+because the identity is incomplete changes nothing there: the manifest
+decides. A legacy hostname rule that cannot be decided still refuses, Allow
+or not. The program is the executable of the process holding the socket:
+the command, or a program it runs, a script's interpreter included. When
+that executable's path names a different file on the host (the runtime's
+`/usr/bin/python3` while the host has its own), the program is unidentified.
+Keep the tree's executables, interpreters included, at paths that do not
+exist on the host, such as `/app/program`.
 
 ## What this firewall does *not* protect against
 

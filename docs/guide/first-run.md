@@ -296,8 +296,11 @@ destination is refused with no prompt, whatever the pause state or the
 default policy. A CFC Deny or Reject rule still refuses a flow to an approved
 peer, and so does a Deny or Reject the daemon cannot decide for the tree's
 program (for example one pinned with `--sha256` to an image larger than
-64 MiB). An Allow it cannot decide changes nothing, and the manifest
-decides. An Allow rule never opens a peer the manifest does not approve, and
+64 MiB). An Allow it cannot decide for the tree's program changes nothing,
+and the manifest decides. A legacy hostname rule (`dst_host`) that cannot be
+decided still refuses, Allow or not (see
+[DNS names are diagnostic only](hardening.md#dns-names-are-diagnostic-only)).
+An Allow rule never opens a peer the manifest does not approve, and
 a route over `lo` is refused even to an approved address. A manifest that
 fails the sealed checks approves nothing. The daemon finds a flow's tree by
 the cgroup of the process holding its socket or, failing that, by its uid
@@ -306,17 +309,20 @@ flow with neither, which happens only when the kernel refused uid reporting,
 takes the ordinary path, where a desktop UI cannot see its prompt and
 `no_ui_action` applies. The live feed and the event log show the manifest's
 own verdicts (approved peer allowed, any other peer refused, an undecidable
-rule refused) with source `default`; a verdict from a matching CFC rule keeps
-source `rule`.
+Deny, Reject or legacy hostname rule refused) with source `default`; a
+verdict from a matching CFC rule keeps source `rule`.
 
-The tree's program is unknown to the daemon when no process holding the
-socket is found (the tree was found by its uid), or when the command path
-names a different file on the host (`-- /usr/bin/tool` while the host has
-its own `/usr/bin/tool`). Every program-scoped Deny or Reject whose other
-fields match the flow then refuses it, even to an approved peer. The first
-case cannot be avoided. For the second, give the program a command path
-that does not exist on the host, such as `/app/program` in the example
-below, so the daemon can still identify it.
+The daemon identifies the tree's program by the executable of the process
+holding the socket: the command, or a program it runs, a script's
+interpreter included. The program is unknown when no such process is found
+(the tree was found by its uid), or when that executable's path names a
+different file on the host. A script started as `-- /app/run.sh` with a
+`#!/usr/bin/python3` line runs as the runtime's `/usr/bin/python3`, which
+is unknown when the host has its own `/usr/bin/python3`. Every
+program-scoped Deny or Reject whose other fields match the flow then
+refuses it, even to an approved peer. The first case cannot be avoided. For
+the second, keep the tree's executables, interpreters included, at paths
+that do not exist on the host, such as `/app/program` in the example below.
 
 The initial supported platform is x86_64 Linux with cgroup v2, systemd 262 or
 newer, a working system D-Bus, Bubblewrap 0.13.0 or newer, and libbpf-backed

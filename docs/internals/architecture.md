@@ -409,15 +409,18 @@ caches up to 64 of them. The manifest then decides the flow, and nothing
 prompts: no desktop UI can see a prompt about a DynamicUser uid, so a prompt
 would always take `no_ui_action`. An approved peer is allowed and anything
 else is refused, whatever the pause state or default policy. A rule refusal
-still applies, a rule Allow only to an approved peer, a Deny or Reject that
-may apply but cannot be decided refuses (an undecided Allow leaves the
-manifest's answer), and a route over `lo` is refused even to an approved
-address, as the unit's `RestrictNetworkInterfaces=~lo` refuses it.
+still applies, a rule Allow only to an approved peer, and a route over `lo`
+is refused even to an approved address, as the unit's
+`RestrictNetworkInterfaces=~lo` refuses it. A Deny or Reject that may apply
+but cannot be decided refuses, and so does a legacy hostname rule
+(`dst_host`) that cannot be decided, Allow or not. An Allow left undecided
+by incomplete identity leaves the manifest's answer.
 A manifest that cannot be read or fails its checks approves nothing. A flow
 with neither a pid nor a uid takes the ordinary path. The manifest's own
-verdicts (approved peer allowed, any other peer refused, an undecidable rule
-refused) are recorded with source `default`, as there is no dedicated source
-for them yet; a verdict from a matching CFC rule keeps source `rule`.
+verdicts (approved peer allowed, any other peer refused, an undecidable Deny,
+Reject or legacy hostname rule refused) are recorded with source `default`,
+as there is no dedicated source for them yet; a verdict from a matching CFC
+rule keeps source `rule`.
 
 ## Rule evaluation
 
