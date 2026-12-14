@@ -121,8 +121,8 @@ async fn run() -> anyhow::Result<()> {
     // The default policy is shared between the decision engine and the
     // prompt router and hot-reloads on SIGHUP (see `reload_policy`).
     // Everything else is bound at startup and does NOT hot-reload:
-    // [nfqueue] queue_num / queue_max_len / fail_open, [storage] path and
-    // the IPC socket path all require a restart to change.
+    // [nfqueue] queue_num / queue_max_len, [storage] path and the IPC
+    // socket path all require a restart to change.
     let policy: decision::SharedPolicy = Arc::new(std::sync::RwLock::new(cfg.default_policy));
 
     let engine = decision::Engine::new(store.snapshot()?, policy.clone());

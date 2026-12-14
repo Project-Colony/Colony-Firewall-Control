@@ -290,6 +290,10 @@ fn resolve_inner(
     // Confirmed exactly when `finish` checked the path against the image.
     // Narrowed for other mount namespaces by the identity checks above.
     let exe_confirmed = exe.as_os_str() != cfc_core::UNKNOWN_EXE;
+    // Only a start time the image read was checked against names this process.
+    let started_at = starttime
+        .filter(|_| exe.as_os_str() != cfc_core::UNKNOWN_EXE)
+        .and_then(wall_clock_start);
     Ok(Process {
         pid,
         ppid,
@@ -300,7 +304,7 @@ fn resolve_inner(
         cmdline,
         cwd,
         sha256,
-        started_at: None,
+        started_at,
         package,
         provenance,
     })
@@ -823,6 +827,17 @@ fn fd_points_at_socket(pid: u32, fd: i32, inode: u64) -> bool {
 pub(crate) fn read_starttime(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parse_starttime(&stat)
+}
+
+/// The wall-clock time a process started, from its start time in clock
+/// ticks since boot. Boot time is read once per thread, so the packet
+/// thread gives one process the same value on every packet.
+fn wall_clock_start(starttime: u64) -> Option<chrono::DateTime<chrono::Utc>> {
+    let ticks = procfs::ticks_per_second();
+    let boot = i64::try_from(procfs::boot_time_secs().ok()?).ok()?;
+    let secs = i64::try_from(starttime.checked_div(ticks)?).ok()?;
+    let nanos = u32::try_from(starttime.checked_rem(ticks)? * 1_000_000_000 / ticks).ok()?;
+    chrono::DateTime::from_timestamp(boot.checked_add(secs)?, nanos)
 }
 
 /// Field 22 of /proc/{pid}/stat: process start time in clock ticks since
@@ -1944,6 +1959,23 @@ mod tests {
         let table = kernel_table(me, "/nonexistent/from-the-exec-event", 1000, 1);
         let p = resolve_inner(me, read_starttime(me), Instant::now(), &table).unwrap();
         assert_eq!(p.exe, real);
+    }
+
+    /// Prompt sharing keys on the start time, so the resolver must report
+    /// one, the same one on every resolve of a process.
+    #[test]
+    fn a_resolved_process_carries_its_start_time() {
+        let me = std::process::id();
+        let empty = KernelProcTable::new();
+        let st = read_starttime(me);
+        let first = resolve_inner(me, st, Instant::now(), &empty).unwrap();
+        let again = resolve_inner(me, st, Instant::now(), &empty).unwrap();
+        assert!(first.started_at.is_some());
+        assert_eq!(first.started_at, again.started_at);
+        assert!(first.started_at.unwrap() <= chrono::Utc::now());
+        // A start time the image read was not checked against is not reported.
+        let stale = resolve_inner(me, Some(1), Instant::now(), &empty).unwrap();
+        assert_eq!(stale.started_at, None);
     }
 
     #[test]

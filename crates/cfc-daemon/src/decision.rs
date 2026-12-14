@@ -45,6 +45,8 @@ struct EngineInner {
     /// Serializes every write that touches both the store and these rules.
     /// See [`Engine::lock_mutations`].
     mutations: Mutex<()>,
+    /// Woken after every rule-set change; see [`Engine::rules_changed`].
+    changed: tokio::sync::Notify,
 }
 
 pub enum Decision {
@@ -74,6 +76,7 @@ impl Engine {
                 hits: Mutex::new(HashMap::new()),
                 on_change: RwLock::new(None),
                 mutations: Mutex::new(()),
+                changed: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -140,6 +143,28 @@ impl Engine {
         if let Some(f) = self.inner.on_change.read().as_ref() {
             f();
         }
+        self.inner.changed.notify_one();
+    }
+
+    /// Resolves after the next rule-set change, or at once if one happened
+    /// since the last call. For one waiter: the daemon's expiry scheduler,
+    /// which must re-read [`Self::next_expiry_unix_ms`] when a rule with a
+    /// nearer deadline arrives.
+    pub async fn rules_changed(&self) {
+        self.inner.changed.notified().await;
+    }
+
+    /// The earliest deadline among the loaded `Duration::Seconds` rules,
+    /// read under the lock: the scheduler's question is "when does anything
+    /// expire", and `snapshot()` would clone every rule to answer it.
+    pub fn next_expiry_unix_ms(&self) -> Option<i64> {
+        self.inner
+            .rules
+            .read()
+            .rules
+            .iter()
+            .filter_map(Rule::expires_at_unix_ms)
+            .min()
     }
 
     /// Evaluate without blocking. Returns `Resolved` if a rule matches,
@@ -364,7 +389,7 @@ impl Engine {
     }
 
     /// The verdict applied when no rule matches and prompting is
-    /// impossible (no UI connected, prompt channel saturated, unparseable
+    /// impossible (no UI connected, prompt router gone, unparseable
     /// packet): the configured `no_ui_action`.
     pub fn fallback_verdict(&self) -> Verdict {
         // A poisoned lock can only mean a writer panicked mid-store of a

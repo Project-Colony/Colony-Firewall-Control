@@ -12,6 +12,7 @@
 //! crate (and its tests) should depend on it.
 
 pub mod config;
+pub mod confinement;
 pub mod convert;
 pub mod decision;
 pub mod dns;
