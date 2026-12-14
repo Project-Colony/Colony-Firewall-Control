@@ -273,9 +273,8 @@ fn resolve_keyed(
     // Live credentials, the ones resync reads too: a process can change its
     // uid after exec without exec'ing again. The exec record stands in only
     // once /proc/{pid}/status is gone.
-    let status = p.as_ref().and_then(|p| p.status().ok());
-    let (ppid, uid, gid) = match (&status, &kern) {
-        (Some(s), _) => (u32::try_from(s.ppid).ok(), Some(s.ruid), Some(s.rgid)),
+    let (ppid, uid, gid) = match (p.as_ref().and_then(live_ids), &kern) {
+        (Some((ppid, uid, gid)), _) => (ppid, Some(uid), Some(gid)),
         (None, Some(k)) => (k.ppid, Some(k.uid), Some(k.gid)),
         (None, None) => (None, None, None),
     };
@@ -378,6 +377,29 @@ fn resolve_keyed(
         provenance,
     };
     Ok((process, key))
+}
+
+/// `PPid` and the real `Uid` and `Gid` from `/proc/<pid>/status`.
+///
+/// Read as bytes and decoded lossily, as resync's `proc_uid` does. The
+/// `Name:` line carries the comm raw, so a process named with bytes that are
+/// not UTF-8 (`prctl(PR_SET_NAME)` needs no privilege) made procfs's
+/// `status()` fail, and the exec-time uid stood in for the live one.
+fn live_ids(p: &ProcFsProcess) -> Option<(Option<u32>, u32, u32)> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    p.open_relative("status").ok()?.read_to_end(&mut buf).ok()?;
+    let status = String::from_utf8_lossy(&buf);
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))?
+            .split_whitespace()
+            .next()?
+            .parse::<u32>()
+            .ok()
+    };
+    Some((field("PPid:"), field("Uid:")?, field("Gid:")?))
 }
 
 /// The process's arguments, at most [`CMDLINE_MAX_BYTES`] of them. A cut
@@ -2599,6 +2621,61 @@ mod tests {
         assert_eq!(p.uid, Some(nix::unistd::getuid().as_raw()));
         assert_eq!(p.gid, Some(nix::unistd::getgid().as_raw()));
         assert_eq!(p.ppid, Some(std::os::unix::process::parent_id()));
+    }
+
+    #[test]
+    fn live_credentials_survive_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        // The comm is the file name, so the status file's Name line is not
+        // UTF-8 either.
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join(std::ffi::OsStr::from_bytes(b"sl\xffep"));
+        fs::copy(sleep, &image).unwrap();
+        let mut child = (0..20)
+            .find_map(
+                |_| match std::process::Command::new(&image).arg("30").spawn() {
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        None
+                    }
+                    other => Some(other),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let pid = child.id();
+        let comm = format!("/proc/{pid}/comm");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read(&comm).ok().as_deref() != Some(b"sl\xffep\n") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let p = ProcFsProcess::new(pid as i32).unwrap();
+        let procfs_status = p.status();
+        let ids = live_ids(&p);
+        let uid = resolve_inner(
+            pid,
+            read_starttime(pid),
+            Instant::now(),
+            &KernelProcTable::new(),
+        )
+        .unwrap()
+        .uid;
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(procfs_status.is_err(), "procfs cannot parse this status");
+        let me = nix::unistd::getuid().as_raw();
+        let (ppid, live_uid, _) = ids.expect("the status file is read lossily");
+        assert_eq!(ppid, Some(std::process::id()));
+        assert_eq!(live_uid, me);
+        assert_eq!(uid, Some(me));
     }
 
     #[test]
