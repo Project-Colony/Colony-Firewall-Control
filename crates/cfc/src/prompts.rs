@@ -17,18 +17,20 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 #[derive(Debug, clap::Args)]
 pub struct PromptArgs {
-    /// Answer every prompt with deny, no questions asked. For scripts and
-    /// headless boxes that want a hard default without a GUI.
+    /// Answer every prompt raised from now on with deny, no questions asked.
+    /// For scripts and headless boxes that want a hard default without a GUI.
     #[arg(long, conflicts_with = "auto_allow")]
     pub auto_deny: bool,
 
-    /// Answer every prompt with allow. Dangerous; useful for a bounded
-    /// window (e.g. during an install) or in tests.
+    /// Answer every prompt raised from now on with allow. Dangerous; useful
+    /// for a bounded window (e.g. during an install) or in tests.
     #[arg(long)]
     pub auto_allow: bool,
 
     /// Exit after this many prompts. A prompt whose answer could not reach
-    /// the daemon does not count. 0 means run until interrupted.
+    /// the daemon does not count, nor does one that --auto-* leaves alone
+    /// because it was raised before the command started. 0 means run until
+    /// interrupted.
     #[arg(long, default_value_t = 0)]
     pub count: u32,
 }
@@ -227,6 +229,16 @@ pub fn short_sha(sha: &str) -> Option<String> {
     Some(sha.chars().take(12).collect())
 }
 
+/// Whether the daemon raised `ev` before `started_unix_ms`. It sets a
+/// prompt's deadline to the moment it raised it plus `prompt_timeout_secs`.
+///
+/// shortcut: assumes `prompt_timeout_secs` did not change since the command
+/// started; a reload that shortens it makes the first prompts after it look
+/// older than they are. Upgrade by sending the raise time in `PromptEvent`.
+fn raised_before(ev: &proto::PromptEvent, started_unix_ms: i64, timeout_ms: i64) -> bool {
+    ev.deadline_unix_ms - timeout_ms < started_unix_ms
+}
+
 fn secs_left(deadline_unix_ms: i64, now_unix_ms: i64) -> i64 {
     if deadline_unix_ms <= 0 {
         return i64::MAX;
@@ -408,10 +420,12 @@ pub async fn run(
     args: PromptArgs,
     format: OutputFormat,
 ) -> CliResult {
+    let started_unix_ms = chrono::Utc::now().timestamp_millis();
     // The daemon's own defaults, used to explain what happened when a
     // prompt expires under the user's fingers.
     let status = client.status().await?;
     let timeout_action = convert::action_label(status.timeout_action).to_string();
+    let prompt_timeout_ms = i64::from(status.prompt_timeout_secs) * 1000;
 
     let auto = args.auto();
     let interactive = auto.is_none() && !format.is_json();
@@ -426,7 +440,7 @@ pub async fn run(
     if !format.is_json() {
         match auto {
             Some(a) => println!(
-                "answering every prompt with {} (Ctrl-C to stop)",
+                "answering every new prompt with {} (Ctrl-C to stop)",
                 convert::action_label(a as i32)
             ),
             None if interactive => println!(
@@ -464,6 +478,18 @@ pub async fn run(
                 }
             }
             StreamItem::Event(ev) => {
+                // A subscriber is also sent the prompts still pending, which
+                // a user may be reading in the app right now. An unattended
+                // answer is for the prompts raised while it runs.
+                if auto.is_some() && raised_before(&ev, started_unix_ms, prompt_timeout_ms) {
+                    if !format.is_json() {
+                        println!(
+                            "  left alone: prompt {} was raised before this command started",
+                            ev.prompt_id
+                        );
+                    }
+                    continue;
+                }
                 let handled = handle_prompt(
                     client,
                     &ev,

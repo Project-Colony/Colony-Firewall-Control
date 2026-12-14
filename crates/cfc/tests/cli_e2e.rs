@@ -60,6 +60,9 @@ struct FakeDaemon {
     verdict_error: Option<(Option<&'static str>, tonic::Code, &'static str)>,
     /// Prompts sent per subscription, ids 42, 43, ...; 0 means one.
     prompts: u32,
+    /// Send prompt 42 as the daemon replays one raised before the client
+    /// subscribed: its deadline is 10 s short of a full prompt timeout.
+    first_prompt_replayed: bool,
     /// Rule names whose upsert should fail, so a mid-file import failure can be
     /// tested. Without this the fake daemon has no failure mode at all and the
     /// central atomicity claim goes unexercised.
@@ -89,8 +92,10 @@ impl Firewall for FakeDaemon {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let unsubscribed = self.unsubscribed.clone();
         let prompts = self.prompts.max(1);
+        let first_prompt_replayed = self.first_prompt_replayed;
         tokio::spawn(async move {
             for id in 42..42 + prompts {
+                let now = chrono::Utc::now().timestamp_millis();
                 let ev = pb::PromptEvent {
                     prompt_id: id.to_string(),
                     connection: Some(pb::ConnectionInfo {
@@ -117,8 +122,14 @@ impl Firewall for FakeDaemon {
                         package: "curl 8.21.0-1".into(),
                         provenance: pb::Provenance::Verified as i32,
                     }),
-                    // Far enough out that a slow CI box cannot expire it.
-                    deadline_unix_ms: chrono::Utc::now().timestamp_millis() + 60_000,
+                    // Far enough out that a slow CI box cannot expire it. A
+                    // replayed prompt was raised 10 s ago, with the 15 s
+                    // timeout `get_status` reports.
+                    deadline_unix_ms: if first_prompt_replayed && id == 42 {
+                        now - 10_000 + 15_000
+                    } else {
+                        now + 60_000
+                    },
                     binds_to_hash: false,
                     undecided_rule_id: String::new(),
                 };
@@ -619,6 +630,32 @@ async fn a_prompt_answered_elsewhere_does_not_stop_the_next_answer() {
             (serde_json::json!("42"), serde_json::json!(false)),
             (serde_json::json!("43"), serde_json::json!(true)),
         ],
+        "{stdout}"
+    );
+}
+
+// The daemon sends a new subscriber the prompts still pending. `--auto-allow`
+// answered those too, though a user may still be reading them in the app,
+// and each one used up --count before the install's own prompts arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_modes_leave_prompts_raised_before_they_started_alone() {
+    let fake = FakeDaemon {
+        prompts: 2,
+        first_prompt_replayed: true,
+        ..Default::default()
+    };
+    let (got, out) = run_prompts("replayed", fake, &["--auto-allow", "--count", "1"], None).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].prompt_id, "43");
+    assert_eq!(got[0].action, pb::Action::Allow as i32);
+    assert!(
+        stdout.contains("left alone: prompt 42 was raised before this command started"),
         "{stdout}"
     );
 }
