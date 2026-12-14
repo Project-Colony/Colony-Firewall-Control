@@ -137,7 +137,8 @@ impl RuleEditor {
         self.action == proto::Action::Allow && exe == self.carried_scope.exe_path
     }
 
-    /// The digest a save with `exe` stores. An edited rule keeps its own. A
+    /// The digest a save with `exe` stores. An edited rule keeps its own
+    /// (`build_rule_from_editor` refuses to move it to another program). A
     /// new rule keeps the prompted image's digest only as an Allow for that
     /// image: a Deny pinned to it stops matching once the file changes, and
     /// the digest of one program never matches another typed in its place.
@@ -393,6 +394,15 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
             .to_string_lossy()
             .into_owned()
     };
+
+    // A digest names one binary: kept on another program, a Deny would never
+    // fire and an Allow would never match.
+    if ed.editing_id.is_some()
+        && !ed.carried_scope.exe_sha256.is_empty()
+        && exe != ed.carried_scope.exe_path
+    {
+        return Err(t("error_pinned_program").into());
+    }
 
     if ed.prompt_hash_required
         && ed.pins_prompted_image(&exe)
@@ -713,6 +723,21 @@ pub(crate) mod tests {
             ..RuleEditor::default()
         };
         assert!(build_rule_from_editor(&empty).is_err());
+    }
+
+    #[test]
+    fn a_pinned_rule_keeps_its_digest_only_for_its_own_program() {
+        let mut editor = RuleEditor::from_existing(&rule_with_hidden_scope());
+        let digest = &editor.carried_scope.exe_sha256.clone();
+        let saved = build_rule_from_editor(&editor).unwrap().scope.unwrap();
+        assert_eq!(&saved.exe_sha256, digest, "unchanged program");
+
+        for other in ["/usr/bin/cfc-test-other", ""] {
+            editor.exe = other.into();
+            editor.dst_port = "443".into();
+            let err = build_rule_from_editor(&editor).unwrap_err();
+            assert!(err.contains("pinned"), "{other:?}: {err}");
+        }
     }
 
     #[test]

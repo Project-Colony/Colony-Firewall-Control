@@ -321,6 +321,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "the prompted image could not be hashed; only a one-time Allow is available",
     ),
     (
+        "error_pinned_program",
+        "this rule is pinned to one binary's sha256, so its program cannot change; add a new \
+         rule for the other program instead",
+    ),
+    (
         "error_scope_empty",
         "rule must restrict at least one of: exe, dst-host, dst-net, dst-port, protocol",
     ),

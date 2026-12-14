@@ -360,6 +360,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          est possible",
     ),
     (
+        "error_pinned_program",
+        "cette règle est liée à l'empreinte sha256 d'un binaire, son programme ne peut donc \
+         pas changer ; ajoutez plutôt une nouvelle règle pour l'autre programme",
+    ),
+    (
         "error_scope_empty",
         "la règle doit restreindre au moins un critère : exécutable, hôte, réseau, port de \
          destination ou protocole",
