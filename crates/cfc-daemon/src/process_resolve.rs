@@ -4,10 +4,12 @@
 //! Resolution strategy, fastest first:
 //!   1. netlink sock_diag exact-tuple query ([`crate::sock_diag`]): one
 //!      round-trip per TCP connection instead of a full-table parse. UDP first
-//!      verifies that the complete socket tables contain one compatible inode.
-//!   2. Parse /proc/net/{tcp,udp}{,6} with layered match passes (exact,
-//!      unconnected-UDP, wildcard-bind, v4-mapped-in-v6).
-//!   3. inode -> pid via a verified TTL cache, else a /proc/*/fd walk.
+//!      reads the complete socket tables for every socket on the local port,
+//!      and queries only for the eBPF socket cookie.
+//!   2. Parse /proc/net/tcp{,6} for the exact connected tuple, v4-mapped
+//!      addresses included.
+//!   3. inode -> pid via a verified TTL cache, else a /proc/*/fd walk. A UDP
+//!      owner must hold every socket on the port.
 //!
 //! Socket ownership retains the process generation and descriptor across
 //! image reads. A changed generation or closed descriptor leaves identity unknown.
@@ -445,8 +447,12 @@ pub fn socket_owner(
 
     // Fast path: one exact-tuple kernel query. Any failure (EPERM,
     // unsupported protocol, unconnected UDP the kernel won't match)
-    // falls through to the table scan.
-    let info = crate::sock_diag::query(protocol, src_ip, src_port, dst_ip, dst_port)
+    // falls through to the table scan. For UDP the tables already named the
+    // inodes, so the query only pays for itself through the socket cookie.
+    let ask = protocol != Protocol::Udp || cookies_recorded();
+    let info = ask
+        .then(|| crate::sock_diag::query(protocol, src_ip, src_port, dst_ip, dst_port))
+        .flatten()
         .filter(|info| uid.is_none_or(|uid| info.uid == uid))
         .filter(|info| udp_inodes.as_ref().is_none_or(|c| c.contains(&info.inode)));
 
@@ -470,6 +476,18 @@ pub fn socket_owner(
             one_owner.then_some(owner)
         }
         _ => Some(owner),
+    }
+}
+
+/// Whether the eBPF connect programs record socket cookies (`SOCK_PIDS`).
+fn cookies_recorded() -> bool {
+    #[cfg(feature = "ebpf")]
+    {
+        crate::ebpf::sock_pids::HANDLE.get().is_some()
+    }
+    #[cfg(not(feature = "ebpf"))]
+    {
+        false
     }
 }
 
@@ -773,22 +791,22 @@ fn parse_table_line(line: &str) -> Option<TableEntry> {
 /// Parse an `ADDR:PORT` column from /proc/net tables.
 ///
 /// IPv4 is 8 hex chars: the kernel prints the raw __be32 as a native-endian
-/// u32, so on little-endian the bytes appear reversed. IPv6 is 32 hex
-/// chars: 4 u32 groups, each group's bytes likewise reversed (the address
-/// is printed as 4 native-endian words of the big-endian in6_addr).
+/// u32 (`%08X`), so on little-endian the bytes appear reversed. IPv6 is 32
+/// hex chars: the big-endian in6_addr printed as 4 native-endian words.
+/// Taking each word's native bytes undoes that on any byte order.
 fn parse_hex_addr_port(col: &str) -> Option<(IpAddr, u16)> {
     let (addr_hex, port_hex) = col.split_once(':')?;
     let port = u16::from_str_radix(port_hex, 16).ok()?;
     let ip = match addr_hex.len() {
         8 => {
             let v = u32::from_str_radix(addr_hex, 16).ok()?;
-            IpAddr::V4(Ipv4Addr::from(v.swap_bytes()))
+            IpAddr::V4(Ipv4Addr::from(v.to_ne_bytes()))
         }
         32 => {
             let mut bytes = [0u8; 16];
             for (i, group) in addr_hex.as_bytes().chunks(8).enumerate() {
                 let g = u32::from_str_radix(std::str::from_utf8(group).ok()?, 16).ok()?;
-                bytes[i * 4..(i + 1) * 4].copy_from_slice(&g.to_le_bytes());
+                bytes[i * 4..(i + 1) * 4].copy_from_slice(&g.to_ne_bytes());
             }
             IpAddr::V6(Ipv6Addr::from(bytes))
         }
@@ -803,18 +821,14 @@ fn parse_hex_addr_port(col: &str) -> Option<(IpAddr, u16)> {
 fn format_addr_port(ip: IpAddr, port: u16) -> String {
     match ip {
         IpAddr::V4(v4) => {
-            let o = v4.octets();
-            format!(
-                "{:02X}{:02X}{:02X}{:02X}:{:04X}",
-                o[3], o[2], o[1], o[0], port
-            )
+            format!("{:08X}:{:04X}", u32::from_ne_bytes(v4.octets()), port)
         }
         IpAddr::V6(v6) => {
             let seg = v6.octets();
             let mut s = String::with_capacity(37);
             for chunk in seg.chunks(4) {
-                let w = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                s.push_str(&format!("{:08X}", w.swap_bytes()));
+                let w = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                s.push_str(&format!("{:08X}", w));
             }
             s.push(':');
             s.push_str(&format!("{:04X}", port));
@@ -1300,12 +1314,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_endian = "little")] // literal little-endian kernel output
     fn formats_ipv4() {
         let s = format_addr_port(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 80);
         assert_eq!(s, "0100007F:0050");
     }
 
     #[test]
+    #[cfg(target_endian = "little")] // literal little-endian kernel output
     fn formats_ipv6_loopback() {
         let s = format_addr_port(IpAddr::V6(Ipv6Addr::LOCALHOST), 53);
         // ::1 = 16 bytes ending in 0x01. Linux prints 4 LE-word groups, so
@@ -1367,6 +1383,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_endian = "little")] // literal little-endian kernel output
     fn parses_real_v4_mapped_hex() {
         // ::ffff:10.0.0.5 exactly as /proc/net/tcp6 prints it: 4 groups of
         // a big-endian in6_addr, each printed as a byte-swapped u32.
@@ -1577,6 +1594,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_endian = "little")] // literal little-endian kernel output
     fn v4_mapped_entry_matches_v4_flow() {
         // Dual-stack connected socket: appears only in the v6 table as
         // ::ffff:a.b.c.d. Hand-crafted real-format tcp6 line.
