@@ -389,6 +389,8 @@ fn connection(dst_port: u16) -> Connection {
 fn process() -> Process {
     let mut p = Process::unknown(4242);
     p.exe = PathBuf::from("/usr/bin/curl");
+    // A host process: the resolver confirmed its path names its image.
+    p.exe_confirmed = true;
     p.uid = Some(1000);
     p
 }

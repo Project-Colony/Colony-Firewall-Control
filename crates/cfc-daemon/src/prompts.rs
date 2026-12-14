@@ -362,9 +362,11 @@ fn compute_binding(process: &cfc_core::Process) -> PromptBinding {
     // certainly not root-sealed. Never re-read a PID here: it may have exec'd
     // or been recycled since the worker recorded this process.
     // The sealed check rejects symlinks instead of re-resolving this snapshot.
-    // The resolver publishes a path only if it names the mapped image here or
-    // names nothing here, so a sealed path is the host file that was running.
-    if cfc_core::exe_path::is_root_sealed(&exe).unwrap_or(false) {
+    // A sealed path is the host file that was running only when the resolver
+    // confirmed the path names the mapped image; an unconfirmed path (another
+    // mount namespace) may name a sealed host file the process never ran, so
+    // its Allow is bound to the digest of the image it did run.
+    if process.exe_confirmed && cfc_core::exe_path::is_root_sealed(&exe).unwrap_or(false) {
         return PromptBinding {
             exe: Some(exe),
             hash_expected: false,
@@ -816,6 +818,27 @@ mod tests {
         let binding = compute_binding(&proc);
         assert!(!binding.hash_expected);
         assert!(binding.sha256.is_none(), "sealed paths never hash");
+    }
+
+    #[test]
+    fn an_unconfirmed_sealed_path_is_hash_bound() {
+        // A process in its own mount namespace can report /usr/bin/env while
+        // running other bytes. The host file being sealed says nothing about
+        // that image, so a persisted Allow must carry the image's digest.
+        let sealed = std::path::Path::new("/usr/bin/env");
+        if !cfc_core::exe_path::is_root_sealed(sealed).unwrap_or(false) {
+            return;
+        }
+        let proc = Process {
+            exe: sealed.to_path_buf(),
+            exe_confirmed: false,
+            sha256: Some("cd".repeat(32)),
+            ..Process::unknown(4242)
+        };
+        let binding = compute_binding(&proc);
+        assert!(binding.hash_expected);
+        assert_eq!(binding.sha256, proc.sha256);
+        assert_eq!(binding.exe.as_deref(), Some(sealed));
     }
 
     #[test]
