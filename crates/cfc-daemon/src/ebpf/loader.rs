@@ -699,44 +699,20 @@ pub(super) fn load_and_attach(
     // enforcement did not come up, or when the caller has no rule engine to
     // consult (the live tests); in both cases the map simply stays empty and
     // every connect falls through to the packet path.
-    let sink = match (report.enforcement.is_live(), engine) {
+    // Resyncs start only once the consumers below say whether exits evict.
+    let (sink, rules) = match (report.enforcement.is_live(), engine) {
         (true, Some(engine)) => {
             match enforce::VerdictSink::new(&mut bpf, engine.clone(), table.clone()) {
-                Ok(sink) => {
-                    let sink = std::sync::Arc::new(sink);
-                    // A rule change only signals. The engine calls its
-                    // observer inline, from IPC handlers and the flush task
-                    // while they hold `lock_mutations`, on async workers; a
-                    // resync walks /proc and writes the map, so it runs on
-                    // the blocking pool, and a burst of changes costs one or
-                    // two runs.
-                    //
-                    // The observer goes in before the first run is asked for.
-                    // IPC is already serving, and a rule changed after that
-                    // run read the rules but before an observer existed would
-                    // never reach the kernel.
-                    let wanted = std::sync::Arc::new(tokio::sync::Notify::new());
-                    let signal = wanted.clone();
-                    engine.set_on_change(Box::new(move || signal.notify_one()));
-                    // The first run reconciles what the pins carried over: on
-                    // the inherited path `VERDICTS` holds the previous
-                    // daemon's verdicts, made under its rules.
-                    wanted.notify_one();
-                    let weak = std::sync::Arc::downgrade(&sink);
-                    tasks.push(spawn_coalesced(wanted, move || {
-                        weak.upgrade().map(|sink| sink.resync()).is_some()
-                    }));
-                    Some(sink)
-                }
+                Ok(sink) => (Some(std::sync::Arc::new(sink)), Some(engine)),
                 Err(e) => {
                     report
                         .notes
                         .push(format!("in-kernel verdicts will not be written: {e:#}"));
-                    None
+                    (None, None)
                 }
             }
         }
-        _ => None,
+        _ => (None, None),
     };
     // Exec without exit tracking would let entries age out on the TTL alone,
     // which is a materially weaker pid-reuse story. Refuse the combination
@@ -823,19 +799,40 @@ pub(super) fn load_and_attach(
         }
     }
 
-    // The exec program precommits denials from `EXE_RULES` on its own, and
-    // only an exit path removes them: the exit consumer, or the exit program
-    // alone where it reads `group_dead`. Without either, every short-lived
-    // denied process would leave its denial on a pid for the next owner.
+    // Only an exit path removes a denial: the exit consumer, or the exit
+    // program alone where it reads `group_dead`. Without either, every denied
+    // process would leave its denial on a pid for the next owner, so no
+    // denial is written at all.
     let exits_evicted = exit_consumer || (report.exit_tracking && report.exit_precise);
-    if let (Some(sink), false) = (&sink, exits_evicted) {
-        sink.stop_precommit();
-        report.notes.push(
-            "process exits are not tracked, so the exec program no longer \
-             precommits denials; running processes still get them from the \
-             daemon"
-                .to_string(),
-        );
+    if let (Some(sink), Some(engine)) = (&sink, rules) {
+        sink.set_exits_evicted(exits_evicted);
+        if !exits_evicted {
+            report.notes.push(
+                "process exits are not tracked, so no in-kernel denial is \
+                 written; the packet path enforces every rule"
+                    .to_string(),
+            );
+        }
+        // A rule change only signals. The engine calls its observer inline,
+        // from IPC handlers and the flush task while they hold
+        // `lock_mutations`, on async workers; a resync walks /proc and writes
+        // the map, so it runs on the blocking pool, and a burst of changes
+        // costs one or two runs.
+        //
+        // The observer goes in before the first run is asked for. IPC is
+        // already serving, and a rule changed after that run read the rules
+        // but before an observer existed would never reach the kernel.
+        let wanted = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = wanted.clone();
+        engine.set_on_change(Box::new(move || signal.notify_one()));
+        // The first run reconciles what the pins carried over: on the
+        // inherited path `VERDICTS` holds the previous daemon's verdicts,
+        // made under its rules.
+        wanted.notify_one();
+        let weak = std::sync::Arc::downgrade(sink);
+        tasks.push(spawn_coalesced(wanted, move || {
+            weak.upgrade().map(|sink| sink.resync()).is_some()
+        }));
     }
 
     // Denials refused in the kernel never reach NFQUEUE, so this consumer is

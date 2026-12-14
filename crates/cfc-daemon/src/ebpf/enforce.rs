@@ -178,9 +178,10 @@ pub(super) struct VerdictSink {
     /// read and writes afterwards, so two overlapping runs could finish in the
     /// wrong order and leave the older rule set's answers in the kernel.
     resync: Arc<Mutex<()>>,
-    /// Whether the exec program may precommit denials. Cleared for good by
-    /// [`Self::stop_precommit`]; read and written under `exe_rules_on`'s lock.
-    precommit: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether an exit path removes a denial once its process is gone. Until
+    /// [`Self::set_exits_evicted`] says so, neither the daemon nor the exec
+    /// program writes one. Written under `exe_rules_on`'s lock.
+    exits_evicted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl VerdictSink {
@@ -221,7 +222,7 @@ impl VerdictSink {
             exe_rules_on,
             last_compiled: Arc::new(Mutex::new(None)),
             resync: Arc::new(Mutex::new(())),
-            precommit: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            exits_evicted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -251,11 +252,14 @@ impl VerdictSink {
     /// pool through the loader's coalescing task, never on an async worker or
     /// the packet path, and a burst of rule changes costs one or two runs.
     ///
-    /// None of those reads happen while a map lock is held. That is a
-    /// constraint, not an accident: `on_exec` and `on_exit` block on the
-    /// verdict mutex from inside the ring consumers, and a stalled exec ring
-    /// is a dropped record, which is a process with no in-kernel verdict at
-    /// all.
+    /// Only the last check before a deny happens while the map lock is held,
+    /// and the lock is taken per write. That is a constraint, not an accident:
+    /// `on_exec` and `on_exit` block on the verdict mutex from inside the ring
+    /// consumers, and a stalled exec ring is a dropped record, which is a
+    /// process with no in-kernel verdict at all.
+    ///
+    /// Without an exit path that evicts (see [`Self::set_exits_evicted`]) it
+    /// only clears.
     pub(super) fn resync(&self) {
         // One run at a time, so the last run to write is the one that read the
         // newest rules. Not the map lock: the ring consumers never wait on this.
@@ -268,7 +272,10 @@ impl VerdictSink {
         // written by `on_exec` from a fresher view than this run's.
         let started = Instant::now();
         let entries: std::collections::HashSet<u32> = self.map.lock().keys().flatten().collect();
-        let plan = plan_resync(&self.engine, &entries);
+        let evicted = self
+            .exits_evicted
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let plan = plan_resync(&self.engine, &entries, evicted);
         let planned = plan.len();
 
         // Re-date every planned write before the lock. Between the view and
@@ -276,33 +283,32 @@ impl VerdictSink {
         // program, and `on_exec` installs the new program's verdict as soon as
         // it sees the execve. Writing from the old view then overwrites it -
         // a fresh DENY erased, or a stale one left on a program no rule
-        // denies. A pid with no process now still clears: the judged one
-        // exiting in the window only strengthens the judgment.
-        let work: Vec<(u32, bool)> = plan
-            .into_iter()
-            .filter(Planned::still_judged)
-            .map(|p| (p.pid, p.deny))
-            .collect();
+        // denies. A pid with no process now still clears.
+        let work: Vec<Planned> = plan.into_iter().filter(Planned::still_judged).collect();
 
         let mut denied = 0usize;
-        let mut map = self.map.lock();
-        for (pid, deny) in work {
+        for p in work {
+            let mut map = self.map.lock();
             // Checked under the lock `on_exec` writes through, so an exec
             // recorded before this point cannot be overwritten by this run.
-            if self.table.exec_seen_since(pid, started) {
+            if self.table.exec_seen_since(p.pid, started) {
                 continue;
             }
-            let r = if deny {
+            let r = if !p.deny {
+                clear(&mut map, p.pid)
+            } else if still_owned(p.pid, p.judged_at) {
+                // Again under the lock `on_exit` clears under: a process that
+                // exited since the re-dating may already be evicted, and a
+                // deny written now would stay on its pid for the next owner.
                 denied += 1;
-                map.insert(pid, cfc_ebpf_proto::verdict::DENY, 0)
+                map.insert(p.pid, cfc_ebpf_proto::verdict::DENY, 0)
             } else {
-                clear(&mut map, pid)
+                continue;
             };
             if let Err(e) = r {
-                warn!(pid, "verdict resync failed: {e}");
+                warn!(pid = p.pid, "verdict resync failed: {e}");
             }
         }
-        drop(map);
 
         debug!(
             entries = entries.len(),
@@ -362,11 +368,15 @@ impl VerdictSink {
             _ => None,
         };
         let as_process = corrected.as_ref().unwrap_or(proc);
-        let deny = self.engine.denies_process_wide(as_process);
+        let deny = self
+            .exits_evicted
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && self.engine.denies_process_wide(as_process);
         let mut map = self.map.lock();
         // An abstention clears, like in resync: any existing entry for this
         // pid was written for the binary it just exec'd away from, and the
         // packet path decides the ambiguous case with the real hash in hand.
+        // So does a deny while no exit path would remove it.
         //
         // A deny lands only on the process judged. The exit consumer runs on
         // its own task and may already have cleared this pid - a refused
@@ -481,7 +491,9 @@ impl VerdictSink {
         // The gate the exec program reads before hashing anything.
         if let Some(on) = self.exe_rules_on.as_ref() {
             let mut on = on.lock();
-            let allowed = self.precommit.load(std::sync::atomic::Ordering::Relaxed);
+            let allowed = self
+                .exits_evicted
+                .load(std::sync::atomic::Ordering::Relaxed);
             let value: u32 = u32::from(written > 0 && allowed);
             if let Err(e) = on.set(0, value, 0) {
                 warn!("could not update the in-kernel exe-rule gate: {e}");
@@ -494,23 +506,23 @@ impl VerdictSink {
         );
     }
 
-    /// Stops the exec program from precommitting denials, for good.
+    /// Records whether an exit path removes a denial once its process is gone,
+    /// before the first resync runs.
     ///
-    /// For a host where nothing would evict them on exit: the exit program is
-    /// not attached, or it cannot tell a process's death from a thread's and
-    /// the exit consumer that confirms it is not running. A denial the exec
-    /// program wrote there stays on the pid after the process dies, and a
-    /// later process given that pid inherits it. With the gate shut the exec
+    /// Without one (the exit program is not attached, or it cannot tell a
+    /// process's death from a thread's and the exit consumer that confirms it
+    /// is not running) a denial stays on the pid after the process dies, and
+    /// a later process given that pid inherits it. So the daemon then writes
+    /// none, it only clears, and the exec program's gate is shut; the exec
     /// program still clears a pid's entry on exec.
-    pub(super) fn stop_precommit(&self) {
-        let Some(on) = self.exe_rules_on.as_ref() else {
-            return;
-        };
-        let mut on = on.lock();
-        self.precommit
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        if let Err(e) = on.set(0, 0u32, 0) {
-            warn!("could not close the in-kernel exe-rule gate: {e}");
+    pub(super) fn set_exits_evicted(&self, evicted: bool) {
+        let gate = self.exe_rules_on.as_ref().map(|on| on.lock());
+        self.exits_evicted
+            .store(evicted, std::sync::atomic::Ordering::Relaxed);
+        if let (Some(mut on), false) = (gate, evicted) {
+            if let Err(e) = on.set(0, 0u32, 0) {
+                warn!("could not close the in-kernel exe-rule gate: {e}");
+            }
         }
     }
 
@@ -593,14 +605,19 @@ impl Planned {
 
 /// What a resync writes: a deny for every process on the machine that the
 /// rules refuse outright, and a decision for every pid in `entries` (the map's
-/// current keys). Reads /proc and the rules only.
+/// current keys). Reads /proc and the rules only. With `evicted` false no
+/// exit path would remove a deny, so none is planned and entries clear.
 ///
 /// A process the daemon cannot read keeps its entry: only "gone" clears one,
 /// and the exit tracepoint owns eviction for the rest. Anything short of a
 /// process-wide refusal clears, an abstention included: the packet path
 /// decides that flow (and prompts when the identity stays incomplete), as it
 /// does after `on_exec`.
-fn plan_resync(engine: &Engine, entries: &std::collections::HashSet<u32>) -> Vec<Planned> {
+fn plan_resync(
+    engine: &Engine,
+    entries: &std::collections::HashSet<u32>,
+    evicted: bool,
+) -> Vec<Planned> {
     let mut pids = proc_pids();
     pids.extend(entries.iter().copied());
     pids.sort_unstable();
@@ -612,7 +629,7 @@ fn plan_resync(engine: &Engine, entries: &std::collections::HashSet<u32>) -> Vec
         let image = raw_exe(pid);
         match proc_view(pid) {
             Some((view, Some(judged_at))) => {
-                let deny = engine.denies_process_wide(&view);
+                let deny = evicted && engine.denies_process_wide(&view);
                 // Clearing a pid that has no entry is nothing to do.
                 if deny || entries.contains(&pid) {
                     plan.push(Planned {
@@ -1430,9 +1447,15 @@ mod tests {
 
         // Above pid_max on every configuration: no process can hold it.
         let gone = u32::MAX;
-        let plan = plan_resync(&engine_denying(&image), &[gone].into_iter().collect());
+        let engine = engine_denying(&image);
+        let entries = [gone].into_iter().collect();
+        let plan = plan_resync(&engine, &entries, true);
+        // No exit path would remove a deny: none is planned, entries clear.
+        let unevicted = plan_resync(&engine, &entries, false);
         let _ = child.kill();
         let _ = child.wait();
+        assert!(unevicted.iter().all(|p| !p.deny), "{unevicted:?}");
+        assert!(unevicted.iter().any(|p| p.pid == gone));
 
         let mine = plan
             .iter()
