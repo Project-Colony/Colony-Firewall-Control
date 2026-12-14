@@ -11,9 +11,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Default policy shared between the decision engine, the prompt router
-/// and the SIGHUP reload path in `main`. std `RwLock` (not parking_lot):
-/// reads are cheap and uncontended, writes happen only on config reload,
-/// and no new dependency is pulled into the hot path.
+/// and the SIGHUP reload path in `main`. Reads are cheap and uncontended;
+/// writes happen only on config reload.
 pub type SharedPolicy = Arc<std::sync::RwLock<DefaultPolicy>>;
 
 #[derive(Clone)]
@@ -112,20 +111,17 @@ impl Engine {
     /// refusing on its own, which overstates the denial and, worse, keeps doing
     /// it after the daemon is gone.
     ///
-    /// Called from the flush task, which already knows whether anything has
-    /// expired. Reuses the ordinary change path, so the recompute is the same
-    /// one a rule edit triggers - and its "nothing moved" check means a tick
-    /// with no real change still costs no syscalls.
+    /// Called from the flush task once it has seen a deadline pass. Reuses
+    /// the ordinary change path, so the recompute is the same one a rule
+    /// edit triggers.
     ///
     /// The expired rules are also *removed* from the in-memory set here, not
     /// only from sqlite (`purge_expired` handles the rows). Before this
     /// dropped them, the flush task's own is-anything-expired check kept
-    /// finding the same dead rule in the snapshot forever - so one lapsed
-    /// `deny --for 60s` bought a resync (a bpf(2) call per tracked process
-    /// plus a /proc walk of every orphan pid) and a full-table sqlite scan
-    /// every thirty seconds until the daemon restarted. The "still costs no
-    /// syscalls" sentence above was false for the whole time the corpse
-    /// stayed loaded.
+    /// finding the same dead rule forever - so one lapsed `deny --for 60s`
+    /// bought a resync (a bpf(2) call per tracked process plus a /proc walk
+    /// of every orphan pid) and a full-table sqlite scan every thirty
+    /// seconds until the daemon restarted.
     pub fn notify_rules_expired(&self) {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         self.inner
@@ -326,8 +322,8 @@ impl Engine {
     ///
     /// Returns owned paths and evaluates nothing under the lock: the caller
     /// re-enters through `process_wide_action`, which takes its own read lock,
-    /// and nesting reads on a `std::sync::RwLock` can deadlock against a
-    /// waiting writer.
+    /// and nesting reads on the rules lock can deadlock against a waiting
+    /// writer.
     pub fn compilable_exe_paths(&self) -> Option<std::collections::BTreeSet<std::path::PathBuf>> {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let rules = self.inner.rules.read();

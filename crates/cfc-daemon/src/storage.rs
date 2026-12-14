@@ -287,8 +287,8 @@ impl RuleStore {
 
         // "Until restart" and "once" rules must not survive a daemon restart;
         // open() runs at daemon start, so purging here implements that
-        // honestly. Expired timed rules are swept here too (and periodically
-        // by the flush task once wave 2 wires it up).
+        // honestly. Expired timed rules are swept here too, and by the flush
+        // task while the daemon runs.
         let transient = store.purge_transient().context("purging transient rules")?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let expired = store
@@ -533,8 +533,8 @@ impl RuleStore {
     }
 
     /// Deletes `Seconds(n)` rules whose lifetime has elapsed as of
-    /// `now_unix_ms`. Called once at open; wave 2's periodic flush task will
-    /// call it on a timer. Returns the number deleted.
+    /// `now_unix_ms`. Called at open and by the flush task. Returns the
+    /// number deleted.
     pub fn purge_expired(&self, now_unix_ms: i64) -> anyhow::Result<usize> {
         self.purge_where(|rule| rule.is_expired(now_unix_ms))
     }
