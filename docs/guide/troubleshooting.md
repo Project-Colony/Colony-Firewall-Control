@@ -85,7 +85,8 @@ Allow rule exists.
 ## Testing over SSH without locking yourself out
 
 The outbound table cannot refuse a new inbound SSH session. It hooks
-`output` and queues only `ct state new`, and everything `sshd` sends your
+`output` and queues only new connections and those a conntrack helper
+expects, and everything `sshd` sends your
 client is a reply on a connection the client opened, so it is
 `ct state established` and never queued. That holds while the daemon is
 down too. Two things can still cut you off:
@@ -184,10 +185,11 @@ as a dead daemon.
 
 **The fail-open alternative.** If you would rather lose filtering than
 lose the network when the daemon is down, add the `bypass` keyword to the
-final queue rule of a local copy of the snippet (see
+two final queue rules of a local copy of the snippet (see
 [Changing the shipped ruleset](#changing-the-shipped-ruleset)):
 
 ```
+ct state related ct status expected queue num 0 bypass
 ct state new queue num 0 bypass
 ```
 
@@ -330,8 +332,8 @@ installed Colony Firewall app and tray, or from root (sudo cfc ...).
 ```
 
 - **From `cfc`**: run it with `sudo`. A non-root `cfc prompts` still shows
-  prompts and the answer keys, because it cannot know in advance whether the
-  daemon will take its answers. The daemon refuses the first one with this
+  prompts and the answer keys, because the daemon decides whether to take an
+  answer only when one arrives. The daemon refuses the first one with this
   message, `cfc` prints it and only watches from then on. It never counts as
   a connected UI, so `no_ui_action` keeps applying.
 - **"this colony-firewall is not the installed /usr/bin/colony-firewall
@@ -368,15 +370,13 @@ The journal names the caller and the reason for every refusal:
 journalctl -u colony-firewalld -g 'refusing a firewall change'
 ```
 
-## Pause, resume, import or an Allow rule asks for a password, or fails
+## Pause, resume or an Allow rule asks for a password, or fails
 
-Pause, resume and rule import change the whole firewall at once, and an
-Allow rule that names no program lets every program through, so the app and
-tray need an administrator password for them (polkit: every time for pause,
-resume and an Allow that names no program; one password covers a few minutes
-of rule imports). Root (`sudo cfc`) is never
-asked. Rules that name a program, and Deny rules, never ask. What the
-refusals mean:
+Pause and resume change the whole firewall at once, and an Allow rule that
+names no program lets every program through, so the app and tray need an
+administrator password for them, every time (polkit). Neither imports rules;
+use `sudo cfc rules import`. Root (`sudo cfc`) is never asked. Rules that
+name a program, and Deny rules, never ask. What the refusals mean:
 
 - **"authorization dialog dismissed"**: you cancelled it.
 - **"no polkit authentication agent answered in your session"**: nothing in
@@ -472,9 +472,9 @@ first packets of such a connection and judges them like a new flow, in both
 tables; it does not accept them as related traffic. Helpers come from other
 tables: firewalld's `ftp`, `sip` and `tftp` services, an administrator's
 `ct helper set`, or `net.netfilter.nf_conntrack_helper=1` on kernels before
-6.0. With a helper attached, FTP data and SIP media connections need a rule.
-Outbound, the program gets a prompt, or needs a rule that covers the data
-port; inbound, with the inbound table on, they need an inbound rule. While
+6.0. With a helper attached, FTP data and SIP media connections need a rule
+or a prompt answer: outbound, a prompt or a rule that covers the program and
+the data port; inbound, with the inbound table on, an inbound rule. While
 the daemon is down they drop, except outbound loopback ones.
 
 ## Changing the shipped ruleset
@@ -723,8 +723,10 @@ Reject also falls back to a plain drop in these cases:
   The journal shows one WARN, `sending reject response failed`;
 - the flow's address on this host is not one the host holds (read at most
   once a second, so an address added less than a second ago counts as not
-  held), including addresses served only by a local route (AnyIP), and hosts
-  with VRF devices, where local delivery does not go through `lo`;
+  held), including addresses served only by a local route (AnyIP);
+- an outbound refusal on a host with VRF devices, where local delivery goes
+  through the VRF device and not `lo`, so the snippet drops the `0xcfc00002`
+  refusal;
 - an inbound refusal to a link-local peer that addressed one of the host's
   global addresses, or a link-local address held on two interfaces;
 - `127.0.0.1` reached from off the host with `route_localnet`;
@@ -843,8 +845,9 @@ involved; the hit counters show which one answers.
 
 A new enabled Allow whose only scope is a `/0` network (for example
 `--direction in --src-net 0.0.0.0/0`) is refused: it would admit a whole
-address family to or from every program and port. Add a port, a protocol, a
-narrower network, a uid or a program. Deny, Reject and disabled rules are
+address family to or from every program and port. Add a port, a protocol or
+a narrower network; an outbound rule may also name a uid or a program, an
+inbound rule cannot name either. Deny, Reject and disabled rules are
 still accepted, and stored rules keep loading.
 
 A timed rule (one that lasts a number of seconds) leaves the kernel's table
@@ -891,9 +894,9 @@ journalctl -u colony-firewalld -g 'udp attribution ambiguous|attribution budget 
 share the flow's local port (typically `SO_REUSEPORT`). Every UDP socket of
 the packet's uid on that port counts, whatever its bound address or peer,
 because a connected socket can still `sendto()` anywhere and `IP_PKTINFO`
-sets any source address. One program with separate IPv4 and IPv6 sockets on a
-port (avahi, systemd-resolved on 5353) is attributed. Scope a rule on the
-port instead of the program for that traffic.
+sets any local source address. One program with separate IPv4 and IPv6
+sockets on a port (avahi, systemd-resolved on 5353) is attributed. Scope a
+rule on the port instead of the program for that traffic.
 
 ## Journal lines that look worse than they are
 
@@ -908,14 +911,25 @@ port instead of the program for that traffic.
   denial written for a pid could outlive its process. Every rule is still
   enforced, by the packet path.
 
-This one needs action:
-`could not remove stale BPF pins at /sys/fs/bpf/colony-firewall/v<N>`. That
-version's connect programs stay attached beside the new ones and keep
-refusing by a map nothing updates. The daemon lacks `CAP_SYS_ADMIN`, which
-detaching them by link id would need. Stop the daemon, remove
-`/sys/fs/bpf/colony-firewall` as root, and start it again, or reboot.
-`cfc status` shows `in-kernel yes (a previous daemon's pins, not steered by
-this one)` while such pins are attached and this daemon does not steer them.
+## "could not remove stale BPF pins" and other pins left refusing
+
+Two journal errors mean a previous daemon's connect programs are still
+attached and refusing by rules no daemon updates:
+
+- `could not remove stale BPF pins at /sys/fs/bpf/colony-firewall/v<N>`: a
+  daemon that runs the eBPF layer found pins from another eBPF ABI version.
+  That version's programs stay attached beside the new ones. `cfc status`
+  still shows the running daemon's own in-kernel level, not those pins.
+- `could not remove the in-kernel enforcement a previous daemon pinned: ...;
+  it keeps refusing by that daemon's rules`: this daemon does not run the
+  layer (it is off, the object is missing, or it failed to load) and could
+  not remove the pins. `cfc status` shows `in-kernel yes (a previous
+  daemon's pins, not steered by this one)`, as it does under `--dry-run`,
+  which leaves the pins in place.
+
+Detaching the programs by link id would need `CAP_SYS_ADMIN`, which the
+daemon lacks. Stop the daemon, remove `/sys/fs/bpf/colony-firewall` as root,
+and start it again, or reboot.
 
 ## Where things live
 

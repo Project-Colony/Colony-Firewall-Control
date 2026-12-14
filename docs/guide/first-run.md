@@ -157,7 +157,8 @@ interpreter connects (npm, pip) have no bundle entry.
 `bundle add` sends all its new entries in one batch: if the daemon refuses
 one, nothing changes (``bundle `NAME` refused; no rules were changed``).
 `bundle remove --json` prints what it had already removed, with an `error`
-field, when a delete fails, and exits 1.
+field, when a delete fails, and exits non-zero (1 for a refused delete, 3 if
+the rule is already gone, 4 if the daemon cannot be reached).
 
 **3. Give prompts somewhere to go.** On a desktop, launch the GUI:
 
@@ -182,11 +183,11 @@ refuses its first answer (`read-only access: ...`), and it only watches from
 then on. The daemon never counts it as a UI, so `no_ui_action` keeps
 applying.
 
-This does not refuse inbound SSH: the ruleset hooks `output` on
-`ct state new` only, so an inbound SSH session's replies are
-`ct state established` and are never queued. Outbound lookups the login
-itself makes (reverse DNS, LDAP or Kerberos from `sshd`'s PAM stack) are
-new flows and are judged like any other; see
+This does not refuse inbound SSH: the ruleset hooks `output` and queues
+only new connections (and those a conntrack helper expects), so an inbound
+SSH session's replies are `ct state established` and are never queued.
+Outbound lookups the login itself makes (reverse DNS, LDAP or Kerberos from
+`sshd`'s PAM stack) are new flows and are judged like any other; see
 [troubleshooting](troubleshooting.md#testing-over-ssh-without-locking-yourself-out).
 
 **Boot behaviour.** The nft units load independently before the daemon,
@@ -302,8 +303,10 @@ process holding its socket or, failing that, by its uid
 (the live `cfc-app-<id>.service` cgroup that holds a process of that uid). A
 flow with neither, which happens only when the kernel refused uid reporting,
 takes the ordinary path, where a desktop UI cannot see its prompt and
-`no_ui_action` applies. The live feed and the event log show these verdicts
-with source `default`.
+`no_ui_action` applies. The live feed and the event log show the manifest's
+own verdicts (approved peer allowed, any other peer refused, an undecidable
+rule refused) with source `default`; a verdict from a matching CFC rule keeps
+source `rule`.
 
 The initial supported platform is x86_64 Linux with cgroup v2, systemd 262 or
 newer, a working system D-Bus, Bubblewrap 0.13.0 or newer, and libbpf-backed

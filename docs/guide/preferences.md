@@ -19,6 +19,24 @@ change applies at once and is saved at once: there is no Save button.
 With reduced motion on (or effects off), the countdown bar on each prompt is
 replaced by the seconds left, in text.
 
+## Tray notifications
+
+With prompt notifications on, the tray asks the session's notification server
+for its capabilities at startup, and again every 3 seconds until one answers,
+since at login the tray often starts before the notification server. Bubbles
+start once a server that supports actions appears; with one that answers
+without actions, the tray keeps its plain count notification for the rest of
+the run. "Details" on a bubble and "Open Colony Firewall" on the overflow
+bubble open the app window, which lists the prompts still waiting. On servers
+that broadcast button clicks (mako, for one), "Always allow app" and "Block
+app" act once and save no rule; make standing rules in the app window. The
+overflow bubble ("N more connections waiting") closes once every prompt it
+counts is past its deadline. Bubbles still on screen when the connection to
+the daemon drops are closed, and the prompts still pending are shown again
+once it is back. In a bubble's headline, `<`, `>` and `&` in a program name
+are shown as `\u{3c}`, `\u{3e}` and `\u{26}`, so a notification server that
+renders the headline as markup cannot hide part of the name.
+
 ## Where they are saved
 
 One JSON file, written whole through a temporary file and a rename, so a crash
@@ -35,22 +53,6 @@ reads it.
 The tray reads two keys from the same file when it starts, `language` and
 `tray_notifications`; quit it from its menu and start it again after changing
 either. It never writes the file.
-
-With prompt notifications on, the tray asks the session's notification server
-for its capabilities at startup, and again every 3 seconds until one answers,
-since at login it often starts first. Bubbles start once a server that
-supports actions appears; with one that answers without actions, the tray
-keeps its plain count notification for the rest of the run. "Details" on a bubble and
-"Open Colony Firewall" on the overflow bubble open the app window, which
-lists the prompts still waiting. On servers that broadcast button clicks
-(mako, for one), "Always allow app" and "Block app" act once and save no
-rule; make standing rules in the app window. The overflow bubble ("N more
-connections waiting") closes once every prompt it counts is past its
-deadline. Bubbles still on screen when the connection to the daemon drops
-are closed, and the prompts still pending are shown again once it is back.
-In a bubble's headline, `<`, `>` and `&` in a program name are shown as
-`\u{3c}`, `\u{3e}` and `\u{26}`, so a shell that renders the headline as
-markup cannot hide part of the name.
 
 A value that is missing, unknown or of the wrong type falls back to its default
 and the rest of the file is kept, so a file from a newer or older version, or

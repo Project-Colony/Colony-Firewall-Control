@@ -76,7 +76,7 @@ or a daemon connection, so it also works over SSH or in a script.
 | who | read status, rules, logs, live view, prompts | answer prompts, add/edit/delete rules | pause, resume, import rules, Allow rules that name no program |
 |---|---|---|---|
 | root (`sudo cfc`) | yes | yes | yes |
-| the installed Colony Firewall app and tray, run by a `colony-firewall` group member | yes | yes | after an administrator password (polkit; asked for every pause, resume and Allow that names no program, kept a few minutes for rule import) |
+| the installed Colony Firewall app and tray, run by a `colony-firewall` group member | yes | yes | after an administrator password (polkit; asked for every pause, resume and Allow that names no program); neither imports rules (use `sudo cfc rules import`) |
 | any other program of a group member, including `cfc` without sudo | yes | no | no |
 
 The daemon recognises the app and tray by the running image: it must be the

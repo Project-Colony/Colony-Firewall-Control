@@ -152,7 +152,7 @@ It does not validate a resolver transaction, sender or question, so any host
 that answers from port 53 can plant a name. When no confirmed PTR name exists,
 an observed name labels the flow, sent with `dst_host_verified = false`, and
 it never decides a rule. The GUI marks it "(unverified name)" in prompts, the
-live feed and the session statistics; `cfc prompts` and the tray's bubbles say
+live feed and the Stats tab; `cfc prompts` and the tray's bubbles say
 "unverified hostname"; `cfc live` shows the address in its table, and its
 `--json` output carries `dst_host` and `dst_host_verified`. The event log
 (`cfc log`, `ListEvents`) stores confirmed names only. Observed entries keep
@@ -210,8 +210,8 @@ refusal, with up to 1232 bytes of its datagram quoted, to that address.
 
 Reject therefore acts like Deny in these cases:
 
-- hosts with VRF devices, where local delivery goes through the VRF device
-  and not `lo`;
+- an outbound refusal on a host with VRF devices, where local delivery goes
+  through the VRF device and not `lo`;
 - addresses served only by a local route (AnyIP);
 - an address added less than a second ago;
 - an inbound refusal to a link-local peer that addressed one of the host's
@@ -236,17 +236,21 @@ rules that name a program the more specific one still wins, so an
 `allow --exe X --dst-port 443` carves an exception out of `deny --exe X`.
 A `/0` network (`--dst-net 0.0.0.0/0`) does not count as a predicate when
 rules are ranked, and a new enabled Allow scoped only by one (`--direction in
---src-net 0.0.0.0/0`) is refused: add a port, a protocol, a narrower network,
-a uid or a program.
+--src-net 0.0.0.0/0`) is refused: add a port, a protocol or a narrower
+network. An outbound rule may also name a uid or a program; an inbound rule
+cannot name either.
 
 With the eBPF layer up, a program Deny is also enforced in the kernel, where
 `connect()` fails with `EPERM` (see the [architecture](../internals/architecture.md#the-ebpf-layer)).
 A Deny or Reject that names a destination, ranked above it, does not switch
-that off: every flow of the program is refused either way. One rule shape
-does keep the program out of the kernel's table: an Allow pinned to a digest
-and ranked above the Deny (`allow --sha256 H --dst-port 443` above
-`deny --exe X`), because the kernel side has no digest to compare. While the
-daemon runs, the packet path still applies the Deny.
+that off: every flow of the program is refused either way. An Allow that
+names the program and is ranked above the Deny does keep the program out of
+the kernel's table. That covers one that names a destination (the
+`allow --exe X --dst-port 443` exception above), since only the packet path
+can tell which flows it opens. It also covers one pinned to a digest
+(`allow --exe X --sha256 H`), because the kernel side has no digest to
+compare. While the daemon runs, the packet path still applies the Deny to
+every flow the Allow does not cover.
 
 **Watch the hit counter.** `cfc rules list` shows `hits` per rule. A rule
 with zero hits after weeks of use is probably obsolete or wrong.
@@ -419,7 +423,7 @@ Each limit above in more detail, and the ones the table does not list:
   neither proves which process sent a packet. For UDP, every socket of the
   packet's uid on the flow's source port is a candidate sender, whatever its
   bound address or peer (a connected socket can still `sendto()` anywhere,
-  and `IP_PKTINFO` sets any source address), and one process must hold all
+  and `IP_PKTINFO` sets any local source address), and one process must hold all
   of them. A program that sends a datagram and closes its socket before the
   daemon reads the socket tables can still be attributed to another process
   of its user that holds the same port: the closed socket has already left
@@ -439,10 +443,10 @@ Each limit above in more detail, and the ones the table does not list:
   data connection, SIP media, TFTP or PPTP GRE that a helper set up are
   queued and judged like a new flow, in both tables. Helpers come from other
   tables (firewalld's `ftp`, `sip` and `tftp` services, an administrator's
-  `ct helper set`, or `nf_conntrack_helper=1` on kernels before 6.0). With
-  one attached, those connections need a rule or a prompt answer: outbound,
-  one that covers the program and the data port; inbound, with the inbound
-  table on, an inbound rule. While the daemon is down they drop, except
+  `ct helper set`, or `net.netfilter.nf_conntrack_helper=1` on kernels before
+  6.0). With one attached, those connections need a rule or a prompt answer:
+  outbound, one that covers the program and the data port; inbound, with the
+  inbound table on, an inbound rule. While the daemon is down they drop, except
   outbound loopback ones.
 - **Mount namespaces and same-user code**: a process reports its executable
   path as its own mount namespace sees it. When that path names a different
@@ -701,7 +705,8 @@ runs inside the installed app is the app:
   XWayland, and on Wayland compositors that offer the virtual-keyboard
   protocol to every client (Hyprland and sway do; `wtype` uses it). That
   reaches every rule a program-scoped edit can make, not the polkit-guarded
-  ones above, each of which asks for a password every time from the app.
+  ones above: from the app, pause, resume and an Allow for every program ask
+  for a password every time, and the app never imports rules.
   The always-rule keys (Shift+A, Shift+D) must be pressed twice on the same
   card and work only on a prompt that arrived while the window had focus, and
   the verdict keys stay disarmed for a second after the window takes focus or
@@ -796,6 +801,7 @@ policy left in place and an error in the journal.
 | `[pause] default_secs`                             | Restart   |
 | `[ipc] group` / `require_group` / `official_clients` | Restart |
 | `[ebpf] enabled` / `object_path`                   | Restart   |
+| `[dns] reverse_lookups`                            | Restart   |
 
 Rules are not read from the config file at all - they live in the
 database and every change takes effect immediately.
@@ -857,11 +863,11 @@ are not recorded at all.
 
 Both journal sources share journald's per-unit rate limit (by default 10000
 messages per 30 seconds). Refusal lines top out at about 21 a second, about
-630 per 30 seconds, so a refusal flood no longer pushes the mutating-RPC lines
-above out by itself. Other sources still count against the same limit; raise
-`LogRateLimitIntervalSec=`/`LogRateLimitBurst=` in a drop-in for the unit if
-that trail matters more than journal volume. A refusal flood can still fill
-the event writer's 4096-row queue: the rows it drops are counted in the
+630 per 30 seconds, so a refusal flood alone cannot push the mutating-RPC
+lines above past the limit. Other sources still count against the same
+limit; raise `LogRateLimitIntervalSec=`/`LogRateLimitBurst=` in a drop-in
+for the unit if that trail matters more than journal volume. A refusal
+flood can still fill the event writer's 4096-row queue: the rows it drops are counted in the
 `events were not persisted` warning. What reaches the events table is evicted
 oldest first by the row cap below.
 
@@ -963,7 +969,7 @@ Read it before enabling enforcement on a machine you only reach over SSH.
 `[nfqueue] fail_open` must be `false`; `true` is rejected. Queue overflow
 must drop traffic instead of bypassing policy and refusal auditing.
 The nftables `bypass` keyword governs missing listeners; the shipped snippet
-uses it only on the loopback rule (`oifname "lo"`).
+uses it only on the two loopback queue rules (`oifname "lo"`).
 
 ## When something stops working
 
