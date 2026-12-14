@@ -815,7 +815,7 @@ fn print_prompt(ev: &proto::PromptEvent) {
         if ev.process.as_ref().is_some_and(|p| !p.sha256.is_empty()) {
             println!("  binding  allow-always will pin to this binary's sha256");
         } else {
-            println!("  binding  image hash unavailable; persistent allow cannot be saved");
+            println!("  binding  image hash unavailable; an allow for this app cannot be saved");
         }
     }
     if let Some(line) = undecided_line(ev) {

@@ -188,12 +188,18 @@ fn opens_for_every_program(rule: &cfc_core::Rule) -> bool {
     rule.enabled && rule.action == cfc_core::Action::Allow && !rule.scope.names_program()
 }
 
+/// Pins a prompt's Allow to the prompted image when the prompt promised a
+/// hash binding; `Ok(true)` when it did. An Allow that names no program is
+/// not about the image: [`opens_for_every_program`] gates it instead.
 fn bind_prompt_allow(
     rule: &mut cfc_core::Rule,
     binding: &crate::prompts::PromptBinding,
-) -> Result<(), String> {
-    if rule.action != cfc_core::Action::Allow || !binding.hash_expected {
-        return Ok(());
+) -> Result<bool, String> {
+    if rule.action != cfc_core::Action::Allow
+        || !binding.hash_expected
+        || !rule.scope.names_program()
+    {
+        return Ok(false);
     }
     if rule.scope.exe_path != binding.exe || binding.exe.is_none() {
         return Err(
@@ -213,7 +219,7 @@ fn bind_prompt_allow(
         return Err("the persisted Allow hash differs from the prompted image".into());
     }
     rule.scope.exe_sha256 = Some(hash.clone());
-    Ok(())
+    Ok(true)
 }
 
 use cfc_proto::v1::{
@@ -1111,15 +1117,16 @@ impl FirewallService {
             duration_seconds: 0,
         };
         let mut rule = convert::rule_from_pb(&rule_pb)?;
+        // Persist only an explicit mapped target. Checked first, so a
+        // refusal here never costs the user a polkit dialog.
+        let bound = bind_prompt_allow(&mut rule, binding)?;
         // "Customize" in the app can turn the answer into a rule for every
         // program; that needs what UpsertRule needs.
         self.confirm_generic_allow(peer, &rule).await?;
-        // Persist only an explicit mapped target.
-        bind_prompt_allow(&mut rule, binding)?;
         resolve_exe_off_thread(&mut rule.scope)
             .await
             .map_err(|status| status.message().to_string())?;
-        let note = if rule.action == cfc_core::Action::Allow && binding.hash_expected {
+        let note = if bound {
             "the allow is bound to the prompted binary's sha256; a changed file will prompt again"
                 .to_string()
         } else {
