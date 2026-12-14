@@ -603,7 +603,7 @@ pub(super) fn load_and_attach(
     // longer set it, but they go on stripping that value from any socket that
     // carries it, past any restart. Disarm before anything attaches, whatever
     // else comes up. Only on this path: a daemon that does not load the object
-    // leaves the old pins alone until reboot.
+    // removes the old pins instead (`release_stale_pins`).
     enforce::disarm_legacy_fast_allow(&mut bpf);
 
     // --- attach, each independently ------------------------------------

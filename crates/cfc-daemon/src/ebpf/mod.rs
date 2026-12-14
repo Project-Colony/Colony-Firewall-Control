@@ -159,6 +159,10 @@ pub enum NoteLevel {
 /// is what keeps them honest.
 pub const DEFAULT_OBJECT_PATH: &str = "/usr/lib/colony-firewall/cfc-ebpf.o";
 
+/// The directory that holds every CFC pin, whatever its ABI version. Removing
+/// it lifts in-kernel enforcement; the README documents it as the manual way.
+const PIN_ROOT: &str = "/sys/fs/bpf/colony-firewall";
+
 /// Why the ring-0 layer did not fully come up.
 ///
 /// The machine-readable half of a note: [`Report::notes`] says it in prose for
@@ -290,6 +294,10 @@ pub enum Enforcement {
     /// Not attached by *this* daemon because a previous one's pins are still
     /// there and still enforcing. The map is shared, so this daemon steers it.
     Inherited,
+    /// A previous daemon's pins are still attached and refusing, and nothing
+    /// steers them: this daemon does not run the layer, and the pins could
+    /// not be removed, or `--dry-run` left them alone.
+    Unsteered,
 }
 
 impl Enforcement {
@@ -300,18 +308,22 @@ impl Enforcement {
             Self::Process => "process",
             Self::Pinned => "pinned",
             Self::Inherited => "inherited",
+            Self::Unsteered => "unsteered",
         }
     }
 
     /// True when the kernel refuses `connect()` for denied processes, whoever
     /// owns the link.
     pub fn is_live(self) -> bool {
-        matches!(self, Self::Process | Self::Pinned | Self::Inherited)
+        matches!(
+            self,
+            Self::Process | Self::Pinned | Self::Inherited | Self::Unsteered
+        )
     }
 
     /// True when that stays true after this process dies.
     pub fn survives_daemon(self) -> bool {
-        matches!(self, Self::Pinned | Self::Inherited)
+        matches!(self, Self::Pinned | Self::Inherited | Self::Unsteered)
     }
 
     fn from_u8(v: u8) -> Self {
@@ -320,6 +332,7 @@ impl Enforcement {
             2 => Self::Process,
             3 => Self::Pinned,
             4 => Self::Inherited,
+            5 => Self::Unsteered,
             _ => Self::Off,
         }
     }
@@ -331,6 +344,7 @@ impl Enforcement {
             Self::Process => 2,
             Self::Pinned => 3,
             Self::Inherited => 4,
+            Self::Unsteered => 5,
         }
     }
 }
@@ -605,6 +619,52 @@ pub fn flush_legacy_fast_allow_set() {
     }
 }
 
+/// Lifts in-kernel enforcement that a previous daemon pinned under `root` and
+/// this one will not steer, because the layer is off, compiled out, or did not
+/// load.
+///
+/// Left in place, those pins go on refusing by the rules the previous daemon
+/// compiled: the pinned exec program writes `VERDICTS` from its `EXE_RULES`
+/// copy and the pinned connect programs refuse on it, with no prompt and no
+/// log line, and no rule change made here can reach either map. The packet
+/// path applies every current rule, so removing the pins drops no decision
+/// this daemon would make.
+///
+/// `dry_run` touches nothing: a real daemon may be steering those pins. The
+/// report then says they are attached and unsteered rather than `off`, as it
+/// does when the removal fails.
+fn release_stale_pins(root: &std::path::Path, dry_run: bool, report: &mut Report) {
+    if !root.exists() {
+        return;
+    }
+    if dry_run {
+        tracing::warn!(
+            path = %root.display(),
+            "in-kernel enforcement pinned by another daemon is attached; \
+             --dry-run leaves it in place"
+        );
+        report.enforcement = Enforcement::Unsteered;
+        return;
+    }
+    match std::fs::remove_dir_all(root) {
+        Ok(()) => tracing::warn!(
+            path = %root.display(),
+            "removed the in-kernel enforcement a previous daemon pinned: this \
+             daemon does not run the eBPF layer, so nothing would steer it; \
+             the packet path applies the current rules"
+        ),
+        Err(e) => {
+            tracing::error!(
+                path = %root.display(),
+                "could not remove the in-kernel enforcement a previous daemon \
+                 pinned: {e}; it keeps refusing by that daemon's rules until \
+                 the directory is removed or the machine reboots"
+            );
+            report.enforcement = Enforcement::Unsteered;
+        }
+    }
+}
+
 /// Brings the eBPF layer up, as far as it will come up on this host.
 ///
 /// Never returns an error: every failure mode is a note in the [`Report`].
@@ -614,6 +674,10 @@ pub fn flush_legacy_fast_allow_set() {
 /// hand in an instance of its own. Asserting "a failed load did not mark the
 /// table live" against a process-wide `LazyLock` is an assertion about every
 /// other test in the binary as much as about this one.
+///
+/// `dry_run` only decides whether pins a previous daemon left may be removed
+/// (see [`release_stale_pins`]); `main` resolves the mode to off for
+/// `--dry-run` itself.
 pub fn start(
     cfg: &EbpfConfig,
     dns: DnsCache,
@@ -623,23 +687,27 @@ pub fn start(
     #[cfg_attr(not(feature = "ebpf"), allow(unused_variables))] engine: Option<
         crate::decision::Engine,
     >,
+    dry_run: bool,
 ) -> Runtime {
     if cfg.fast_allow || cfg.fast_allow_mark.is_some() {
         tracing::warn!("[ebpf] fast_allow and fast_allow_mark are ignored: Fast Allow was removed because a socket mark cannot prove which process sent a packet; delete them from daemon.toml");
     }
+    let pins = std::path::Path::new(PIN_ROOT);
     if !cfg.enabled.wants_load() {
+        let mut report = Report::inert(
+            cfg.enabled,
+            cfg!(feature = "ebpf"),
+            // Deliberately does not name a cause. `start` is handed an
+            // already-resolved mode and cannot tell `[ebpf] enabled = false`
+            // from `--dry-run` forcing it off, and a note that guesses is
+            // worse than one that does not: it would send someone to edit a
+            // config file that says nothing of the sort. Whoever forced it
+            // says so themselves - see main.rs.
+            "switched off; using sock_diag + /proc only",
+        );
+        release_stale_pins(pins, dry_run, &mut report);
         return Runtime {
-            report: Report::inert(
-                cfg.enabled,
-                cfg!(feature = "ebpf"),
-                // Deliberately does not name a cause. `start` is handed an
-                // already-resolved mode and cannot tell `[ebpf] enabled = false`
-                // from `--dry-run` forcing it off, and a note that guesses is
-                // worse than one that does not: it would send someone to edit a
-                // config file that says nothing of the sort. Whoever forced it
-                // says so themselves - see main.rs.
-                "switched off; using sock_diag + /proc only",
-            ),
+            report,
             #[cfg(feature = "ebpf")]
             _attached: None,
         };
@@ -650,16 +718,16 @@ pub fn start(
         // `dns` and `table` are the loader's inputs; without it they are
         // simply never wired to anything.
         let _ = (dns, table);
-        Runtime {
-            report: Report::inert_because(
-                cfg.enabled,
-                false,
-                Degrade::Unsupported,
-                "[ebpf] enabled = true but this build was compiled with \
-                 --no-default-features, so it has no eBPF support; rebuild \
-                 without that flag (the `ebpf` feature is on by default)",
-            ),
-        }
+        let mut report = Report::inert_because(
+            cfg.enabled,
+            false,
+            Degrade::Unsupported,
+            "[ebpf] enabled = true but this build was compiled with \
+             --no-default-features, so it has no eBPF support; rebuild \
+             without that flag (the `ebpf` feature is on by default)",
+        );
+        release_stale_pins(pins, dry_run, &mut report);
+        Runtime { report }
     };
 
     #[cfg(feature = "ebpf")]
@@ -693,15 +761,19 @@ pub fn start(
                     _attached: Some(attached),
                 }
             }
-            Err(e) => Runtime {
-                report: Report::inert_because(
+            Err(e) => {
+                let mut report = Report::inert_because(
                     cfg.enabled,
                     true,
                     e.degrade,
                     format!("load failed, continuing without it: {:#}", e.source),
-                ),
-                _attached: None,
-            },
+                );
+                release_stale_pins(pins, dry_run, &mut report);
+                Runtime {
+                    report,
+                    _attached: None,
+                }
+            }
         }
     };
 
@@ -720,11 +792,13 @@ mod tests {
             fast_allow: false,
             fast_allow_mark: None,
         };
+        // `dry_run` keeps the test's hands off the host's bpffs.
         let rt = start(
             &cfg,
             DnsCache::new(),
             proc_table::KernelProcTable::new(),
             None,
+            true,
         );
         assert!(!rt.report.any_active());
         assert_eq!(rt.report.mode, EbpfMode::Off);
@@ -757,7 +831,7 @@ mod tests {
         // what *this* load did, and against the process-wide table it would be
         // an assertion about every other test in the binary as well.
         let table = proc_table::KernelProcTable::new();
-        let rt = start(&cfg, DnsCache::new(), table.clone(), None);
+        let rt = start(&cfg, DnsCache::new(), table.clone(), None, true);
         assert_eq!(rt.report.mode, EbpfMode::On);
         assert!(!rt.report.any_active(), "nothing can have attached");
         assert_eq!(rt.report.ring0(), Ring0::Unavailable);
@@ -811,7 +885,7 @@ mod tests {
         );
 
         let table = proc_table::KernelProcTable::new();
-        let rt = start(&cfg, DnsCache::new(), table.clone(), None);
+        let rt = start(&cfg, DnsCache::new(), table.clone(), None, false);
         for note in &rt.report.notes {
             println!("note: {note}");
         }
@@ -949,6 +1023,48 @@ mod tests {
                  look somewhere the package never installs to"
             );
         }
+    }
+
+    /// Pins a previous daemon left go on refusing by its rules, so a daemon
+    /// that will not steer them removes them - except under `--dry-run`,
+    /// which touches nothing and says the pins are unsteered instead.
+    #[test]
+    fn stale_pins_are_removed_unless_this_is_a_dry_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("colony-firewall");
+        let pin = root.join("v4").join("connect4");
+        std::fs::create_dir_all(pin.parent().unwrap()).expect("mkdir");
+        std::fs::write(&pin, b"").expect("pin");
+
+        let mut report = Report::default();
+        release_stale_pins(&root, true, &mut report);
+        assert!(pin.exists(), "--dry-run must leave the pins alone");
+        assert_eq!(report.enforcement, Enforcement::Unsteered);
+
+        // A removal that fails leaves them refusing, and says so.
+        if !nix::unistd::Uid::effective().is_root() {
+            let locked = pin.parent().unwrap();
+            std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o500))
+                .expect("chmod");
+            let mut report = Report::default();
+            release_stale_pins(&root, false, &mut report);
+            std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod back");
+            assert!(pin.exists());
+            assert_eq!(report.enforcement, Enforcement::Unsteered);
+        }
+
+        let mut report = Report::default();
+        release_stale_pins(&root, false, &mut report);
+        assert!(!root.exists(), "the whole pin namespace must go");
+        assert_eq!(report.enforcement, Enforcement::Off);
+
+        // Nothing left: nothing to report.
+        let mut report = Report::default();
+        release_stale_pins(&root, true, &mut report);
+        assert_eq!(report.enforcement, Enforcement::Off);
     }
 
     #[test]

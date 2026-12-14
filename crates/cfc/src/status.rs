@@ -80,6 +80,7 @@ fn enforcement_cell(level: &str) -> String {
     match level {
         "pinned" => "yes (pinned - survives this daemon)".to_string(),
         "inherited" => "yes (inherited from a previous daemon's pins)".to_string(),
+        "unsteered" => "yes (a previous daemon's pins, not steered by this one)".to_string(),
         "process" => "yes (this process only - lifted when it stops)".to_string(),
         "unavailable" => "no (the kernel refused the programs)".to_string(),
         "off" => "no (not enabled, or the object never loaded)".to_string(),

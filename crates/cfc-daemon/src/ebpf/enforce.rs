@@ -84,8 +84,9 @@ const BPF_FS_MAGIC: i64 = 0xcafe_4a11;
 
 /// One directory for all of CFC's pins, so an operator can see and remove the
 /// whole thing in one step. Documented in the README as *the* way to lift
-/// enforcement by hand.
-const PIN_NAMESPACE: &str = "colony-firewall";
+/// enforcement by hand, and removed by `start` when this daemon will not steer
+/// what is in it.
+const PIN_NAMESPACE: &str = super::PIN_ROOT;
 
 /// ELF symbol names, as with the other programs.
 pub(super) const PROG_CONNECT4: &str = "cfc_connect4";
@@ -743,9 +744,7 @@ pub(super) struct EnforceStats {
 
 /// The directory this build pins into.
 pub(super) fn pin_dir() -> PathBuf {
-    Path::new(BPFFS)
-        .join(PIN_NAMESPACE)
-        .join(format!("v{ABI_VERSION}"))
+    Path::new(PIN_NAMESPACE).join(format!("v{ABI_VERSION}"))
 }
 
 /// True when `path` is on a bpffs mount.
@@ -782,9 +781,9 @@ pub(super) fn prepare() -> anyhow::Result<PathBuf> {
             "{BPFFS} is not a bpffs mount (mount -t bpf bpffs {BPFFS})"
         ));
     }
-    let ns = root.join(PIN_NAMESPACE);
-    std::fs::create_dir_all(&ns).with_context(|| format!("creating {}", ns.display()))?;
-    unpin_other_versions(&ns);
+    let ns = Path::new(PIN_NAMESPACE);
+    std::fs::create_dir_all(ns).with_context(|| format!("creating {}", ns.display()))?;
+    unpin_other_versions(ns);
     let dir = pin_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     remove_legacy_pins(&dir);
@@ -1339,7 +1338,7 @@ mod tests {
         // Leave the machine as we found it. The pins are the durable part, so
         // they have to be removed explicitly - that is the feature.
         drop(listener);
-        let _ = std::fs::remove_dir_all(Path::new(BPFFS).join(PIN_NAMESPACE));
+        let _ = std::fs::remove_dir_all(Path::new(PIN_NAMESPACE));
     }
 
     /// The kernel evicts a verdict on process exit, with no daemon alive.
@@ -1374,7 +1373,7 @@ mod tests {
             eprintln!("skipping: no object at {object}, or no /bin/sleep");
             return;
         }
-        let _ = std::fs::remove_dir_all(Path::new(BPFFS).join(PIN_NAMESPACE));
+        let _ = std::fs::remove_dir_all(Path::new(PIN_NAMESPACE));
 
         let (attached, report) = super::super::loader::load_and_attach(
             Path::new(&object),
@@ -1438,7 +1437,7 @@ mod tests {
              recycled pid would inherit it"
         );
 
-        let _ = std::fs::remove_dir_all(Path::new(BPFFS).join(PIN_NAMESPACE));
+        let _ = std::fs::remove_dir_all(Path::new(PIN_NAMESPACE));
     }
 
     /// The other half: a *rule* reaching the kernel by itself.
@@ -1533,7 +1532,7 @@ mod tests {
                 .unwrap_or_default();
             let _ = child.wait();
             drop(attached);
-            let _ = std::fs::remove_dir_all(Path::new(BPFFS).join(PIN_NAMESPACE));
+            let _ = std::fs::remove_dir_all(Path::new(PIN_NAMESPACE));
             line
         };
 

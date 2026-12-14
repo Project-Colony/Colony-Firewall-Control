@@ -244,6 +244,7 @@ async fn run() -> anyhow::Result<()> {
         // direction of the dependency the same as everywhere else: the eBPF
         // layer is handed what it may read, and owns nothing the daemon needs.
         Some(engine.clone()),
+        args.dry_run,
     );
     _ebpf.report.log();
     // Publish it so `cfc status` can say where enforcement lives without anyone
