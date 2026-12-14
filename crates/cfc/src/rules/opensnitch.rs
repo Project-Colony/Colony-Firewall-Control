@@ -178,7 +178,6 @@ fn convert_opensnitch(file: &std::path::Path, osn: OsnRule) -> anyhow::Result<pr
 
     let scope_empty = scope.exe_sha256.is_empty()
         && scope.exe_path.is_empty()
-        && scope.dst_host.is_empty()
         && scope.dst_net.is_empty()
         && !scope.has_dst_port
         && !scope.has_protocol
