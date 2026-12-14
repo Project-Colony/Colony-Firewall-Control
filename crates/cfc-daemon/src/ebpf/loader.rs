@@ -341,6 +341,8 @@ pub(super) fn load_and_attach(
     //
     // aya's `create_pinned_by_name` opens an existing pin when there is one and
     // creates it otherwise, so this is both the first-run and the restart path.
+    // It reuses a pin only when its definition matches the object; a mismatch
+    // fails the load (see the ABI_VERSION bump rule).
     // `DENY_EVENTS` is pinned for a reason worth spelling out, because the
     // first instinct is not to: a ring buffer nobody is draining fills up. It
     // does, and that costs a log line and nothing else - the refusal already

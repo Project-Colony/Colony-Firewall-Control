@@ -91,8 +91,9 @@ pub const ABI_SYMBOL: &str = "CFC_EBPF_ABI_V5";
 ///
 /// Changing a pinned map's type, key or value size, `max_entries` or flags
 /// needs a bump too. aya refuses to reuse a pin whose definition differs, so
-/// without one the load fails while the previous daemon's programs keep
-/// enforcing from maps nothing updates.
+/// without one the first start after an upgrade fails to load, removes the
+/// previous daemon's pins, which detaches its in-kernel enforcement, and runs
+/// without the eBPF layer until the next start.
 pub const ABI_VERSION: u32 = 5;
 
 // The guard behind ABI_SYMBOL. If any of these fires, an event layout moved:

@@ -1304,7 +1304,7 @@ So the program does not guess. Two `.rodata` globals -
 `TASK_REAL_PARENT_OFFSET` and `TASK_TGID_OFFSET` - default to `0`, meaning
 "unresolved", and the program leaves `ppid = 0` in that case. The **loader** is
 expected to read both offsets out of `/sys/kernel/btf/vmlinux` (aya can parse
-BTF) and override them via `EbpfLoader::set_global` before load. That is real
+BTF) and override them via `EbpfLoader::override_global` before load. That is real
 CO-RE, done at load time by the side that can actually do it.
 
 `ppid == 0` is a defined, non-fatal state: userspace treats it as "unknown" and
