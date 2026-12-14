@@ -10,21 +10,8 @@
 //! restored by `Drop`, including on the Ctrl-C path, because the loop
 //! unwinds normally rather than calling `exit` from a signal handler.
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::os::fd::AsRawFd;
-
-/// True when stdin is a terminal, i.e. when single-key input is possible.
-pub fn stdin_is_tty() -> bool {
-    // SAFETY: isatty takes an fd and only reads terminal state.
-    unsafe { libc::isatty(std::io::stdin().as_raw_fd()) == 1 }
-}
-
-/// True when stdout is a terminal, used to decide whether an in-place
-/// countdown (`\r`) is meaningful.
-pub fn stdout_is_tty() -> bool {
-    // SAFETY: as above.
-    unsafe { libc::isatty(std::io::stdout().as_raw_fd()) == 1 }
-}
 
 /// Restores the terminal mode when dropped.
 pub struct RawMode {
@@ -37,7 +24,8 @@ impl RawMode {
     /// terminal, which is a normal case (piped stdin) and not an error.
     pub fn enable() -> std::io::Result<Option<Self>> {
         let fd = std::io::stdin().as_raw_fd();
-        if !stdin_is_tty() {
+        // Single-key input needs a terminal.
+        if !std::io::stdin().is_terminal() {
             return Ok(None);
         }
         // SAFETY: `saved` is fully initialised by tcgetattr before use; the

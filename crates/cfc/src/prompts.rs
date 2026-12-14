@@ -11,7 +11,7 @@ use anyhow::Context;
 use cfc_client::{convert, proto, Client, ClientError, StreamItem};
 use futures::StreamExt;
 use owo_colors::{OwoColorize, Stream::Stdout};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -287,7 +287,8 @@ impl Term {
         Ok(Self {
             keys: tty::spawn_key_reader(),
             line_mode: raw.is_none(),
-            countdown: tty::stdout_is_tty(),
+            // An in-place countdown (`\r`) needs a terminal.
+            countdown: std::io::stdout().is_terminal(),
             raw,
         })
     }
