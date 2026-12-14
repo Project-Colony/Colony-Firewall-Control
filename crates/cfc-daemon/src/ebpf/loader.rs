@@ -770,6 +770,8 @@ pub(super) fn load_and_attach(
         }
     }
 
+    let mut tasks = Vec::new();
+
     // The handle the exec consumer writes verdicts through. Absent when
     // enforcement did not come up, or when the caller has no rule engine to
     // consult (the live tests); in both cases the map simply stays empty and
@@ -779,26 +781,28 @@ pub(super) fn load_and_attach(
             match enforce::VerdictSink::new(&mut bpf, engine.clone(), table.clone()) {
                 Ok(sink) => {
                     let sink = std::sync::Arc::new(sink);
-                    // resync rather than compile_rules alone: on the inherited
-                    // path the pinned map holds the previous daemon's
-                    // verdicts, made under the previous daemon's rules, and
-                    // this is the reconciliation that makes them this
-                    // daemon's. The proc table is empty at this point -
-                    // `set_live` has not run yet - so the live loop no-ops,
-                    // and it is the orphan sweep that reconciles the denials
-                    // the previous daemon left in `VERDICTS`.
+                    // A rule change only signals. The engine calls its
+                    // observer inline, from IPC handlers and the flush task
+                    // while they hold `lock_mutations`, on async workers; a
+                    // resync walks /proc and writes the map, so it runs on
+                    // the blocking pool, and a burst of changes costs one or
+                    // two runs.
                     //
-                    // The observer goes in first. IPC is already serving, and
-                    // a rule changed after this resync read the rules but
-                    // before an observer existed would never reach the kernel.
-                    // An extra resync is harmless; runs are serialized.
+                    // The observer goes in before the first run is asked for.
+                    // IPC is already serving, and a rule changed after that
+                    // run read the rules but before an observer existed would
+                    // never reach the kernel.
+                    let wanted = std::sync::Arc::new(tokio::sync::Notify::new());
+                    let signal = wanted.clone();
+                    engine.set_on_change(Box::new(move || signal.notify_one()));
+                    // The first run reconciles what the pins carried over: on
+                    // the inherited path `VERDICTS` holds the previous
+                    // daemon's verdicts, made under its rules.
+                    wanted.notify_one();
                     let weak = std::sync::Arc::downgrade(&sink);
-                    engine.set_on_change(Box::new(move || {
-                        if let Some(sink) = weak.upgrade() {
-                            sink.resync();
-                        }
+                    tasks.push(spawn_coalesced(wanted, move || {
+                        weak.upgrade().map(|sink| sink.resync()).is_some()
                     }));
-                    sink.resync();
                     Some(sink)
                 }
                 Err(e) => {
@@ -828,7 +832,6 @@ pub(super) fn load_and_attach(
     // Maps are taken *after* attaching, so a failed attach never leaves a
     // consumer reading a buffer nothing writes to.
 
-    let mut tasks = Vec::new();
     if report.exec_tracking {
         let t = table.clone();
         let sink_exec = sink.clone();
@@ -1321,6 +1324,29 @@ fn requeue(queue: &mut Vec<(u32, Option<u64>)>, waiting: Vec<(u32, Option<u64>)>
     queue.drain(..excess);
 }
 
+/// Runs `run` on the blocking pool each time `wanted` is notified, one run at
+/// a time, until `run` returns false.
+///
+/// Notifications that arrive during a run collapse into one more run, which
+/// reads whatever changed last: `Notify` keeps a single permit.
+fn spawn_coalesced<F>(wanted: std::sync::Arc<tokio::sync::Notify>, run: F) -> JoinHandle<()>
+where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    let run = std::sync::Arc::new(run);
+    tokio::spawn(async move {
+        loop {
+            wanted.notified().await;
+            let run = run.clone();
+            match tokio::task::spawn_blocking(move || run()).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => warn!("in-kernel verdict resync did not complete: {e}"),
+            }
+        }
+    })
+}
+
 /// Takes a ring-buffer map out of the object and starts a task that drains it.
 ///
 /// `AsyncFd` is the pattern aya's own docs point at: `RingBuf` implements
@@ -1392,6 +1418,43 @@ fn decode<T: Copy>(bytes: &[u8]) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rule changes signal; the resync they ask for runs off the async
+    /// workers, and a burst of them costs one more run, not one each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resync_requests_coalesce_into_one_more_run() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered) = mpsc::channel::<()>();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let release_rx = parking_lot::Mutex::new(release_rx);
+        let wanted = Arc::new(tokio::sync::Notify::new());
+        let counted = runs.clone();
+        let task = spawn_coalesced(wanted.clone(), move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            entered_tx.send(()).unwrap();
+            release_rx.lock().recv().unwrap();
+            true
+        });
+
+        let wait = Duration::from_secs(5);
+        wanted.notify_one();
+        entered.recv_timeout(wait).expect("the first run");
+        // Five changes while that run is busy...
+        for _ in 0..5 {
+            wanted.notify_one();
+        }
+        release.send(()).unwrap();
+        // ...are one more run, and no third.
+        entered.recv_timeout(wait).expect("one more run");
+        release.send(()).unwrap();
+        assert!(entered.recv_timeout(Duration::from_millis(200)).is_err());
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
 
     #[test]
     fn a_full_exit_queue_keeps_the_newest_candidates() {

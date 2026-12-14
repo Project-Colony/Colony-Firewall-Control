@@ -227,7 +227,7 @@ impl VerdictSink {
         })
     }
 
-    /// Recomputes every live process's verdict.
+    /// Recomputes the verdict of every process on the machine.
     ///
     /// Called when the rule set changes, which is the only event that can
     /// invalidate an entry without the process doing anything. `on_exec` alone
@@ -241,19 +241,23 @@ impl VerdictSink {
     /// rule added for a running process was honoured by NFQUEUE
     /// (`source="rule"`) and the kernel counters never moved.
     ///
-    /// Cost, since it is no longer only map operations: a handful of small
-    /// /proc reads per process - three for the view and one to re-date it
-    /// before the deny write - for every recently-exec'd process and every
-    /// orphan. All of it on whichever thread changed the rules - an IPC
-    /// handler or startup, never the packet path - and only when a human or
-    /// the CLI actually changed something.
+    /// Every pid in /proc is judged, not only the ones the exec tracepoint
+    /// reported. The proc table is empty after every restart and its entries
+    /// expire an hour after exec, so a browser started before the daemon, or
+    /// yesterday, never got the deny a rule added today asks for. Every pid
+    /// already in the map is judged too, so an entry whose process is gone is
+    /// cleared.
+    ///
+    /// Cost: a handful of small /proc reads per process, then one `bpf(2)`
+    /// call per deny and per entry already in the map. It runs on the blocking
+    /// pool through the loader's coalescing task, never on an async worker or
+    /// the packet path, and a burst of rule changes costs one or two runs.
     ///
     /// None of those reads happen while a map lock is held. That is a
     /// constraint, not an accident: `on_exec` and `on_exit` block on the
     /// verdict mutex from inside the ring consumers, and a stalled exec ring
     /// is a dropped record, which is a process with no in-kernel verdict at
-    /// all. The orphan sweep has said so since it was written; the live loop
-    /// inherited the constraint the moment it started reading /proc too.
+    /// all.
     pub(super) fn resync(&self) {
         // One run at a time, so the last run to write is the one that read the
         // newest rules. Not the map lock: the ring consumers never wait on this.
@@ -262,73 +266,34 @@ impl VerdictSink {
         // and it is what survives this daemon.
         self.compile_rules();
 
-        // No early return on an empty live list. There used to be one, and it
-        // was wrong in exactly the state this function's own orphan comment
-        // describes: after a restart the proc table is empty while the pinned
-        // map holds every inherited entry, so the first rule deletion arrived
-        // here, saw nothing live, and left - and the kernel went on refusing a
-        // program no rule denied. When exec tracking is down entirely the
-        // table is empty *forever*, which made that permanent. The live loop
-        // below no-ops on an empty list by itself; the orphan sweep is the
-        // part that must run precisely then.
-        let live = self.table.live_processes(Instant::now());
+        // An exec the consumer records after this instant has its own verdict,
+        // written by `on_exec` from a fresher view than this run's.
+        let started = Instant::now();
+        let entries: std::collections::HashSet<u32> = self.map.lock().keys().flatten().collect();
+        let plan = plan_resync(&self.engine, &entries);
+        let planned = plan.len();
+
+        // Re-date every planned write before the lock. Between the view and
+        // the write a pid can be recycled, or the process can exec another
+        // program, and `on_exec` installs the new program's verdict as soon as
+        // it sees the execve. Writing from the old view then overwrites it -
+        // a fresh DENY erased, or a stale one left on a program no rule
+        // denies. A pid with no process now still clears: the judged one
+        // exiting in the window only strengthens the judgment.
+        let work: Vec<(u32, bool)> = plan
+            .into_iter()
+            .filter(Planned::still_judged)
+            .map(|p| (p.pid, p.deny))
+            .collect();
+
         let mut denied = 0usize;
-
-        // Every /proc read first, and only then the lock.
-        //
-        // Reading under it would be the mistake the orphan sweep below spells
-        // out at length and avoids: `on_exec` and `on_exit` block on this same
-        // mutex from inside the ring consumers, and a stalled exec ring is a
-        // dropped record, which is a process with no in-kernel verdict at all.
-        // This loop used to decide from an in-memory record and could hold the
-        // lock across the whole thing for free; the moment it moved to /proc,
-        // it inherited that constraint.
-        let views: Vec<(u32, Process, Option<u64>)> = live
-            .iter()
-            .filter_map(|proc| {
-                // From /proc, like every other decider - not from the exec
-                // record. The record carries the execve *string*, which is
-                // neither absolute for `./foo` nor resolved through a
-                // symlink, and the uid at exec, which a process that dropped
-                // privileges no longer holds; the orphan sweep below reads
-                // /proc, and two deciders that disagree about one process is
-                // the defect.
-                //
-                // Gone, or /proc unreadable: no fallback to the exec record,
-                // which is the guess this comment exists to refuse. The deny
-                // is left to the exit tracepoint, which owns eviction and can
-                // tell "exited" from "unreadable".
-                proc_view(proc.pid).map(|(view, judged_at)| (proc.pid, view, judged_at))
-            })
-            .collect();
-
-        // Decide, and re-date, before taking the lock.
-        //
-        // The re-dating is not decoration. Between the view and this write a
-        // pid can be recycled, and `on_exec` - which runs on the exec ring's
-        // own task - installs the new owner's verdict as soon as it sees the
-        // execve. Writing from the old view then overwrites a fresh DENY with
-        // whatever the *previous* holder's binary deserved, and the common
-        // shape of that is a `clear`: the refusal the new process had just
-        // earned, erased. The orphan sweep below has carried this guard since
-        // it was written; the live loop collected the start times and then
-        // dropped them on the floor.
-        //
-        // Both the read and the decision happen out here, so the lock covers
-        // map operations and nothing else.
-        let deny_work: Vec<(u32, bool)> = views
-            .iter()
-            .filter(|(pid, _, judged_at)| {
-                // A pid with no start time now, or a different one, is not the
-                // process that was judged. `None` on the judged side means the
-                // process was already gone when it was read.
-                judged_at.is_some() && proc_starttime(*pid) == *judged_at
-            })
-            .map(|(pid, as_process, _)| (*pid, self.engine.denies_process_wide(as_process)))
-            .collect();
-
         let mut map = self.map.lock();
-        for &(pid, deny) in &deny_work {
+        for (pid, deny) in work {
+            // Checked under the lock `on_exec` writes through, so an exec
+            // recorded before this point cannot be overwritten by this run.
+            if self.table.exec_seen_since(pid, started) {
+                continue;
+            }
             let r = if deny {
                 denied += 1;
                 map.insert(pid, cfc_ebpf_proto::verdict::DENY, 0)
@@ -341,88 +306,9 @@ impl VerdictSink {
         }
         drop(map);
 
-        // And the entries the live list does not cover.
-        //
-        // `live_processes` only returns pids the proc table has seen exec
-        // recently; its entries expire on a TTL and are never refreshed. So a
-        // long-running process drops off that list while its verdict stays in
-        // a *pinned* map, and deleting the rule that put it there would never
-        // lift it - the kernel would go on refusing a program the daemon now
-        // allows, which is the one thing this layer must never do.
-        //
-        // Not "a handful": after a restart the proc table is empty while the
-        // pinned map still holds every inherited entry, so the first rule
-        // change makes all of them orphans. The lock is therefore dropped
-        // before the per-pid work - `on_exec` and `on_exit` block on this same
-        // mutex from inside the ring consumers, and a stalled exec ring is a
-        // dropped record, which is a process with no in-kernel verdict.
-        let known: std::collections::HashSet<u32> = live.iter().map(|p| p.pid).collect();
-        let map = self.map.lock();
-        let orphans: Vec<u32> = map
-            .keys()
-            .flatten()
-            .filter(|pid| !known.contains(pid))
-            .collect();
-        drop(map);
-
-        // Each doomed pid carries the start time it was judged at, so the
-        // final pass can tell "still the process I judged" from "the kernel
-        // recycled this pid while I was reading /proc". The window is real:
-        // this loop does per-pid /proc work over a potentially large orphan
-        // set, and on_exec plus the pinned exec program keep writing fresh
-        // verdicts the whole time. Clearing unconditionally at the end erased
-        // a DENY installed for the pid's *new* owner.
-        let mut doomed: Vec<(u32, Option<u64>)> = Vec::new();
-        for pid in orphans {
-            // Evaluate the process as it actually is, not as a stripped-down
-            // guess. Reading the uid matters: `process_wide_action` answers
-            // about the process it is given, and a uid-less one does not match
-            // a uid-scoped allow - so guessing would clear a denial the allow
-            // was never meant to lift, which is the fail-open direction.
-            let Some((proc, judged_at)) = proc_view(pid) else {
-                // Gone. Clear, or a recycled pid inherits its answer.
-                doomed.push((pid, None));
-                continue;
-            };
-            // Anything short of a process-wide refusal clears, an abstention
-            // included: the packet path decides that flow (and prompts when
-            // the identity stays incomplete), as it does after `on_exec`.
-            if !self.engine.denies_process_wide(&proc) {
-                doomed.push((pid, judged_at));
-            }
-        }
-
-        if !doomed.is_empty() {
-            // Re-date every doomed pid *before* the lock. Clear only what was
-            // judged: a process existing NOW with a different start time - or
-            // existing at all where "gone" was judged - is a new owner of a
-            // recycled pid, and its verdict was written by its own exec flow.
-            // A pid that has no process now still clears: the judged one
-            // exiting in the window only strengthens the judgment.
-            //
-            // These reads used to happen inside the loop below, under the
-            // lock. That is the hazard this function documents twice and the
-            // commit that moved the live loop's reads out claimed to have
-            // removed everywhere - and it had missed this one, which is the
-            // pass that runs over the *largest* pid set, every inherited entry
-            // at once after a restart.
-            let clearable: Vec<u32> = doomed
-                .into_iter()
-                .filter(|(pid, judged_at)| {
-                    let now = proc_starttime(*pid);
-                    now.is_none() || now == *judged_at
-                })
-                .map(|(pid, _)| pid)
-                .collect();
-            let mut map = self.map.lock();
-            for pid in clearable {
-                let _ = clear(&mut map, pid);
-            }
-        }
-
         debug!(
-            processes = live.len(),
-            denied, "resynced in-kernel verdicts after a rule change"
+            entries = entries.len(),
+            planned, denied, "resynced in-kernel verdicts after a rule change"
         );
     }
 
@@ -459,8 +345,7 @@ impl VerdictSink {
         // The uid here stays the event's, not a fresh read: at the moment of an
         // execve that *is* the process's uid, and a drop of privileges between
         // the kernel's tracepoint and this consumer is both vanishingly narrow
-        // and re-decided by the next resync, whose live loop reads /proc for
-        // both. Mixing a live path with an event-time uid is worth naming
+        // and re-decided by the next resync, which reads /proc for both. Mixing a live path with an event-time uid is worth naming
         // rather than leaving for a reader to find.
         // When /proc is unreadable, retain the unknown executable supplied by
         // the event consumer. The execve argument cannot attest a mapped image,
@@ -604,6 +489,87 @@ impl VerdictSink {
     }
 }
 
+/// One write a resync means to make, and what it was decided from.
+#[derive(Debug)]
+struct Planned {
+    pid: u32,
+    deny: bool,
+    /// Start time the process was judged at; `None` when it was already gone.
+    judged_at: Option<u64>,
+    /// `/proc/<pid>/exe` as read before the judgment, to notice an exec.
+    image: Option<PathBuf>,
+}
+
+impl Planned {
+    /// Whether the pid still holds the process that was judged: same start
+    /// time (or still none), and no exec into another image since.
+    fn still_judged(&self) -> bool {
+        proc_starttime(self.pid) == self.judged_at
+            && (self.judged_at.is_none() || raw_exe(self.pid) == self.image)
+    }
+}
+
+/// What a resync writes: a deny for every process on the machine that the
+/// rules refuse outright, and a decision for every pid in `entries` (the map's
+/// current keys). Reads /proc and the rules only.
+///
+/// A process the daemon cannot read keeps its entry: only "gone" clears one,
+/// and the exit tracepoint owns eviction for the rest. Anything short of a
+/// process-wide refusal clears, an abstention included: the packet path
+/// decides that flow (and prompts when the identity stays incomplete), as it
+/// does after `on_exec`.
+fn plan_resync(engine: &Engine, entries: &std::collections::HashSet<u32>) -> Vec<Planned> {
+    let mut pids = proc_pids();
+    pids.extend(entries.iter().copied());
+    pids.sort_unstable();
+    pids.dedup();
+
+    let mut plan = Vec::new();
+    for pid in pids {
+        // Before the view, so an exec during it shows up as a changed image.
+        let image = raw_exe(pid);
+        match proc_view(pid) {
+            Some((view, Some(judged_at))) => {
+                let deny = engine.denies_process_wide(&view);
+                // Clearing a pid that has no entry is nothing to do.
+                if deny || entries.contains(&pid) {
+                    plan.push(Planned {
+                        pid,
+                        deny,
+                        judged_at: Some(judged_at),
+                        image,
+                    });
+                }
+            }
+            // Gone, or not readable. Cleared only if still gone when re-dated.
+            _ if entries.contains(&pid) => plan.push(Planned {
+                pid,
+                deny: false,
+                judged_at: None,
+                image: None,
+            }),
+            _ => {}
+        }
+    }
+    plan
+}
+
+/// Every process on the machine: the numeric entries of /proc.
+fn proc_pids() -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .map(|dir| {
+            dir.flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `/proc/<pid>/exe` as the kernel renders it, unprocessed.
+fn raw_exe(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
 /// `/proc/<pid>/exe` as rules match it, with the packet path's identity
 /// checks (`process_resolve`). `None` when the process is gone or its image
 /// cannot be read.
@@ -637,7 +603,7 @@ fn proc_exe(pid: u32) -> Option<std::path::PathBuf> {
 /// Everything a resync decision needs about one pid, read from /proc, plus the
 /// start time the read happened at.
 ///
-/// This is *the* decider for both loops in `resync`. `matches_process` looks at
+/// This is *the* decider for `resync`. `matches_process` looks at
 /// three things - the executable path, its hash, and the uid - so a view built
 /// from the resolved path and the live uid is the whole decision surface; the
 /// hash stays `None` here on purpose: a hash-scoped rule then abstains, the
@@ -696,8 +662,8 @@ fn proc_uid(pid: u32) -> Option<u32> {
 ///
 /// This is the one property of a pid the kernel never recycles within a boot:
 /// two processes may share a pid across time, never a (pid, starttime) pair.
-/// The orphan sweep compares it across its judge-then-clear window so a clear
-/// aimed at one process cannot land on the pid's next owner.
+/// The resync compares it across its judge-then-write window so a write aimed
+/// at one process cannot land on the pid's next owner.
 fn proc_starttime(pid: u32) -> Option<u64> {
     // Same reason as `proc_uid`, and it matters more here: the kernel writes
     // comm unescaped into this file, and every guard built on this function
@@ -1289,6 +1255,130 @@ mod tests {
         ) {
             assert_eq!(exe.as_os_str(), suffixed);
         }
+    }
+
+    /// An engine whose only rule denies `exe` outright.
+    fn engine_denying(exe: &Path) -> Engine {
+        let mut scope = cfc_core::RuleScope::any();
+        scope.exe_path = Some(exe.to_path_buf());
+        let mut rules = cfc_core::RuleSet::default();
+        rules
+            .rules
+            .push(cfc_core::Rule::new("deny-test-image", Action::Deny, scope));
+        Engine::new(
+            rules,
+            Arc::new(std::sync::RwLock::new(crate::config::DefaultPolicy {
+                no_ui_action: Action::Deny,
+                timeout_action: Action::Deny,
+                inbound_action: Action::Deny,
+                prompt_timeout_secs: 10,
+            })),
+        )
+    }
+
+    /// Spawns `program args` and waits until `/proc/<pid>/exe` reads `shown`.
+    fn spawn_showing(
+        program: &Path,
+        args: &[&str],
+        shown: &Path,
+        stdin: std::process::Stdio,
+    ) -> std::process::Child {
+        let mut child = std::process::Command::new(program)
+            .args(args)
+            .stdin(stdin)
+            .spawn()
+            .expect("spawn");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while raw_exe(child.id()).as_deref() != Some(shown) {
+            assert!(Instant::now() < deadline, "{} never ran", shown.display());
+            assert!(child.try_wait().unwrap().is_none(), "exited early");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child
+    }
+
+    /// A process the exec tracepoint never reported (started before this
+    /// daemon, or over an hour ago) still gets the deny a new rule asks for,
+    /// and an entry whose process is gone is planned for clearing.
+    #[test]
+    fn resync_judges_processes_the_exec_table_never_saw() {
+        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = dir.path().join("cfc-resync-probe");
+        std::fs::copy(sleep, &image).expect("copy sleep");
+        let mut child = spawn_showing(&image, &["30"], &image, std::process::Stdio::null());
+
+        // Above pid_max on every configuration: no process can hold it.
+        let gone = u32::MAX;
+        let plan = plan_resync(&engine_denying(&image), &[gone].into_iter().collect());
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let mine = plan
+            .iter()
+            .find(|p| p.pid == child.id())
+            .expect("the running process must be judged");
+        assert!(mine.deny && mine.judged_at.is_some(), "{mine:?}");
+        assert_eq!(
+            plan.iter().filter(|p| p.deny).count(),
+            1,
+            "the rule names this one program"
+        );
+        let stale = plan
+            .iter()
+            .find(|p| p.pid == gone)
+            .expect("an entry is judged");
+        assert!(!stale.deny && stale.judged_at.is_none());
+        assert!(stale.still_judged(), "still gone, so the entry clears");
+    }
+
+    /// A process that execs another program after it was judged is no longer
+    /// the one judged, though its pid and start time are unchanged.
+    #[test]
+    fn an_exec_after_the_judgment_is_noticed() {
+        use std::io::Write as _;
+        let Some(sh) = ["/usr/bin/sh", "/bin/sh"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let shell = std::fs::canonicalize(sh).expect("resolve sh");
+        let mut child = spawn_showing(
+            sh,
+            &["-c", "read _; exec sleep 30"],
+            &shell,
+            std::process::Stdio::piped(),
+        );
+        let pid = child.id();
+        let judged = Planned {
+            pid,
+            deny: true,
+            judged_at: proc_starttime(pid),
+            image: raw_exe(pid),
+        };
+        assert!(judged.still_judged());
+
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while raw_exe(pid) == judged.image && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let still = judged.still_judged();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_ne!(raw_exe(pid), judged.image, "the shell never exec'd");
+        assert!(
+            !still,
+            "the deny judged for the shell must not land on sleep"
+        );
     }
 
     /// A view that cannot be read must not become a guess: both callers turn
