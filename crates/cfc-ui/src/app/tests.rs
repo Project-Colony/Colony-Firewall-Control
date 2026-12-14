@@ -362,6 +362,14 @@ fn a_verdict_that_was_not_applied_leaves_the_prompt_answerable() {
 }
 
 #[test]
+fn a_replayed_prompt_keeps_its_one_card() {
+    let (mut app, _) = App::new(Startup::default());
+    let _ = app.update(Message::PromptEvent(prompt("p", "/usr/bin/curl")));
+    let _ = app.update(Message::PromptEvent(prompt("p", "/usr/bin/curl")));
+    assert_eq!(app.prompts.len(), 1);
+}
+
+#[test]
 fn a_first_prompt_raises_the_window_and_a_burst_does_not() {
     // 0 -> 1 is the interruption worth stealing focus for.
     assert!(should_raise(0, false));

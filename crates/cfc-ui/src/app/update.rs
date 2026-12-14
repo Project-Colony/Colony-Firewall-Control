@@ -166,6 +166,15 @@ impl App {
                 // notifications now - two bubbles per prompt would train
                 // users to ignore them. The GUI shows its card either way.
                 self.stream_trouble = false;
+                // A new stream replays every prompt still pending, and a
+                // reconnect after a failed status poll keeps the old cards.
+                if self
+                    .prompts
+                    .iter()
+                    .any(|card| card.event.prompt_id == ev.prompt_id)
+                {
+                    return Task::none();
+                }
                 // The arming deadline is measured from now, not from the
                 // last tick, which can be two seconds old.
                 self.now_ms = now_ms();
