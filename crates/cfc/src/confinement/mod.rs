@@ -84,8 +84,8 @@ fn payload_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn runtime_kind(uid: u32, mode: u32, directory: bool) -> bool {
-    uid == 0
+fn runtime_kind(owned: bool, mode: u32, directory: bool) -> bool {
+    owned
         && mode & 0o022 == 0
         && mode & libc::S_IFMT
             == if directory {
@@ -178,11 +178,18 @@ fn check_runtime(runtime: &Path, command: &[String]) -> Result<()> {
         "runtime must name its absolute canonical directory"
     );
     sealed_directory(runtime)?;
+    runtime_tree(runtime, command, 0)
+}
+
+/// The runtime's content: `owner`'s sealed directories and regular files,
+/// the empty mount points, and an executable command. `owner` is root
+/// outside tests.
+fn runtime_tree(runtime: &Path, command: &[String], owner: u32) -> Result<()> {
     let mut pending = vec![runtime.to_path_buf()];
     while let Some(path) = pending.pop() {
         let meta = fs::symlink_metadata(&path)?;
         ensure!(
-            runtime_kind(meta.uid(), meta.mode(), meta.is_dir()),
+            runtime_kind(meta.uid() == owner, meta.mode(), meta.is_dir()),
             "runtime must contain only sealed root-owned directories and regular files: {}",
             path.display()
         );
@@ -327,6 +334,22 @@ fn stop(id: &str) -> Result<()> {
     Ok(())
 }
 
+fn peers(mut allow: Vec<IpAddr>) -> Result<Vec<IpAddr>> {
+    allow.sort();
+    allow.dedup();
+    ensure!(
+        allow.len() <= 64,
+        "at most 64 exact peer addresses are supported"
+    );
+    ensure!(
+        allow
+            .iter()
+            .all(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback()),
+        "peer addresses must be unicast and non-loopback"
+    );
+    Ok(allow)
+}
+
 /// Time between two looks at a running tree. Signals end the wait at once.
 const POLL: std::time::Duration = std::time::Duration::from_secs(2);
 /// Consecutive failed checks after which the launcher stops the tree.
@@ -372,24 +395,13 @@ pub(super) async fn run(command: ApplicationsCmd, format: OutputFormat) -> Resul
         }
         ApplicationsCmd::Run {
             runtime,
-            mut allow,
+            allow,
             command,
         } => {
             check_runtime(&runtime, &command)?;
             trusted_binary(Path::new("/usr/bin/bwrap"))?;
             trusted_binary(Path::new("/usr/bin/busctl"))?;
-            allow.sort();
-            allow.dedup();
-            ensure!(
-                allow.len() <= 64,
-                "at most 64 exact peer addresses are supported"
-            );
-            ensure!(
-                allow
-                    .iter()
-                    .all(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback()),
-                "peer addresses must be unicast and non-loopback"
-            );
+            let allow = peers(allow)?;
             let launcher = trusted_binary(&std::env::current_exe()?)?;
             fs::create_dir_all(CONTROL)?;
             sealed_directory(Path::new(CONTROL))?;
@@ -726,18 +738,86 @@ mod tests {
 
     #[test]
     fn runtime_requires_regular_root_sealed_content() {
-        assert!(runtime_kind(0, 0o100755, false));
-        assert!(runtime_kind(0, 0o040755, true));
-        for (uid, mode, directory) in [
-            (1000, 0o100755, false),
-            (0, 0o100775, false),
-            (0, 0o140644, false),
-            (0, 0o010644, false),
-            (0, 0o120777, false),
-            (0, 0o041777, true),
+        assert!(runtime_kind(true, 0o100755, false));
+        assert!(runtime_kind(true, 0o040755, true));
+        for (owned, mode, directory) in [
+            (false, 0o100755, false),
+            (true, 0o100775, false),
+            (true, 0o140644, false),
+            (true, 0o010644, false),
+            (true, 0o120777, false),
+            (true, 0o041777, true),
         ] {
-            assert!(!runtime_kind(uid, mode, directory));
+            assert!(!runtime_kind(owned, mode, directory));
         }
+    }
+
+    // The walk itself, on a real tree owned by the test user instead of root.
+    #[test]
+    fn runtime_tree_walk_accepts_only_a_sealed_tree_with_empty_mount_points() {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        let root = std::env::temp_dir().join(format!("cfc-runtime-{}", uuid::Uuid::new_v4()));
+        for dir in ["", "dev", "proc", "sys", "tmp", "run", "home", "app"] {
+            fs::create_dir(root.join(dir)).unwrap();
+            set(&root.join(dir), 0o755).unwrap();
+        }
+        let program = root.join("app/program");
+        fs::write(&program, b"\x7fELF").unwrap();
+        set(&program, 0o755).unwrap();
+        let owner = unsafe { libc::geteuid() };
+        let command = [String::from("/app/program")];
+        let walk = |command: &[String], owner| runtime_tree(&root, command, owner);
+        assert!(walk(&command, owner).is_ok());
+
+        assert!(walk(&command, owner.wrapping_add(1)).is_err(), "owner");
+        assert!(walk(&[String::from("/app/missing")], owner).is_err());
+        set(&program, 0o644).unwrap();
+        assert!(walk(&command, owner).is_err(), "not executable");
+        set(&program, 0o755).unwrap();
+        set(&root.join("app"), 0o775).unwrap();
+        assert!(walk(&command, owner).is_err(), "group-writable directory");
+        set(&root.join("app"), 0o755).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", root.join("app/alias")).unwrap();
+        assert!(walk(&command, owner).is_err(), "symlink");
+        fs::remove_file(root.join("app/alias")).unwrap();
+        fs::write(root.join("tmp/left"), b"").unwrap();
+        set(&root.join("tmp/left"), 0o644).unwrap();
+        assert!(walk(&command, owner).is_err(), "populated /tmp");
+        fs::remove_file(root.join("tmp/left")).unwrap();
+        fs::remove_dir(root.join("run")).unwrap();
+        assert!(walk(&command, owner).is_err(), "missing /run");
+        fs::create_dir(root.join("run")).unwrap();
+        set(&root.join("run"), 0o755).unwrap();
+        assert!(walk(&command, owner).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn peers_are_deduplicated_bounded_unicast_addresses() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(
+            peers(vec![
+                ip("203.0.113.7"),
+                ip("2001:db8::7"),
+                ip("203.0.113.7")
+            ])
+            .unwrap(),
+            [ip("203.0.113.7"), ip("2001:db8::7")]
+        );
+        for refused in [
+            "0.0.0.0",
+            "::",
+            "224.0.0.251",
+            "ff02::fb",
+            "127.0.0.1",
+            "::1",
+        ] {
+            assert!(peers(vec![ip(refused)]).is_err(), "{refused}");
+        }
+        let many: Vec<_> = (0..65u8).map(|n| IpAddr::from([198, 51, 100, n])).collect();
+        assert!(peers(many[..64].to_vec()).is_ok());
+        assert!(peers(many).is_err());
     }
 
     #[test]

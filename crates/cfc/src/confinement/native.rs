@@ -413,6 +413,121 @@ mod platform {
             assert_ne!(&frame[60..62], &[0, 0]);
         }
 
+        // Every property the gate attests is pinned: changing or dropping any
+        // one of them must refuse the launch.
+        #[test]
+        fn service_attestation_refuses_any_changed_or_missing_property() {
+            let unit = "cfc-app-0123456789abcdef0123456789abcdef.service";
+            let user = "cfc_0123456789abcdef012345678";
+            let exe = fs::read_link("/proc/self/exe").unwrap();
+            let exe = exe.to_str().unwrap();
+            let mut fixture = Map::new();
+            let mut set = |name: &str, kind: &str, data: Value| {
+                fixture.insert(name.to_owned(), json!({ "type": kind, "data": data }));
+            };
+            for (name, value) in [
+                ("Type", "exec"),
+                ("User", user),
+                ("Group", user),
+                ("PAMName", ""),
+                ("RootDirectory", ""),
+                ("RootImage", ""),
+                ("NetworkNamespacePath", ""),
+                ("StandardInput", "null"),
+                ("StandardOutput", "null"),
+                ("StandardError", "journal"),
+                ("KillMode", "control-group"),
+                ("Restart", "no"),
+                ("NotifyAccess", "none"),
+                ("Slice", "system.slice"),
+                ("StandardInputFileDescriptorName", ""),
+                ("StandardOutputFileDescriptorName", ""),
+                ("StandardErrorFileDescriptorName", ""),
+            ] {
+                set(name, "s", json!(value));
+            }
+            set("ControlGroup", "s", json!(format!("/system.slice/{unit}")));
+            for (name, value) in [
+                ("DynamicUser", true),
+                ("NoNewPrivileges", true),
+                ("PrivateNetwork", false),
+            ] {
+                set(name, "b", json!(value));
+            }
+            for name in [
+                "SupplementaryGroups",
+                "ExtraFileDescriptorNames",
+                "PassEnvironment",
+                "Environment",
+            ] {
+                set(name, "as", json!([]));
+            }
+            set("OpenFile", "a(sst)", json!([]));
+            set("EnvironmentFiles", "a(sb)", json!([]));
+            for name in [
+                "ExecStartPre",
+                "ExecStartPost",
+                "ExecReload",
+                "ExecStop",
+                "ExecStopPost",
+            ] {
+                set(name, "a(sasbttttuii)", json!([]));
+            }
+            set("FileDescriptorStoreMax", "u", json!(0));
+            set("NFileDescriptorStore", "u", json!(0));
+            set("UMask", "u", json!(0o77));
+            set("TimeoutStopUSec", "t", json!(5_000_000));
+            set("MainPID", "u", json!(std::process::id()));
+            set(
+                "ExecStartEx",
+                "a(sasasttttuii)",
+                json!([[
+                    exe,
+                    [
+                        exe,
+                        "__cfc_application_gate",
+                        "0123456789abcdef0123456789abcdef"
+                    ],
+                    ["privileged", "no-env-expand"],
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ]]),
+            );
+            assert!(service_properties(&fixture, user, unit).is_ok());
+            for name in fixture.keys() {
+                let mut changed = fixture.clone();
+                let data = &mut changed[name]["data"];
+                *data = match data.take() {
+                    Value::String(s) => json!(format!("{s}x")),
+                    Value::Bool(b) => json!(!b),
+                    Value::Number(n) => json!(n.as_u64().unwrap() + 1),
+                    Value::Array(mut a) => {
+                        a.push(json!("x"));
+                        json!(a)
+                    }
+                    other => panic!("{name}: {other}"),
+                };
+                assert!(service_properties(&changed, user, unit).is_err(), "{name}");
+                let mut missing = fixture.clone();
+                missing.remove(name);
+                assert!(service_properties(&missing, user, unit).is_err(), "{name}");
+            }
+        }
+
+        #[test]
+        fn denial_controls_never_probe_an_allowed_peer() {
+            let defaults = denial_controls(&[]);
+            assert_eq!(defaults[0], "192.0.2.254".parse::<IpAddr>().unwrap());
+            let controls = denial_controls(&defaults);
+            assert_eq!(controls[0], "192.0.2.255".parse::<IpAddr>().unwrap());
+            assert_eq!(controls[1], "2001:db8::ffff".parse::<IpAddr>().unwrap());
+        }
+
         #[test]
         fn accepts_documented_native_gate_tuple_without_extra_commands() {
             let unit = "cfc-app-0123456789abcdef0123456789abcdef.service";
