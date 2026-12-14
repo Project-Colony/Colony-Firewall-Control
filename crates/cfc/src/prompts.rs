@@ -27,7 +27,8 @@ pub struct PromptArgs {
     #[arg(long)]
     pub auto_allow: bool,
 
-    /// Exit after this many prompts. 0 means run until interrupted.
+    /// Exit after this many prompts. A prompt whose answer could not reach
+    /// the daemon does not count. 0 means run until interrupted.
     #[arg(long, default_value_t = 0)]
     pub count: u32,
 }
@@ -463,7 +464,7 @@ pub async fn run(
                 }
             }
             StreamItem::Event(ev) => {
-                let quit = handle_prompt(
+                let handled = handle_prompt(
                     client,
                     &ev,
                     auto,
@@ -473,8 +474,12 @@ pub async fn run(
                     &timeout_action,
                 )
                 .await?;
+                // The daemon never got the answer, so the prompt is not done.
+                if handled == Handled::NotDelivered {
+                    continue;
+                }
                 seen += 1;
-                if quit || (args.count > 0 && seen >= args.count) {
+                if handled == Handled::Quit || (args.count > 0 && seen >= args.count) {
                     break;
                 }
             }
@@ -487,10 +492,24 @@ pub async fn run(
     Ok(())
 }
 
-/// Handles one prompt. Returns true when the user asked to quit.
-///
-/// A refused answer drops `terminal`: the daemon accepts answers only from
-/// root and the official app and tray, so the session goes on watching.
+/// What became of one prompt.
+#[derive(PartialEq, Eq)]
+enum Handled {
+    /// Answered, skipped or only shown.
+    Done,
+    /// The user asked to quit.
+    Quit,
+    /// The answer could not reach the daemon; it does not count toward
+    /// `--count`.
+    NotDelivered,
+}
+
+/// The daemon's refusal of an answer to one prompt it has no delivery record
+/// for, usually because another UI answered it first (`submit_verdict` in
+/// cfc-daemon's ipc/mod.rs). An authorization refusal carries another reason.
+const NOT_DELIVERED_TO_YOU: &str = "this prompt was not delivered to you";
+
+/// Handles one prompt.
 #[allow(clippy::too_many_arguments)]
 async fn handle_prompt(
     client: &mut Client,
@@ -500,28 +519,23 @@ async fn handle_prompt(
     signals: &mut Signals,
     format: OutputFormat,
     timeout_action: &str,
-) -> Result<bool, CliError> {
+) -> Result<Handled, CliError> {
     // Automated modes answer immediately and never persist a rule: an
     // unattended process should not be writing firewall policy.
     if let Some(action) = auto {
-        match submit(client, &ev.prompt_id, action, proto::Duration::Once, None).await {
-            Ok(accepted) => report(ev, action, accepted, format)?,
-            // Every later answer would be refused too.
-            Err(error @ ClientError::Denied(_)) => return Err(error.into()),
-            Err(error) => not_delivered(&error),
-        }
-        return Ok(false);
+        let answer = submit(client, &ev.prompt_id, action, proto::Duration::Once, None).await;
+        return settle(answer, ev, action, format, terminal);
     }
 
     if format.is_json() {
         output::print_ndjson(&to_json(ev, None, None))?;
-        return Ok(false);
+        return Ok(Handled::Done);
     }
 
     let Some(term) = terminal.as_mut() else {
         // No terminal and no --auto-*: show it and let it time out.
         print_prompt(ev);
-        return Ok(false);
+        return Ok(Handled::Done);
     };
 
     term.discard_typeahead();
@@ -541,14 +555,14 @@ async fn handle_prompt(
         Input::Key('a') => proto::Action::Allow,
         Input::Key('d') => proto::Action::Deny,
         Input::Key('r') => proto::Action::Reject,
-        Input::Key('q') | Input::Interrupted | Input::Closed => return Ok(true),
+        Input::Key('q') | Input::Interrupted | Input::Closed => return Ok(Handled::Quit),
         Input::Key(_) => {
             skipped(timeout_action);
-            return Ok(false);
+            return Ok(Handled::Done);
         }
         Input::TimedOut => {
             expired(timeout_action);
-            return Ok(false);
+            return Ok(Handled::Done);
         }
     };
 
@@ -569,14 +583,14 @@ async fn handle_prompt(
         Input::Key('1') => None,
         Input::Key('2') => Some(proto::Duration::UntilRestart),
         Input::Key('3') => Some(proto::Duration::Always),
-        Input::Key('q') | Input::Interrupted | Input::Closed => return Ok(true),
+        Input::Key('q') | Input::Interrupted | Input::Closed => return Ok(Handled::Quit),
         Input::Key(_) => {
             skipped(timeout_action);
-            return Ok(false);
+            return Ok(Handled::Done);
         }
         Input::TimedOut => {
             expired(timeout_action);
-            return Ok(false);
+            return Ok(Handled::Done);
         }
     };
 
@@ -601,12 +615,12 @@ async fn handle_prompt(
                 // Escape, which an arrow key also starts.
                 Input::Key('s') => {
                     skipped(timeout_action);
-                    return Ok(false);
+                    return Ok(Handled::Done);
                 }
-                Input::Key(_) | Input::Interrupted | Input::Closed => return Ok(true),
+                Input::Key(_) | Input::Interrupted | Input::Closed => return Ok(Handled::Quit),
                 Input::TimedOut => {
                     expired(timeout_action);
-                    return Ok(false);
+                    return Ok(Handled::Done);
                 }
             };
             match build_scope(picked, ev.process.as_ref(), ev.connection.as_ref()) {
@@ -623,25 +637,59 @@ async fn handle_prompt(
         }
     };
 
-    match submit(client, &ev.prompt_id, action, duration, scope).await {
+    let answer = submit(client, &ev.prompt_id, action, duration, scope).await;
+    settle(answer, ev, action, format, terminal)
+}
+
+/// Reports what became of a submitted answer.
+///
+/// An authorization refusal means every later answer is refused too: it
+/// turns an interactive session (`terminal` set) into a watcher and ends an
+/// --auto-* one. An answer that could not reach the daemon, for example
+/// while it restarts, is reported and the session goes on; the prompt stream
+/// reconnects by itself.
+fn settle(
+    answer: Result<bool, ClientError>,
+    ev: &proto::PromptEvent,
+    action: proto::Action,
+    format: OutputFormat,
+    terminal: &mut Option<Term>,
+) -> Result<Handled, CliError> {
+    match answer {
         Ok(accepted) => report(ev, action, accepted, format)?,
-        Err(ClientError::Denied(reason)) => {
+        // Refused for this prompt only; the next one may be answered.
+        Err(ClientError::Denied(reason)) if reason == NOT_DELIVERED_TO_YOU => {
+            eprintln!("  refused: {reason}");
+            report(ev, action, false, format)?;
+        }
+        Err(ClientError::Denied(reason)) if terminal.is_some() => {
             println!("  refused: {reason}");
             println!("  this session cannot answer prompts; watching only from now on");
             *terminal = None;
         }
-        Err(error) => not_delivered(&error),
+        Err(error) if error.is_unreachable() => {
+            eprintln!(
+                "  answer not delivered: {}",
+                output::terminal_safe(&error.to_string())
+            );
+            if format.is_json() {
+                output::print_ndjson(&serde_json::json!({
+                    "event": "not_delivered",
+                    "prompt_id": ev.prompt_id,
+                    "error": error.to_string(),
+                }))?;
+            }
+            return Ok(Handled::NotDelivered);
+        }
+        Err(error) if terminal.is_some() => {
+            eprintln!(
+                "  answer failed: {}",
+                output::terminal_safe(&error.to_string())
+            );
+        }
+        Err(error) => return Err(error.into()),
     }
-    Ok(false)
-}
-
-/// An answer that did not reach the daemon, for example while it restarts.
-/// The prompt stream reconnects by itself, so the session goes on.
-fn not_delivered(error: &ClientError) {
-    eprintln!(
-        "  answer not delivered: {}",
-        output::terminal_safe(&error.to_string())
-    );
+    Ok(Handled::Done)
 }
 
 async fn submit(

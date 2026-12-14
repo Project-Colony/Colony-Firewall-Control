@@ -21,6 +21,26 @@ struct Verdict {
     scope: Option<pb::RuleScope>,
 }
 
+impl From<pb::VerdictRequest> for Verdict {
+    fn from(req: pb::VerdictRequest) -> Self {
+        Verdict {
+            prompt_id: req.prompt_id,
+            action: req.action,
+            duration: req.duration,
+            scope: req.persist_scope,
+        }
+    }
+}
+
+/// How the daemon refuses a regular user: `standing` in cfc-daemon's ipc/mod.rs.
+const READ_ONLY: &str = "read-only access: the caller did not seal itself at startup \
+    (an old or modified build; restart the app after an upgrade). Firewall changes are \
+    accepted only from the installed Colony Firewall app and tray, or from root (sudo cfc ...).";
+
+/// How the daemon refuses an answer to a prompt it no longer lists for the
+/// caller, after another UI answered it first: `submit_verdict` in ipc/mod.rs.
+const NOT_DELIVERED: &str = "this prompt was not delivered to you";
+
 #[derive(Default)]
 struct FakeDaemon {
     verdicts: Arc<Mutex<Vec<Verdict>>>,
@@ -35,8 +55,9 @@ struct FakeDaemon {
     /// Answer SubmitVerdict with accepted=false, as when another UI answered
     /// the prompt first.
     verdict_too_late: bool,
-    /// Refuse SubmitVerdict the way the daemon refuses a regular user.
-    verdict_denied: bool,
+    /// Fail SubmitVerdict with this code and message, for one prompt id or
+    /// for every prompt (None).
+    verdict_error: Option<(Option<&'static str>, tonic::Code, &'static str)>,
     /// Prompts sent per subscription, ids 42, 43, ...; 0 means one.
     prompts: u32,
     /// Rule names whose upsert should fail, so a mid-file import failure can be
@@ -119,17 +140,13 @@ impl Firewall for FakeDaemon {
     ) -> Result<Response<pb::VerdictResponse>, Status> {
         let req = req.into_inner();
         let wanted_rule = req.persist_scope.is_some();
-        self.verdicts.lock().unwrap().push(Verdict {
-            prompt_id: req.prompt_id,
-            action: req.action,
-            duration: req.duration,
-            scope: req.persist_scope,
-        });
-        if self.verdict_denied {
-            return Err(Status::permission_denied(
-                "this prompt was not delivered to you",
-            ));
+        if let Some((only, code, message)) = self.verdict_error {
+            if only.is_none_or(|id| id == req.prompt_id) {
+                self.verdicts.lock().unwrap().push(Verdict::from(req));
+                return Err(Status::new(code, message));
+            }
         }
+        self.verdicts.lock().unwrap().push(Verdict::from(req));
         // A real daemon reports the rule separately from the verdict, and can
         // apply one without saving the other.
         let persisted = wanted_rule && !self.rule_persist_fails;
@@ -530,7 +547,7 @@ async fn an_answer_that_lost_the_race_says_nothing_was_applied() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_answer_leaves_the_session_watching() {
     let fake = FakeDaemon {
-        verdict_denied: true,
+        verdict_error: Some((None, tonic::Code::PermissionDenied, READ_ONLY)),
         prompts: 2,
         ..Default::default()
     };
@@ -541,7 +558,7 @@ async fn a_refused_answer_leaves_the_session_watching() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(stdout.contains("not delivered to you"), "{stdout}");
+    assert!(stdout.contains("read-only access"), "{stdout}");
     assert!(stdout.contains("watching only"), "{stdout}");
     // The second prompt is shown, not asked.
     assert!(stdout.contains("prompt 43"), "{stdout}");
@@ -549,12 +566,115 @@ async fn a_refused_answer_leaves_the_session_watching() {
 
     // --auto-* has nothing to fall back to, so it still fails.
     let fake = FakeDaemon {
-        verdict_denied: true,
+        verdict_error: Some((None, tonic::Code::PermissionDenied, READ_ONLY)),
         ..Default::default()
     };
     let (_, out) = run_prompts("denied-auto", fake, &["--auto-deny", "--count", "1"], None).await;
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not delivered to you"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("read-only access"));
+}
+
+// When another UI answers first, the daemon refuses a late answer from an
+// official non-root client as "not delivered to you". That refusal is about
+// one prompt and must not stop the session from answering the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_answered_elsewhere_does_not_stop_the_next_answer() {
+    let fake = FakeDaemon {
+        verdict_error: Some((Some("42"), tonic::Code::PermissionDenied, NOT_DELIVERED)),
+        prompts: 2,
+        ..Default::default()
+    };
+    let (got, out) = run_prompts("lost", fake, &["--count", "2"], Some("a\n1\nd\n1\n")).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("already resolved"), "{stdout}");
+    assert!(!stdout.contains("watching only"), "{stdout}");
+    assert!(stderr.contains(NOT_DELIVERED), "{stderr}");
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1].prompt_id, "43");
+    assert_eq!(got[1].action, pb::Action::Deny as i32);
+
+    let fake = FakeDaemon {
+        verdict_error: Some((Some("42"), tonic::Code::PermissionDenied, NOT_DELIVERED)),
+        prompts: 2,
+        ..Default::default()
+    };
+    let (got, out) = run_prompts(
+        "lost-auto",
+        fake,
+        &["--auto-deny", "--count", "2", "--json"],
+        None,
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(got.len(), 2, "{got:?}");
+    let accepted: Vec<_> = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v.get("verdict").is_some())
+        .map(|v| (v["prompt_id"].clone(), v["accepted"].clone()))
+        .collect();
+    assert_eq!(
+        accepted,
+        [
+            (serde_json::json!("42"), serde_json::json!(false)),
+            (serde_json::json!("43"), serde_json::json!(true)),
+        ],
+        "{stdout}"
+    );
+}
+
+// An answer lost to a daemon restart used to count toward --count, so
+// `--auto-deny --count 1` exited 0 with nothing answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undelivered_auto_answer_does_not_count() {
+    let fake = FakeDaemon {
+        verdict_error: Some((Some("42"), tonic::Code::Unavailable, "restarting")),
+        prompts: 2,
+        ..Default::default()
+    };
+    let (got, out) = run_prompts(
+        "undelivered",
+        fake,
+        &["--auto-deny", "--count", "1", "--json"],
+        None,
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(stderr.contains("answer not delivered"), "{stderr}");
+    assert_eq!(got.len(), 2, "{got:?}");
+    let records: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert!(
+        records
+            .iter()
+            .any(|v| v["event"] == "not_delivered" && v["prompt_id"] == "42"),
+        "{stdout}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|v| v["prompt_id"] == "43" && v["accepted"] == true),
+        "{stdout}"
+    );
+
+    // An error the daemon itself returned still ends an unattended run.
+    let fake = FakeDaemon {
+        verdict_error: Some((None, tonic::Code::Internal, "boom")),
+        ..Default::default()
+    };
+    let (_, out) = run_prompts("failed-auto", fake, &["--auto-deny", "--count", "1"], None).await;
+    assert_eq!(out.status.code(), Some(1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

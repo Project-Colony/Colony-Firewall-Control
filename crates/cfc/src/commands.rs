@@ -80,9 +80,9 @@ enum Command {
     ///
     /// Without a subscriber the daemon applies its no-UI action to every
     /// prompt, so this is how a headless machine gets a say: run it as
-    /// `sudo cfc prompts`. As a regular user it only watches; the daemon
-    /// neither counts it as a UI nor accepts its answers, and the first
-    /// refused answer turns the questions off. An answer that cannot reach
+    /// `sudo cfc prompts`. As a regular user the daemon neither counts it as
+    /// a UI nor accepts its answers: it still asks, and the first refused
+    /// answer turns the session into a watcher. An answer that cannot reach
     /// the daemon, for example during a restart, is reported and the
     /// session goes on.
     ///
