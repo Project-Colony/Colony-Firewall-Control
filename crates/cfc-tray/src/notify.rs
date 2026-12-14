@@ -446,8 +446,24 @@ async fn overflow_until_answered(
 /// answers (see [`model::Notifications`]): subscribing while unable to answer
 /// would make the daemon hold every prompt for the full timeout instead of
 /// applying its no-subscriber fast path.
-pub async fn probe_actions_supported(conn: &zbus::Connection) -> anyhow::Result<bool> {
+///
+/// Only a probe with `may_start` lets D-Bus start the server. The re-probes
+/// run on every poll tick (3 s), and a server that D-Bus can start but that
+/// dies at once (dunst or mako activated without a display) would be
+/// started again each time, all session long.
+pub async fn probe_actions_supported(
+    conn: &zbus::Connection,
+    may_start: bool,
+) -> anyhow::Result<bool> {
     let probe = async {
+        if !may_start
+            && !zbus::fdo::DBusProxy::new(conn)
+                .await?
+                .name_has_owner("org.freedesktop.Notifications".try_into()?)
+                .await?
+        {
+            anyhow::bail!("no notification server is running");
+        }
         let caps: Vec<String> = conn
             .call_method(
                 Some("org.freedesktop.Notifications"),
@@ -514,7 +530,9 @@ pub fn warm_notification_spec_version() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::answers::test_support::{connect, fake_server, private_bus, NotifyArgs};
+    use crate::answers::test_support::{
+        connect, fake_server, private_bus, private_bus_with, NotifyArgs,
+    };
     use zbus::Message;
 
     /// The next call named `member` the fake server got, within 5 s.
@@ -622,12 +640,42 @@ mod tests {
         };
         let tray = connect(&bus).await;
         let mut notifications = model::Notifications::Unknown;
-        assert!(!notifications.learn(probe_actions_supported(&tray).await.ok()));
+        assert!(!notifications.learn(probe_actions_supported(&tray, true).await.ok()));
         assert_eq!(notifications, model::Notifications::Unknown);
 
         let _server = fake_server(&bus, None).await;
-        assert!(notifications.learn(probe_actions_supported(&tray).await.ok()));
+        assert!(notifications.learn(probe_actions_supported(&tray, false).await.ok()));
         assert_eq!(notifications, model::Notifications::Actionable);
+    }
+
+    /// A server that D-Bus can start but that dies at once was started again
+    /// by every re-probe, every 3 s. Here starting it only leaves a file.
+    #[tokio::test]
+    async fn only_the_first_probe_may_start_the_notification_server() {
+        let services = tempfile::tempdir().unwrap();
+        let started = services.path().join("started");
+        std::fs::write(
+            services
+                .path()
+                .join("org.freedesktop.Notifications.service"),
+            format!(
+                "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/bin/sh -c 'touch {}'\n",
+                started.display()
+            ),
+        )
+        .unwrap();
+        let config = format!("<servicedir>{}</servicedir>", services.path().display());
+        let Some(bus) = private_bus_with(&config) else {
+            eprintln!("skipped: dbus-daemon is not available");
+            return;
+        };
+        let tray = connect(&bus).await;
+
+        assert!(probe_actions_supported(&tray, false).await.is_err());
+        assert!(!started.exists(), "a re-probe started the server");
+        // The check above means something only if a probe can start it.
+        assert!(probe_actions_supported(&tray, true).await.is_err());
+        assert!(started.exists(), "the first probe did not start the server");
     }
 
     /// The bubbles of a dropped prompt stream used to stay on screen with

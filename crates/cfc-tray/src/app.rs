@@ -331,14 +331,15 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
     // The first server to answer decides the notification strategy for the
     // rest of the run: per-prompt actionable bubbles when it advertises
     // "actions", else the generic NotifyGate-driven count notification.
-    // Until one answers, the poll ticker asks again: at login the tray can
-    // start before the desktop's notification server, which is often not
-    // D-Bus activatable. With prompt notifications off in Preferences,
-    // neither and no probe: the tray only shows its icon and menu.
+    // Until one answers, the poll ticker asks again, without starting one:
+    // at login the tray can start before the desktop's notification server,
+    // which is often not D-Bus activatable. With prompt notifications off
+    // in Preferences, neither and no probe: the tray only shows its icon
+    // and menu.
     let notify_prompts = prefs.prompt_notifications;
     let mut notifications = Notifications::Unknown;
     if notify_prompts {
-        let probe = probe_actions_supported(&bus).await;
+        let probe = probe_actions_supported(&bus, true).await;
         if let Err(e) = &probe {
             warn!(
                 "querying notification capabilities: {e} - using the generic fallback and asking again"
@@ -373,7 +374,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                     probe_in_flight = true;
                     let (bus, tx) = (bus.clone(), probe_tx.clone());
                     tokio::spawn(async move {
-                        let probe = probe_actions_supported(&bus).await;
+                        let probe = probe_actions_supported(&bus, false).await;
                         if let Err(e) = &probe {
                             debug!("querying notification capabilities again: {e}");
                         }

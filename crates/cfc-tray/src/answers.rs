@@ -283,14 +283,24 @@ pub(crate) mod test_support {
     <allow eavesdrop="true"/>
     <allow own="*"/>
   </policy>
+  @EXTRA@
 </busconfig>
 "#;
 
     pub(crate) fn private_bus() -> Option<Bus> {
+        private_bus_with("")
+    }
+
+    /// A private bus with `extra` added to its config, such as a
+    /// `<servicedir>`.
+    pub(crate) fn private_bus_with(extra: &str) -> Option<Bus> {
         let dir = tempfile::tempdir().ok()?;
         let config = dir.path().join("bus.conf");
         let socket = dir.path().join("bus");
-        std::fs::write(&config, CONFIG.replace("@SOCKET@", socket.to_str()?)).ok()?;
+        let config_text = CONFIG
+            .replace("@SOCKET@", socket.to_str()?)
+            .replace("@EXTRA@", extra);
+        std::fs::write(&config, config_text).ok()?;
         let mut child = Command::new("dbus-daemon")
             .arg(format!("--config-file={}", config.display()))
             .arg("--nofork")
