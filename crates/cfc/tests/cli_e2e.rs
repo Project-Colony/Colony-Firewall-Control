@@ -1276,9 +1276,7 @@ async fn removing_a_bundle_preserves_a_manual_rule_with_the_same_name() {
 // carries the bundle's id. Removing the bundle must not delete that Deny.
 #[tokio::test]
 async fn removing_a_bundle_keeps_its_rule_edited_into_a_deny() {
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest("colony-firewall-bundle\0inbound\0inbound-ssh-lan");
-    let id = uuid::Uuid::from_bytes(digest[..16].try_into().unwrap()).to_string();
+    let id = bundle_rule_id("inbound", "inbound-ssh-lan");
     let dir = std::env::temp_dir().join(format!("cfc-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     let socket = dir.join("cli.sock");
