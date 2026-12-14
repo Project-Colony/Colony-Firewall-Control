@@ -1014,24 +1014,29 @@ impl MappedImage {
         if image_key(&meta) != self.key {
             return None;
         }
-        let confirmed = match path_view(&self.path, &self.key) {
-            PathView::Image => true,
-            // The path cannot be judged here. It describes the host only when
-            // the process renders it in the host's mount namespace.
-            PathView::Hidden => {
-                same_namespace(&link.with_file_name("ns/mnt"), Path::new(host_mount_ns))
-            }
-            PathView::OtherFile => {
-                trace!(path = %self.path.display(), "exe path names another file here");
-                return None;
-            }
-        };
+        let view = path_view(&self.path, &self.key);
+        if view == PathView::OtherFile {
+            trace!(path = %self.path.display(), "exe path names another file here");
+            return None;
+        }
         // A process can run an image from another namespace's mount (through
         // /proc/<pid>/root or a passed descriptor), and the link then reads
-        // that mount's path. So only an image on a mount of the process's own
-        // namespace counts as unlinked.
-        let unlinked =
-            meta.nlink() == 0 && mounted_in(&self.file, &link.with_file_name("mountinfo"));
+        // that mount's path, not one of its own namespace. Read only when a
+        // check below needs it.
+        let own_mount = (view == PathView::Hidden || meta.nlink() == 0)
+            && mounted_in(&self.file, &link.with_file_name("mountinfo"));
+        // A hidden path cannot be judged here. It describes the host only
+        // when the process is in the host's mount namespace and its image is
+        // on one of that namespace's mounts.
+        //
+        // Known cost: a sandboxed systemd service (ProtectSystem, PrivateTmp
+        // and the like give it a mount namespace of its own) that keeps
+        // running its image after a package upgrade fails this check, so its
+        // path-only Allows stop deciding until it restarts.
+        let confirmed = view == PathView::Image
+            || (own_mount
+                && same_namespace(&link.with_file_name("ns/mnt"), Path::new(host_mount_ns)));
+        let unlinked = meta.nlink() == 0 && own_mount;
         if meta.len() > SHA256_MAX_LEN {
             trace!(len = meta.len(), "exe too large to hash; skipping");
         }
@@ -2129,9 +2134,10 @@ mod tests {
     }
 
     #[test]
-    fn a_deleted_image_from_another_namespace_mount_keeps_its_suffix() {
+    fn an_image_from_another_namespace_mount_is_neither_confirmed_nor_stripped() {
         // The process itself stays in this user and mount namespace but runs
-        // bytes a child namespace mounted, through /proc/<child>/root.
+        // bytes a child namespace mounted, through /proc/<child>/root. Its
+        // link reads the child's path, which names nothing here.
         use std::io::{BufRead as _, BufReader};
         use std::process::{Command, Stdio};
         let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
@@ -2167,6 +2173,10 @@ mod tests {
         while fs::read_link(&link).ok().as_deref() != Some(&image) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
+        // Our mount namespace stands in for the host's, which tests cannot
+        // read: the process shares it, but its image is not on its mounts.
+        let link = PathBuf::from(link);
+        let live = MappedImage::open(&link).and_then(|i| i.finish(&link, "/proc/self/ns/mnt"));
         fs::remove_file(&via_child).unwrap();
         let exe = resolve(child.id()).exe;
         let _ = child.kill();
@@ -2174,6 +2184,12 @@ mod tests {
         drop(holder.stdin.take());
         let _ = holder.wait();
 
+        let live = live.expect("the image is readable through /proc");
+        assert_eq!(live.path, image);
+        assert!(
+            !live.confirmed,
+            "a hidden path from another namespace's mount"
+        );
         let mut deleted = image.into_os_string();
         deleted.push(DELETED_SUFFIX);
         assert_eq!(exe.as_os_str(), deleted);
