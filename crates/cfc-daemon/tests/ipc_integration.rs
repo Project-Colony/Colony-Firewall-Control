@@ -1350,11 +1350,18 @@ async fn observed_connections_reach_list_events_through_the_pipeline() {
         .send(blocked)
         .expect("the pipeline is subscribed");
 
-    // The writer batches for a second before it touches sqlite.
-    advance_until("events to be written", Duration::from_secs(1), 10, || {
-        d.event_count() == 2
-    })
-    .await;
+    // The writer batches for a second before it touches sqlite, then commits
+    // on the blocking pool. That is a real thread, which simulated time does
+    // not wait for, so each hop also gives it a few real milliseconds.
+    let deadline = std::time::Instant::now() + SETTLE;
+    while d.event_count() != 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "events were not written within {SETTLE:?}"
+        );
+        jump(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     let events = client
         .list_events(pb::ListEventsRequest::default())
