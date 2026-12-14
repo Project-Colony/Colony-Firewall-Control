@@ -1175,8 +1175,10 @@ pub(super) fn process_group_is_gone(pid: u32) -> bool {
         .map(|task| task.map(|task| task.file_name()))
         .collect::<Result<Vec<_>, _>>()
         .is_ok_and(|names| names.len() == 1 && names[0] == *pid.to_string());
+    // Bytes, decoded lossily, for the reason `read_starttime` gives.
     only_leader
-        && std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        && std::fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            let stat = String::from_utf8_lossy(&stat);
             let state = stat
                 .rsplit_once(')')
                 .and_then(|(_, rest)| rest.split_whitespace().next());

@@ -820,9 +820,13 @@ fn fd_points_at_socket(pid: u32, fd: i32, inode: u64) -> bool {
 /// `pub(crate)` because the eBPF exec consumer captures it too, right after an
 /// exec event arrives, to bind the kernel record to the exact process it
 /// describes (see `crate::ebpf::proc_table`).
+///
+/// Decoded lossily: the kernel writes comm unescaped into this file, and a
+/// strict read answered `None` - "no process" - for every live process whose
+/// name is not UTF-8. U+FFFD cannot add a ')' or a field.
 pub(crate) fn read_starttime(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_starttime(&stat)
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_starttime(&String::from_utf8_lossy(&stat))
 }
 
 /// Field 22 of /proc/{pid}/stat: process start time in clock ticks since

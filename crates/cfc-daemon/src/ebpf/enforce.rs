@@ -730,28 +730,11 @@ fn proc_uid(pid: u32) -> Option<u32> {
         .ok()
 }
 
-/// Start time of a live process (clock ticks since boot, field 22 of
-/// `/proc/<pid>/stat`), or `None` when the process is gone.
-///
-/// This is the one property of a pid the kernel never recycles within a boot:
-/// two processes may share a pid across time, never a (pid, starttime) pair.
-/// The resync compares it across its judge-then-write window so a write aimed
-/// at one process cannot land on the pid's next owner.
+/// Start time of a live process, or `None` when it is gone: the one property
+/// of a pid the kernel never recycles within a boot. Every guard against pid
+/// reuse in this module compares it across a judge-then-write window.
 fn proc_starttime(pid: u32) -> Option<u64> {
-    // Same reason as `proc_uid`, and it matters more here: the kernel writes
-    // comm unescaped into this file, and every guard built on this function
-    // treats `None` as "no process". A program named with non-UTF-8 bytes was
-    // therefore - once the deny pass started filtering on the start time -
-    // never given an in-kernel deny, which is resync's whole job.
-    // Permanently, not transiently.
-    let stat =
-        String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/stat")).ok()?).into_owned();
-    // The comm field is parenthesised and may itself contain spaces and
-    // parentheses, so counting fields from the LEFT miscounts for a process
-    // named, say, ":-) 1 2 3". Everything after the last ')' is fixed-format;
-    // starttime is the 20th field from there (22nd overall).
-    let after = &stat[stat.rfind(')')? + 1..];
-    after.split_whitespace().nth(19)?.parse().ok()
+    crate::process_resolve::read_starttime(pid)
 }
 
 /// Removes `pid`'s entry, treating "there was no entry" as success.
@@ -1261,6 +1244,42 @@ mod tests {
             kernel_matchable(&dir.join("absent")),
             "a path this daemon cannot see is kept"
         );
+    }
+
+    /// A process whose name is not UTF-8 still has a start time. Every guard
+    /// here reads "no start time" as "no process", so such a program never got
+    /// an in-kernel deny.
+    #[test]
+    fn a_process_named_in_bytes_that_are_not_utf8_is_dated() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The kernel names a process after the basename it was exec'd by.
+        let alias = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"cfc-\xff\xfe"));
+        std::os::unix::fs::symlink(sleep, &alias).expect("symlink");
+        let mut child =
+            spawn_retrying(std::process::Command::new(&alias).arg("30")).expect("spawn");
+        let pid = child.id();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let named = loop {
+            let comm = std::fs::read(format!("/proc/{pid}/comm")).unwrap_or_default();
+            if comm.starts_with(b"cfc-\xff") || Instant::now() > deadline {
+                break comm.starts_with(b"cfc-\xff");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let dated = proc_starttime(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(named, "the child never took the alias's name");
+        assert!(dated.is_some());
     }
 
     /// The guard on `on_exec`'s deny: only the process judged, while it runs.
