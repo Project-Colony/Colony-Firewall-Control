@@ -44,16 +44,6 @@ impl PromptArgs {
     }
 }
 
-/// What the user picked for a prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Choice {
-    Answer(proto::Action),
-    /// Let it time out: the daemon applies its configured timeout action.
-    Skip,
-    Quit,
-    Expired,
-}
-
 /// Which flows a persisted rule should cover. Mirrors the GUI's buttons so
 /// the two front-ends create the same rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -540,7 +530,7 @@ async fn handle_prompt(
 
     let label = "answer: [a]llow [d]eny [r]eject [s]kip [q]uit";
     term.announce(label);
-    let choice = match term
+    let action = match term
         .choose(
             signals,
             label,
@@ -549,26 +539,18 @@ async fn handle_prompt(
         )
         .await
     {
-        Input::Key('a') => Choice::Answer(proto::Action::Allow),
-        Input::Key('d') => Choice::Answer(proto::Action::Deny),
-        Input::Key('r') => Choice::Answer(proto::Action::Reject),
-        Input::Key('q') => Choice::Quit,
-        Input::Key(_) => Choice::Skip,
-        Input::TimedOut => Choice::Expired,
-        Input::Interrupted | Input::Closed => Choice::Quit,
-    };
-
-    let action = match choice {
-        Choice::Quit => return Ok(true),
-        Choice::Skip => {
-            println!("  skipped (the daemon will apply {timeout_action} at the deadline)");
+        Input::Key('a') => proto::Action::Allow,
+        Input::Key('d') => proto::Action::Deny,
+        Input::Key('r') => proto::Action::Reject,
+        Input::Key('q') | Input::Interrupted | Input::Closed => return Ok(true),
+        Input::Key(_) => {
+            skipped(timeout_action);
             return Ok(false);
         }
-        Choice::Expired => {
-            println!("  expired (daemon applied {timeout_action})");
+        Input::TimedOut => {
+            expired(timeout_action);
             return Ok(false);
         }
-        Choice::Answer(a) => a,
     };
 
     // Duration. "Once" answers this prompt only and persists nothing: the
@@ -590,11 +572,11 @@ async fn handle_prompt(
         Input::Key('3') => Some(proto::Duration::Always),
         Input::Key('q') | Input::Interrupted | Input::Closed => return Ok(true),
         Input::Key(_) => {
-            println!("  skipped (the daemon will apply {timeout_action} at the deadline)");
+            skipped(timeout_action);
             return Ok(false);
         }
         Input::TimedOut => {
-            println!("  expired (daemon applied {timeout_action})");
+            expired(timeout_action);
             return Ok(false);
         }
     };
@@ -619,12 +601,12 @@ async fn handle_prompt(
                 Input::Key('3') => Scope::Destination,
                 // Escape, which an arrow key also starts.
                 Input::Key('s') => {
-                    println!("  skipped (the daemon will apply {timeout_action} at the deadline)");
+                    skipped(timeout_action);
                     return Ok(false);
                 }
                 Input::Key(_) | Input::Interrupted | Input::Closed => return Ok(true),
                 Input::TimedOut => {
-                    println!("  expired (daemon applied {timeout_action})");
+                    expired(timeout_action);
                     return Ok(false);
                 }
             };
@@ -692,9 +674,17 @@ fn report(
     if accepted {
         println!("  {label} -> {}", ev.prompt_id);
     } else {
-        println!("  expired (daemon applied {timeout_action})");
+        expired(timeout_action);
     }
     Ok(())
+}
+
+fn skipped(timeout_action: &str) {
+    println!("  skipped (the daemon will apply {timeout_action} at the deadline)");
+}
+
+fn expired(timeout_action: &str) {
+    println!("  expired (daemon applied {timeout_action})");
 }
 
 fn print_prompt(ev: &proto::PromptEvent) {
