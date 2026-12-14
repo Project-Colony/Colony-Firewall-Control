@@ -93,6 +93,9 @@ pub struct App {
     /// A Shift verdict key pressed once, waiting for its second press:
     /// `(prompt_id, choice, pressed_at_ms)`. Any other key cancels it.
     pub pending_always: Option<(String, PromptAction, i64)>,
+    /// How many times the window has taken keyboard focus. A card records
+    /// it on arrival; see [`PromptCard::focus_count`].
+    pub focus_count: u32,
     pub status: Option<proto::StatusResponse>,
     pub log: StatusLog,
     pub editor: Option<RuleEditor>,
@@ -144,6 +147,11 @@ pub struct PromptCard {
     /// the daemon confirms, so a verdict that never arrived can be given
     /// again instead of leaving the flow to the timeout default.
     pub submitting: bool,
+    /// [`App::focus_count`] when the card arrived. The Shift verdict keys
+    /// answer it only while the count is unchanged: a card that took focus
+    /// for itself, or that the user came back to, may be answered by keys
+    /// typed for another window, and "AA" or "DD" is ordinary typing.
+    pub focus_count: u32,
 }
 
 impl PromptCard {
@@ -152,6 +160,7 @@ impl PromptCard {
             event,
             armed_at_ms: now_ms.saturating_add(PROMPT_ARM_MS),
             submitting: false,
+            focus_count: 0,
         }
     }
 
@@ -369,6 +378,7 @@ impl App {
             prompts: Vec::new(),
             key_target: None,
             pending_always: None,
+            focus_count: 0,
             status: None,
             log: StatusLog::default(),
             editor: None,

@@ -66,6 +66,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "log_confirm_block_program",
         "press Shift+D again to confirm: {consequence}",
     ),
+    (
+        "log_always_needs_button",
+        "{consequence}: the window took focus after this prompt arrived, so only the card's \
+         button can do that",
+    ),
     ("log_enforcement_paused", "enforcement paused - {resume}"),
     ("log_enforcement_resumed", "enforcement resumed"),
     ("log_pause_failed", "pause failed: {error}"),
@@ -127,7 +132,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "prompts_empty_keys",
         "Keyboard, on the top prompt: A allow once / D block for now; Shift+A twice always \
-         allows this program, Shift+D twice always blocks it.",
+         allows this program, Shift+D twice always blocks it, on a prompt that arrived while \
+         this window had focus.",
     ),
     ("prompt_row_program", "Program"),
     ("prompt_row_path", "Path"),

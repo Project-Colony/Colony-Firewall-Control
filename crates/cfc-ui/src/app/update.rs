@@ -174,7 +174,9 @@ impl App {
                 // the right tab is not an ask, it is a countdown they lose.
                 let raise = self.config.raise_on_prompt
                     && should_raise(self.prompts.len(), self.editor.is_some());
-                self.prompts.push(PromptCard::new(ev, self.now_ms));
+                let mut card = PromptCard::new(ev, self.now_ms);
+                card.focus_count = self.focus_count;
+                self.prompts.push(card);
                 self.sync_key_target();
                 if raise {
                     self.tab = Tab::Prompts;
@@ -347,6 +349,7 @@ impl App {
                 // Focus may have been taken from a window the user was
                 // typing in (a first prompt raises this one).
                 self.now_ms = now_ms();
+                self.focus_count = self.focus_count.wrapping_add(1);
                 self.pending_always = None;
                 self.hold_keys();
                 Task::none()
@@ -747,8 +750,10 @@ impl App {
     /// that matters.
     ///
     /// A verdict that stores a standing rule needs its key pressed twice in
-    /// a row on the same card, `confirming` being the first press. One stray
-    /// Shift+A must not write "always allow" for a program nobody read.
+    /// a row on the same card, `confirming` being the first press, and a
+    /// card that arrived while the window had focus (see
+    /// [`PromptCard::focus_count`]). One stray Shift+A must not write
+    /// "always allow" for a program nobody read.
     fn answer_key_target(
         &mut self,
         choice: PromptAction,
@@ -768,6 +773,7 @@ impl App {
             return Task::none();
         };
         let ev = &card.event;
+        let focused_on_arrival = card.focus_count == self.focus_count;
         let fallback = match choice {
             PromptAction::AllowProgram | PromptAction::AllowOnce => PromptAction::AllowOnce,
             PromptAction::BlockProgram | PromptAction::BlockOnce => PromptAction::BlockOnce,
@@ -779,6 +785,20 @@ impl App {
         };
         let prompt_id = ev.prompt_id.clone();
         if verdict.scope.is_some() {
+            if !focused_on_arrival {
+                let line = t_fmt(
+                    "log_always_needs_button",
+                    &[(
+                        "consequence",
+                        &views::prompts::action_consequence(
+                            choice,
+                            &views::prompts::program_label(ev),
+                        ),
+                    )],
+                );
+                self.log.info(line, self.now_ms);
+                return Task::none();
+            }
             let confirmed = confirming.is_some_and(|(id, first, at)| {
                 id == prompt_id && first == choice && self.now_ms.saturating_sub(at) <= CONFIRM_MS
             });

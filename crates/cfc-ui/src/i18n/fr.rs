@@ -70,6 +70,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "log_confirm_block_program",
         "appuyez à nouveau sur Maj+D pour confirmer : {consequence}",
     ),
+    (
+        "log_always_needs_button",
+        "{consequence} : la fenêtre a pris le focus après l'arrivée de cette demande, seul le \
+         bouton de la carte peut donc le faire",
+    ),
     ("log_enforcement_paused", "filtrage en pause : {resume}"),
     ("log_enforcement_resumed", "filtrage repris"),
     ("log_pause_failed", "échec de la pause : {error}"),
@@ -142,7 +147,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "prompts_empty_keys",
         "Clavier, sur la demande du haut : A autoriser une fois / D bloquer pour l'instant ; \
          Maj+A deux fois pour toujours autoriser ce programme, Maj+D deux fois pour toujours le \
-         bloquer.",
+         bloquer, sur une demande arrivée pendant que cette fenêtre avait le focus.",
     ),
     ("prompt_row_program", "Programme"),
     ("prompt_row_path", "Chemin"),

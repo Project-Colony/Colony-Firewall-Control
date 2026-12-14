@@ -401,6 +401,36 @@ fn an_always_key_needs_a_second_press_on_the_same_card() {
     assert_eq!(app.handle_key(key("a", once)).units(), 1);
 }
 
+/// "AA" typed for another window after a pause must not write an
+/// always rule for a prompt that raised this one.
+#[test]
+fn always_keys_need_a_card_that_arrived_while_the_window_had_focus() {
+    let shift = keyboard::Modifiers::SHIFT;
+    let mut app = app_with_armed_card();
+    let _ = app.update(Message::WindowFocused);
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0);
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0);
+    assert!(!app.prompts[0].submitting);
+    assert!(app.pending_always.is_none());
+    // A one-off answer still works from the keys.
+    assert_eq!(
+        app.handle_key(key("a", keyboard::Modifiers::empty()))
+            .units(),
+        1
+    );
+
+    // A card that arrives once the window has focus takes both.
+    let mut app = app_with_armed_card();
+    let _ = app.update(Message::WindowFocused);
+    app.prompts.clear();
+    let _ = app.update(Message::PromptEvent(prompt("next", "/usr/bin/curl")));
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(app.handle_key(key("A", shift)).units(), 0, "asks first");
+    assert_eq!(app.handle_key(key("A", shift)).units(), 1);
+    assert!(app.prompts[0].submitting);
+}
+
 #[test]
 fn verdict_keys_wait_after_focus_and_while_the_user_types() {
     let once = keyboard::Modifiers::empty();
