@@ -32,7 +32,8 @@ pub const KEY_ALLOW_ONCE: &str = "allow-once";
 pub const KEY_ALLOW: &str = "allow";
 pub const KEY_DENY: &str = "deny";
 pub const KEY_BLOCK: &str = "block";
-/// notify-rust reports dismissal/expiry as this pseudo-action key.
+/// Not a server key: [`crate::answers`] reports a closed bubble, or a wait
+/// that ended with no answer, as this key.
 pub const KEY_CLOSED: &str = "__closed";
 
 /// The pause durations offered by the submenu, as (label key, seconds). `0`
@@ -285,7 +286,7 @@ impl Notifications {
 }
 
 /// A pure description of one actionable prompt notification, mapped 1:1
-/// onto a notify-rust `Notification` by the tray.
+/// onto an [`crate::answers::Bubble`] by the tray.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptNotification {
     /// "<process> wants to connect" - the whole headline, so the bold

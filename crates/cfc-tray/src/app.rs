@@ -74,9 +74,10 @@ async fn poll_once(client: &mut Option<Client>, socket: &Path) -> DaemonView {
 /// Poll, notify if warranted, push the new view into the tray. Returns
 /// `false` when the tray service is gone and the loop should end.
 ///
-/// `generic_notify` gates the count notification: it stays on only when
-/// the notification server cannot do actions, so users never get both a
-/// per-prompt bubble and the generic one for the same prompt.
+/// `generic_notify` gates the count notification: it stays on while no
+/// notification server has answered or the one that did cannot do actions,
+/// so users never get both a per-prompt bubble and the generic one for the
+/// same prompt.
 async fn refresh(
     handle: &ksni::Handle<TrayApp>,
     client: &mut Option<Client>,
@@ -175,7 +176,9 @@ fn open_gui() {
 
 /// Sends the verdict for one answered prompt. Late answers (the daemon
 /// already applied its default) surface as a brief follow-up; a created
-/// block rule gets a brief confirmation. Allow/Deny once succeed silently.
+/// block rule gets a brief confirmation. Allow/Deny once succeed silently,
+/// except when they stand in for a persisted choice whose answer was
+/// broadcast: that gets a brief explanation.
 ///
 /// `addressed` is [`crate::answers::Answer::addressed`]: a broadcast press of
 /// a persisted choice is applied once and saves no rule.

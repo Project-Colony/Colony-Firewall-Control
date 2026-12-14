@@ -18,14 +18,16 @@ use crate::{answers, icon, theme};
 /// binary ("Colony-firewall-tray"), which reads like a process listing.
 pub(crate) const APP_NAME: &str = "Colony Firewall";
 
-/// Themed icon name, used as the app icon. The embedded raster from
-/// [`notification_image`] is attached as well: the theme name only
+/// Themed icon name, used as the app icon. The embedded raster goes in the
+/// `image-data` hint as well ([`answers`] for prompt and overflow bubbles,
+/// [`notification_image`] for the notify-rust ones): the theme name only
 /// resolves once the package has installed the SVG and the desktop's
 /// icon cache has picked it up, and a firewall prompt showing a generic
 /// bell is a prompt the user does not recognise.
 pub(crate) const NOTIFY_ICON: &str = theme::ICON_NAME;
 
-/// The embedded shield, built once and reused by every bubble.
+/// The embedded shield, built once and reused by every notify-rust bubble.
+/// [`answers`] builds the same raster for prompt and overflow bubbles.
 fn notification_image() -> Option<notify_rust::Image> {
     static IMAGE: std::sync::OnceLock<Option<notify_rust::Image>> = std::sync::OnceLock::new();
     IMAGE
@@ -38,7 +40,9 @@ fn notification_image() -> Option<notify_rust::Image> {
         .clone()
 }
 
-/// Applies the shared presentation every Colony bubble uses.
+/// Applies the shared presentation to a notify-rust bubble.
+/// [`answers::Answers::show`] gives prompt and overflow bubbles the same app
+/// name, icon and image.
 fn brand(n: &mut notify_rust::Notification) -> &mut notify_rust::Notification {
     n.appname(APP_NAME).icon(NOTIFY_ICON);
     if let Some(image) = notification_image() {
@@ -72,12 +76,14 @@ const CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// A plain OS thread carries no runtime context, so the nested runtime is
 /// free to exist. Each one is short-lived - a single notification, bounded by
 /// its own timeout - and detached. Only the generic count bubble (at most one
-/// per 30 s) and the brief follow-ups to the user's own clicks use one; prompt
-/// and overflow bubbles go through [`answers`] instead.
+/// per 30 s), the one-time "binary replaced" notice and the brief follow-ups
+/// to the user's own clicks use one; prompt and overflow bubbles go through
+/// [`answers`] instead.
 ///
-/// Related: [`actions_supported`] avoids `notify_rust::get_capabilities` for a
-/// sibling reason. Anything in this crate that calls into notify-rust's
-/// blocking D-Bus path has to answer the same question about where it runs.
+/// Related: [`probe_actions_supported`] avoids
+/// `notify_rust::get_capabilities` for a sibling reason. Anything in this
+/// crate that calls into notify-rust's blocking D-Bus path has to answer the
+/// same question about where it runs.
 fn on_notification_thread<F: FnOnce() + Send + 'static>(f: F) {
     if let Err(e) = std::thread::Builder::new()
         .name("cfc-notify".to_string())
@@ -90,8 +96,9 @@ fn on_notification_thread<F: FnOnce() + Send + 'static>(f: F) {
 }
 
 /// Generic on purpose: GetStatus only carries counts, not which process
-/// or destination is waiting - the GUI has the details. Only shown when
-/// the notification server cannot do actions (see [`crate::app::refresh`]).
+/// or destination is waiting - the GUI has the details. Only shown while
+/// no notification server with actions has answered (see
+/// [`crate::app::refresh`]).
 pub fn notify_pending(count: u64) {
     // notify-rust's show() blocks on D-Bus; keep it off the poll loop.
     on_notification_thread(move || {
@@ -489,24 +496,25 @@ pub async fn probe_actions_supported(
 
 /// Forces notify-rust's `SPEC_VERSION` while no tokio runtime exists.
 ///
-/// This is the difference between a tray that shows prompts and one that
-/// silently shows nothing, and it is worth the paragraph.
+/// This decides whether the bubbles still shown through notify-rust (the
+/// generic count bubble and [`notify_brief`]) appear at all, and it is worth
+/// the paragraph. Prompt and overflow bubbles go through [`answers`] and do
+/// not touch it.
 ///
 /// `SPEC_VERSION` is a `lazy_static` whose initialiser makes a **blocking**
 /// D-Bus call (`get_server_information`). It is dereferenced whenever a
 /// notification carrying image data is built - which is every bubble this tray
-/// shows through notify-rust, because [`brand`] attaches the embedded shield. Under the `zbus`
-/// backend that blocking call constructs a tokio runtime, and constructing one
-/// anywhere a runtime is already entered panics with *"Cannot start a runtime
-/// from within a runtime"*.
+/// shows through notify-rust, because [`brand`] attaches the embedded shield.
+/// Under the `zbus` backend that blocking call constructs a tokio runtime, and
+/// constructing one anywhere a runtime is already entered panics with
+/// *"Cannot start a runtime from within a runtime"*.
 ///
 /// The panic is not the damage. `lazy_static` marks a panicking initialiser as
-/// poisoned, so **every later deref panics too** - and since every bubble
-/// derefs it, the tray never shows another notification for the rest of its
-/// life. It keeps polling, keeps reporting `prompt stream subscribed`, keeps
-/// receiving prompts, and stays completely silent. That is exactly how it was
-/// found: on a live daemon, prompts arriving and timing out unanswered with no
-/// bubble ever reaching the screen.
+/// poisoned, so **every later deref panics too** - and since every notify-rust
+/// bubble derefs it, the tray never shows another one for the rest of its
+/// life. When prompt bubbles still went through notify-rust, that is exactly
+/// how it was found: on a live daemon, prompts arriving and timing out
+/// unanswered with no bubble ever reaching the screen.
 ///
 /// Touching it here, from `main` before the runtime is built, makes the one
 /// blocking call on a thread that has no runtime to nest inside. Every later
