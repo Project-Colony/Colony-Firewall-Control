@@ -316,7 +316,7 @@ pub fn prompt_notification(ev: &proto::PromptEvent, now_unix_ms: i64) -> PromptN
         Some(p) => cfc_client::convert::process_display(p),
         None => t("notify_unknown_process").to_string(),
     };
-    let summary = t_fmt("notify_wants_to_connect", &[("name", &name)]);
+    let summary = t_fmt("notify_wants_to_connect", &[("name", &summary_safe(&name))]);
     let target = match ev.connection.as_ref() {
         Some(c) => {
             let ip = if c.dst_ip.is_empty() {
@@ -523,8 +523,8 @@ fn exe_display_name(exe: &str) -> String {
 /// The freedesktop spec lets a server that advertises `body-markup` read
 /// the body as a subset of HTML, and dunst and mako parse full Pango markup:
 /// a path segment like `<span alpha='1'>` hid the rest of the path right
-/// above "Always allow app". The summary is plain text by the spec and is
-/// left alone.
+/// above "Always allow app". The summary is plain text by the spec and gets
+/// [`summary_safe`] instead.
 ///
 /// ponytail: escaped whether or not the server advertises `body-markup`, so
 /// a server without it shows `&amp;` for a literal `&`. Only names that
@@ -533,6 +533,26 @@ pub fn body_markup(body: &str) -> String {
     body.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// Writes `<`, `>` and `&` in a program name as `\u{..}` escapes, the form
+/// [`cfc_client::convert::display_safe`] uses.
+///
+/// The summary is plain text by the spec, but some shells render it as rich
+/// text anyway (a Qt `Text` in its default AutoText format does), so a
+/// program named `firefox<span style="font-size:0px">-x` could hide part of
+/// its name there. Markup escaping would show a literal `&lt;` on every server
+/// that follows the spec; this form reads the same on both.
+fn summary_safe(name: &str) -> String {
+    let mut safe = String::with_capacity(name.len());
+    for character in name.chars() {
+        if matches!(character, '<' | '>' | '&') {
+            safe.extend(character.escape_unicode());
+        } else {
+            safe.push(character);
+        }
+    }
+    safe
 }
 
 /// One actionable prompt bubble the tray counts against
@@ -1072,6 +1092,27 @@ mod tests {
         );
         let n = prompt_notification(&prompt_event("/tmp/\u{202e}fdp.sh", "", "1.2.3.4", 0), 0);
         assert!(n.summary.is_ascii() && n.body.is_ascii(), "{}", n.body);
+    }
+
+    #[test]
+    fn the_summary_carries_no_markup_from_the_program_name() {
+        let n = prompt_notification(
+            &prompt_event(
+                "/home/u/firefox<span style=\"font-size:0px\">-x",
+                "",
+                "1.2.3.4",
+                0,
+            ),
+            0,
+        );
+        assert_eq!(
+            n.summary,
+            "firefox\\u{3c}span style=\"font-size:0px\"\\u{3e}-x wants to connect"
+        );
+        let n = prompt_notification(&prompt_event("/opt/AT&T/sync", "", "1.2.3.4", 0), 0);
+        assert_eq!(n.summary, "sync wants to connect");
+        let n = prompt_notification(&prompt_event("/opt/x/AT&#8238;T", "", "1.2.3.4", 0), 0);
+        assert!(!n.summary.contains('&'), "{}", n.summary);
     }
 
     #[test]
