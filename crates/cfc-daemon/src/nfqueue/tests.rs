@@ -136,6 +136,7 @@ impl HostCache for StubDns {
 
 const NO_META: PacketMeta = PacketMeta {
     uid: None,
+    uid_reported: false,
     gid: None,
     direction: Direction::Outbound,
     loopback: false,
@@ -144,6 +145,7 @@ const NO_META: PacketMeta = PacketMeta {
 /// The same, for a packet the kernel queued from the input hook.
 const INBOUND_META: PacketMeta = PacketMeta {
     uid: None,
+    uid_reported: false,
     gid: None,
     direction: Direction::Inbound,
     loopback: false,
@@ -471,6 +473,44 @@ fn an_outbound_flow_still_resolves_its_process() {
 
 /// Only `LOCAL_OUT` is outbound. An unexpected hook must land on the
 /// inbound side, because that is the side that cannot end in Allow.
+/// A packet the kernel sent without NFQA_UID, while uid reporting is
+/// on, comes from a kernel socket. The attribution walk cannot find a
+/// fileless socket, so it is not started.
+#[test]
+fn a_kernel_socket_does_not_pay_for_socket_attribution() {
+    let env = TestEnv::new(vec![], dp_deny());
+    let meta = PacketMeta {
+        uid_reported: true,
+        ..NO_META
+    };
+    match env.handle(&tcp_packet(443), &meta) {
+        PacketOutcome::Prompt {
+            process,
+            connection,
+            ..
+        } => {
+            assert!(!process.exe_is_known());
+            assert_eq!(process.uid, None);
+            assert_eq!(connection.uid, None);
+        }
+        other => panic!("expected a prompt, got {other:?}"),
+    }
+    assert_eq!(env.resolver.socket_lookups.load(Ordering::Relaxed), 0);
+
+    // A reported owner still gets the lookup.
+    let owned = PacketMeta {
+        uid: Some(1000),
+        ..meta
+    };
+    let _ = env.handle(&tcp_packet(443), &owned);
+    assert_eq!(env.resolver.socket_lookups.load(Ordering::Relaxed), 1);
+
+    // So does every packet when the kernel never agreed to report owners:
+    // the walk is then the only attribution left.
+    let _ = env.handle(&tcp_packet(443), &NO_META);
+    assert_eq!(env.resolver.socket_lookups.load(Ordering::Relaxed), 2);
+}
+
 #[test]
 fn an_unexpected_hook_is_treated_as_inbound_not_outbound() {
     assert_eq!(direction_for_hook(NF_INET_LOCAL_OUT), Direction::Outbound);
@@ -1217,6 +1257,7 @@ impl LoopHarness {
                 log: log.clone(),
             },
             loopback_ifindex: 1,
+            uid_reported: false,
             engine: Engine::new(RuleSet { rules }, Arc::new(std::sync::RwLock::new(policy))),
             rejecter: Rejecter::open(),
             prompt_tx,

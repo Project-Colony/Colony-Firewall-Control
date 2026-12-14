@@ -428,9 +428,16 @@ pub fn spawn(
             "setting NFQUEUE fail-open failed (older kernel?): {e}"
         );
     }
-    if let Err(e) = queue.set_recv_uid_gid(queue_num, true) {
-        warn!("enabling NFQUEUE uid/gid reporting failed (older kernel?): {e}");
-    }
+    // Recorded, not only logged: once the kernel reports socket owners, a
+    // packet without one comes from a socket that has no file, and the
+    // attribution walk cannot find it (see `handle_packet`).
+    let uid_reported = match queue.set_recv_uid_gid(queue_num, true) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!("enabling NFQUEUE uid/gid reporting failed (older kernel?): {e}");
+            false
+        }
+    };
 
     info!(
         queue_num,
@@ -448,6 +455,7 @@ pub fn spawn(
     let worker = Worker {
         queue,
         loopback_ifindex,
+        uid_reported,
         engine,
         rejecter,
         prompt_tx,
@@ -593,6 +601,9 @@ impl Default for Tuning {
 struct Worker<Q: PacketQueue> {
     queue: Q,
     loopback_ifindex: u32,
+    /// The kernel accepted NFQA_CFG_F_UID_GID at bind time, so NFQA_UID is
+    /// absent only for a socket with no file. See [`PacketMeta::uid_reported`].
+    uid_reported: bool,
     engine: Engine,
     /// Injects the TCP RST / ICMP port-unreachable that makes
     /// [`Action::Reject`] differ from [`Action::Deny`]. Inert (drop-only)
@@ -836,6 +847,7 @@ impl<Q: PacketQueue> Worker<Q> {
     fn handle_message(&mut self, msg: Q::Msg) -> anyhow::Result<()> {
         let meta = PacketMeta {
             uid: msg.uid(),
+            uid_reported: self.uid_reported,
             gid: msg.gid(),
             direction: direction_for_hook(msg.hook()),
             loopback: msg.hook() == NF_INET_LOCAL_OUT
@@ -1141,6 +1153,11 @@ impl HostCache for DnsCache {
 struct PacketMeta {
     /// Socket owner from NFQA_UID; authoritative when present.
     uid: Option<u32>,
+    /// The queue was bound with uid reporting on. The kernel then omits
+    /// NFQA_UID only when the socket has no file (`sk_socket->file` is
+    /// NULL): a socket the kernel opened for itself (NFS, Ceph, kernel
+    /// WireGuard, VXLAN). No process holds such a socket in an fd table.
+    uid_reported: bool,
     /// Socket group from NFQA_GID; authoritative when present.
     gid: Option<u32>,
     /// Which way this packet is going, from the netfilter hook.
@@ -1218,7 +1235,12 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
     // one is silent: the verdict is identical either way, so nothing would
     // have failed - the firewall would just be fourteen times slower on the
     // inbound side and say nothing about it.
-    let owner = if conn.direction == Direction::Inbound {
+    //
+    // A kernel socket is skipped for the same reason: no fd table can hold
+    // it, so the search walked every process's fds until its 50 ms budget
+    // ran out, for every retransmit, and always came back empty.
+    let kernel_socket = meta.uid_reported && meta.uid.is_none();
+    let owner = if conn.direction == Direction::Inbound || kernel_socket {
         None
     } else {
         deps.resolver.socket_owner(
