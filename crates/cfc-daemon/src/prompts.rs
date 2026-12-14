@@ -374,10 +374,13 @@ pub async fn run_router_task(mut prompt_rx: mpsc::Receiver<PromptRequest>, route
 
 /// Preserve the identity snapshot recorded for the queued packet.
 ///
-/// The resolver's digest binds an unsealed path to that snapshot. A sealed path (root-owned,
-/// unwritable ancestors all the way up) keeps path-keyed rules meaningful; an
-/// unsealed one means anyone who can write the file inherits every allow its
-/// path has earned, which is what binding exists to stop. Denies never bind
+/// The resolver's digest binds an unsealed or unconfirmed path to that
+/// snapshot. A sealed path (root-owned, unwritable ancestors all the way up,
+/// on a host mount no user made) that the resolver confirmed names the
+/// running image keeps path-keyed rules meaningful. An unsealed one means
+/// anyone who can write the file inherits every allow its path has earned,
+/// which is what binding exists to stop; an unconfirmed one may name a host
+/// file the process never ran. Denies never bind
 /// (see the persist path): a hash-bound deny is one file swap away from not
 /// applying, while the path-bound one covers whatever bytes sit there next.
 fn compute_binding(process: &cfc_core::Process) -> PromptBinding {
@@ -393,7 +396,7 @@ fn compute_binding(process: &cfc_core::Process) -> PromptBinding {
     // confirmed the path names the mapped image; an unconfirmed path (another
     // mount namespace) may name a sealed host file the process never ran, so
     // its Allow is bound to the digest of the image it did run.
-    if process.exe_confirmed && cfc_core::exe_path::is_root_sealed(&exe).unwrap_or(false) {
+    if process.exe_confirmed && cfc_core::exe_path::is_root_sealed_image(&exe).unwrap_or(false) {
         return PromptBinding {
             exe: Some(exe),
             hash_expected: false,
@@ -405,8 +408,8 @@ fn compute_binding(process: &cfc_core::Process) -> PromptBinding {
         debug!(
             pid = process.pid,
             exe = %exe.display(),
-            "user-writable executable could not be hashed; a persisted allow \
-             cannot be persisted without its image hash"
+            "executable is user-writable or its path is unconfirmed, and could not \
+             be hashed; an allow cannot be persisted without its image hash"
         );
     }
     PromptBinding {
@@ -799,7 +802,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let exe = dir.path().join("tool");
         std::fs::write(&exe, b"#!/bin/sh\nexit 0\n").expect("write");
-        if cfc_core::exe_path::is_root_sealed(&exe).unwrap_or(false) {
+        if cfc_core::exe_path::is_root_sealed_image(&exe).unwrap_or(false) {
             return;
         }
         let proc = Process {
@@ -831,7 +834,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let exe = dir.path().join("tool");
         std::fs::write(&exe, b"x").expect("write");
-        if cfc_core::exe_path::is_root_sealed(&exe).unwrap_or(false) {
+        if cfc_core::exe_path::is_root_sealed_image(&exe).unwrap_or(false) {
             return;
         }
         let proc = Process {
@@ -851,7 +854,7 @@ mod tests {
         // machine these tests run on; if this one is somehow not, the test
         // has nothing true to assert.
         let sealed = std::path::Path::new("/usr/bin/env");
-        if !cfc_core::exe_path::is_root_sealed(sealed).unwrap_or(false) {
+        if !cfc_core::exe_path::is_root_sealed_image(sealed).unwrap_or(false) {
             return;
         }
         let proc = Process {

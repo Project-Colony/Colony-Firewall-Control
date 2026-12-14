@@ -790,7 +790,6 @@ version = "0.9.3"
 dependencies = [
  "chrono",
  "ipnet",
- "libc",
  "serde",
  "serde_json",
  "tempfile",

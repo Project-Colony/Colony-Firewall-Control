@@ -1545,7 +1545,7 @@ fn spawn_user_writable_copy() -> Option<(tempfile::TempDir, std::path::PathBuf, 
     let dir = tempfile::tempdir().expect("tempdir");
     let tool = dir.path().join("tool");
     std::fs::copy(sealed_src, &tool).expect("copying sleep");
-    if cfc_core::exe_path::is_root_sealed(&tool).unwrap_or(false) {
+    if cfc_core::exe_path::is_root_sealed_image(&tool).unwrap_or(false) {
         return None;
     }
     let child = std::process::Command::new(&tool)
