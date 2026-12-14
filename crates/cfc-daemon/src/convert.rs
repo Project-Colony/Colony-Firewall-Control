@@ -381,6 +381,27 @@ pub fn reject_unscoped(scope: &RuleScope) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses an enabled Allow whose scope narrows nothing: a `/0` network,
+/// perhaps with a direction, and no other predicate.
+///
+/// `--direction in --src-net 0.0.0.0/0` passes [`reject_unscoped`] and
+/// admits every inbound IPv4 flow to every local port; an IPv6 twin covers
+/// the rest. `reject_unscoped` keeps accepting `/0` because it also runs on
+/// stored rules at load, and those must keep loading. A new one is refused
+/// here, at the wire. Deny and Reject stay accepted: refusing a whole address
+/// family opens nothing.
+fn reject_allow_that_narrows_nothing(rule: &Rule) -> Result<(), String> {
+    if rule.enabled && rule.action == Action::Allow && rule.scope.specificity() == 0 {
+        return Err(
+            "an Allow scoped only by a /0 network admits a whole address family to or \
+             from every program and port; add a narrower network, a port, a protocol, \
+             a uid or a program"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub fn rule_from_pb(r: &pb::RuleInfo) -> Result<Rule, String> {
     let id = if r.id.is_empty() {
         uuid::Uuid::new_v4()
@@ -404,7 +425,7 @@ pub fn rule_from_pb(r: &pb::RuleInfo) -> Result<Rule, String> {
     let created_at = chrono::DateTime::from_timestamp_millis(r.created_at_unix_ms)
         .filter(|_| r.created_at_unix_ms != 0)
         .map_or(now, |at| at.min(now));
-    Ok(Rule {
+    let rule = Rule {
         id,
         name: r.name.clone(),
         enabled: r.enabled,
@@ -423,7 +444,9 @@ pub fn rule_from_pb(r: &pb::RuleInfo) -> Result<Rule, String> {
         scope,
         created_at,
         hit_count: r.hit_count,
-    })
+    };
+    reject_allow_that_narrows_nothing(&rule)?;
+    Ok(rule)
 }
 
 pub fn verdict_to_pb_action(v: &Verdict) -> pb::Action {
@@ -630,6 +653,37 @@ mod tests {
             assert_eq!(reject_unscoped(&src), Ok(()), "{net}");
         }
         assert!(reject_unscoped(&RuleScope::any()).is_err());
+    }
+
+    #[test]
+    fn a_new_allow_scoped_only_by_slash_zero_is_refused() {
+        let wire = |action: Action, enabled: bool, scope: RuleScope| {
+            let mut rule = Rule::new("broad", action, scope);
+            rule.enabled = enabled;
+            rule_to_pb(&rule)
+        };
+        let anyone_in = RuleScope {
+            direction: Some(Direction::Inbound),
+            src_net: Some("0.0.0.0/0".parse().unwrap()),
+            ..RuleScope::any()
+        };
+        let e = rule_from_pb(&wire(Action::Allow, true, anyone_in.clone())).unwrap_err();
+        assert!(e.contains("/0"), "{e}");
+        let everywhere = RuleScope {
+            dst_net: Some("::/0".parse().unwrap()),
+            ..RuleScope::any()
+        };
+        assert!(rule_from_pb(&wire(Action::Allow, true, everywhere)).is_err());
+
+        // A refusal opens nothing, a disabled rule admits nothing, and one
+        // more predicate makes it a rule about something.
+        assert!(rule_from_pb(&wire(Action::Deny, true, anyone_in.clone())).is_ok());
+        assert!(rule_from_pb(&wire(Action::Allow, false, anyone_in.clone())).is_ok());
+        let ssh = RuleScope {
+            dst_port: Some(22),
+            ..anyone_in
+        };
+        assert!(rule_from_pb(&wire(Action::Allow, true, ssh)).is_ok());
     }
 
     #[test]
