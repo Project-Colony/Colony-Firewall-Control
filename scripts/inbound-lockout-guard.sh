@@ -55,6 +55,19 @@ LISTENING="$listening" ESTABLISHED="$established" python3 - <<'PY'
 import json, os, sqlite3, sys
 from pathlib import Path
 
+def refuse():
+    # A failed start does not undo `enable --now`, and at boot this check
+    # passes because no session exists yet.
+    print("", file=sys.stderr)
+    print("A failed start does not undo `systemctl enable`. If this unit is enabled,", file=sys.stderr)
+    print("the next boot loads the inbound table before any session exists for this", file=sys.stderr)
+    print("check to see, and from then on only an inbound Allow rule admits a new", file=sys.stderr)
+    print("connection.", file=sys.stderr)
+    print("Restarting NetworkManager or systemd-networkd also runs this check again", file=sys.stderr)
+    print("and fails with it. Until this check passes, disable the unit:", file=sys.stderr)
+    print("  systemctl disable colony-firewall-nft-inbound", file=sys.stderr)
+    sys.exit(1)
+
 listening = {l.strip() for l in os.environ["LISTENING"].split() if l.strip()}
 inbound = []
 for line in os.environ["ESTABLISHED"].splitlines():
@@ -86,7 +99,7 @@ try:
             "SELECT data FROM rules WHERE enabled = 1")]
 except (ImportError, OSError, ValueError, sqlite3.Error) as error:
     print(f"inbound-lockout-guard: cannot read saved inbound rules: {error}", file=sys.stderr)
-    sys.exit(1)
+    refuse()
 
 # Ports an enabled inbound Allow rule could admit. `None` means the rule names
 # no port, so it could admit any of them.
@@ -136,14 +149,5 @@ if at_risk:
     print("", file=sys.stderr)
     print("Or, with console access and on purpose:", file=sys.stderr)
     print("  systemctl set-environment CFC_INBOUND_FORCE=1", file=sys.stderr)
-    print("", file=sys.stderr)
-    # A failed start does not undo `enable --now`, and at boot this check
-    # passes because no session exists yet.
-    print("A failed start does not undo `systemctl enable`. If this unit is enabled,", file=sys.stderr)
-    print("the next boot loads the inbound table before any session exists for this", file=sys.stderr)
-    print("check to see, and the ports above stay closed to new connections.", file=sys.stderr)
-    print("Restarting NetworkManager or systemd-networkd also runs this check again", file=sys.stderr)
-    print("and fails with it. Until a rule exists, disable the unit:", file=sys.stderr)
-    print("  systemctl disable colony-firewall-nft-inbound", file=sys.stderr)
-    sys.exit(1)
+    refuse()
 PY

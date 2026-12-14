@@ -149,7 +149,10 @@ with tempfile.TemporaryDirectory(prefix="cfc-startup-check-") as directory:
     assert "systemctl disable colony-firewall-nft-inbound" in refused.stderr, \
         "A refusal must say the unit stays enabled and how to disable it"
     db.write_bytes(b"unreadable rule database")
-    assert guard().returncode != 0, "Unreadable saved rules cannot vouch for remote access"
+    unreadable = guard()
+    assert unreadable.returncode != 0, "Unreadable saved rules cannot vouch for remote access"
+    assert "systemctl disable colony-firewall-nft-inbound" in unreadable.stderr, \
+        "An unreadable-rules refusal must also say how to disable the enabled unit"
     ss.write_text("#!/bin/sh\nexit 0\n")
     assert guard().returncode == 0, "Boot filtering must not require a live daemon or rule database"
 
