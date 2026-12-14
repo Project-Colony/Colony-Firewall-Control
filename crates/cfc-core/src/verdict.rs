@@ -8,10 +8,9 @@ pub enum VerdictSource {
     Rule(uuid::Uuid),
     /// User answered a live prompt.
     UserPrompt,
-    /// Default policy applied (no rule, no UI available).
+    /// Default policy applied: no rule matched and nobody answered, because
+    /// no UI was there or the prompt timed out.
     DefaultPolicy,
-    /// Daemon couldn't resolve in time and fell back.
-    Timeout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

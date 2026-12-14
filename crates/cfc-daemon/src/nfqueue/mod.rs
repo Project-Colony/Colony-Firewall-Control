@@ -763,10 +763,7 @@ impl<Q: PacketQueue> Worker<Q> {
                 // Deny. A user's own answer stands.
                 Decision::Resolved(current)
                     if matches!(current.source, VerdictSource::Rule(_))
-                        && matches!(
-                            pv.verdict.source,
-                            VerdictSource::DefaultPolicy | VerdictSource::Timeout
-                        ) =>
+                        && pv.verdict.source == VerdictSource::DefaultPolicy =>
                 {
                     current
                 }

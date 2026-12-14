@@ -48,7 +48,6 @@ pub fn verdict_source_db_str(s: &cfc_core::VerdictSource) -> &'static str {
         cfc_core::VerdictSource::Rule(_) => "rule",
         cfc_core::VerdictSource::UserPrompt => "user",
         cfc_core::VerdictSource::DefaultPolicy => "default",
-        cfc_core::VerdictSource::Timeout => "timeout",
     }
 }
 
@@ -984,10 +983,6 @@ mod tests {
         for verdict in [
             cfc_core::Verdict::from_policy(Action::Deny),
             cfc_core::Verdict::default_allow(),
-            cfc_core::Verdict {
-                action: Action::Deny,
-                source: cfc_core::VerdictSource::Timeout,
-            },
             cfc_core::Verdict {
                 action: Action::Allow,
                 source: cfc_core::VerdictSource::UserPrompt,
