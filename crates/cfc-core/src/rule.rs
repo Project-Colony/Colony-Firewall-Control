@@ -541,10 +541,6 @@ impl Rule {
         }
     }
 
-    /// True when this rule should no longer match at `now_unix_ms`.
-    ///
-    /// Only `Duration::Seconds(n)` expires here, at `created_at + n` seconds.
-    /// Startup purges `UntilRestart` and `Once` rules separately.
     /// True when this is an Allow scoped to an executable path alone, and
     /// `proc` reports that path without it being confirmed to name the
     /// running image (see [`crate::Process::exe_confirmed`]).
@@ -564,12 +560,21 @@ impl Rule {
             && self.scope.matches_process(proc)
     }
 
+    /// True when this rule should no longer match at `now_unix_ms`.
+    ///
+    /// Only `Duration::Seconds(n)` expires here, at `created_at + n` seconds.
+    /// Startup purges `UntilRestart` and `Once` rules separately.
     pub fn is_expired(&self, now_unix_ms: i64) -> bool {
+        self.expires_at_unix_ms()
+            .is_some_and(|deadline| deadline <= now_unix_ms)
+    }
+
+    /// The wall-clock instant [`Self::is_expired`] turns true, for a
+    /// `Duration::Seconds` rule. The daemon schedules its expiry pass on it.
+    pub fn expires_at_unix_ms(&self) -> Option<i64> {
         match self.duration {
-            Duration::Seconds(n) => {
-                self.created_at.timestamp_millis() + (n as i64) * 1000 <= now_unix_ms
-            }
-            Duration::Once | Duration::UntilRestart | Duration::Always => false,
+            Duration::Seconds(n) => Some(self.created_at.timestamp_millis() + i64::from(n) * 1000),
+            Duration::Once | Duration::UntilRestart | Duration::Always => None,
         }
     }
 }
