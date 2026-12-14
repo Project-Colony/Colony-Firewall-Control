@@ -16,13 +16,14 @@ cargo xtask build-ebpf
 ./scripts/vm-bench/run.sh
 ```
 
-The kernel image is copied once into `target/vm-bench`. When
-`/boot/vmlinuz-$(uname -r)` is not readable (Arch installs it mode 0600),
-`run.sh` takes `/usr/lib/modules/$(uname -r)/vmlinuz` instead, which Arch
-installs world-readable, and then needs no `sudo`; only when neither can be
-read does it ask for one `sudo`, once. `KERNEL`, `OUT`, `MEM`, `SMP`,
-`TIMEOUT`, `SWEEP`, `DRAIN_SECS`, `ALT_DAEMON` and `PLAN` override the
-defaults.
+The kernel image is copied once into `target/vm-bench`. `run.sh` looks for
+`/boot/vmlinuz-$(uname -r)`, or `/boot/vmlinuz-linux` when that does not
+exist. When the image in `/boot` is not readable (Arch installs
+`/boot/vmlinuz-linux` mode 0600), `run.sh` takes
+`/usr/lib/modules/$(uname -r)/vmlinuz` instead, which Arch installs
+world-readable, and needs no `sudo`; only when neither can be read does it
+run `sudo` once. `KERNEL`, `OUT`, `MEM`, `SMP`, `TIMEOUT`, `SWEEP`,
+`DRAIN_SECS`, `ALT_DAEMON` and `PLAN` override the defaults.
 
 ## What it measures, and why each state exists
 
@@ -113,10 +114,9 @@ one `CHECK <name> expected=<x> got=<y> PASS|FAIL` line:
 | `forged-source-refusals-on-wire` | a program that binds a source address the host does not hold (`IPV6_FREEBIND`) makes the daemon send no refusal off the host: 0 packets seen on the peer side |
 | `kernel-deny-procwide` | a program denied outright gets `EPERM` from `connect()` |
 | `kernel-deny-daemon-dead`, `fail-closed-daemon-dead` | with the daemon killed, the pinned denial still answers `EPERM` and other new flows drop |
-| `pins-removed-when-layer-off`, `no-stale-kernel-deny`, `allow-tcp-ebpf-off` | a daemon restarted with `[ebpf] enabled = "off"` removes the pins, the old denial is gone, and the Allow rule still works |
+| `pins-removed-when-layer-off`, `no-stale-kernel-deny`, `allow-tcp-ebpf-off` | a daemon restarted with the eBPF layer off removes the pins, the old denial is gone, and the Allow rule still works |
 
 `run.sh` writes the `CHECK` lines to `target/vm-bench/report.txt` and exits
 non-zero when any check fails or none passed; the full guest console is in
 `target/vm-bench/guest.log`, with the daemon's errors and warnings from each
-run. The run on 2026-12-14 (Linux 7.3.8, KVM, the eBPF object built with
-`nightly-2026-11-20` and bpf-linker 0.12) passed all 12 checks.
+run.

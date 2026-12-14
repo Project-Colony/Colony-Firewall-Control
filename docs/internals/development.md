@@ -58,8 +58,8 @@ rule and that new loopback flows still pass with no daemon. The separate
 `smoke` workflow drives a `--dry-run` daemon to cover the gRPC and CLI
 surface.
 
-These suites check, without root or a live system, what would otherwise
-need one:
+The following tests check, without root or a live system, what would
+otherwise need one:
 
 - `crates/cfc-daemon/tests/nftables_snippets.rs` reads both shipped snippets
   and checks the rule properties the daemon relies on but never sees, such

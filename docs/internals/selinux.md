@@ -39,7 +39,7 @@ tells you which kind of trouble you are in.
 |---|---|
 | netlink_netfilter, raw sockets | **everything.** The daemon exits before `READY=1`, and the ruleset is fail-closed (except new loopback flows), so the machine loses non-loopback outbound network |
 | unix socket under `/run` | the CLI, tray and GUI cannot reach the daemon; filtering continues, unattended |
-| `bpf`, `perf_event`, tracefs, cgroup | the ring-0 layer. Attribution falls back to `sock_diag` + `/proc`, hostnames to PTR lookups. Logged once, then filtering continues |
+| `bpf`, `perf_event`, tracefs, cgroup | the ring-0 layer. Attribution falls back to `sock_diag` + `/proc`, and flows lose the host names observed in DNS answers (only `[dns] reverse_lookups = true` still names them). Logged once, then filtering continues |
 | bpffs (`/sys/fs/bpf`) | in-kernel denials no longer survive the daemon being killed. Silent apart from `enforcement=process` in the startup line |
 | `/proc` of other domains | process attribution. Connections resolve to "unknown" |
 | program images: every exec type (`bin_t`, `chronyd_exec_t`, `NetworkManager_exec_t`...), `usr_t` (`/opt`), `tmp_t`, `user_tmp_t`, `user_home_t`, `home_bin_t`, and with the gnome module `data_home_t`, `cache_home_t`, `gconf_home_t` | attribution opens `/proc/<pid>/exe` and hashes the file, and SELinux checks that open against the image's own label. Denied, the flow resolves to `exe=<unknown>`, no exe rule matches it, and a root daemon falls to `no_ui_action`. `user_home_t` is the default label of most files in a home directory, so this is read access to home content, not only to binaries. Images under `~/.config` (`config_home_t`), AppImage mounts (`fusefs_t`), container storage and `/var/lib/flatpak` stay denied |

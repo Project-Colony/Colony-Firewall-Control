@@ -371,10 +371,10 @@ give:
 | `cmdline`, `cwd`, digest, package | `/proc` | unknown |
 
 `/proc/<pid>/status` is read as bytes and decoded lossily, so a process whose
-name is not valid UTF-8 keeps its credentials; such a process also gets a
-start time. When the process has already exited, the record can preserve
-uid/gid/ppid. Its executable and digest stay unknown without a readable,
-consistent mapped image. Packet decisions still use the socket owner from
+name is not valid UTF-8 keeps its credentials and start time. When the
+process has already exited, the record can preserve uid/gid/ppid. Its
+executable and digest stay unknown without a readable, consistent mapped
+image. Packet decisions still use the socket owner from
 `NFQA_UID` when the kernel reports it.
 
 It does **not** remove the socket -> pid step - NFQUEUE gives the daemon a
@@ -407,14 +407,16 @@ pids read per tree, from `/proc/<pid>/status`). It reads the manifest with
 the CLI gate's checks (root-sealed, at most 1 MiB, naming the same tree) and
 caches up to 64 of them. The manifest then decides the flow, and nothing
 prompts: no desktop UI can see a prompt about a DynamicUser uid, so a prompt
-went to `no_ui_action`. An approved peer is allowed and anything else is
-refused, whatever the pause state or default policy. A rule refusal still
-applies, a rule Allow only to an approved peer, a rule that may apply but
+would always take `no_ui_action`. An approved peer is allowed and anything
+else is refused, whatever the pause state or default policy. A rule refusal
+still applies, a rule Allow only to an approved peer, a rule that may apply but
 cannot be decided refuses, and a route over `lo` is refused even to an
 approved address, as the unit's `RestrictNetworkInterfaces=~lo` refuses it.
 A manifest that cannot be read or fails its checks approves nothing. A flow
-with neither a pid nor a uid takes the ordinary path. These verdicts are
-recorded with source `default`; there is no dedicated source for them yet.
+with neither a pid nor a uid takes the ordinary path. The manifest's own
+verdicts (approved peer allowed, any other peer refused, an undecidable rule
+refused) are recorded with source `default`, as there is no dedicated source
+for them yet; a verdict from a matching CFC rule keeps source `rule`.
 
 ## Rule evaluation
 
@@ -466,8 +468,9 @@ Reject that names a destination, since it refuses the flows it covers: a
 program-wide refusal found below either still answers for the kernel, and an
 Allow found below makes the walk abstain. So `reject --protocol udp
 --dst-port 9999` ranked above `deny --exe X` keeps X refused in the kernel,
-while `allow --sha256 H --dst-port 443` above it keeps X out of the kernel's
-table (the packet path still applies the Deny).
+while an Allow above it that names a destination or a digest
+(`allow --exe X --dst-port 443`, `allow --exe X --sha256 H`) keeps X out of
+the kernel's table (the packet path still applies the Deny).
 
 **Incomplete identity is asked, not refused.** When the process's
 executable, uid or digest is unknown (an unattributed socket, a binary over
@@ -507,7 +510,7 @@ this version does not know, written by a newer one, is quarantined, since
 without it the rule could match more than it says; a Deny or Reject loads
 without the field. The hit-count flush writes counts only, so it does not
 erase such fields. Versions 0.9.3 and earlier still load such an Allow
-without the field. Every daemon since 0.2.3 refuses a database whose schema
+without the field. Every daemon since 0.2.0 refuses a database whose schema
 version is above its own, so a new narrowing predicate needs a
 `SCHEMA_VERSION` bump if downgrades to those versions must stay safe.
 
@@ -532,8 +535,11 @@ sends a refusal only when the flow's address on this host is one the host
 holds (`getifaddrs`, re-read at most once a second; loopback always counts),
 never from a subnet-directed broadcast address, and sends an IPv6 link-local
 refusal out of the interface that holds the host's own link-local address,
-or not at all when that cannot be told. Every ICMP type is filtered on the
-raw refusal sockets, so they read nothing.
+or not at all when that cannot be told. The ICMP refusal sockets set
+`ICMP_FILTER`/`ICMPV6_FILTER` with every type blocked (IPv4 filters types
+below 32), so incoming ICMP costs them nothing. The raw TCP refusal sockets
+still receive a clone of each incoming TCP segment, which their socket filter
+drops.
 
 The raw sockets are opened once at startup, not per packet, so a missing
 `CAP_NET_RAW` is reported exactly once. Without it the daemon warns and
@@ -761,7 +767,7 @@ pins are attached and refusing, and this daemon does not steer them (also
 after a failed removal).
 
 A rule change reaches every running process, including ones started before
-the daemon or more than an hour earlier: the resync judges every pid in
+the daemon: the resync judges every pid in
 `/proc` plus every pid already in `VERDICTS`. It runs on the blocking pool
 after the change is committed, and a burst of changes costs one or two runs.
 A deny is written only while its process still runs, and a rule change does
@@ -782,8 +788,10 @@ only for an image on the process's own mount in the daemon's user namespace.
 `EXE_RULES` lets the exec program refuse a program started while no daemon
 runs. It hashes the string `execve()` was handed, so the daemon compiles only
 rules whose path is a canonical ELF regular file shorter than 255 bytes, the
-one case where that string and the image `/proc` reports agree. Scripts,
-symlink aliases, FIFOs and devices, and longer paths are left out; while the
+one case where that string and the image `/proc` reports agree. A path the
+daemon cannot resolve or open (under `/home` or `/tmp`, hidden by the unit's
+sandbox) is compiled without these checks. Scripts, symlink aliases, FIFOs
+and devices, and longer paths are left out; while the
 daemon runs, it still installs their denies from `/proc`, on exec and on rule
 changes. With no daemon, any other spelling of a denied program's path
 (`/bin/curl` on a merged `/usr`, `//`, `..`, a symlink, `fexecve()`) starts it
@@ -1442,7 +1450,8 @@ feature (**on** by default) and `[ebpf] enabled` in `daemon.toml` (default
    `AsyncFd<RingBuf<MapData>>`.
 5. logs one startup line naming the sources that came up, with
    `exec_offset`; tracefs notes are logged once, at the mode's level (info
-   under `auto`, warning or error when forced on). With
+   under `auto`, or warning when the layer came up only partly or the
+   verifier rejected a program; error when forced on). With
    `[dns] reverse_lookups = false`, the default, host names come from
    observed DNS answers only.
 
