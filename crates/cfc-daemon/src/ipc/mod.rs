@@ -88,7 +88,7 @@ use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
-use tonic::transport::server::{Connected, UdsConnectInfo};
+use tonic::transport::server::Connected;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
@@ -437,28 +437,14 @@ struct SocketAuth {
     require_group: bool,
 }
 
-/// Extracts kernel-reported peer credentials from a request.
+/// Extracts kernel-reported peer credentials from a request. The server
+/// only serves [`PeerStream`], whose connect info is the [`PeerId`] read at
+/// accept.
 fn peer_of<T>(req: &Request<T>) -> Result<PeerId, Status> {
-    if let Some(peer) = req.extensions().get::<PeerId>() {
-        return Ok(*peer);
-    }
-    let info = req
-        .extensions()
-        .get::<UdsConnectInfo>()
-        .ok_or_else(|| Status::permission_denied("connection carries no peer credentials"))?;
-    let cred = info
-        .peer_cred
-        .ok_or_else(|| Status::permission_denied("peer credentials unavailable"))?;
-    Ok(PeerId {
-        uid: cred.uid(),
-        gid: cred.gid(),
-        pid: cred.pid(),
-        starttime: cred
-            .pid()
-            .and_then(|pid| u32::try_from(pid).ok())
-            .and_then(crate::process_resolve::read_starttime),
-        sock_ino: None,
-    })
+    req.extensions()
+        .get::<PeerId>()
+        .copied()
+        .ok_or_else(|| Status::permission_denied("connection carries no peer credentials"))
 }
 
 struct PeerStream {
