@@ -1,8 +1,7 @@
 //! Kernel-sourced process identity, fed by the `sched_process_exec` /
 //! `sched_process_exit` tracepoints.
 //!
-//! This is the userspace mirror of the BPF `PROCS` hash map, kept in sync by
-//! the two ring-buffer consumers in [`crate::ebpf`]. Process resolution
+//! Fed by the two ring-buffer consumers in [`crate::ebpf`]. Process resolution
 //! falls back to it when `/proc/<pid>/status` can no longer be read.
 //!
 //! # What it does and does not buy us
@@ -218,28 +217,19 @@ impl KernelProcTable {
         );
     }
 
-    /// Every live entry, for a caller that has to act on all of them at once
-    /// rather than answer one lookup.
+    /// Whether the exec consumer recorded an exec of `pid` at or after
+    /// `since`.
     ///
-    /// The one such caller is the in-kernel verdict resync: when a rule
-    /// changes, the answer for *already running* processes changes with it, and
-    /// there is no event to hang that off - `exec` already happened. Entries
-    /// past their TTL are skipped rather than evicted, because this is not a
-    /// lookup and should not have side effects on the table.
-    ///
-    /// Returns empty when the table is not live, exactly as [`Self::get`] does:
-    /// without the exec tracepoint these entries are stale by construction.
-    pub fn live_processes(&self, now: Instant) -> Vec<KernelProc> {
-        if !self.is_live() {
-            return Vec::new();
-        }
+    /// The in-kernel verdict resync asks this under the verdict map's lock,
+    /// right before it writes: such an exec has its verdict from `on_exec`,
+    /// judged from a fresher view than the resync's. Answers whether or not
+    /// the table is live, since it reports what the consumer did.
+    pub fn exec_seen_since(&self, pid: u32, since: Instant) -> bool {
         self.inner
             .map
             .read()
-            .values()
-            .filter(|e| now.saturating_duration_since(e.seen_at) <= ENTRY_TTL)
-            .map(|e| e.proc.clone())
-            .collect()
+            .get(&pid)
+            .is_some_and(|e| e.seen_at >= since)
     }
 
     /// The most recently exec'd pids, newest first, capped at `limit`.
@@ -370,6 +360,23 @@ mod tests {
         );
         t.set_live(true);
         assert!(t.get(42, Some(500), now).is_some());
+    }
+
+    /// The resync's last check before it writes: an exec recorded since its
+    /// run began has its own verdict.
+    #[test]
+    fn an_exec_recorded_after_an_instant_is_seen_since_it() {
+        let t = KernelProcTable::new();
+        let before = Instant::now();
+        let at = before + Duration::from_millis(5);
+        t.observe_exec(&exec(42, "/usr/bin/curl", 1000, 1), None, at);
+        assert!(
+            t.exec_seen_since(42, before),
+            "and whether or not it is live"
+        );
+        assert!(t.exec_seen_since(42, at));
+        assert!(!t.exec_seen_since(42, at + Duration::from_secs(1)));
+        assert!(!t.exec_seen_since(43, before));
     }
 
     #[test]

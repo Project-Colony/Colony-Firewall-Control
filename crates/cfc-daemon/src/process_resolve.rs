@@ -1009,9 +1009,13 @@ fn fd_points_at_socket(pid: u32, fd: i32, inode: u64) -> bool {
 /// `pub(crate)` because the eBPF exec consumer captures it too, right after an
 /// exec event arrives, to bind the kernel record to the exact process it
 /// describes (see `crate::ebpf::proc_table`).
+///
+/// Decoded lossily: the kernel writes comm unescaped into this file, and a
+/// strict read answered `None` - "no process" - for every live process whose
+/// name is not UTF-8. U+FFFD cannot add a ')' or a field.
 pub(crate) fn read_starttime(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_starttime(&stat)
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_starttime(&String::from_utf8_lossy(&stat))
 }
 
 /// The wall-clock time a process started, from its start time in clock
@@ -1156,7 +1160,7 @@ struct MappedIdentity {
 /// Whether `file` was opened through a mount of the namespace whose
 /// `mountinfo` is given. The open file pins its mount, so the id cannot be
 /// reused while it is checked. False when either cannot be read.
-fn mounted_in(file: &fs::File, mountinfo: &Path) -> bool {
+pub(crate) fn mounted_in(file: &fs::File, mountinfo: &Path) -> bool {
     use std::os::fd::AsRawFd as _;
     let fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()));
     let Some(id) = fdinfo.ok().and_then(|info| {
@@ -1212,7 +1216,7 @@ fn same_namespace(a: &Path, b: &Path) -> bool {
 
 /// Whether `pid` runs in the daemon's user namespace. False when either link
 /// cannot be read.
-fn in_our_user_namespace(pid: u32) -> bool {
+pub(crate) fn in_our_user_namespace(pid: u32) -> bool {
     same_namespace(
         Path::new(&format!("/proc/{pid}/ns/user")),
         Path::new("/proc/self/ns/user"),

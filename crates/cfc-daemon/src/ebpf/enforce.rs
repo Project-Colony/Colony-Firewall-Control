@@ -22,15 +22,20 @@
 //! # Pin layout
 //!
 //! ```text
-//! /sys/fs/bpf/colony-firewall/v2/
+//! /sys/fs/bpf/colony-firewall/v5/
 //!   connect4        pinned link  - IPv4 enforcement
 //!   connect6        pinned link  - IPv6 enforcement
+//!   exec            pinned link  - precommits a deny when no daemon runs
+//!   exit            pinned link  - evicts the verdict of a process that died
 //!   VERDICTS        pinned map   - tgid -> verdict, written by the daemon
+//!   EXE_RULES       pinned map   - exe-path hash -> verdict, for the exec link
+//!   EXE_RULES_ON    pinned map   - whether EXE_RULES is worth hashing for
 //!   ENFORCE_STATS   pinned map   - per-CPU counters
 //!   DENY_EVENTS     pinned map   - one record per refusal, drained by the daemon
+//!   SOCK_PIDS       pinned map   - socket cookie -> tgid, for attribution
 //! ```
 //!
-//! `DENY_EVENTS` is pinned for the same reason as the other two, though the
+//! `DENY_EVENTS` is pinned for the same reason as the maps, though the
 //! first instinct is not to: a ring buffer nobody drains fills up. It does, and
 //! that costs a log line - the refusal already happened when the record could
 //! not be written. Leaving it unpinned costs much more: on the inherited path
@@ -45,8 +50,13 @@
 //! inside a shared directory would mean reading it before knowing whether it
 //! can be trusted. Directories for other versions are unpinned on startup,
 //! which is what makes an upgrade work: without it the old program would stay
-//! attached forever, consulting a map nothing writes to, and the new one would
-//! fail to attach with `EEXIST`.
+//! attached forever beside the new one, consulting a map nothing writes to.
+//!
+//! The attach mode buys no exclusivity. aya attaches through `bpf_link_create`
+//! on every kernel this supports (5.7 and later), and the kernel stacks
+//! cgroup links whatever the mode says, so a second copy attaches without an
+//! error. Cgroup programs are AND-ed: a leftover keeps voting until its pin is
+//! removed, which is why [`prepare`] and [`attach`] remove leftovers by name.
 //!
 //! Nothing here survives a reboot. bpffs is an in-memory filesystem, so a
 //! stale pin from a previous boot is not a case that exists.
@@ -84,8 +94,9 @@ const BPF_FS_MAGIC: i64 = 0xcafe_4a11;
 
 /// One directory for all of CFC's pins, so an operator can see and remove the
 /// whole thing in one step. Documented in the README as *the* way to lift
-/// enforcement by hand.
-const PIN_NAMESPACE: &str = "colony-firewall";
+/// enforcement by hand, and removed by `start` when this daemon will not steer
+/// what is in it.
+const PIN_NAMESPACE: &str = super::PIN_ROOT;
 
 /// ELF symbol names, as with the other programs.
 pub(super) const PROG_CONNECT4: &str = "cfc_connect4";
@@ -104,22 +115,6 @@ pub(super) const MAP_DENY_EVENTS: &str = "DENY_EVENTS";
 pub(super) const MAP_EXE_RULES: &str = "EXE_RULES";
 pub(super) const MAP_EXE_RULES_ON: &str = "EXE_RULES_ON";
 
-/// The legacy Fast Allow maps. The daemon no longer grants, but the kernel
-/// object still carries them (ABI v4) and the connect programs still read
-/// them, so they stay pinned: [`disarm_legacy_fast_allow`] has to reach the
-/// copies the pinned programs see, not a fresh map nobody reads.
-pub(super) const MAP_FAST_ALLOW: &str = "FAST_ALLOW";
-pub(super) const MAP_FAST_ALLOW_UNTIL: &str = "FAST_ALLOW_UNTIL";
-pub(super) const MAP_FAST_ALLOW_MARK: &str = "FAST_ALLOW_MARK";
-pub(super) const MAP_ALLOW_EVENTS: &str = "ALLOW_EVENTS";
-
-/// Pin names a 0.4-0.6 daemon gave its Fast Allow sendmsg links, and the
-/// directory it left beside the connect pins. Nothing attaches or reads these
-/// any more; [`prepare`] removes them.
-pub(super) const LINK_SENDMSG4: &str = "sendmsg4";
-pub(super) const LINK_SENDMSG6: &str = "sendmsg6";
-const LEGACY_COOKIE_MARKER: &str = "cookie-variants";
-
 /// Pin name for the `sched_process_exit` link.
 ///
 /// Pinned for one reason, and it is not the reason the connect links are.
@@ -134,11 +129,11 @@ const LEGACY_COOKIE_MARKER: &str = "cookie-variants";
 /// protection just decays into noise.
 ///
 /// Deliberately *not* adopted on restart, unlike the connect links. The exit
-/// program touches `PROCS` and `EXIT_EVENTS`, both unpinned and both rebuilt
-/// every start; a program adopted from the previous run would go on clearing
-/// the *old* `PROCS` while the new daemon filled a new one. So startup removes
-/// a stale pin - which detaches the old program - and pins a fresh one. The pin
-/// is there to cover the gap between two daemons, not to be inherited across it.
+/// program publishes to `EXIT_EVENTS`, unpinned and rebuilt every start; a
+/// program adopted from the previous run would go on publishing into a ring
+/// this daemon cannot read. So startup removes a stale pin - which detaches the
+/// old program - and pins a fresh one. The pin is there to cover the gap
+/// between two daemons, not to be inherited across it.
 pub(super) const LINK_EXIT: &str = "exit";
 
 /// Pin name for the `sched_process_exec` link.
@@ -155,7 +150,7 @@ pub(super) const LINK_EXIT: &str = "exit";
 /// pinned `DENY_EVENTS` exists to avoid.
 ///
 /// Replaced on restart rather than inherited, exactly like [`LINK_EXIT`]: the
-/// program also writes `PROCS` and `EXEC_EVENTS`, both rebuilt every start.
+/// program also writes `EXEC_EVENTS`, rebuilt every start.
 pub(super) const LINK_EXEC: &str = "exec";
 
 /// Writes precomputed verdicts into the pinned map.
@@ -183,6 +178,10 @@ pub(super) struct VerdictSink {
     /// read and writes afterwards, so two overlapping runs could finish in the
     /// wrong order and leave the older rule set's answers in the kernel.
     resync: Arc<Mutex<()>>,
+    /// Whether an exit path removes a denial once its process is gone. Until
+    /// [`Self::set_exits_evicted`] says so, neither the daemon nor the exec
+    /// program writes one. Written under `exe_rules_on`'s lock.
+    exits_evicted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl VerdictSink {
@@ -223,10 +222,11 @@ impl VerdictSink {
             exe_rules_on,
             last_compiled: Arc::new(Mutex::new(None)),
             resync: Arc::new(Mutex::new(())),
+            exits_evicted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
-    /// Recomputes every live process's verdict.
+    /// Recomputes the verdict of every process on the machine.
     ///
     /// Called when the rule set changes, which is the only event that can
     /// invalidate an entry without the process doing anything. `on_exec` alone
@@ -240,19 +240,26 @@ impl VerdictSink {
     /// rule added for a running process was honoured by NFQUEUE
     /// (`source="rule"`) and the kernel counters never moved.
     ///
-    /// Cost, since it is no longer only map operations: a handful of small
-    /// /proc reads per process - three for the view and one to re-date it
-    /// before the deny write - for every recently-exec'd process and every
-    /// orphan. All of it on whichever thread changed the rules - an IPC
-    /// handler or startup, never the packet path - and only when a human or
-    /// the CLI actually changed something.
+    /// Every pid in /proc is judged, not only the ones the exec tracepoint
+    /// reported. The proc table is empty after every restart and its entries
+    /// expire an hour after exec, so a browser started before the daemon, or
+    /// yesterday, never got the deny a rule added today asks for. Every pid
+    /// already in the map is judged too, so an entry whose process is gone is
+    /// cleared.
     ///
-    /// None of those reads happen while a map lock is held. That is a
-    /// constraint, not an accident: `on_exec` and `on_exit` block on the
-    /// verdict mutex from inside the ring consumers, and a stalled exec ring
-    /// is a dropped record, which is a process with no in-kernel verdict at
-    /// all. The orphan sweep has said so since it was written; the live loop
-    /// inherited the constraint the moment it started reading /proc too.
+    /// Cost: a handful of small /proc reads per process, then one `bpf(2)`
+    /// call per deny and per entry already in the map. It runs on the blocking
+    /// pool through the loader's coalescing task, never on an async worker or
+    /// the packet path, and a burst of rule changes costs one or two runs.
+    ///
+    /// Only the last check before a deny happens while the map lock is held,
+    /// and the lock is taken per write. That is a constraint, not an accident:
+    /// `on_exec` and `on_exit` block on the verdict mutex from inside the ring
+    /// consumers, and a stalled exec ring is a dropped record, which is a
+    /// process with no in-kernel verdict at all.
+    ///
+    /// Without an exit path that evicts (see [`Self::set_exits_evicted`]) it
+    /// only clears.
     pub(super) fn resync(&self) {
         // One run at a time, so the last run to write is the one that read the
         // newest rules. Not the map lock: the ring consumers never wait on this.
@@ -261,167 +268,51 @@ impl VerdictSink {
         // and it is what survives this daemon.
         self.compile_rules();
 
-        // No early return on an empty live list. There used to be one, and it
-        // was wrong in exactly the state this function's own orphan comment
-        // describes: after a restart the proc table is empty while the pinned
-        // map holds every inherited entry, so the first rule deletion arrived
-        // here, saw nothing live, and left - and the kernel went on refusing a
-        // program no rule denied. When exec tracking is down entirely the
-        // table is empty *forever*, which made that permanent. The live loop
-        // below no-ops on an empty list by itself; the orphan sweep is the
-        // part that must run precisely then.
-        let live = self.table.live_processes(Instant::now());
+        // An exec the consumer records after this instant has its own verdict,
+        // written by `on_exec` from a fresher view than this run's.
+        let started = Instant::now();
+        let entries: std::collections::HashSet<u32> = self.map.lock().keys().flatten().collect();
+        let evicted = self
+            .exits_evicted
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let plan = plan_resync(&self.engine, &entries, evicted);
+        let planned = plan.len();
+
+        // Re-date every planned write before the lock. Between the view and
+        // the write a pid can be recycled, or the process can exec another
+        // program, and `on_exec` installs the new program's verdict as soon as
+        // it sees the execve. Writing from the old view then overwrites it -
+        // a fresh DENY erased, or a stale one left on a program no rule
+        // denies. A pid with no process now still clears.
+        let work: Vec<Planned> = plan.into_iter().filter(Planned::still_judged).collect();
+
         let mut denied = 0usize;
-
-        // Every /proc read first, and only then the lock.
-        //
-        // Reading under it would be the mistake the orphan sweep below spells
-        // out at length and avoids: `on_exec` and `on_exit` block on this same
-        // mutex from inside the ring consumers, and a stalled exec ring is a
-        // dropped record, which is a process with no in-kernel verdict at all.
-        // This loop used to decide from an in-memory record and could hold the
-        // lock across the whole thing for free; the moment it moved to /proc,
-        // it inherited that constraint.
-        let views: Vec<(u32, Process, Option<u64>)> = live
-            .iter()
-            .filter_map(|proc| {
-                // From /proc, like every other decider - not from the exec
-                // record. The record carries the execve *string*, which is
-                // neither absolute for `./foo` nor resolved through a
-                // symlink, and the uid at exec, which a process that dropped
-                // privileges no longer holds; the orphan sweep below reads
-                // /proc, and two deciders that disagree about one process is
-                // the defect.
-                //
-                // Gone, or /proc unreadable: no fallback to the exec record,
-                // which is the guess this comment exists to refuse. The deny
-                // is left to the exit tracepoint, which owns eviction and can
-                // tell "exited" from "unreadable".
-                proc_view(proc.pid).map(|(view, judged_at)| (proc.pid, view, judged_at))
-            })
-            .collect();
-
-        // Decide, and re-date, before taking the lock.
-        //
-        // The re-dating is not decoration. Between the view and this write a
-        // pid can be recycled, and `on_exec` - which runs on the exec ring's
-        // own task - installs the new owner's verdict as soon as it sees the
-        // execve. Writing from the old view then overwrites a fresh DENY with
-        // whatever the *previous* holder's binary deserved, and the common
-        // shape of that is a `clear`: the refusal the new process had just
-        // earned, erased. The orphan sweep below has carried this guard since
-        // it was written; the live loop collected the start times and then
-        // dropped them on the floor.
-        //
-        // Both the read and the decision happen out here, so the lock covers
-        // map operations and nothing else.
-        let deny_work: Vec<(u32, bool)> = views
-            .iter()
-            .filter(|(pid, _, judged_at)| {
-                // A pid with no start time now, or a different one, is not the
-                // process that was judged. `None` on the judged side means the
-                // process was already gone when it was read.
-                judged_at.is_some() && proc_starttime(*pid) == *judged_at
-            })
-            .map(|(pid, as_process, _)| (*pid, self.engine.denies_process_wide(as_process)))
-            .collect();
-
-        let mut map = self.map.lock();
-        for &(pid, deny) in &deny_work {
-            let r = if deny {
-                denied += 1;
-                map.insert(pid, cfc_ebpf_proto::verdict::DENY, 0)
-            } else {
-                clear(&mut map, pid)
-            };
-            if let Err(e) = r {
-                warn!(pid, "verdict resync failed: {e}");
+        for p in work {
+            let mut map = self.map.lock();
+            // Checked under the lock `on_exec` writes through, so an exec
+            // recorded before this point cannot be overwritten by this run.
+            if self.table.exec_seen_since(p.pid, started) {
+                continue;
             }
-        }
-        drop(map);
-
-        // And the entries the live list does not cover.
-        //
-        // `live_processes` only returns pids the proc table has seen exec
-        // recently; its entries expire on a TTL and are never refreshed. So a
-        // long-running process drops off that list while its verdict stays in
-        // a *pinned* map, and deleting the rule that put it there would never
-        // lift it - the kernel would go on refusing a program the daemon now
-        // allows, which is the one thing this layer must never do.
-        //
-        // Not "a handful": after a restart the proc table is empty while the
-        // pinned map still holds every inherited entry, so the first rule
-        // change makes all of them orphans. The lock is therefore dropped
-        // before the per-pid work - `on_exec` and `on_exit` block on this same
-        // mutex from inside the ring consumers, and a stalled exec ring is a
-        // dropped record, which is a process with no in-kernel verdict.
-        let known: std::collections::HashSet<u32> = live.iter().map(|p| p.pid).collect();
-        let map = self.map.lock();
-        let orphans: Vec<u32> = map
-            .keys()
-            .flatten()
-            .filter(|pid| !known.contains(pid))
-            .collect();
-        drop(map);
-
-        // Each doomed pid carries the start time it was judged at, so the
-        // final pass can tell "still the process I judged" from "the kernel
-        // recycled this pid while I was reading /proc". The window is real:
-        // this loop does per-pid /proc work over a potentially large orphan
-        // set, and on_exec plus the pinned exec program keep writing fresh
-        // verdicts the whole time. Clearing unconditionally at the end erased
-        // a DENY installed for the pid's *new* owner.
-        let mut doomed: Vec<(u32, Option<u64>)> = Vec::new();
-        for pid in orphans {
-            // Evaluate the process as it actually is, not as a stripped-down
-            // guess. Reading the uid matters: `process_wide_action` answers
-            // about the process it is given, and a uid-less one does not match
-            // a uid-scoped allow - so guessing would clear a denial the allow
-            // was never meant to lift, which is the fail-open direction.
-            let Some((proc, judged_at)) = proc_view(pid) else {
-                // Gone. Clear, or a recycled pid inherits its answer.
-                doomed.push((pid, None));
+            let r = if !p.deny {
+                clear(&mut map, p.pid)
+            } else if still_owned(p.pid, p.judged_at) {
+                // Again under the lock `on_exit` clears under: a process that
+                // exited since the re-dating may already be evicted, and a
+                // deny written now would stay on its pid for the next owner.
+                denied += 1;
+                map.insert(p.pid, cfc_ebpf_proto::verdict::DENY, 0)
+            } else {
                 continue;
             };
-            // Anything short of a process-wide refusal clears, an abstention
-            // included: the packet path decides that flow (and prompts when
-            // the identity stays incomplete), as it does after `on_exec`.
-            if !self.engine.denies_process_wide(&proc) {
-                doomed.push((pid, judged_at));
-            }
-        }
-
-        if !doomed.is_empty() {
-            // Re-date every doomed pid *before* the lock. Clear only what was
-            // judged: a process existing NOW with a different start time - or
-            // existing at all where "gone" was judged - is a new owner of a
-            // recycled pid, and its verdict was written by its own exec flow.
-            // A pid that has no process now still clears: the judged one
-            // exiting in the window only strengthens the judgment.
-            //
-            // These reads used to happen inside the loop below, under the
-            // lock. That is the hazard this function documents twice and the
-            // commit that moved the live loop's reads out claimed to have
-            // removed everywhere - and it had missed this one, which is the
-            // pass that runs over the *largest* pid set, every inherited entry
-            // at once after a restart.
-            let clearable: Vec<u32> = doomed
-                .into_iter()
-                .filter(|(pid, judged_at)| {
-                    let now = proc_starttime(*pid);
-                    now.is_none() || now == *judged_at
-                })
-                .map(|(pid, _)| pid)
-                .collect();
-            let mut map = self.map.lock();
-            for pid in clearable {
-                let _ = clear(&mut map, pid);
+            if let Err(e) = r {
+                warn!(pid = p.pid, "verdict resync failed: {e}");
             }
         }
 
         debug!(
-            processes = live.len(),
-            denied, "resynced in-kernel verdicts after a rule change"
+            entries = entries.len(),
+            planned, denied, "resynced in-kernel verdicts after a rule change"
         );
     }
 
@@ -454,13 +345,17 @@ impl VerdictSink {
         // the time this runs, whatever the exec program wrote for a
         // mismatched spelling is overwritten or cleared. The residual window
         // is the exec-to-consumer latency, and the packet path covers it.
+        //
+        // Dated first, so the write below can tell this process from a later
+        // owner of the pid.
+        let judged_at = proc_starttime(pid);
         let resolved = proc_exe(pid);
         // The uid here stays the event's, not a fresh read: at the moment of an
         // execve that *is* the process's uid, and a drop of privileges between
         // the kernel's tracepoint and this consumer is both vanishingly narrow
-        // and re-decided by the next resync, whose live loop reads /proc for
-        // both. Mixing a live path with an event-time uid is worth naming
-        // rather than leaving for a reader to find.
+        // and re-decided by the next resync, which reads /proc for both.
+        // Mixing a live path with an event-time uid is worth naming rather
+        // than leaving for a reader to find.
         // When /proc is unreadable, retain the unknown executable supplied by
         // the event consumer. The execve argument cannot attest a mapped image,
         // so missing identity leaves packet policy to NFQUEUE; it must not
@@ -473,12 +368,22 @@ impl VerdictSink {
             _ => None,
         };
         let as_process = corrected.as_ref().unwrap_or(proc);
-        let deny = self.engine.denies_process_wide(as_process);
+        let deny = self
+            .exits_evicted
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && self.engine.denies_process_wide(as_process);
         let mut map = self.map.lock();
         // An abstention clears, like in resync: any existing entry for this
         // pid was written for the binary it just exec'd away from, and the
         // packet path decides the ambiguous case with the real hash in hand.
-        let r = if deny {
+        // So does a deny while no exit path would remove it.
+        //
+        // A deny lands only on the process judged. The exit consumer runs on
+        // its own task and may already have cleared this pid - a refused
+        // program often exits within milliseconds - and a deny written after
+        // that stays on a dead pid for its next owner. Checked under the lock
+        // `on_exit` clears under, so the two cannot interleave.
+        let r = if deny && still_owned(pid, judged_at) {
             map.insert(pid, cfc_ebpf_proto::verdict::DENY, 0)
         } else {
             clear(&mut map, pid)
@@ -514,6 +419,10 @@ impl VerdictSink {
     /// rules still make `process_wide_action` abstain, which means "no entry",
     /// which means "ask the packet path" - never "allow".
     ///
+    /// Only paths [`kernel_matchable`] accepts are compiled: for the others
+    /// the exec program's key and `/proc` disagree, and `on_exec` and resync
+    /// decide alone.
+    ///
     /// Full rebuild rather than a diff: the table is one entry per exe-scoped
     /// rule, and a diff would have to reason about which removals are safe.
     pub(super) fn compile_rules(&self) {
@@ -536,7 +445,9 @@ impl VerdictSink {
                 exe_confirmed: true,
                 ..Process::unknown(0)
             };
-            if self.engine.denies_process_wide(&proc) {
+            // Probed only when it would be compiled: rules name paths users
+            // choose, and the probe touches the file.
+            if self.engine.denies_process_wide(&proc) && kernel_matchable(exe) {
                 let key = cfc_ebpf_proto::hash_exe_path(exe.as_os_str().as_encoded_bytes());
                 wanted.insert(key, cfc_ebpf_proto::verdict::DENY);
             }
@@ -579,8 +490,12 @@ impl VerdictSink {
 
         // The gate the exec program reads before hashing anything.
         if let Some(on) = self.exe_rules_on.as_ref() {
-            let value: u32 = u32::from(written > 0);
-            if let Err(e) = on.lock().set(0, value, 0) {
+            let mut on = on.lock();
+            let allowed = self
+                .exits_evicted
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let value: u32 = u32::from(written > 0 && allowed);
+            if let Err(e) = on.set(0, value, 0) {
                 warn!("could not update the in-kernel exe-rule gate: {e}");
             }
         }
@@ -589,6 +504,26 @@ impl VerdictSink {
             executables = exes.len(),
             "compiled process-wide rules into the kernel"
         );
+    }
+
+    /// Records whether an exit path removes a denial once its process is gone,
+    /// before the first resync runs.
+    ///
+    /// Without one (the exit program is not attached, or it cannot tell a
+    /// process's death from a thread's and the exit consumer that confirms it
+    /// is not running) a denial stays on the pid after the process dies, and
+    /// a later process given that pid inherits it. So the daemon then writes
+    /// none, it only clears, and the exec program's gate is shut; the exec
+    /// program still clears a pid's entry on exec.
+    pub(super) fn set_exits_evicted(&self, evicted: bool) {
+        let gate = self.exe_rules_on.as_ref().map(|on| on.lock());
+        self.exits_evicted
+            .store(evicted, std::sync::atomic::Ordering::Relaxed);
+        if let (Some(mut on), false) = (gate, evicted) {
+            if let Err(e) = on.set(0, 0u32, 0) {
+                warn!("could not close the in-kernel exe-rule gate: {e}");
+            }
+        }
     }
 
     /// Evicts a dead pid.
@@ -603,24 +538,186 @@ impl VerdictSink {
     }
 }
 
-/// `/proc/<pid>/exe` as rules match it (`policy_exe_path`). `None` when the
-/// process is gone or its image cannot be read.
+/// Whether the exec program would hash `exe` only for a process `/proc`
+/// reports as `exe`.
+///
+/// The program hashes the string execve() was handed, cut to
+/// `FILENAME_LEN - 1` bytes; every userspace decider uses the image `/proc`
+/// reports. The two agree only for an ELF file run by its canonical path. A
+/// script's image is its interpreter, an alias (`/bin/curl` on a merged
+/// `/usr`) never appears in `/proc`, and a cut path also matches every longer
+/// one that starts with it. Compiling those refuses in-kernel, until
+/// `on_exec` catches up or for good when its record is lost, a program the
+/// packet path never matches. A path this daemon cannot open (its sandbox
+/// hides homes and /tmp) is kept, as before.
+///
+/// Only a regular file is read, and without blocking: a rule may name a FIFO
+/// or a device, and an open that waits for a writer would hold every later
+/// resync behind it.
+fn kernel_matchable(exe: &Path) -> bool {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if exe.as_os_str().len() >= cfc_ebpf_proto::FILENAME_LEN - 1 {
+        return false;
+    }
+    match std::fs::canonicalize(exe) {
+        Ok(real) if real != exe => return false,
+        Ok(_) => {}
+        Err(_) => return true,
+    }
+    match std::fs::symlink_metadata(exe) {
+        Ok(meta) if !meta.is_file() => return false,
+        Ok(_) => {}
+        Err(_) => return true,
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(exe)
+    else {
+        return true;
+    };
+    let mut magic = [0u8; 4];
+    file.metadata().is_ok_and(|m| m.is_file())
+        && file.read_exact(&mut magic).is_ok()
+        && magic == *b"\x7fELF"
+}
+
+/// One write a resync means to make, and what it was decided from.
+#[derive(Debug)]
+struct Planned {
+    pid: u32,
+    deny: bool,
+    /// Start time the process was judged at; `None` when it was already gone.
+    judged_at: Option<u64>,
+    /// `/proc/<pid>/exe` as read before the judgment, to notice an exec.
+    image: Option<PathBuf>,
+}
+
+impl Planned {
+    /// Whether the pid still holds the process that was judged: same start
+    /// time (or still none), and no exec into another image since.
+    fn still_judged(&self) -> bool {
+        proc_starttime(self.pid) == self.judged_at
+            && (self.judged_at.is_none() || raw_exe(self.pid) == self.image)
+    }
+}
+
+/// What a resync writes: a deny for every process on the machine that the
+/// rules refuse outright, and a decision for every pid in `entries` (the map's
+/// current keys). Reads /proc and the rules only. With `evicted` false no
+/// exit path would remove a deny, so none is planned and entries clear.
+///
+/// A process the daemon cannot read keeps its entry: only "gone" clears one,
+/// and the exit tracepoint owns eviction for the rest. Anything short of a
+/// process-wide refusal clears, an abstention included: the packet path
+/// decides that flow (and prompts when the identity stays incomplete), as it
+/// does after `on_exec`.
+fn plan_resync(
+    engine: &Engine,
+    entries: &std::collections::HashSet<u32>,
+    evicted: bool,
+) -> Vec<Planned> {
+    let mut pids = proc_pids();
+    pids.extend(entries.iter().copied());
+    pids.sort_unstable();
+    pids.dedup();
+
+    let mut plan = Vec::new();
+    for pid in pids {
+        // Before the view, so an exec during it shows up as a changed image.
+        let image = raw_exe(pid);
+        match proc_view(pid) {
+            Some((view, Some(judged_at))) => {
+                let deny = evicted && engine.denies_process_wide(&view);
+                // Clearing a pid that has no entry is nothing to do.
+                if deny || entries.contains(&pid) {
+                    plan.push(Planned {
+                        pid,
+                        deny,
+                        judged_at: Some(judged_at),
+                        image,
+                    });
+                }
+            }
+            // Gone, or not readable. Cleared only if still gone when re-dated.
+            _ if entries.contains(&pid) => plan.push(Planned {
+                pid,
+                deny: false,
+                judged_at: None,
+                image: None,
+            }),
+            _ => {}
+        }
+    }
+    plan
+}
+
+/// Every process on the machine: the numeric entries of /proc.
+fn proc_pids() -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .map(|dir| {
+            dir.flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `/proc/<pid>/exe` as the kernel renders it, unprocessed.
+fn raw_exe(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+/// `/proc/<pid>/exe` as rules match it, with the packet path's identity
+/// checks (`process_resolve`). `None` when the process is gone or its image
+/// cannot be read.
+///
+/// The kernel renders the link in the process's own mount namespace, so a
+/// container's `/usr/bin/curl` reads the same as the host's. A path that names
+/// a different file here is therefore not this image, and reads as unknown,
+/// as it does on the packet path: a host rule for that path must not refuse
+/// in-kernel a flow the packet path would prompt for. " (deleted)" is dropped
+/// only for an image on the process's own mount, in the daemon's user
+/// namespace, for the same reason. An image a live process runs that this
+/// daemon cannot open (a FUSE mount of another user, an LSM denial) is
+/// unknown too, as on the packet path.
 fn proc_exe(pid: u32) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
-    let link = format!("/proc/{pid}/exe");
+    let link = std::path::PathBuf::from(format!("/proc/{pid}/exe"));
+    // Opened first, so the checks below all describe one image even if the
+    // process execs meanwhile: a later path then names another file.
+    let Ok(image) = std::fs::File::open(&link) else {
+        // A link that still reads belongs to a live process.
+        return std::fs::read_link(&link)
+            .ok()
+            .map(|_| std::path::PathBuf::from(cfc_core::UNKNOWN_EXE));
+    };
+    let meta = image.metadata().ok()?;
     let path = std::fs::read_link(&link).ok()?;
-    let unlinked = std::fs::metadata(&link).ok()?.nlink() == 0;
+    let elsewhere = std::fs::metadata(&path)
+        .is_ok_and(|here| (here.dev(), here.ino()) != (meta.dev(), meta.ino()));
+    if elsewhere {
+        return Some(std::path::PathBuf::from(cfc_core::UNKNOWN_EXE));
+    }
+    // The namespace check first: it is two readlinks, and mountinfo can be
+    // megabytes in a namespace an unprivileged user filled with mounts.
+    let unlinked = meta.nlink() == 0
+        && crate::process_resolve::in_our_user_namespace(pid)
+        && crate::process_resolve::mounted_in(&image, &link.with_file_name("mountinfo"));
     Some(crate::process_resolve::policy_exe_path(path, unlinked))
 }
 
 /// Everything a resync decision needs about one pid, read from /proc, plus the
 /// start time the read happened at.
 ///
-/// This is *the* decider for both loops in `resync`. `matches_process` looks at
+/// This is *the* decider for `resync`. `matches_process` looks at
 /// three things - the executable path, its hash, and the uid - so a view built
 /// from the resolved path and the live uid is the whole decision surface; the
 /// hash stays `None` here on purpose: a hash-scoped rule then abstains, the
 /// sweep clears, and the packet path, which reads the hash, decides.
+/// `exe_confirmed` stays false: it only decides path-only Allows, and neither
+/// answer to those can produce a kernel deny.
 ///
 /// `None` means the process is gone or its /proc is unreadable, which callers
 /// must treat as "no answer" rather than falling back to a guess.
@@ -643,6 +740,15 @@ fn proc_view(pid: u32) -> Option<(Process, Option<u64>)> {
         },
         starttime,
     ))
+}
+
+/// Whether `pid` still holds the process judged at `judged_at`: the same
+/// start time, and a thread group not yet gone (a zombie leader alone is
+/// gone).
+fn still_owned(pid: u32, judged_at: Option<u64>) -> bool {
+    judged_at.is_some()
+        && proc_starttime(pid) == judged_at
+        && !super::loader::process_group_is_gone(pid)
 }
 
 /// Real uid of a live process, from `/proc/<pid>/status`.
@@ -668,28 +774,11 @@ fn proc_uid(pid: u32) -> Option<u32> {
         .ok()
 }
 
-/// Start time of a live process (clock ticks since boot, field 22 of
-/// `/proc/<pid>/stat`), or `None` when the process is gone.
-///
-/// This is the one property of a pid the kernel never recycles within a boot:
-/// two processes may share a pid across time, never a (pid, starttime) pair.
-/// The orphan sweep compares it across its judge-then-clear window so a clear
-/// aimed at one process cannot land on the pid's next owner.
+/// Start time of a live process, or `None` when it is gone: the one property
+/// of a pid the kernel never recycles within a boot. Every guard against pid
+/// reuse in this module compares it across a judge-then-write window.
 fn proc_starttime(pid: u32) -> Option<u64> {
-    // Same reason as `proc_uid`, and it matters more here: the kernel writes
-    // comm unescaped into this file, and every guard built on this function
-    // treats `None` as "no process". A program named with non-UTF-8 bytes was
-    // therefore - once the deny pass started filtering on the start time -
-    // never given an in-kernel deny, which is resync's whole job.
-    // Permanently, not transiently.
-    let stat =
-        String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/stat")).ok()?).into_owned();
-    // The comm field is parenthesised and may itself contain spaces and
-    // parentheses, so counting fields from the LEFT miscounts for a process
-    // named, say, ":-) 1 2 3". Everything after the last ')' is fixed-format;
-    // starttime is the 20th field from there (22nd overall).
-    let after = &stat[stat.rfind(')')? + 1..];
-    after.split_whitespace().nth(19)?.parse().ok()
+    crate::process_resolve::read_starttime(pid)
 }
 
 /// Removes `pid`'s entry, treating "there was no entry" as success.
@@ -727,9 +816,6 @@ fn is_absent(err: &aya::maps::MapError) -> bool {
 }
 
 /// Per-CPU counters, summed. See [`enforce_stat`].
-///
-/// Only the slots the daemon still reports. The kernel also counts the
-/// legacy Fast Allow outcomes, and the slot layout stays as it is.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct EnforceStats {
     /// `connect()` calls refused in-kernel, before a packet existed.
@@ -743,9 +829,7 @@ pub(super) struct EnforceStats {
 
 /// The directory this build pins into.
 pub(super) fn pin_dir() -> PathBuf {
-    Path::new(BPFFS)
-        .join(PIN_NAMESPACE)
-        .join(format!("v{ABI_VERSION}"))
+    Path::new(PIN_NAMESPACE).join(format!("v{ABI_VERSION}"))
 }
 
 /// True when `path` is on a bpffs mount.
@@ -782,12 +866,11 @@ pub(super) fn prepare() -> anyhow::Result<PathBuf> {
             "{BPFFS} is not a bpffs mount (mount -t bpf bpffs {BPFFS})"
         ));
     }
-    let ns = root.join(PIN_NAMESPACE);
-    std::fs::create_dir_all(&ns).with_context(|| format!("creating {}", ns.display()))?;
-    unpin_other_versions(&ns);
+    let ns = Path::new(PIN_NAMESPACE);
+    std::fs::create_dir_all(ns).with_context(|| format!("creating {}", ns.display()))?;
+    unpin_other_versions(ns);
     let dir = pin_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    remove_legacy_pins(&dir);
     Ok(dir)
 }
 
@@ -795,9 +878,9 @@ pub(super) fn prepare() -> anyhow::Result<PathBuf> {
 ///
 /// Best effort by design: a directory that cannot be cleaned is logged and
 /// skipped, because failing here would refuse to start enforcement over a
-/// leftover from a version that is no longer running anyway. The visible
-/// consequence of a failure is the `EEXIST` from the subsequent attach, which
-/// the caller reports with the same detail.
+/// leftover from a version that is no longer running anyway. The attach that
+/// follows succeeds either way (links stack), so the error log is the only
+/// sign that the old version's programs still refuse beside the new ones.
 fn unpin_other_versions(namespace: &Path) {
     let mine = format!("v{ABI_VERSION}");
     let entries = match std::fs::read_dir(namespace) {
@@ -821,9 +904,10 @@ fn unpin_other_versions(namespace: &Path) {
                  its in-kernel enforcement is now detached",
                 path.display()
             ),
-            Err(e) => warn!(
-                "could not remove stale BPF pins at {}: {e}; \
-                 in-kernel enforcement may fail to attach",
+            Err(e) => tracing::error!(
+                "could not remove stale BPF pins at {}: {e}; that version's \
+                 programs stay attached and keep refusing by a map nothing \
+                 steers until the directory is removed or the machine reboots",
                 path.display()
             ),
         }
@@ -836,95 +920,10 @@ fn unpin_other_versions(namespace: &Path) {
 /// Exactly one pin present is a half-attached leftover - a daemon that died
 /// between pinning connect4 and pinning connect6 - and it does not count as
 /// attached. [`attach`] removes it before attaching fresh; without that, the
-/// lone pin held the cgroup's Single-mode slot, every later start failed with
-/// EEXIST, and the stale program went on refusing IPv4 connect() from the
-/// shared pinned map with no daemon steering it and nobody consuming its deny
-/// events. That state never healed short of `rm` under bpffs or a reboot.
+/// leftover - possibly an older build's program - stays attached beside the
+/// fresh pair and votes on every connect() it sees, since links stack.
 pub(super) fn already_attached(dir: &Path) -> bool {
     dir.join("connect4").exists() && dir.join("connect6").exists()
-}
-
-/// Removes what a 0.4-0.6 daemon pinned for Fast Allow and nothing reads any
-/// more: the two sendmsg links and the cookie-variant marker directory.
-///
-/// Removing a link pin drops the kernel's last reference and detaches the
-/// program, so this is also what takes an older daemon's inert sendmsg hooks
-/// off the cgroup, on the inherited path as much as on a fresh attach. Absent
-/// is the ordinary case and says nothing. The legacy *maps* stay pinned: the
-/// connect programs still read them, and [`disarm_legacy_fast_allow`] needs
-/// to reach the pinned copies.
-fn remove_legacy_pins(dir: &Path) {
-    for name in [LINK_SENDMSG4, LINK_SENDMSG6] {
-        let pin = dir.join(name);
-        match std::fs::remove_file(&pin) {
-            Ok(()) => debug!("removed the legacy {name} pin at {}", pin.display()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => warn!(
-                "could not remove the legacy {name} pin at {}: {e}",
-                pin.display()
-            ),
-        }
-    }
-    let marker = dir.join(LEGACY_COOKIE_MARKER);
-    match std::fs::remove_dir(&marker) {
-        Ok(()) => debug!("removed the legacy marker at {}", marker.display()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => warn!(
-            "could not remove the legacy marker at {}: {e}",
-            marker.display()
-        ),
-    }
-}
-
-/// Withdraws whatever Fast Allow state the pinned maps still hold: a zero
-/// deadline, the unarmed mark, and no grants.
-///
-/// The daemon no longer grants, but the kernel object still carries the maps
-/// (ABI v4) and the connect programs still consult them. They are pinned, so
-/// a 0.4-0.6 daemon that died while armed left its mark armed across any
-/// number of restarts. The hooks stop setting it once the deadline passes, but
-/// they go on stripping that value from every socket carrying it, and a random
-/// mark can collide with the fwmark selectors of kube-proxy, Tailscale or
-/// wg-quick. With `UNARMED`
-/// written, `mark_decision` returns at its first array read. Best effort: a
-/// map that is missing or will not take the write is logged and skipped.
-pub(super) fn disarm_legacy_fast_allow(bpf: &mut Ebpf) {
-    if let Some(m) = bpf.map_mut(MAP_FAST_ALLOW_UNTIL) {
-        match aya::maps::Array::<_, u64>::try_from(m) {
-            Ok(mut until) => {
-                if let Err(e) = until.set(0, 0u64, 0) {
-                    warn!("could not zero the legacy {MAP_FAST_ALLOW_UNTIL}: {e}");
-                }
-            }
-            Err(e) => warn!("{MAP_FAST_ALLOW_UNTIL} is not an array: {e}"),
-        }
-    }
-    if let Some(m) = bpf.map_mut(MAP_FAST_ALLOW_MARK) {
-        match aya::maps::Array::<_, u32>::try_from(m) {
-            Ok(mut mark) => {
-                if let Err(e) = mark.set(0, cfc_ebpf_proto::fast_allow::UNARMED, 0) {
-                    warn!("could not unarm the legacy {MAP_FAST_ALLOW_MARK}: {e}");
-                }
-            }
-            Err(e) => warn!("{MAP_FAST_ALLOW_MARK} is not an array: {e}"),
-        }
-    }
-    if let Some(m) = bpf.map_mut(MAP_FAST_ALLOW) {
-        match BpfHashMap::<_, u32, u32>::try_from(m) {
-            Ok(mut grants) => {
-                let pids: Vec<u32> = grants.keys().flatten().collect();
-                for pid in pids {
-                    match grants.remove(&pid) {
-                        Err(e) if !is_absent(&e) => {
-                            warn!(pid, "could not drop a legacy {MAP_FAST_ALLOW} grant: {e}")
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Err(e) => warn!("{MAP_FAST_ALLOW} is not a hash map: {e}"),
-        }
-    }
 }
 
 /// Unpins any lone connect-link leftovers so a fresh attach starts clean.
@@ -933,7 +932,7 @@ pub(super) fn disarm_legacy_fast_allow(bpf: &mut Ebpf) {
 /// program, so the half that was still enforcing IPv4 stops for the moment
 /// between this and the attach a few lines later. That brief gap - covered by
 /// the packet path like any other unenforced moment - is the price of not
-/// being wedged forever.
+/// leaving a leftover attached beside the fresh pair.
 fn drop_half_attached(dir: &Path) {
     for name in ["connect4", "connect6"] {
         let pin = dir.join(name);
@@ -943,12 +942,12 @@ fn drop_half_attached(dir: &Path) {
         match std::fs::remove_file(&pin) {
             Ok(()) => warn!(
                 "removed a half-attached {name} pin at {}; a previous daemon \
-                 died mid-attach and its leftover held the cgroup slot",
+                 died mid-attach",
                 pin.display()
             ),
             Err(e) => warn!(
-                "could not remove the stale {name} pin at {}: {e}; \
-                 the attach below will likely fail with EEXIST",
+                "could not remove the stale {name} pin at {}: {e}; its \
+                 program stays attached beside the fresh one",
                 pin.display()
             ),
         }
@@ -972,10 +971,9 @@ fn attach_one(
         .with_context(|| format!("`{name}` is not a cgroup_sock_addr program"))?;
     prog.load().context("verifier rejected the program")?;
     let insns = super::loader::verifier_cost(name, prog.info());
-    // `Single`, as with the DNS observer: stacking a second copy would double
-    // nothing here (the verdicts are idempotent), but it would hide a failed
-    // cleanup, and cgroup programs are AND-ed - a leaked copy from an older
-    // build would keep voting.
+    // `Single` claims nothing on a link-based attach: the kernel stacks cgroup
+    // links regardless (see the module docs). Leftovers are removed by name
+    // before this runs instead.
     let id = prog
         .attach(cgroup.as_fd(), CgroupAttachMode::Single)
         .map_err(anyhow::Error::new)
@@ -998,11 +996,11 @@ fn attach_one(
         .with_context(|| format!("{name} link is not fd-based (needs kernel >= 5.7)"))?;
     // On failure this does NOT leave the program attached-but-unpinned:
     // `pin` consumes the link, the error path drops it, and dropping the last
-    // fd of a taken link detaches the program - so the Single-mode cgroup
-    // slot frees and the caller's `_basic` fallback attaches cleanly. Worth
-    // stating because the opposite reading (attached ghost holding the slot,
-    // fallback dying on EEXIST) is the natural first guess, and disproving it
-    // took a walk through aya's ownership rather than through this file.
+    // fd of a taken link detaches the program - so the caller's `_basic`
+    // fallback never runs beside it. Worth stating because the opposite
+    // reading (an attached ghost voting next to the fallback) is the natural
+    // first guess, and disproving it took a walk through aya's ownership
+    // rather than through this file.
     fd_link
         .pin(pin)
         .map_err(anyhow::Error::new)
@@ -1029,8 +1027,8 @@ pub(super) fn attach(
         .with_context(|| format!("opening cgroup v2 root {}", root.display()))?;
 
     // This function only runs when already_attached() said no - which
-    // includes the half-attached case, where one leftover pin would make
-    // every attach below fail with EEXIST forever.
+    // includes the half-attached case, where one leftover pin would otherwise
+    // stay attached beside the pair attached below.
     if let Some(dir) = dir {
         drop_half_attached(dir);
     }
@@ -1060,8 +1058,8 @@ pub(super) fn attach(
             Err(first) => {
                 // Not "did not verify": attach_one can fail past the verifier
                 // (the attach itself, taking the link, pinning), and claiming
-                // a verifier rejection for an EEXIST sent a reader hunting a
-                // program bug where there was a state bug.
+                // a verifier rejection for an attach error sent a reader
+                // hunting a program bug where there was a state bug.
                 warn!(
                     "{name} could not load or attach ({first:#}); attaching \
                      {basic} - enforcement is unaffected; O(1) attribution is \
@@ -1110,31 +1108,10 @@ pub(super) fn sweep(verdicts: &mut BpfHashMap<&mut MapData, u32, u32>) -> usize 
 
 /// Sums the per-CPU counters.
 pub(super) fn stats(map: &PerCpuArray<&MapData, u64>) -> anyhow::Result<EnforceStats> {
-    // A pin from an earlier build of the *same* ABI version can be one slot
-    // short. `ENFORCE_STATS` is pinned, the pin directory is keyed on the ABI
-    // version, and `REPORT_DROPPED` was added inside v4 rather than across a
-    // bump - so a daemon upgraded in place reuses a five-slot pin while this
-    // build asks for six. Reading past the end must answer "this counter did
-    // not exist", not fail the whole read: every other counter is still true,
-    // and losing all of them would take the startup carry-over note and
-    // `cfc status` with it. The kernel side is already safe on its own -
-    // `get_ptr_mut` bounds-checks and `bump` silently does nothing.
     let read = |slot: u32| -> anyhow::Result<u64> {
-        match map.get(&slot, 0) {
-            Ok(v) => Ok(v.iter().sum()),
-            // The pin is one slot short. `map.len()` cannot see that - it
-            // reports the `max_entries` this build's *object* declares, not
-            // the pinned map's, so the two disagree exactly when it matters
-            // and a guard written on it was inert on the only path it existed
-            // for. The kernel answers ENOENT for an index past its own end,
-            // which aya reports as `KeyNotFound`; that is the one place the
-            // real slot count is observable here. An in-range lookup on a
-            // PERCPU_ARRAY can never answer KeyNotFound, so reading it as
-            // "this counter did not exist in the build that made this pin" is
-            // unambiguous.
-            Err(aya::maps::MapError::KeyNotFound) => Ok(0),
-            Err(e) => Err(anyhow::Error::new(e).context(format!("reading {MAP_STATS}[{slot}]"))),
-        }
+        map.get(&slot, 0)
+            .map(|v| v.iter().sum())
+            .map_err(|e| anyhow::Error::new(e).context(format!("reading {MAP_STATS}[{slot}]")))
     };
     Ok(EnforceStats {
         denied: read(enforce_stat::DENIED)?,
@@ -1172,6 +1149,373 @@ mod tests {
              abstains and the packet path, which reads it, decides"
         );
         assert!(starttime.is_some(), "a live pid has a start time");
+    }
+
+    /// Spawns `command`, retrying while a fresh copy of its program is busy:
+    /// another test thread's fork() can briefly hold it open for writing.
+    fn spawn_retrying(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+        let mut tries = 0;
+        loop {
+            match command.spawn() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Spawns `program args`, waits until `/proc/<pid>/exe` reads `shown`, and
+    /// returns what `proc_exe` makes of it, after `before_read` ran. `None`
+    /// when the image never showed up there (no unprivileged namespaces).
+    fn proc_exe_of(
+        program: &str,
+        args: &[&std::ffi::OsStr],
+        shown: &Path,
+        before_read: impl FnOnce(),
+    ) -> Option<PathBuf> {
+        let mut child = spawn_retrying(
+            std::process::Command::new(program)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .ok()?;
+        let link = format!("/proc/{}/exe", child.id());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mapped = loop {
+            if std::fs::read_link(&link).ok().as_deref() == Some(shown) {
+                break true;
+            }
+            if Instant::now() > deadline || child.try_wait().ok().flatten().is_some() {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let exe = mapped.then(|| {
+            before_read();
+            proc_exe(child.id())
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        exe.flatten()
+    }
+
+    /// The in-kernel deciders read identity the way the packet path does: a
+    /// path that names another file in the daemon's namespace is unknown, and
+    /// " (deleted)" stays on an image from another user namespace. Otherwise
+    /// a container's `/usr/bin/curl` drew the host's deny for that path in
+    /// the kernel while the packet path prompted for it.
+    #[test]
+    fn proc_exe_applies_the_packet_paths_namespace_checks() {
+        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = dir.path().join("curl");
+        let image = dir.path().join("sleep");
+        std::fs::write(&host, b"the host's file at this path").expect("write");
+        std::fs::copy(sleep, &image).expect("copy sleep");
+
+        // Bytes mounted over `host` in a private namespace: same path, other
+        // file.
+        let script = r#"mount --bind "$1" "$0" && exec "$0" 30"#;
+        let elsewhere = proc_exe_of(
+            "unshare",
+            &[
+                "-rm".as_ref(),
+                "sh".as_ref(),
+                "-c".as_ref(),
+                script.as_ref(),
+                host.as_os_str(),
+                image.as_os_str(),
+            ],
+            &host,
+            || {},
+        );
+        if let Some(exe) = elsewhere {
+            assert_eq!(exe, PathBuf::from(cfc_core::UNKNOWN_EXE));
+        }
+
+        let deleted = || {
+            let _ = std::fs::remove_file(&image);
+        };
+        let mut suffixed = image.clone().into_os_string();
+        suffixed.push(crate::process_resolve::DELETED_SUFFIX);
+
+        // Here, an upgraded program keeps the path its rules name...
+        let exe = proc_exe_of(image.to_str().unwrap(), &["30".as_ref()], &image, deleted);
+        assert_eq!(exe.as_deref(), Some(image.as_path()));
+
+        // ...and from another user namespace it keeps the suffix.
+        std::fs::copy(sleep, &image).expect("copy sleep");
+        if let Some(exe) = proc_exe_of(
+            "unshare",
+            &["--user".as_ref(), image.as_os_str(), "30".as_ref()],
+            &image,
+            deleted,
+        ) {
+            assert_eq!(exe.as_os_str(), suffixed);
+        }
+    }
+
+    /// An image this daemon cannot open, run by a live process, is unknown,
+    /// as on the packet path, rather than "gone", which kept any deny the
+    /// pid already had.
+    #[test]
+    fn an_image_that_cannot_be_opened_is_unknown() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = dir.path().join("cfc-exec-only");
+        std::fs::copy(sleep, &image).expect("copy sleep");
+        // Made unreadable, even by its owner, once it runs: exec'ing an
+        // unreadable image would also hide /proc/<pid>/exe from this test.
+        let unreadable = || {
+            std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o111))
+                .expect("chmod");
+        };
+        let exe = proc_exe_of(
+            image.to_str().unwrap(),
+            &["30".as_ref()],
+            &image,
+            unreadable,
+        );
+        assert_eq!(exe, Some(PathBuf::from(cfc_core::UNKNOWN_EXE)));
+    }
+
+    /// Only paths the exec program and `/proc` spell the same way reach the
+    /// kernel's rule table.
+    #[test]
+    fn only_canonical_elf_paths_are_compiled() {
+        let me = std::fs::canonicalize("/proc/self/exe").expect("own image");
+        assert!(kernel_matchable(&me), "an ELF run by its canonical path");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let script = dir.join("tool");
+        std::fs::write(&script, b"#!/bin/sh\nexit 0\n").expect("write");
+        assert!(!kernel_matchable(&script), "/proc reports the interpreter");
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&me, &alias).expect("symlink");
+        assert!(!kernel_matchable(&alias), "/proc reports the target");
+        let stub = dir.join("stub");
+        std::fs::write(&stub, b"\x7fE").expect("write");
+        assert!(!kernel_matchable(&stub), "too short to be an ELF file");
+
+        // Not opened for reading: that would wait for a writer, for good.
+        let fifo = dir.join("fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+        assert!(!kernel_matchable(&fifo), "not a regular file");
+
+        let long = PathBuf::from(format!("/{}", "x".repeat(cfc_ebpf_proto::FILENAME_LEN)));
+        assert!(!kernel_matchable(&long), "the kernel would cut it");
+        assert!(
+            kernel_matchable(&dir.join("absent")),
+            "a path this daemon cannot see is kept"
+        );
+    }
+
+    /// A process whose name is not UTF-8 still has a start time. Every guard
+    /// here reads "no start time" as "no process", so such a program never got
+    /// an in-kernel deny.
+    #[test]
+    fn a_process_named_in_bytes_that_are_not_utf8_is_dated() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The kernel names a process after the basename it was exec'd by.
+        let alias = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"cfc-\xff\xfe"));
+        std::os::unix::fs::symlink(sleep, &alias).expect("symlink");
+        let mut child =
+            spawn_retrying(std::process::Command::new(&alias).arg("30")).expect("spawn");
+        let pid = child.id();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let named = loop {
+            let comm = std::fs::read(format!("/proc/{pid}/comm")).unwrap_or_default();
+            if comm.starts_with(b"cfc-\xff") || Instant::now() > deadline {
+                break comm.starts_with(b"cfc-\xff");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        // The reader every consumer and the packet path share.
+        let dated = crate::process_resolve::read_starttime(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(named, "the child never took the alias's name");
+        assert!(dated.is_some());
+    }
+
+    /// The guard on `on_exec`'s deny: only the process judged, while it runs.
+    #[test]
+    fn a_deny_lands_only_on_the_process_judged_while_it_runs() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let judged_at = proc_starttime(pid);
+        assert!(still_owned(pid, judged_at));
+        assert!(!still_owned(pid, judged_at.map(|t| t + 1)), "another owner");
+        assert!(!still_owned(pid, None), "gone when judged");
+
+        child.kill().expect("kill");
+        // Exited and not reaped: the zombie holds the pid, and no thread.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while still_owned(pid, judged_at) && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!still_owned(pid, judged_at), "an exited process is gone");
+        child.wait().expect("reap");
+        assert!(!still_owned(pid, judged_at));
+    }
+
+    /// An engine whose only rule denies `exe` outright.
+    fn engine_denying(exe: &Path) -> Engine {
+        let mut scope = cfc_core::RuleScope::any();
+        scope.exe_path = Some(exe.to_path_buf());
+        let mut rules = cfc_core::RuleSet::default();
+        rules
+            .rules
+            .push(cfc_core::Rule::new("deny-test-image", Action::Deny, scope));
+        Engine::new(
+            rules,
+            Arc::new(std::sync::RwLock::new(crate::config::DefaultPolicy {
+                no_ui_action: Action::Deny,
+                timeout_action: Action::Deny,
+                inbound_action: Action::Deny,
+                prompt_timeout_secs: 10,
+            })),
+        )
+    }
+
+    /// Spawns `program args` and waits until `/proc/<pid>/exe` reads `shown`.
+    fn spawn_showing(
+        program: &Path,
+        args: &[&str],
+        shown: &Path,
+        stdin: std::process::Stdio,
+    ) -> std::process::Child {
+        let mut child = spawn_retrying(std::process::Command::new(program).args(args).stdin(stdin))
+            .expect("spawn");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while raw_exe(child.id()).as_deref() != Some(shown) {
+            assert!(Instant::now() < deadline, "{} never ran", shown.display());
+            assert!(child.try_wait().unwrap().is_none(), "exited early");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child
+    }
+
+    /// A process the exec tracepoint never reported (started before this
+    /// daemon, or over an hour ago) still gets the deny a new rule asks for,
+    /// and an entry whose process is gone is planned for clearing.
+    #[test]
+    fn resync_judges_processes_the_exec_table_never_saw() {
+        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = dir.path().join("cfc-resync-probe");
+        std::fs::copy(sleep, &image).expect("copy sleep");
+        let mut child = spawn_showing(&image, &["30"], &image, std::process::Stdio::null());
+
+        // Above pid_max on every configuration: no process can hold it.
+        let gone = u32::MAX;
+        let engine = engine_denying(&image);
+        let entries = [gone].into_iter().collect();
+        let plan = plan_resync(&engine, &entries, true);
+        // No exit path would remove a deny: none is planned, entries clear.
+        let unevicted = plan_resync(&engine, &entries, false);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(unevicted.iter().all(|p| !p.deny), "{unevicted:?}");
+        assert!(unevicted.iter().any(|p| p.pid == gone));
+
+        let mine = plan
+            .iter()
+            .find(|p| p.pid == child.id())
+            .expect("the running process must be judged");
+        assert!(mine.deny && mine.judged_at.is_some(), "{mine:?}");
+        assert_eq!(
+            plan.iter().filter(|p| p.deny).count(),
+            1,
+            "the rule names this one program"
+        );
+        let stale = plan
+            .iter()
+            .find(|p| p.pid == gone)
+            .expect("an entry is judged");
+        assert!(!stale.deny && stale.judged_at.is_none());
+        assert!(stale.still_judged(), "still gone, so the entry clears");
+    }
+
+    /// A process that execs another program after it was judged is no longer
+    /// the one judged, though its pid and start time are unchanged.
+    #[test]
+    fn an_exec_after_the_judgment_is_noticed() {
+        use std::io::Write as _;
+        let Some(sh) = ["/usr/bin/sh", "/bin/sh"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let shell = std::fs::canonicalize(sh).expect("resolve sh");
+        let mut child = spawn_showing(
+            sh,
+            &["-c", "read _; exec sleep 30"],
+            &shell,
+            std::process::Stdio::piped(),
+        );
+        let pid = child.id();
+        let judged = Planned {
+            pid,
+            deny: true,
+            judged_at: proc_starttime(pid),
+            image: raw_exe(pid),
+        };
+        assert!(judged.still_judged());
+
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while raw_exe(pid) == judged.image && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let still = judged.still_judged();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_ne!(raw_exe(pid), judged.image, "the shell never exec'd");
+        assert!(
+            !still,
+            "the deny judged for the shell must not land on sleep"
+        );
     }
 
     /// A view that cannot be read must not become a guess: both callers turn
@@ -1339,7 +1683,7 @@ mod tests {
         // Leave the machine as we found it. The pins are the durable part, so
         // they have to be removed explicitly - that is the feature.
         drop(listener);
-        let _ = std::fs::remove_dir_all(Path::new(BPFFS).join(PIN_NAMESPACE));
+        let _ = std::fs::remove_dir_all(Path::new(PIN_NAMESPACE));
     }
 
     /// The kernel evicts a verdict on process exit, with no daemon alive.
@@ -1374,7 +1718,7 @@ mod tests {
             eprintln!("skipping: no object at {object}, or no /bin/sleep");
             return;
         }
-        let _ = std::fs::remove_dir_all(Path::new(BPFFS).join(PIN_NAMESPACE));
+        let _ = std::fs::remove_dir_all(Path::new(PIN_NAMESPACE));
 
         let (attached, report) = super::super::loader::load_and_attach(
             Path::new(&object),
@@ -1438,7 +1782,7 @@ mod tests {
              recycled pid would inherit it"
         );
 
-        let _ = std::fs::remove_dir_all(Path::new(BPFFS).join(PIN_NAMESPACE));
+        let _ = std::fs::remove_dir_all(Path::new(PIN_NAMESPACE));
     }
 
     /// The other half: a *rule* reaching the kernel by itself.
@@ -1533,7 +1877,7 @@ mod tests {
                 .unwrap_or_default();
             let _ = child.wait();
             drop(attached);
-            let _ = std::fs::remove_dir_all(Path::new(BPFFS).join(PIN_NAMESPACE));
+            let _ = std::fs::remove_dir_all(Path::new(PIN_NAMESPACE));
             line
         };
 

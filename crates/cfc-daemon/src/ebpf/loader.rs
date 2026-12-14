@@ -27,6 +27,9 @@ use super::{
     Report,
 };
 use crate::dns::DnsCache;
+// aya wraps syscall failures in typed errors whose `Display` has already lost
+// the number, so the chain has to be walked down to the `io::Error`.
+use crate::provenance::errno_of;
 
 /// A load that did not happen, with the reason in a form [`Report::log`] can
 /// pick a severity from.
@@ -155,16 +158,6 @@ fn classify_verify(err: &anyhow::Error) -> Degrade {
         // likely to be a rejection than a missing capability.
         _ => Degrade::Rejected,
     }
-}
-
-/// Digs the errno out of an error chain.
-///
-/// aya wraps syscall failures in typed errors whose `Display` has already lost
-/// the number, so the chain has to be walked down to the `io::Error`.
-fn errno_of(err: &anyhow::Error) -> Option<i32> {
-    err.chain()
-        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .and_then(std::io::Error::raw_os_error)
 }
 
 /// ELF symbol names of the three programs, as `llvm-readelf --symbols` reports
@@ -300,7 +293,8 @@ pub(super) fn load_and_attach(
     // Where the enforcement pins live, if they can. A failure here is not fatal
     // and not even a degrade: the connect programs still attach, they just do
     // not outlive this process. `prepare` also unpins any older event ABI,
-    // which has to happen before the attach below or that attach meets EEXIST.
+    // which has to happen before the attach below or the old programs would
+    // stay attached beside the new ones.
     let pin_dir = match enforce::prepare() {
         Ok(dir) => Some(dir),
         Err(e) => {
@@ -334,34 +328,9 @@ pub(super) fn load_and_attach(
                 // Attribution rather than enforcement, but the same restart
                 // split applies; see the SOCK_PIDS paragraph below.
                 (enforce::MAP_SOCK_PIDS, dir.join(enforce::MAP_SOCK_PIDS)),
-                // The legacy Fast Allow maps. Nothing grants any more, but
-                // the kernel object still reads them, and they must be the
-                // pinned ones or the startup disarm writes a fresh map that
-                // no inherited program sees.
-                (enforce::MAP_FAST_ALLOW, dir.join(enforce::MAP_FAST_ALLOW)),
-                (
-                    enforce::MAP_FAST_ALLOW_UNTIL,
-                    dir.join(enforce::MAP_FAST_ALLOW_UNTIL),
-                ),
-                (
-                    enforce::MAP_FAST_ALLOW_MARK,
-                    dir.join(enforce::MAP_FAST_ALLOW_MARK),
-                ),
-                (
-                    enforce::MAP_ALLOW_EVENTS,
-                    dir.join(enforce::MAP_ALLOW_EVENTS),
-                ),
             ]
         })
         .unwrap_or_default();
-
-    // Read before `load`, which creates any pin that is missing: on the
-    // inherited path "the pin was already there" is the difference between
-    // opening the map the still-attached programs write and creating a fresh
-    // one they cannot see.
-    let sock_pids_was_pinned = pin_dir
-        .as_deref()
-        .is_some_and(|d| d.join(enforce::MAP_SOCK_PIDS).exists());
 
     let mut loader = EbpfLoader::new();
     // Pin the enforcement maps by name, so they are the *same* kernel objects
@@ -397,8 +366,8 @@ pub(super) fn load_and_attach(
     // reused, so a stale entry from a previous run can never be looked up by
     // a new socket - it costs an LRU slot until eviction, not a wrong answer.
     //
-    // `PROCS` and the other three ring buffers stay unpinned. They are rebuilt
-    // from scratch every start, and pinning them really would leak the previous
+    // The other three ring buffers stay unpinned. They are rebuilt from
+    // scratch every start, and pinning them really would leak the previous
     // run's backlog into this one.
     for (name, path) in &pinned_map_paths {
         loader.map_pin_path(name, path.as_path());
@@ -522,12 +491,6 @@ pub(super) fn load_and_attach(
             // on, and report what will actually happen.
             exec_off = 0;
             loader.override_global("EXEC_FILENAME_DATA_LOC", &exec_off, false);
-            warn!(
-                offset = off,
-                "sched_process_exec puts `filename` past the {}-byte bound \
-                 the program enforces; exec events will carry no filename",
-                cfc_ebpf_proto::TRACEPOINT_FIELD_OFFSET_MAX
-            );
             report.notes.push(format!(
                 "sched_process_exec filename offset {off} is past the \
                  program's {}-byte bound; exec events will carry no path, \
@@ -546,11 +509,6 @@ pub(super) fn load_and_attach(
             if off != 8 {
                 // On every kernel seen so far this is 8. A different value is
                 // the single most interesting thing this parser can report.
-                warn!(
-                    offset = off,
-                    "sched_process_exec puts `filename` somewhere new; \
-                     patched it in"
-                );
                 report.notes.push(format!(
                     "sched_process_exec filename offset is {off}, not the usual 8"
                 ));
@@ -563,11 +521,6 @@ pub(super) fn load_and_attach(
             // silent failure this change exists to remove.
             exec_off = 0;
             loader.override_global("EXEC_FILENAME_DATA_LOC", &exec_off, false);
-            warn!(
-                "this kernel's sched_process_exec record is not one we can read \
-                 (__rel_loc, or an unexpected field width); exec events will \
-                 carry no filename"
-            );
             report.notes.push(
                 "sched_process_exec filename field is in a form this build cannot \
                  read; exec events will carry no path, and attribution falls back \
@@ -596,15 +549,6 @@ pub(super) fn load_and_attach(
             )
         })
         .map_err(|e| LoadError::new(classify_load(&e), e))?;
-
-    // Fast Allow is gone from the daemon, but the kernel object still carries
-    // its maps (ABI v4) and they are pinned, so a 0.4-0.6 daemon that died
-    // while armed left its mark armed. Past the deadline the connect hooks no
-    // longer set it, but they go on stripping that value from any socket that
-    // carries it, past any restart. Disarm before anything attaches, whatever
-    // else comes up. Only on this path: a daemon that does not load the object
-    // leaves the old pins alone until reboot.
-    enforce::disarm_legacy_fast_allow(&mut bpf);
 
     // --- attach, each independently ------------------------------------
 
@@ -697,24 +641,6 @@ pub(super) fn load_and_attach(
                     .push(format!("{} unusable: {e}", enforce::MAP_SOCK_PIDS)),
             }
         }
-        // The one restart the pin cannot rescue: pins made before SOCK_PIDS
-        // joined `pinned_map_paths` hold everything *except* it, so the
-        // inherited programs go on writing the anonymous map they captured at
-        // their own load, which no fd in this process can reach. Detected and
-        // said out loud rather than repaired - replacing the inherited attach
-        // to fix attribution would open an enforcement gap, which is the
-        // wrong trade - and bpffs does not survive a reboot, so the state
-        // heals itself.
-        if inherited && !sock_pids_was_pinned {
-            report.notes.push(
-                "the inherited enforcement predates the SOCK_PIDS pin: its \
-                 cookie->pid writes land in a map this daemon cannot open, so \
-                 attribution falls back to the /proc walk until the pins are \
-                 remade (a reboot, or remove /sys/fs/bpf/colony-firewall and \
-                 restart the daemon)"
-                    .to_string(),
-            );
-        }
     }
 
     // Counters are non-zero at startup only when a previous daemon's pinned
@@ -728,9 +654,6 @@ pub(super) fn load_and_attach(
             .and_then(|m| aya::maps::PerCpuArray::<_, u64>::try_from(m).map_err(Into::into))
             .and_then(|m| enforce::stats(&m))
         {
-            // The counters the daemon still acts on. The kernel keeps
-            // counting the legacy Fast Allow slots too, and the stat layout
-            // stays as it is, but those are only ever zero now.
             Ok(s) if s.denied > 0 || s.unknown > 0 || s.report_dropped > 0 => {
                 report.notes.push(format!(
                     "in-kernel enforcement carried over: {} connect() refused, \
@@ -770,46 +693,26 @@ pub(super) fn load_and_attach(
         }
     }
 
+    let mut tasks = Vec::new();
+
     // The handle the exec consumer writes verdicts through. Absent when
     // enforcement did not come up, or when the caller has no rule engine to
     // consult (the live tests); in both cases the map simply stays empty and
     // every connect falls through to the packet path.
-    let sink = match (report.enforcement.is_live(), engine) {
+    // Resyncs start only once the consumers below say whether exits evict.
+    let (sink, rules) = match (report.enforcement.is_live(), engine) {
         (true, Some(engine)) => {
             match enforce::VerdictSink::new(&mut bpf, engine.clone(), table.clone()) {
-                Ok(sink) => {
-                    let sink = std::sync::Arc::new(sink);
-                    // resync rather than compile_rules alone: on the inherited
-                    // path the pinned map holds the previous daemon's
-                    // verdicts, made under the previous daemon's rules, and
-                    // this is the reconciliation that makes them this
-                    // daemon's. The proc table is empty at this point -
-                    // `set_live` has not run yet - so the live loop no-ops,
-                    // and it is the orphan sweep that reconciles the denials
-                    // the previous daemon left in `VERDICTS`.
-                    //
-                    // The observer goes in first. IPC is already serving, and
-                    // a rule changed after this resync read the rules but
-                    // before an observer existed would never reach the kernel.
-                    // An extra resync is harmless; runs are serialized.
-                    let weak = std::sync::Arc::downgrade(&sink);
-                    engine.set_on_change(Box::new(move || {
-                        if let Some(sink) = weak.upgrade() {
-                            sink.resync();
-                        }
-                    }));
-                    sink.resync();
-                    Some(sink)
-                }
+                Ok(sink) => (Some(std::sync::Arc::new(sink)), Some(engine)),
                 Err(e) => {
                     report
                         .notes
                         .push(format!("in-kernel verdicts will not be written: {e:#}"));
-                    None
+                    (None, None)
                 }
             }
         }
-        _ => None,
+        _ => (None, None),
     };
     // Exec without exit tracking would let entries age out on the TTL alone,
     // which is a materially weaker pid-reuse story. Refuse the combination
@@ -828,7 +731,6 @@ pub(super) fn load_and_attach(
     // Maps are taken *after* attaching, so a failed attach never leaves a
     // consumer reading a buffer nothing writes to.
 
-    let mut tasks = Vec::new();
     if report.exec_tracking {
         let t = table.clone();
         let sink_exec = sink.clone();
@@ -858,6 +760,7 @@ pub(super) fn load_and_attach(
         }
     }
 
+    let mut exit_consumer = false;
     if report.exec_tracking && report.exit_tracking {
         let t = table.clone();
         let sink_exit = sink.clone();
@@ -882,6 +785,7 @@ pub(super) fn load_and_attach(
             Ok(task) => {
                 tasks.push(task);
                 tasks.push(spawn_exit_recheck(pending, table.clone(), sink.clone()));
+                exit_consumer = true;
             }
             Err(e) => {
                 // Same reasoning as above: no eviction stream, no kernel
@@ -893,6 +797,42 @@ pub(super) fn load_and_attach(
                 report.exit_tracking = false;
             }
         }
+    }
+
+    // Only an exit path removes a denial: the exit consumer, or the exit
+    // program alone where it reads `group_dead`. Without either, every denied
+    // process would leave its denial on a pid for the next owner, so no
+    // denial is written at all.
+    let exits_evicted = exit_consumer || (report.exit_tracking && report.exit_precise);
+    if let (Some(sink), Some(engine)) = (&sink, rules) {
+        sink.set_exits_evicted(exits_evicted);
+        if !exits_evicted {
+            report.notes.push(
+                "process exits are not tracked, so no in-kernel denial is \
+                 written; the packet path enforces every rule"
+                    .to_string(),
+            );
+        }
+        // A rule change only signals. The engine calls its observer inline,
+        // from IPC handlers and the flush task while they hold
+        // `lock_mutations`, on async workers; a resync walks /proc and writes
+        // the map, so it runs on the blocking pool, and a burst of changes
+        // costs one or two runs.
+        //
+        // The observer goes in before the first run is asked for. IPC is
+        // already serving, and a rule changed after that run read the rules
+        // but before an observer existed would never reach the kernel.
+        let wanted = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = wanted.clone();
+        engine.set_on_change(Box::new(move || signal.notify_one()));
+        // The first run reconciles what the pins carried over: on the
+        // inherited path `VERDICTS` holds the previous daemon's verdicts,
+        // made under its rules.
+        wanted.notify_one();
+        let weak = std::sync::Arc::downgrade(sink);
+        tasks.push(spawn_coalesced(wanted, move || {
+            weak.upgrade().map(|sink| sink.resync()).is_some()
+        }));
     }
 
     // Denials refused in the kernel never reach NFQUEUE, so this consumer is
@@ -1058,7 +998,7 @@ fn attach_tracepoint(
     // closed, and the tracepoint is detached.
     //
     // That would be strictly worse than not pinning at all: nothing would evict
-    // `VERDICTS` or `PROCS` *while the daemon runs*, which is the rot this
+    // `VERDICTS` *while the daemon runs*, which is the rot this
     // whole change exists to prevent, and it would happen on the failure path
     // that was supposed to be harmless.
     //
@@ -1108,9 +1048,9 @@ fn attach_tracepoint(
 /// Removes a stale tracepoint pin, detaching whatever it still holds.
 ///
 /// See [`enforce::LINK_EXIT`]: the pin exists to cover the gap between two
-/// daemons, not to be inherited across it. The program behind it references the
-/// previous run's `PROCS` and `EXIT_EVENTS`, both rebuilt on every start, so
-/// adopting it would leave the new daemon's tables uncleaned.
+/// daemons, not to be inherited across it. The program behind it publishes to
+/// the previous run's `EXEC_EVENTS` or `EXIT_EVENTS`, both rebuilt on every
+/// start, so adopting it would leave the new daemon without events.
 fn drop_stale_link_pin(path: &Path) -> anyhow::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {
@@ -1173,33 +1113,18 @@ fn attach_dns(bpf: &mut Ebpf) -> anyhow::Result<Option<u32>> {
         .with_context(|| format!("`{PROG_DNS}` is not a cgroup_skb program"))?;
     prog.load().context("verifier rejected the program")?;
     let insns = verifier_cost(PROG_DNS, prog.info());
+    // The mode claims nothing: aya attaches through `bpf_link_create`, and
+    // the kernel stacks cgroup links whatever the mode says. The link is this
+    // process's and is not pinned, so it goes when the daemon does and a
+    // restart never stacks a copy; a second copy alive at once only parses
+    // each answer twice.
     prog.attach(
         dir.as_fd(),
         CgroupSkbAttachType::Ingress,
-        // `Single` rather than `AllowMultiple`: this is the root cgroup, and
-        // silently stacking a second copy of the observer on a restart that
-        // failed to clean up would double every answer.
         CgroupAttachMode::Single,
     )
-    .map_err(|e| {
-        // `Single` on an already-claimed slot answers EEXIST. Left to the
-        // generic context below it reads as "no cgroup2", which sends whoever
-        // is debugging it to look at mounts instead of at the program that
-        // actually holds the slot.
-        let taken = anyhow::Error::new(e);
-        if errno_of(&taken) == Some(libc::EEXIST) {
-            taken.context(format!(
-                "another program already holds the exclusive cgroup_skb/ingress \
-                 slot on {}; observed DNS answers are unavailable while it does",
-                root.display()
-            ))
-        } else {
-            taken.context(format!(
-                "attaching cgroup_skb/ingress to {}",
-                root.display()
-            ))
-        }
-    })?;
+    .map_err(anyhow::Error::new)
+    .with_context(|| format!("attaching cgroup_skb/ingress to {}", root.display()))?;
     Ok(insns)
 }
 
@@ -1231,7 +1156,7 @@ fn exec_process(event: &ExecEvent) -> Process {
 /// no thread left either, only its parent's wait. A leader that exited before
 /// its workers lists them, and any other read failure preserves identity and
 /// deny.
-fn process_group_is_gone(pid: u32) -> bool {
+pub(super) fn process_group_is_gone(pid: u32) -> bool {
     let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
         Ok(tasks) => tasks,
         Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
@@ -1240,8 +1165,10 @@ fn process_group_is_gone(pid: u32) -> bool {
         .map(|task| task.map(|task| task.file_name()))
         .collect::<Result<Vec<_>, _>>()
         .is_ok_and(|names| names.len() == 1 && names[0] == *pid.to_string());
+    // Bytes, decoded lossily, for the reason `read_starttime` gives.
     only_leader
-        && std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        && std::fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            let stat = String::from_utf8_lossy(&stat);
             let state = stat
                 .rsplit_once(')')
                 .and_then(|(_, rest)| rest.split_whitespace().next());
@@ -1321,6 +1248,29 @@ fn requeue(queue: &mut Vec<(u32, Option<u64>)>, waiting: Vec<(u32, Option<u64>)>
     queue.drain(..excess);
 }
 
+/// Runs `run` on the blocking pool each time `wanted` is notified, one run at
+/// a time, until `run` returns false.
+///
+/// Notifications that arrive during a run collapse into one more run, which
+/// reads whatever changed last: `Notify` keeps a single permit.
+fn spawn_coalesced<F>(wanted: std::sync::Arc<tokio::sync::Notify>, run: F) -> JoinHandle<()>
+where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    let run = std::sync::Arc::new(run);
+    tokio::spawn(async move {
+        loop {
+            wanted.notified().await;
+            let run = run.clone();
+            match tokio::task::spawn_blocking(move || run()).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => warn!("in-kernel verdict resync did not complete: {e}"),
+            }
+        }
+    })
+}
+
 /// Takes a ring-buffer map out of the object and starts a task that drains it.
 ///
 /// `AsyncFd` is the pattern aya's own docs point at: `RingBuf` implements
@@ -1392,6 +1342,43 @@ fn decode<T: Copy>(bytes: &[u8]) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rule changes signal; the resync they ask for runs off the async
+    /// workers, and a burst of them costs one more run, not one each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resync_requests_coalesce_into_one_more_run() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered) = mpsc::channel::<()>();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let release_rx = parking_lot::Mutex::new(release_rx);
+        let wanted = Arc::new(tokio::sync::Notify::new());
+        let counted = runs.clone();
+        let task = spawn_coalesced(wanted.clone(), move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            entered_tx.send(()).unwrap();
+            release_rx.lock().recv().unwrap();
+            true
+        });
+
+        let wait = Duration::from_secs(5);
+        wanted.notify_one();
+        entered.recv_timeout(wait).expect("the first run");
+        // Five changes while that run is busy...
+        for _ in 0..5 {
+            wanted.notify_one();
+        }
+        release.send(()).unwrap();
+        // ...are one more run, and no third.
+        entered.recv_timeout(wait).expect("one more run");
+        release.send(()).unwrap();
+        assert!(entered.recv_timeout(Duration::from_millis(200)).is_err());
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
 
     #[test]
     fn a_full_exit_queue_keeps_the_newest_candidates() {
@@ -1899,20 +1886,6 @@ mod tests {
             "{} must be pinned alongside the verdict maps",
             sock_pids_pin.display()
         );
-        // The legacy Fast Allow maps stay pinned while the kernel object
-        // carries them (ABI v4): the startup disarm has to reach the maps the
-        // pinned programs read, and an unpinned copy would split them across
-        // a restart (the SOCK_PIDS lesson).
-        for name in [
-            enforce::MAP_FAST_ALLOW,
-            enforce::MAP_FAST_ALLOW_UNTIL,
-            enforce::MAP_FAST_ALLOW_MARK,
-            enforce::MAP_ALLOW_EVENTS,
-        ] {
-            let pin = enforce::pin_dir().join(name);
-            assert!(pin.exists(), "{} must be pinned", pin.display());
-        }
-
         // The exec and exit tracepoint links pinned, not merely attached.
         //
         // Only the pin makes their clears outlive the daemon, and the connect
@@ -1936,30 +1909,8 @@ mod tests {
         );
         drop(attached);
 
-        // The legacy disarm, on the path that needs it: a pinned MARK left
-        // armed by a 0.4-0.6 daemon that died, met by a restart on the
-        // inherited path with no engine. Only a bpffs host can show this.
-        // The fixture is inert while it sits there: a deadline already in
-        // the past (the hooks honour nothing) and a grant for a pid no
-        // process can hold.
-        {
-            let dir = enforce::pin_dir();
-            let mark = MapData::from_pin(dir.join(enforce::MAP_FAST_ALLOW_MARK))
-                .expect("reopen the pinned FAST_ALLOW_MARK");
-            let mut mark = aya::maps::Array::<_, u32>::try_from(aya::maps::Map::Array(mark))
-                .expect("FAST_ALLOW_MARK is an array");
-            mark.set(0, 0x0003_3331, 0).expect("arm the legacy mark");
-            let until = MapData::from_pin(dir.join(enforce::MAP_FAST_ALLOW_UNTIL))
-                .expect("reopen the pinned FAST_ALLOW_UNTIL");
-            let mut until = aya::maps::Array::<_, u64>::try_from(aya::maps::Map::Array(until))
-                .expect("FAST_ALLOW_UNTIL is an array");
-            until.set(0, 1, 0).expect("set a lapsed legacy deadline");
-            let grants = MapData::from_pin(dir.join(enforce::MAP_FAST_ALLOW))
-                .expect("reopen the pinned FAST_ALLOW");
-            let mut grants = BpfHashMap::<_, u32, u32>::try_from(aya::maps::Map::HashMap(grants))
-                .expect("FAST_ALLOW is a hash map");
-            grants.insert(u32::MAX, 1, 0).expect("leave a legacy grant");
-        }
+        // A restart on the inherited path, with no engine: it steers the
+        // pins rather than attaching a second copy.
         let (attached, report) = load_and_attach(
             Path::new(&path),
             DnsCache::new(),
@@ -1974,28 +1925,9 @@ mod tests {
             "{:?}",
             report.notes
         );
-        {
-            let dir = enforce::pin_dir();
-            let mark = MapData::from_pin(dir.join(enforce::MAP_FAST_ALLOW_MARK)).expect("mark");
-            let mark =
-                aya::maps::Array::<_, u32>::try_from(aya::maps::Map::Array(mark)).expect("array");
-            assert_eq!(
-                mark.get(&0, 0).expect("read"),
-                cfc_ebpf_proto::fast_allow::UNARMED,
-                "a restart must disarm a legacy mark left in the pinned map"
-            );
-            let until = MapData::from_pin(dir.join(enforce::MAP_FAST_ALLOW_UNTIL)).expect("until");
-            let until =
-                aya::maps::Array::<_, u64>::try_from(aya::maps::Map::Array(until)).expect("array");
-            assert_eq!(until.get(&0, 0).expect("read"), 0);
-            let grants = MapData::from_pin(dir.join(enforce::MAP_FAST_ALLOW)).expect("grants");
-            let grants =
-                BpfHashMap::<_, u32, u32>::try_from(aya::maps::Map::HashMap(grants)).expect("hash");
-            assert_eq!(grants.keys().count(), 0, "legacy grants must be emptied");
-        }
         println!(
-            "five programs attached; connect and lifecycle links plus the \
-             legacy maps pinned and disarmed, without CAP_SYS_ADMIN"
+            "five programs attached; connect and lifecycle links pinned, and \
+             inherited on restart, without CAP_SYS_ADMIN"
         );
 
         drop(attached);

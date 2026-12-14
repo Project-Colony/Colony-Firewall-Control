@@ -225,8 +225,8 @@ async fn run() -> anyhow::Result<()> {
     // Held for the daemon's lifetime: dropping it detaches the programs.
     let _ebpf = ebpf::start(
         // `--dry-run` means "tell me what you would do without touching the
-        // machine". Creating BPF maps and claiming the exclusive root-cgroup
-        // slot is emphatically touching the machine.
+        // machine". Creating BPF maps and attaching programs to the root
+        // cgroup is emphatically touching the machine.
         &if args.dry_run {
             // Say it here rather than leaving the layer's own note to guess:
             // it reports what it did, not who decided.
@@ -244,6 +244,7 @@ async fn run() -> anyhow::Result<()> {
         // direction of the dependency the same as everywhere else: the eBPF
         // layer is handed what it may read, and owns nothing the daemon needs.
         Some(engine.clone()),
+        args.dry_run,
     );
     _ebpf.report.log();
     // Publish it so `cfc status` can say where enforcement lives without anyone
