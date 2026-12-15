@@ -1,14 +1,21 @@
 <div align="center">
 
+<img src="assets/logo.svg" width="128" height="128" alt="Colony Firewall Control logo: a burgundy shield with a keyhole on a parchment disc">
+
 # Colony Firewall Control
 
-**An outbound firewall for Linux desktops and servers that asks before a program reaches the network, and remembers the answer.**
+An outbound firewall for Linux desktops and servers that asks before a program
+reaches the network, and remembers the answer.
+
+[![Latest release](https://img.shields.io/github/v/release/Project-Colony/Colony-Firewall-Control?label=release&color=6d1a2d)](https://github.com/Project-Colony/Colony-Firewall-Control/releases/latest)
+[![check](https://github.com/Project-Colony/Colony-Firewall-Control/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/Project-Colony/Colony-Firewall-Control/actions/workflows/check.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-6d1a2d)](LICENSE)
+[![Platform: Linux](https://img.shields.io/badge/platform-linux-6d1a2d)](#installation)
+[![Colony app: security](https://img.shields.io/badge/Colony-security-6d1a2d)](https://github.com/Project-Colony/Colony)
+
+[Installation](#installation) | [First run](docs/guide/first-run.md#first-run) | [Documentation](docs/README.md) | [Privacy](#privacy) | [Releases](https://github.com/Project-Colony/Colony-Firewall-Control/releases)
 
 </div>
-
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
-[![Colony app](https://img.shields.io/badge/Colony-security-purple)](https://github.com/Project-Colony/Colony)
-[![Platforms](https://img.shields.io/badge/platforms-linux-lightgrey)](#installation)
 
 Linux ships no outbound firewall that works per program: ufw, firewalld and
 plain nftables decide by address and port, so a browser and a payload phoning
@@ -19,74 +26,86 @@ kernel queues every new connection, a root daemon decides it from rules that
 name the program, and an [iced](https://iced.rs/) app, a tray icon or the
 terminal asks you about the rest.
 
-> **Status:** the daemon, the app, the tray and the `cfc` CLI cover outbound
-> filtering end to end, and opt-in inbound filtering. CI tests real packet
-> verdicts on a live NFQUEUE in a network namespace, loads the eBPF layer on
-> several kernels and installs the RPM end to end on Fedora; the app and the
-> tray are covered by unit tests only. Nothing is published on the AUR yet: use the
-> release tarball or build the PKGBUILD each release carries. The copy Colony
-> installs is a read-only monitor (see [Via Colony](#via-colony-recommended)).
-> Explicit application confinement is experimental. Releases after 0.8.0 are
-> signed with the organisation key.
+> [!NOTE]
+> The daemon, the app, the tray and the `cfc` CLI cover outbound filtering end
+> to end, and opt-in inbound filtering. CI tests real packet verdicts on a live
+> NFQUEUE in a network namespace, loads the eBPF layer on several kernels and
+> installs the RPM end to end on Fedora; the app and the tray are covered by
+> unit tests only. Nothing is published on the AUR yet: use the release
+> tarball or build the PKGBUILD each release carries. The copy Colony installs
+> is a read-only monitor (see [Via Colony](#via-colony-recommended)). Explicit
+> application confinement is experimental. Releases after 0.8.0 are signed
+> with the organisation key.
 
 ## Why Colony Firewall Control
 
-- **Rules name programs, not just ports.** A rule names the executable that
-  connects, checked against the image actually running, so allowing a
-  browser on 443 does not allow everything else on 443. An Allow rule that
-  names no program takes an administrator password.
-- **One Rust workspace instead of Go plus PyQt.** The daemon, the app, the
-  tray and `cfc` share one gRPC schema over a Unix socket, and the root
-  daemon that parses untrusted packets is memory-safe.
-- **Headless machines are first class.** `sudo cfc prompts` answers prompts
+- A rule names the executable that connects, checked against the image
+  actually running, so allowing a browser on 443 does not allow everything
+  else on 443. An Allow rule that names no program takes an administrator
+  password.
+- The daemon, the app, the tray and `cfc` are one Rust workspace instead of a
+  Go daemon and a PyQt GUI. They share one gRPC schema over a Unix socket, and
+  the root daemon that parses untrusted packets is memory-safe.
+- Headless machines get every feature: `sudo cfc prompts` answers prompts
   over SSH, and every command takes `--json`.
-- **It fails closed, and says so.** With the daemon down, new non-loopback
+- It fails closed and says so. With the daemon down, new non-loopback
   connections drop instead of passing, and `cfc status` and the app say when
   nothing is being enforced.
 
-```
-+----------------------------+     +----------------+
-|  cfc-ui   (iced, user)     |     |  cfc (tty)     |
-|   pop-ups, rules editor    |     |   status, rules|
-|   live feed, stats         |     |   prompts, log |
-+------------+---------------+     +-------+--------+
-             |                             |
-             | tonic gRPC over UDS, 0660 root:colony-firewall
-             |   (peer credentials checked per RPC)
-             v                             v
-+--------------------------------------------------+
-|  cfc-daemon  (systemd, root)                      |
-|   - NFQUEUE intercept, out-of-order verdicts      |
-|   - process resolution (sock_diag + /proc, cached)|
-|   - decision engine (deterministic precedence)    |
-|   - reject injection (TCP RST / ICMP unreachable) |
-|   - sqlite: rules + event log                     |
-|   - prompt router (sync NFQ <-> async clients)    |
-+--------------------------------------------------+
+## How it works
+
+```mermaid
+flowchart TB
+    app["colony-firewall<br/>iced app, runs as you<br/>pop-ups, rules editor, live feed, stats"]
+    tray["colony-firewall-tray<br/>runs as you<br/>status, prompt badge, pause and resume"]
+    cli["cfc<br/>terminal<br/>status, rules, prompts, log"]
+    sock[["/run/colony-firewall/cfc.sock<br/>tonic gRPC, 0660 root:colony-firewall<br/>peer credentials checked per RPC"]]
+    daemon["colony-firewalld (systemd, root)<br/>NFQUEUE intercept, out-of-order verdicts<br/>process resolution: sock_diag + /proc, cached<br/>decision engine with deterministic precedence<br/>reject injection: TCP RST or ICMP unreachable<br/>SQLite: rules and event log<br/>prompt router between NFQUEUE and the clients"]
+    kernel["Linux kernel<br/>nftables queues each new connection<br/>optional eBPF programs"]
+
+    app --> sock
+    tray --> sock
+    cli --> sock
+    sock --> daemon
+    daemon <--> kernel
+
+    classDef client fill:#f3e9d2,stroke:#6d1a2d,color:#3a0b15
+    classDef root fill:#6d1a2d,stroke:#3a0b15,color:#f3e9d2
+    classDef kernel fill:#2e0a13,stroke:#6d1a2d,color:#f3e9d2
+    class app,tray,cli client
+    class sock,daemon root
+    class kernel kernel
 ```
 
 ## What it does
 
-- Per-application outbound filtering with NFQUEUE intercept
+### Filtering
+
+- Per-application outbound filtering: the kernel hands each new connection to
+  the daemon through NFQUEUE
 - Live pop-ups for unknown connections, persistent rules for known ones
-- iced GUI with parchment / burgundy theme, four tabs (Prompts / Rules /
-  Live / Stats), a countdown on every prompt, and desktop notifications
-  when the window is hidden
-- **Answer prompts from a terminal** (`sudo cfc prompts`) - headless servers
-  and SSH sessions are not second-class citizens
-- **Persistent verdict log** (`cfc log`): what did this app contact, and
-  what did we do about it
-- **`--json` on every command**, NDJSON for the streaming ones, and a
-  documented exit-code contract, so `cfc` scripts cleanly
-- **Real `Reject`**: a TCP RST or ICMP port-unreachable, so a blocked app
-  fails immediately instead of hanging on its own timeout
-- **Group-gated control socket** (`root:colony-firewall`, 0660) with
-  per-RPC peer-credential checks and an audit trail in the journal
-- **Hot policy reload** on `SIGHUP`, and a systemd `Type=notify` unit
-  that reports ready only once it is actually filtering
-- Headless CLI (`cfc`) for status, rule CRUD, live feed, prompts and log
-- System-tray companion (`colony-firewall-tray`): status at a glance,
-  pending-prompt badge and notifications, quick pause/resume
+- A real `Reject`: a TCP RST or an ICMP port-unreachable, so a blocked app
+  fails at once instead of hanging on its own timeout
+- Named profiles in `daemon.toml`: relaxed, balanced and strict
+- An optional eBPF backend: exec tracking from inside the kernel supplements
+  `/proc` attribution, a program denied outright is refused at `connect()`,
+  and host names read from DNS answers label flows, marked unverified; no
+  rule decides on them
+
+### The app, the tray and `cfc`
+
+- An iced app with a parchment and burgundy theme, four tabs (Prompts, Rules,
+  Live, Stats), a countdown on every prompt, and desktop notifications while
+  the window is hidden
+- A tray companion (`colony-firewall-tray`): the status at a glance, a
+  pending-prompt badge with notifications, and pause and resume
+- `cfc` for the status, rule editing, the live feed, prompts and the log.
+  `sudo cfc prompts` answers prompts on a headless server or over SSH
+- A persistent verdict log (`cfc log`): what an app contacted, and what the
+  firewall did with each connection
+- `--json` on every `cfc` command, NDJSON for the streaming ones, and a
+  documented exit-code contract for scripts
+- Shell completions and man pages, generated from the binary
 - The app and the tray speak English and French: the language chosen in
   Preferences, or by default the system language (`LC_ALL`, `LC_MESSAGES`,
   then `LANG`); `cfc` output stays in English for scripts and logs
@@ -94,15 +113,15 @@ terminal asks you about the rest.
   typography, high contrast, the OpenDyslexic font, reduced motion and a text
   scale, saved at once with no Save button
   ([guide/preferences.md](docs/guide/preferences.md))
-- JSON export / import for backup and machine-to-machine sync
-- opensnitch JSON import for one-shot migration
-- Named profiles: relaxed / balanced / strict (in `daemon.toml`)
-- Shell completions and man pages, generated from the binary
-- **Optional eBPF backend**: exec tracking from inside the kernel supplements
-  `/proc` attribution, a program denied outright is refused at `connect()`,
-  and host names read from DNS answers label flows, marked unverified; no
-  rule decides on them
-- Memory-safe Rust top to bottom for a root daemon parsing untrusted packets
+
+### Administration
+
+- A group-gated control socket (`root:colony-firewall`, 0660) with per-RPC
+  peer-credential checks and an audit trail in the journal
+- Policy reload on `SIGHUP` without a restart, and a systemd `Type=notify`
+  unit that reports ready only once it is filtering
+- JSON export and import for backup and machine-to-machine sync
+- One-shot migration from opensnitch through its JSON rules
 
 ## Installation
 
@@ -137,10 +156,10 @@ cp packaging/arch/colony-firewall-control.install "$build"/
 cd "$build" && makepkg -si
 ```
 
-Either package installs everything except the eBPF object - the three
+Either package installs everything except the eBPF object (the three
 units, the sysusers fragment, both nftables rulesets and the inbound
 lockout guard, the polkit policy, the desktop entries and icon,
-completions and man pages - and prints the first-run steps on install.
+completions and man pages) and prints the first-run steps on install.
 Without the object the daemon runs on `sock_diag` + `/proc`; the release
 tarball ships it, see [docs/internals/packaging.md](docs/internals/packaging.md#release-tarball).
 
@@ -255,8 +274,8 @@ derivative port.
 ### Credits
 
 - [opensnitch](https://github.com/evilsocket/opensnitch) by Simone
-  Margaritelli (evilsocket) and Gustavo Iniguez Goia - the project we are
-  porting.
+  Margaritelli (evilsocket) and Gustavo Iniguez Goia, the project this is a
+  port of.
 - The Rust [tonic](https://github.com/hyperium/tonic),
   [aya](https://github.com/aya-rs/aya), [iced](https://iced.rs/), and
   [nfq](https://crates.io/crates/nfq) crates.

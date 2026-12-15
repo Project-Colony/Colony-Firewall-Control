@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Colony Firewall Control logo for the README (original artwork,
+       GPL-3.0-or-later). The app icon, assets/icons/colony-firewall.svg,
+       drawn at twice the size with shading: a burgundy shield with a keyhole
+       on a parchment disc. The app icon stays flat so it reads at tray size. -->
+  <defs>
+    <radialGradient id="disc" cx="50%" cy="36%" r="66%">
+      <stop offset="0" stop-color="#fcf7ea"/>
+      <stop offset="1" stop-color="#e8d8b4"/>
+    </radialGradient>
+    <linearGradient id="shield" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8e2b42"/>
+      <stop offset="1" stop-color="#521020"/>
+    </linearGradient>
+    <linearGradient id="key" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fbf4e3"/>
+      <stop offset="1" stop-color="#e9dbbb"/>
+    </linearGradient>
+    <filter id="lift" x="-25%" y="-20%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="5" stdDeviation="5" flood-color="#3a0b15" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <circle cx="128" cy="128" r="120" fill="url(#disc)"/>
+  <circle cx="128" cy="128" r="120" fill="none" stroke="#6d1a2d" stroke-width="8"/>
+  <circle cx="128" cy="128" r="107" fill="none" stroke="#6d1a2d" stroke-opacity="0.3"
+          stroke-width="2" stroke-dasharray="2 7" stroke-linecap="round"/>
+
+  <g filter="url(#lift)">
+    <path d="M128 46 C110 58, 88 64, 66 66 L66 132 C66 172, 93 197, 128 214
+             C163 197, 190 172, 190 132 L190 66 C168 64, 146 58, 128 46 Z"
+          fill="url(#shield)"/>
+  </g>
+  <!-- Lighter left half: light from the upper left. -->
+  <path d="M128 46 C110 58, 88 64, 66 66 L66 132 C66 172, 93 197, 128 214 Z"
+        fill="#ffffff" fill-opacity="0.08"/>
+  <path d="M128 62 C113 71, 97 77, 80 79 L80 132 C80 164, 101 185, 128 199
+           C155 185, 176 164, 176 132 L176 79 C159 77, 143 71, 128 62 Z"
+        fill="none" stroke="#f3e9d2" stroke-width="5" stroke-linejoin="round"/>
+
+  <circle cx="128" cy="117" r="17" fill="url(#key)"/>
+  <path d="M119.5 126 L111 162 Q110.3 165, 113.5 165 L142.5 165 Q145.7 165, 145 162 L136.5 126 Z"
+        fill="url(#key)"/>
+</svg>
