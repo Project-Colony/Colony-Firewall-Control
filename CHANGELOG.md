@@ -6,6 +6,21 @@ After 0.8.0, release-please writes each section from the conventional
 commits merged since the previous release; 0.8.0 and earlier were written by
 hand in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
+## [0.10.1](https://github.com/Project-Colony/Colony-Firewall-Control/compare/v0.10.0...v0.10.1) (2026-12-18)
+
+
+### Fixes
+
+* **deps:** bump moxcms from 0.8.1 to 0.8.2 ([#123](https://github.com/Project-Colony/Colony-Firewall-Control/issues/123)) ([0f90129](https://github.com/Project-Colony/Colony-Firewall-Control/commit/0f901291e4ffbf8de2a4163b9e4988d59519782d))
+* **deps:** bump the cargo-minor group across 1 directory with 18 updates ([#116](https://github.com/Project-Colony/Colony-Firewall-Control/issues/116)) ([e8941c7](https://github.com/Project-Colony/Colony-Firewall-Control/commit/e8941c7449f06f3cc3ecca3435581ffcf189a65c))
+* **deps:** bump the cargo-minor group in /crates/cfc-ebpf with 6 updates ([#120](https://github.com/Project-Colony/Colony-Firewall-Control/issues/120)) ([f9deca2](https://github.com/Project-Colony/Colony-Firewall-Control/commit/f9deca2206265c6f70556de9c84ccd15c4edf349))
+* **deps:** bump the cargo-minor group with 13 updates ([#121](https://github.com/Project-Colony/Colony-Firewall-Control/issues/121)) ([c365e11](https://github.com/Project-Colony/Colony-Firewall-Control/commit/c365e11bec589ca673be49aa0fb60764a2bfe258))
+
+
+### Documentation
+
+* add a logo and restyle the README ([#117](https://github.com/Project-Colony/Colony-Firewall-Control/issues/117)) ([7b0649f](https://github.com/Project-Colony/Colony-Firewall-Control/commit/7b0649f38ebfc9cbc573b0575e0b93a1ee477e3a))
+
 ## [0.10.0](https://github.com/Project-Colony/Colony-Firewall-Control/compare/v0.9.3...v0.10.0) (2026-12-14)
 
 
