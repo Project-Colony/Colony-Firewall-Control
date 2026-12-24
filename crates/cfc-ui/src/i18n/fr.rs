@@ -180,7 +180,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_row_process", "Processus"),
     ("prompt_row_user", "Utilisateur"),
     ("prompt_row_cwd", "Dossier"),
-    ("prompt_row_binding", "Liaison"),
+    ("prompt_row_binding", "Fichier"),
     ("prompt_row_checksum", "Empreinte"),
     ("prompt_row_package", "Paquet"),
     ("prompt_row_source", "Source"),
@@ -238,7 +238,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "prompt_consequence_allow_connection",
-        "Aucune règle créée ; une nouvelle demande couvre les autres connexions de {program}",
+        "Aucune règle créée ; toute autre connexion de ce programme fera l'objet d'une nouvelle \
+         demande",
     ),
     (
         "prompt_consequence_block_for",

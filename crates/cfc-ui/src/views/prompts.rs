@@ -86,7 +86,10 @@ pub fn view<'a>(
         .map(|(i, c)| prompt_card(c, rules, status, now_ms, Some(i) == target))
         .collect();
 
-    container(scrollable(column(cards).spacing(12).padding(8)).height(Length::Fill))
+    let cards = column(cards)
+        .spacing(12)
+        .padding(Padding::new(8.0).right(theme::SCROLLBAR_ROOM));
+    container(scrollable(cards).height(Length::Fill))
         .padding(8)
         .into()
 }
@@ -200,7 +203,8 @@ pub fn detail_rows(ev: &proto::PromptEvent) -> Vec<DetailRow> {
         // the daemon judged this path rewritable by a non-root user, so an
         // always-allow will bind to the binary's current hash and a
         // replaced file will prompt again instead of inheriting the access.
-        if ev.binds_to_hash {
+        // Without a hash no Allow can be stored: see `missing_answer`.
+        if ev.binds_to_hash && !ev.cannot_allow_program {
             rows.push(DetailRow {
                 label: t("prompt_row_binding"),
                 value: t(if p.sha256.is_empty() {
@@ -534,6 +538,21 @@ fn exe_scope(ev: &proto::PromptEvent) -> Option<proto::RuleScope> {
     })
 }
 
+/// Why the card has no working button for a lasting answer, said once rather
+/// than leaving the user looking for it.
+pub fn missing_answer(ev: &proto::PromptEvent, grouped: bool) -> Option<&'static str> {
+    let key = match (
+        verdict_for(PromptAction::AllowProgram, ev).is_some(),
+        verdict_for(PromptAction::BlockProgram, ev).is_some(),
+    ) {
+        (true, true) => return None,
+        _ if !grouped => "prompt_unscopable",
+        (_, true) => "prompt_cannot_allow",
+        (_, false) => "prompt_cannot_block",
+    };
+    Some(t(key))
+}
+
 /// First line of an action row - the decision.
 pub fn action_title(choice: PromptAction) -> &'static str {
     t(match choice {
@@ -615,18 +634,14 @@ fn prompt_card<'a>(
     )
     .spacing(3);
 
-    let others: Element<'a, Message> = if grouped {
-        others_row(card)
-    } else {
-        Space::new().into()
-    };
+    let others = grouped.then(|| others_row(card));
 
     let customize = armed.then(|| Message::CustomizePromptRule(ev.prompt_id.clone()));
     let mut actions: Vec<Element<'a, Message>> = choices(ev, status)
         .into_iter()
         .map(|choice| action_row(choice, ev, armed))
         .collect();
-    let customize_link: Element<'a, Message> = if grouped {
+    let customize_link: Option<Element<'a, Message>> = if grouped {
         actions.push(choice_button(
             t("prompt_customize_title"),
             t("prompt_customize_consequence").to_string(),
@@ -634,48 +649,30 @@ fn prompt_card<'a>(
             false,
             customize,
         ));
-        Space::new().into()
+        None
     } else {
-        button(ui_text(t("prompt_customize")).size(sz(11)))
+        let link = button(ui_text(t("prompt_customize")).size(sz(11)))
             .padding([2, 4])
             .on_press_maybe(customize)
-            .style(theme::link_button)
-            .into()
+            .style(theme::link_button);
+        Some(link.into())
     };
 
-    // Say once why a program row is dead or missing, rather than leaving the
-    // user looking for it.
-    let missing = match (
-        verdict_for(PromptAction::AllowProgram, ev).is_some(),
-        verdict_for(PromptAction::BlockProgram, ev).is_some(),
-    ) {
-        (true, true) => None,
-        _ if !grouped => Some("prompt_unscopable"),
-        (_, true) => Some("prompt_cannot_allow"),
-        (_, false) => Some("prompt_cannot_block"),
-    };
-    let missing: Element<'a, Message> = match missing {
-        Some(key) => ui_text(t(key)).size(sz(10)).color(Palette::ERROR()).into(),
-        None => Space::new().into(),
-    };
+    let missing = missing_answer(ev, grouped)
+        .map(|why| ui_text(why).size(sz(10)).color(Palette::ERROR()).into());
+    let undecided = undecided_warning(ev, rules)
+        .map(|warning| ui_text(warning).size(sz(11)).color(Palette::ERROR()).into());
 
-    let undecided: Element<'a, Message> = match undecided_warning(ev, rules) {
-        Some(warning) => ui_text(warning).size(sz(11)).color(Palette::ERROR()).into(),
-        None => Space::new().into(),
-    };
-
+    // Only what is there: an empty element still takes its spacing.
     container(
-        column![
-            header,
-            countdown,
-            undecided,
-            table,
-            others,
-            customize_link,
-            column(actions).spacing(6),
-            missing
-        ]
-        .spacing(9),
+        column![header, countdown]
+            .extend(undecided)
+            .push(table)
+            .extend(others)
+            .extend(missing)
+            .extend(customize_link)
+            .push(column(actions).spacing(6))
+            .spacing(9),
     )
     .padding(12)
     .style(theme::panel)
@@ -1488,6 +1485,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_file_that_cannot_be_identified_is_explained_once() {
+        let rows = |cannot_allow_program| {
+            labels(&proto::PromptEvent {
+                binds_to_hash: true,
+                cannot_allow_program,
+                ..alone()
+            })
+        };
+        assert!(rows(false).contains(&"File"));
+        assert!(!rows(true).contains(&"File"));
+        let ev = proto::PromptEvent {
+            cannot_allow_program: true,
+            ..alone()
+        };
+        assert!(missing_answer(&ev, true)
+            .unwrap()
+            .contains("could not be identified"));
+        assert_eq!(missing_answer(&alone(), true), None);
+    }
+
     /// Lays `card` out for real, at `width`, and returns the top and height
     /// of the card and of each of its parts.
     fn laid_out(card: &PromptCard, width: f32) -> Vec<(f32, f32)> {
@@ -1496,7 +1514,7 @@ mod tests {
         let node = crate::views::lay_out(element, width);
         let card = iced::advanced::Layout::new(&node);
         let parts = card.child(0);
-        let actions = parts.child(6);
+        let actions = parts.children().last().expect("the buttons");
         [card]
             .into_iter()
             .chain(parts.children())
@@ -1510,14 +1528,22 @@ mod tests {
     #[test]
     fn a_card_keeps_its_height_whatever_joins() {
         for width in [420.0, 760.0] {
-            for details_open in [false, true] {
+            for (details_open, cannot_allow_program) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
                 let layout = |event| {
                     let mut card = PromptCard::new(event, 0);
                     card.details_open = details_open;
+                    card.event.cannot_allow_program = cannot_allow_program;
                     laid_out(&card, width)
                 };
                 let before = layout(alone());
-                assert_eq!(before.len(), 1 + 8 + 4, "a card, its parts, its buttons");
+                let parts = 5 + usize::from(cannot_allow_program);
+                assert_eq!(
+                    before.len(),
+                    1 + parts + 4,
+                    "a card, its parts, its buttons"
+                );
                 assert!(before.last().unwrap().1 > 10.0, "a button has a height");
                 assert_eq!(before, layout(crowded()), "{width}, open: {details_open}");
             }

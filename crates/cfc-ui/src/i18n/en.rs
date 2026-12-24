@@ -163,7 +163,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_row_process", "Process"),
     ("prompt_row_user", "User"),
     ("prompt_row_cwd", "Working dir"),
-    ("prompt_row_binding", "Rule binding"),
+    ("prompt_row_binding", "File"),
     ("prompt_row_checksum", "Checksum"),
     ("prompt_row_package", "Package"),
     ("prompt_row_source", "Source"),
@@ -214,7 +214,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_action_allow_connection", "Allow this connection only"),
     (
         "prompt_consequence_allow_connection",
-        "Store no rule; a new prompt covers the other connections of {program}",
+        "Store no rule; any other connection of this program gets a new prompt",
     ),
     (
         "prompt_consequence_block_for",

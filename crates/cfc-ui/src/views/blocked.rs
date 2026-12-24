@@ -5,7 +5,7 @@
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
 use iced::widget::{button, column, container, row, scrollable, text::Wrapping};
-use iced::{Element, Length};
+use iced::{Element, Length, Padding};
 use std::collections::HashSet;
 
 use crate::app::Message;
@@ -44,7 +44,12 @@ pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
                 .collect();
             column![
                 ui_text(t("blocked_intro")).size(sz(11)),
-                scrollable(column(rows).spacing(8)).height(Length::Fill),
+                scrollable(
+                    column(rows)
+                        .spacing(8)
+                        .padding(Padding::ZERO.right(theme::SCROLLBAR_ROOM))
+                )
+                .height(Length::Fill),
             ]
             .spacing(10)
             .into()
