@@ -856,7 +856,7 @@ async fn prompt_timeout_falls_back_and_makes_a_late_answer_a_no_op() {
     // It says that somebody is there again, and nothing more.
     assert!(matches!(
         d.verdicts.try_recv(),
-        Ok(RouterMessage::LiftQuiet(_))
+        Ok(RouterMessage::AnsweredLate(_))
     ));
     d.assert_no_verdict();
 }
