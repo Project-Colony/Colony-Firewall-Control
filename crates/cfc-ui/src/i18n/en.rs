@@ -275,6 +275,37 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("prompt_countdown", "daemon {verb} automatically in {time}"),
     ("copy", "copy"),
+    // The prompt window
+    ("card_wants", "wants to connect"),
+    ("card_unidentified", "program not identified"),
+    ("card_unknown", "Unknown program"),
+    ("card_unknown_target", "Unknown destination"),
+    ("card_answering", "answer sent"),
+    ("card_queue", "1 of {count}"),
+    ("card_port", "port {port}"),
+    ("card_allow", "Allow"),
+    ("card_block", "Block"),
+    ("card_not_now", "Not now"),
+    ("card_details", "Details"),
+    ("card_note_rule", "Both store a rule for all its connections."),
+    (
+        "card_note_pinned",
+        "Both store a rule for all its connections. Allow is tied to this exact file.",
+    ),
+    (
+        "card_note_once",
+        "Not identified, so only this connection can be allowed. Block stores a rule for all \
+         of them.",
+    ),
+    (
+        "card_note_no_rule",
+        "No rule can name it: only this connection can be allowed.",
+    ),
+    (
+        "card_note_no_rule_quiet",
+        "No rule can name it: only this connection can be allowed. \"Not now\" refuses \
+         this destination for {time}.",
+    ),
     // Rules
     ("rules_add", "+ Add rule"),
     ("rules_search", "Search by name / exe / host"),

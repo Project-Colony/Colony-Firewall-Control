@@ -14,6 +14,7 @@ use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
 pub mod app_icon;
+pub mod asking;
 pub mod convert;
 
 pub use cfc_proto::v1 as proto;
@@ -480,7 +481,7 @@ pub fn version_line(
 pub const PREFERENCES_PROGRAM: &str = "Colony Firewall Control";
 
 /// Where the app saves its preferences, and where the tray reads the two it
-/// follows (the language and whether it shows prompts as notifications):
+/// follows (the language and [how to ask](asking::AskWith)):
 /// `$XDG_CONFIG_HOME/Colony/Colony Firewall Control/preferences.json`, or
 /// under `~/.config` when that is unset or relative.
 ///

@@ -1,6 +1,7 @@
 pub mod blocked;
 pub mod live;
 pub mod preferences;
+pub mod prompt_window;
 pub mod prompts;
 pub mod rules;
 pub mod sidebar;
@@ -19,8 +20,8 @@ fn renderer() -> iced::Renderer {
 
 /// `element` laid out for real in `width`.
 #[cfg(test)]
-pub(crate) fn lay_out(
-    mut element: iced::Element<'_, crate::app::Message>,
+pub(crate) fn lay_out<Message>(
+    mut element: iced::Element<'_, Message>,
     width: f32,
 ) -> iced::advanced::layout::Node {
     use iced::advanced::{layout::Limits, widget::Tree};
@@ -35,10 +36,7 @@ pub(crate) fn lay_out(
 /// What `element`, laid out in `width`, sends when every spot of it is
 /// clicked in turn.
 #[cfg(test)]
-pub(crate) fn clicks(
-    mut element: iced::Element<'_, crate::app::Message>,
-    width: f32,
-) -> Vec<crate::app::Message> {
+pub(crate) fn clicks<Message>(mut element: iced::Element<'_, Message>, width: f32) -> Vec<Message> {
     use iced::advanced::{clipboard, layout, widget::Tree, Layout, Shell};
     use iced::mouse::{Button, Cursor, Event};
     const STEP: usize = 8;

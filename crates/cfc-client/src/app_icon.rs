@@ -16,7 +16,7 @@ use std::path::{Component, Path, PathBuf};
 /// The side an icon is drawn at, in logical pixels.
 pub const DRAWN_PIXELS: u32 = 32;
 
-/// The size looked for, enough for a 2x screen.
+/// The size looked for at that side, enough for a 2x screen.
 pub const WANTED_PIXELS: u32 = 2 * DRAWN_PIXELS;
 
 /// A PNG wider or taller than this is not decoded.
@@ -85,12 +85,14 @@ pub fn vouched_exe(ev: &proto::PromptEvent) -> Option<&str> {
 }
 
 /// The icon of the installed application that starts `exe`, a path the daemon
-/// vouched for. Reads files: not for an interface thread.
-pub fn find(exe: &Path) -> Option<AppIcon> {
+/// vouched for, at the size nearest to `pixels`. Reads files: not for an
+/// interface thread.
+pub fn find(exe: &Path, pixels: u32) -> Option<AppIcon> {
     System {
         usr: "/usr".into(),
         opt: "/opt".into(),
         owner: 0,
+        pixels,
     }
     .find(exe)
 }
@@ -113,6 +115,8 @@ struct System {
     opt: PathBuf,
     /// The administrator. Another user than root in the tests only.
     owner: u32,
+    /// The size of icon to look for.
+    pixels: u32,
 }
 
 /// What a desktop entry says about the program it starts.
@@ -295,7 +299,8 @@ impl System {
                 Some((pixels, dir.path().join("apps").join(&file)))
             })
             .collect();
-        themed.sort_by_key(|(pixels, _)| (*pixels < WANTED_PIXELS, pixels.abs_diff(WANTED_PIXELS)));
+        let wanted = self.pixels;
+        themed.sort_by_key(|(pixels, _)| (*pixels < wanted, pixels.abs_diff(wanted)));
         themed
             .into_iter()
             .map(|(_, path)| path)
@@ -383,6 +388,7 @@ mod tests {
                 usr: root.join("usr"),
                 opt: root.join("opt"),
                 owner: std::fs::metadata(&root).unwrap().uid(),
+                pixels: WANTED_PIXELS,
             };
             Self { dir, system }
         }

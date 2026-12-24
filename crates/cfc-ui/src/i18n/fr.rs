@@ -308,6 +308,41 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "le démon {verb} automatiquement dans {time}",
     ),
     ("copy", "copier"),
+    // The prompt window
+    ("card_wants", "veut se connecter"),
+    ("card_unidentified", "programme non identifié"),
+    ("card_unknown", "Programme inconnu"),
+    ("card_unknown_target", "Destination inconnue"),
+    ("card_answering", "réponse envoyée"),
+    ("card_queue", "1 sur {count}"),
+    ("card_port", "port {port}"),
+    ("card_allow", "Autoriser"),
+    ("card_block", "Bloquer"),
+    ("card_not_now", "Pas maintenant"),
+    ("card_details", "Détails"),
+    (
+        "card_note_rule",
+        "Les deux créent une règle pour toutes ses connexions.",
+    ),
+    (
+        "card_note_pinned",
+        "Les deux créent une règle pour toutes ses connexions. Autoriser est lié à ce fichier \
+         précis.",
+    ),
+    (
+        "card_note_once",
+        "Non identifié : seule cette connexion peut être autorisée. Bloquer crée une règle \
+         pour toutes.",
+    ),
+    (
+        "card_note_no_rule",
+        "Aucune règle ne peut le désigner : seule cette connexion peut être autorisée.",
+    ),
+    (
+        "card_note_no_rule_quiet",
+        "Aucune règle ne peut le désigner : seule cette connexion peut être autorisée. \
+         « Pas maintenant » refuse cette destination pendant {time}.",
+    ),
     // Rules
     ("rules_add", "+ Ajouter une règle"),
     ("rules_search", "Rechercher par nom / exécutable / hôte"),

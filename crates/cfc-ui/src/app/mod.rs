@@ -505,7 +505,7 @@ impl App {
         let listed = listed.filter_map(views::blocked::vouched_exe);
         let on_screen = cards.chain(listed).map(str::to_string).collect();
         Task::batch(self.icons.missing(&on_screen).into_iter().map(|exe| {
-            Task::perform(icons::load(exe.clone()), move |icon| {
+            Task::perform(icons::load(exe.clone(), self.icons.pixels), move |icon| {
                 Message::IconLoaded(exe.clone(), icon)
             })
         }))
@@ -701,7 +701,7 @@ impl App {
 
     /// Disables, for [`PROMPT_ARM_MS`], every button that answers a prompt or
     /// decides a blocked program: they moved, or are about to.
-    fn disarm_buttons(&mut self) {
+    pub fn disarm_buttons(&mut self) {
         // From now, not from the last tick, which can be two seconds old.
         self.now_ms = now_ms();
         let armed_at = self.now_ms.saturating_add(PROMPT_ARM_MS);
@@ -1071,8 +1071,17 @@ impl App {
                 iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
                 _ => None,
             }),
+            self.prompt_subscription(),
         ];
+        if self.connected() {
+            subs.push(streams::live_subscription(self.socket_path.clone()));
+        }
+        Subscription::batch(subs)
+    }
 
+    /// What the cards need: the prompts, the state of the daemon and the clock.
+    pub fn prompt_subscription(&self) -> Subscription<Message> {
+        let mut subs = Vec::new();
         if self.connected() {
             subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Message::StatusTick));
             // Countdown cadence, only while there is something to count down: a
@@ -1084,7 +1093,6 @@ impl App {
                         .map(|_| Message::DeadlineTick),
                 );
             }
-            subs.push(streams::live_subscription(self.socket_path.clone()));
             subs.push(streams::prompts_subscription(self.socket_path.clone()));
         } else {
             // Drives the backoff retry from both Connecting and Failed.

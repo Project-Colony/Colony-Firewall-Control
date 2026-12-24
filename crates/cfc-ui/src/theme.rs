@@ -66,10 +66,9 @@ pub fn iced_theme() -> Theme {
     )
 }
 
-/// The quietest text colour of the theme that can be read on the sidebar at a
-/// small size: 4.5 to 1, the WCAG minimum. A few themes have none.
-pub fn sidebar_hint() -> Color {
-    let page = Palette::BG_SIDEBAR();
+/// The quietest text colour of the theme that can be read on `page` at a small
+/// size: 4.5 to 1, the WCAG minimum. A few themes have none.
+pub fn hint_on(page: Color) -> Color {
     [
         Palette::TEXT_MUTED(),
         Palette::TEXT_SECONDARY(),
@@ -78,6 +77,17 @@ pub fn sidebar_hint() -> Color {
     .into_iter()
     .find(|ink| contrast_ratio(*ink, page) >= 4.5)
     .unwrap_or_else(|| contrast_on(page))
+}
+
+/// `from` with a `share` of `to` in it.
+pub fn blend(from: Color, to: Color, share: f32) -> Color {
+    let part = |from: f32, to: f32| from + (to - from) * share;
+    Color {
+        r: part(from.r, to.r),
+        g: part(from.g, to.g),
+        b: part(from.b, to.b),
+        a: 1.0,
+    }
 }
 
 /// A colour at `alpha`, for tints laid over the page.
@@ -242,6 +252,31 @@ pub fn countdown_bar_urgent(_theme: &Theme) -> progress_bar::Style {
     }
 }
 
+/// The surface of the prompt window. Its corners are cut and its edge drawn on
+/// top of what it holds (see `views::prompt_window`).
+pub fn prompt_window(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Palette::BG_CARD())),
+        text_color: Some(Palette::TEXT_PRIMARY()),
+        ..Default::default()
+    }
+}
+
+/// What the box of a destination in the prompt window is filled with. Half of
+/// the themes give a field the colour of a card, where no box would show.
+pub fn destination_fill() -> Color {
+    blend(Palette::BG_CARD(), Palette::TEXT_PRIMARY(), 0.09)
+}
+
+/// The box of a destination in the prompt window.
+pub fn destination(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(destination_fill())),
+        border: iced::border::rounded(9),
+        ..Default::default()
+    }
+}
+
 // --- Button styles -----------------------------------------------------------
 
 /// A borderless button: no background until hovered, `ink` text.
@@ -277,6 +312,43 @@ pub fn subtle_icon(_theme: &Theme, status: button::Status) -> button::Style {
 /// than as a fourth one.
 pub fn link_button(_theme: &Theme, status: button::Status) -> button::Style {
     flat(status, Palette::ACCENT())
+}
+
+/// One of the two answers of the prompt window: `fill`, with whichever ink
+/// reads on it. Pale until it may be clicked.
+pub fn answer(fill: Color, status: button::Status) -> button::Style {
+    let ink = contrast_on(fill);
+    let (background, text_color) = match status {
+        button::Status::Active => (fill, ink),
+        button::Status::Hovered => (blend(fill, ink, 0.10), ink),
+        button::Status::Pressed => (blend(fill, ink, 0.20), ink),
+        button::Status::Disabled => (tint(fill, 0.45), tint(ink, 0.7)),
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color,
+        border: iced::border::rounded(9),
+        shadow: Shadow::default(),
+        snap: false,
+    }
+}
+
+/// "Not now" as one of the two answers of the prompt window: neither the
+/// green of Allow nor the red of Block.
+pub fn not_now_fill() -> Color {
+    blend(Palette::BG_CARD(), Palette::TEXT_PRIMARY(), 0.22)
+}
+
+/// The quieter answers of the prompt window: plain text until hovered.
+pub fn quiet_answer(_theme: &Theme, status: button::Status) -> button::Style {
+    let ink = Palette::TEXT_SECONDARY();
+    flat(
+        status,
+        match status {
+            button::Status::Disabled => tint(ink, 0.6),
+            _ => ink,
+        },
+    )
 }
 
 /// Subordinate action row ("Allow once"). Outlined rather than filled, so it
@@ -376,7 +448,7 @@ mod tests {
         for family in colony_ui::THEME_FAMILIES {
             for variant in family.variants {
                 colony_ui::set_active_theme(family.key, variant.key);
-                let ratio = contrast_ratio(sidebar_hint(), Palette::BG_SIDEBAR());
+                let ratio = contrast_ratio(hint_on(Palette::BG_SIDEBAR()), Palette::BG_SIDEBAR());
                 assert!(ratio >= 4.5, "{}/{}: {ratio}", family.key, variant.key);
             }
         }

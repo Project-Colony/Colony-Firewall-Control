@@ -1,0 +1,548 @@
+//! The prompt window on Wayland: a surface on the overlay layer, in the bottom
+//! right corner of the screen in use, drawn by iced's software renderer.
+//!
+//! winit, which iced's windows come from, has no layer surfaces, so this is
+//! the little of a window toolkit the card needs: one surface, a pointer and a
+//! finger. It never asks for the keyboard. What the card holds and does is in
+//! [`crate::prompt_window`], which its tests drive without a display; there
+//! is no automatic test of this file.
+
+use iced::{mouse, Event, Point, Size};
+use smithay_client_toolkit as sctk;
+
+use sctk::compositor::{CompositorHandler, CompositorState, Region};
+use sctk::output::{OutputHandler, OutputState};
+use sctk::reexports::client::backend::WaylandError;
+use sctk::reexports::client::globals::registry_queue_init;
+use sctk::reexports::client::protocol::{
+    wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch,
+};
+use sctk::reexports::client::{Connection, QueueHandle};
+use sctk::registry::{ProvidesRegistryState, RegistryState};
+use sctk::seat::pointer::{
+    CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer, BTN_LEFT,
+};
+use sctk::seat::touch::TouchHandler;
+use sctk::seat::{Capability, SeatHandler, SeatState};
+use sctk::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    LayerSurfaceConfigure,
+};
+use sctk::shell::WaylandSurface as _;
+use sctk::shm::{slot::SlotPool, Shm, ShmHandler};
+
+use crate::prompt_window::{with_shadow, Engine, Failure, Message, Painter, PromptWindow, MARGIN};
+use crate::views::prompt_window::RADIUS;
+
+type Error = Box<dyn std::error::Error>;
+
+struct Shell {
+    registry: RegistryState,
+    seats: SeatState,
+    outputs: OutputState,
+    compositor: CompositorState,
+    layers: LayerShell,
+    shm: Shm,
+    pool: SlotPool,
+    painter: Painter,
+    pointer: Option<ThemedPointer>,
+    touch: Option<wl_touch::WlTouch>,
+    /// The finger that answers; others are ignored while it is down.
+    finger: Option<i32>,
+    /// `None` while there is nothing to show.
+    surface: Option<LayerSurface>,
+    /// The card's size. The surface has [`MARGIN`] more on every side.
+    size: Size,
+    scale: i32,
+    /// The compositor accepted the surface: it may be drawn.
+    configured: bool,
+    /// What the pointer did and where, since the last turn.
+    events: Vec<(Event, mouse::Cursor)>,
+    /// The surface came up or changed screens.
+    moved: bool,
+    /// Something may look different, or be of another size.
+    redraw: bool,
+    /// The compositor took the surface away.
+    closed: bool,
+}
+
+/// Runs `window` until it is over.
+pub fn run(mut window: PromptWindow, first: iced::Task<Message>) -> Result<(), Failure> {
+    let setup = || -> Result<_, Error> {
+        let conn = Connection::connect_to_env()?;
+        let (globals, queue) = registry_queue_init::<Shell>(&conn)?;
+        let qh = queue.handle();
+        let shm = Shm::bind(&globals, &qh)?;
+        let shell = Shell {
+            registry: RegistryState::new(&globals),
+            seats: SeatState::new(&globals, &qh),
+            outputs: OutputState::new(&globals, &qh),
+            compositor: CompositorState::bind(&globals, &qh)?,
+            layers: LayerShell::bind(&globals, &qh)?,
+            pool: SlotPool::new(4096, &shm)?,
+            shm,
+            painter: Painter::new().ok_or("no software renderer")?,
+            pointer: None,
+            touch: None,
+            finger: None,
+            surface: None,
+            size: Size::ZERO,
+            scale: 1,
+            configured: false,
+            events: Vec::new(),
+            moved: false,
+            redraw: false,
+            closed: false,
+        };
+        Ok((conn, queue, shell))
+    };
+    let (conn, mut queue, mut shell) = setup().map_err(|e| Failure::CannotShow(e.to_string()))?;
+    let qh = queue.handle();
+
+    let looping = async {
+        let mut engine = Engine::new()?;
+        engine.spawn(first);
+        engine.follow(&window);
+        let socket = conn.backend().poll_fd().try_clone_to_owned()?;
+        // SAFETY: an open descriptor of its own, which it closes itself.
+        let socket = unsafe { tokio::io::unix::AsyncFd::register(socket) }?;
+        while !window.is_over() {
+            queue.dispatch_pending(&mut shell)?;
+            if shell.closed {
+                return Err("the compositor closed the surface".into());
+            }
+            shell.turn(&conn, &qh, &mut window, &mut engine)?;
+            match conn.flush() {
+                Err(e) if !would_block(&e) => return Err(e.into()),
+                _ => {}
+            }
+            // `None`: more was read meanwhile.
+            let Some(reading) = queue.prepare_read() else {
+                continue;
+            };
+            tokio::select! {
+                ready = socket.readable() => {
+                    let mut ready = ready?;
+                    match reading.read() {
+                        Ok(_) => {}
+                        Err(e) if would_block(&e) => ready.clear_ready(),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                message = engine.next() => {
+                    drop(reading);
+                    engine.update(&mut window, message);
+                    shell.redraw = true;
+                }
+            }
+        }
+        Ok::<(), Error>(())
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(Error::from)
+        .and_then(|clock| clock.block_on(looping))
+        .map_err(|e| Failure::Lost(e.to_string()))
+}
+
+fn would_block(error: &WaylandError) -> bool {
+    matches!(error, WaylandError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+impl Shell {
+    /// Hands what happened to the card, and draws it when it changed.
+    fn turn(
+        &mut self,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        window: &mut PromptWindow,
+        engine: &mut Engine,
+    ) -> Result<(), Error> {
+        if self.redraw {
+            self.follow(qh, window)?;
+        }
+        if self.surface.is_none() || !self.configured {
+            return Ok(());
+        }
+        if std::mem::take(&mut self.moved) {
+            window.moved();
+            self.redraw = true;
+        }
+        if !self.events.is_empty() {
+            let events = std::mem::take(&mut self.events);
+            let (messages, changed, shape) = self.painter.handle(window, self.size, events);
+            self.redraw |= changed || !messages.is_empty();
+            if let Some(pointer) = &self.pointer {
+                let icon = match shape {
+                    mouse::Interaction::Pointer => CursorIcon::Pointer,
+                    _ => CursorIcon::Default,
+                };
+                let _ = pointer.set_cursor(conn, icon);
+            }
+            for message in messages {
+                engine.update(window, message);
+            }
+            // The answer may have been the last one.
+            self.follow(qh, window)?;
+        }
+        if self.surface.is_some() && std::mem::take(&mut self.redraw) {
+            self.draw(window)?;
+            window.drawn();
+        }
+        Ok(())
+    }
+
+    /// Opens, resizes or closes the surface.
+    fn follow(&mut self, qh: &QueueHandle<Self>, window: &PromptWindow) -> Result<(), Error> {
+        let Some(size) = self.painter.size(window) else {
+            self.surface = None;
+            self.configured = false;
+            self.finger = None;
+            self.painter.cursor = mouse::Cursor::Unavailable;
+            self.events.clear();
+            self.redraw = false;
+            return Ok(());
+        };
+        if self.surface.is_some() && size == self.size {
+            return Ok(());
+        }
+        self.size = size;
+        self.redraw = true;
+        let surface = self.surface.get_or_insert_with(|| {
+            self.scale = 1;
+            // No screen named: the compositor takes the one in use.
+            let layer = self.layers.create_layer_surface(
+                qh,
+                self.compositor.create_surface(qh),
+                Layer::Overlay,
+                Some("colony-firewall-prompt"),
+                None,
+            );
+            layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer
+        });
+        let (width, height) = (size.width as i32, size.height as i32);
+        let margin = MARGIN as i32;
+        surface.set_size((width + 2 * margin) as u32, (height + 2 * margin) as u32);
+        // A click on the shadow goes to what is under it.
+        let card = Region::new(&self.compositor)?;
+        card.add(margin, margin, width, height);
+        surface.set_input_region(Some(card.wl_region()));
+        if !self.configured {
+            // The compositor answers before anything may be drawn. Later
+            // sizes go with the frame that has them.
+            surface.commit();
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self, window: &PromptWindow) -> Result<(), Error> {
+        let surface = self.surface.as_ref().ok_or("no surface")?;
+        let scale = self.scale.max(1);
+        // A compositor too old to be told gets, and shows, one pixel for one.
+        let told = surface.set_buffer_scale(scale as u32).is_ok();
+        let scale = if told { scale } else { 1 };
+        let card = self.painter.draw(window, self.size, scale as u32);
+        let pixels = Size::new(
+            self.size.width as u32 * scale as u32,
+            self.size.height as u32 * scale as u32,
+        );
+        let margin = MARGIN as u32 * scale as u32;
+        let rgba = with_shadow(&card, pixels, margin, RADIUS * scale as f32);
+        let (width, height) = (
+            (pixels.width + 2 * margin) as i32,
+            (pixels.height + 2 * margin) as i32,
+        );
+        let format = wl_shm::Format::Argb8888;
+        let (buffer, canvas) = self.pool.create_buffer(width, height, width * 4, format)?;
+        // That format is little-endian: blue first.
+        let (to, from) = (canvas.as_chunks_mut().0, rgba.as_chunks().0);
+        for (to, [red, green, blue, alpha]) in to.iter_mut().zip(from) {
+            *to = [*blue, *green, *red, *alpha];
+        }
+        buffer.attach_to(surface.wl_surface())?;
+        surface.wl_surface().damage(0, 0, i32::MAX, i32::MAX);
+        surface.commit();
+        Ok(())
+    }
+
+    fn is_ours(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.surface
+            .as_ref()
+            .is_some_and(|ours| ours.wl_surface() == surface)
+    }
+
+    fn pointer_at(&mut self, (x, y): (f64, f64), event: Option<mouse::Event>) {
+        let position = Point::new(x as f32 - MARGIN, y as f32 - MARGIN);
+        let event = event.unwrap_or(mouse::Event::CursorMoved { position });
+        self.events
+            .push((Event::Mouse(event), mouse::Cursor::Available(position)));
+    }
+}
+
+impl LayerShellHandler for Shell {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        self.closed |= self.surface.as_ref() == Some(layer);
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        layer: &LayerSurface,
+        _: LayerSurfaceConfigure,
+        _: u32,
+    ) {
+        if self.surface.as_ref() == Some(layer) {
+            self.moved |= !self.configured;
+            self.configured = true;
+            self.redraw = true;
+        }
+    }
+}
+
+impl PointerHandler for Shell {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        use mouse::{Button::Left, Event as Mouse};
+        for event in events {
+            if !self.is_ours(&event.surface) {
+                continue;
+            }
+            match event.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    self.pointer_at(event.position, None);
+                }
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    self.pointer_at(event.position, Some(Mouse::ButtonPressed(Left)));
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    self.pointer_at(event.position, Some(Mouse::ButtonReleased(Left)));
+                }
+                PointerEventKind::Leave { .. } => self
+                    .events
+                    .push((Event::Mouse(Mouse::CursorLeft), mouse::Cursor::Unavailable)),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A finger does what the pointer does with its left button.
+impl TouchHandler for Shell {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: u32,
+        surface: wl_surface::WlSurface,
+        id: i32,
+        position: (f64, f64),
+    ) {
+        if self.finger.is_none() && self.is_ours(&surface) {
+            self.finger = Some(id);
+            let press = mouse::Event::ButtonPressed(mouse::Button::Left);
+            self.pointer_at(position, Some(press));
+        }
+    }
+
+    fn up(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: u32,
+        id: i32,
+    ) {
+        if self.finger.take_if(|finger| *finger == id).is_none() {
+            return;
+        }
+        // Where it was last: a finger that left has no place of its own.
+        let release = mouse::Event::ButtonReleased(mouse::Button::Left);
+        let left = mouse::Event::CursorLeft;
+        let last = self
+            .events
+            .last()
+            .map_or_else(|| self.painter.cursor, |(_, at)| *at);
+        self.events.push((Event::Mouse(release), last));
+        self.events
+            .push((Event::Mouse(left), mouse::Cursor::Unavailable));
+    }
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        id: i32,
+        position: (f64, f64),
+    ) {
+        if self.finger == Some(id) {
+            self.pointer_at(position, None);
+        }
+    }
+
+    fn shape(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: i32,
+        _: f64,
+        _: f64,
+    ) {
+    }
+
+    fn orientation(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: i32,
+        _: f64,
+    ) {
+    }
+
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
+        self.finger = None;
+        self.events.push((
+            Event::Mouse(mouse::Event::CursorLeft),
+            mouse::Cursor::Unavailable,
+        ));
+    }
+}
+
+impl CompositorHandler for Shell {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        factor: i32,
+    ) {
+        if self.is_ours(surface) {
+            self.scale = factor;
+            self.redraw = true;
+        }
+    }
+
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+        self.moved |= self.is_ours(surface);
+    }
+
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl SeatHandler for Shell {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            let surface = self.compositor.create_surface(qh);
+            let shm = self.shm.wl_shm().clone();
+            let theme = ThemeSpec::default();
+            self.pointer = self
+                .seats
+                .get_pointer_with_theme(qh, &seat, &shm, surface, theme)
+                .ok();
+        }
+        if capability == Capability::Touch && self.touch.is_none() {
+            self.touch = self.seats.get_touch(qh, &seat).ok();
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        match capability {
+            Capability::Pointer => self.pointer = None,
+            Capability::Touch => self.touch = None,
+            _ => {}
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl OutputHandler for Shell {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ShmHandler for Shell {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for Shell {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    sctk::registry_handlers![OutputState, SeatState];
+}
+
+sctk::delegate_compositor!(Shell);
+sctk::delegate_output!(Shell);
+sctk::delegate_shm!(Shell);
+sctk::delegate_seat!(Shell);
+sctk::delegate_pointer!(Shell);
+sctk::delegate_touch!(Shell);
+sctk::delegate_layer!(Shell);
+sctk::delegate_registry!(Shell);
