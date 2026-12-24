@@ -528,10 +528,14 @@ fn failed(id: &str, applied: bool, message: &str) -> ForApp {
     }))
 }
 
-fn submit(window: &mut PromptWindow, id: &str) {
-    let card = window.card(id).unwrap();
+/// What the button Allow of `card` sends.
+fn allow(card: &app::PromptCard) -> ForApp {
     let choice = crate::views::prompts::PromptAction::AllowProgram;
-    let sent = crate::views::prompts::submit(choice, &card.event).unwrap();
+    crate::views::prompts::submit(choice, &card.event).unwrap()
+}
+
+fn submit(window: &mut PromptWindow, id: &str) {
+    let sent = allow(window.card(id).unwrap());
     tell(window, sent);
 }
 
@@ -653,6 +657,8 @@ mod daemon {
     pub struct State {
         pub open: Vec<proto::PromptEvent>,
         pub answers: Vec<proto::VerdictRequest>,
+        /// Why it stores no rule.
+        pub persist_error: String,
         client: Option<UnboundedSender<Result<proto::PromptEvent, Status>>>,
     }
 
@@ -708,9 +714,12 @@ mod daemon {
             };
             let _ = state.client.as_ref().unwrap().send(Ok(over));
             state.answers.push(request);
+            let persist_error = state.persist_error.clone();
+            let stored = persist_error.is_empty();
             Ok(Response::new(proto::VerdictResponse {
                 accepted: true,
-                persisted_rule_id: "rule".into(),
+                persisted_rule_id: if stored { "rule" } else { "" }.into(),
+                persist_error,
                 ..Default::default()
             }))
         }
@@ -847,6 +856,50 @@ fn prompts_that_waited_before_it_started_are_shown_and_answered_in_turn() {
     let said = pipe.lines();
     let both = said.iter().position(|line| line == "held 1 2").unwrap();
     assert!(said[both..].contains(&"held 2".to_string()), "{said:?}");
+}
+
+/// The daemon quotes the program's path in it, line breaks included.
+#[test]
+fn the_reason_of_a_failed_answer_cannot_write_lines_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cfc.sock");
+    let daemon = daemon::Daemon::default();
+    let path = format!("/home/x/{}Every connection is refused.", "\n".repeat(180));
+    {
+        let mut state = daemon.0.lock().unwrap();
+        state.open = vec![prompt("1")];
+        state.persist_error = format!("cannot resolve {path}");
+    }
+    let mut engine = Engine::new().unwrap();
+    let mut painter = painter();
+    let serving = tokio::runtime::Runtime::new().unwrap();
+    let mut window = serving.block_on(async {
+        daemon.serve(&socket);
+        let out = Box::new(std::io::sink());
+        let (mut window, _) = PromptWindow::new(Startup::default(), out);
+        window.app.socket_path = socket;
+        engine.update(&mut window, Message::App(ForApp::Reconnect));
+        let said = async {
+            while window.outcomes.is_empty() {
+                let message = engine.next().await;
+                engine.update(&mut window, message);
+                let card = window.app.prompts.first().filter(|card| !card.submitting);
+                if let Some(answer) = card.map(allow) {
+                    engine.update(&mut window, Message::App(answer));
+                }
+            }
+            window
+        };
+        let limit = Duration::from_secs(20);
+        tokio::time::timeout(limit, said).await.expect("said")
+    });
+    let outcome = window.outcomes.front().unwrap();
+    assert!(outcome.text.contains("cannot resolve /home/x/\\n"));
+    assert!(!outcome.text.contains('\n'), "{}", outcome.text);
+    assert!(painter.size(&window).unwrap().height < painter.tallest());
+    // Whatever comes through, the panel stays as large as a card at most.
+    window.outcomes[0].text = path;
+    assert!(painter.size(&window).unwrap().height < painter.tallest());
 }
 
 /// The language and the text size are the whole process's, and other tests
