@@ -2160,28 +2160,27 @@ async fn only_a_client_that_asks_for_updates_gets_them() {
     assert!(next_event(&mut stranger).await.is_none(), "not theirs");
 }
 
+/// Opens these prompts about uid 1000's process, which needs a subscriber.
+async fn ask(svc: &FirewallService, ids: std::ops::RangeInclusive<u64>) {
+    let (tx, rx) = mpsc::channel(16);
+    tokio::spawn(crate::prompts::run_router_task(rx, svc.router.clone()));
+    let last = *ids.end();
+    for id in ids {
+        tx.send(prompt_request(id, Some(1000))).await.unwrap();
+    }
+    while !svc.router.is_pending(last) {
+        tokio::task::yield_now().await;
+    }
+}
+
 /// The end of a prompt can be lost to a lag like anything else. A client that
 /// catches up ends with exactly the open prompts on screen.
 #[tokio::test]
 async fn a_lagging_stream_catches_up_without_a_stale_card() {
     let svc = service(true);
     let mut stream = open_stream(&svc, OFFICIAL, true).await;
-    let (tx, rx) = mpsc::channel(16);
-    tokio::spawn(crate::prompts::run_router_task(rx, svc.router.clone()));
-    let ask = |ids: std::ops::RangeInclusive<u64>| {
-        let (svc, tx) = (svc.clone(), tx.clone());
-        async move {
-            let last = *ids.end();
-            for id in ids {
-                tx.send(prompt_request(id, Some(1000))).await.unwrap();
-            }
-            while !svc.router.is_pending(last) {
-                tokio::task::yield_now().await;
-            }
-        }
-    };
     let mut on_screen = HashMap::new();
-    ask(1..=20).await;
+    ask(&svc, 1..=20).await;
     for _ in 0..20 {
         let event = next_event(&mut stream).await.unwrap();
         on_screen.insert(event.prompt_id, event.revision);
@@ -2189,12 +2188,12 @@ async fn a_lagging_stream_catches_up_without_a_stale_card() {
     // Nobody reads any more. These fill the client's queue, so the stream
     // task stands still; ten prompts on screen end; and enough new ones push
     // those ten events out of the broadcast.
-    ask(21..=120).await;
+    ask(&svc, 21..=120).await;
     for id in 1..=10 {
         let deny = user(cfc_core::Action::Deny);
         assert!(svc.router.submit(&id.to_string(), deny).is_some());
     }
-    ask(121..=800).await;
+    ask(&svc, 121..=800).await;
 
     let mut over = HashSet::new();
     while on_screen.len() != 790 {
@@ -2215,6 +2214,44 @@ async fn a_lagging_stream_catches_up_without_a_stale_card() {
     let open = svc.router.open_events().into_iter();
     let open: HashSet<_> = open.map(|e| e.event.prompt_id).collect();
     assert_eq!(on_screen.into_keys().collect::<HashSet<_>>(), open);
+}
+
+/// A long session reaches [`SHOWN_PRUNE_AT`] while the ends of prompts on
+/// screen are queued behind the prompt that sets off the clean-up.
+#[tokio::test]
+async fn forgetting_old_prompts_keeps_those_whose_end_is_still_queued() {
+    let svc = service(true);
+    let mut stream = open_stream(&svc, OFFICIAL, true).await;
+    let answer = |id: u64| {
+        let deny = user(cfc_core::Action::Deny);
+        assert!(svc.router.submit(&id.to_string(), deny).is_some());
+    };
+    let past = SHOWN_PRUNE_AT as u64 - 150;
+    for id in 1..=past {
+        ask(&svc, id..=id).await;
+        answer(id);
+        for state in [PromptState::Open, PromptState::Resolved] {
+            assert_eq!(next_event(&mut stream).await.unwrap().state(), state);
+        }
+    }
+    let on_screen = past + 1..=past + 50;
+    ask(&svc, on_screen.clone()).await;
+    for _ in on_screen.clone() {
+        next_event(&mut stream).await.unwrap();
+    }
+    // The client stops reading, so these wait in the feed, and the ends of
+    // the fifty after them.
+    ask(&svc, past + 51..=past + 250).await;
+    on_screen.clone().for_each(answer);
+
+    let mut ended = Vec::new();
+    for _ in 0..250 {
+        let event = next_event(&mut stream).await.expect("200 opens, 50 ends");
+        if event.state() == PromptState::Resolved {
+            ended.push(event.prompt_id.parse::<u64>().unwrap());
+        }
+    }
+    assert_eq!(ended, on_screen.collect::<Vec<_>>());
 }
 
 #[tokio::test(start_paused = true)]

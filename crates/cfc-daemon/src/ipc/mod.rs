@@ -716,7 +716,8 @@ impl PromptAudience {
 const PROMPT_RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A prompt stream forgets the ids it has shown once it remembers this
-/// many, keeping the ones still pending.
+/// many, keeping the ones still pending and those whose end the client asked
+/// for and has not been sent yet.
 const SHOWN_PRUNE_AT: usize = 1024;
 
 /// What a stream remembers about a prompt it has shown.
@@ -854,8 +855,11 @@ impl PromptStream {
         }
         self.follow_up(id, event).await?;
         if self.shown.len() > SHOWN_PRUNE_AT {
-            let router = &self.router;
-            self.shown.retain(|id, _| router.is_pending(*id));
+            // The end of a prompt that is not pending any more may still be
+            // queued in the feed behind this event.
+            let (router, updates) = (&self.router, self.updates);
+            self.shown
+                .retain(|id, shown| (updates && !shown.over) || router.is_pending(*id));
         }
         ControlFlow::Continue(())
     }
