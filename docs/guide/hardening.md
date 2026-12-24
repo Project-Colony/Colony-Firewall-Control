@@ -407,7 +407,7 @@ What defeats it completely:
 | **Inherited or passed socket descriptors** | Existing connection authorization is not rechecked for each sending executable; socket attribution is ambiguous when ownership is shared. |
 | **A reused UDP or ICMP tuple** | Conntrack keys on addresses and ports, not on the socket. Within the conntrack timeout (30 s for UDP, 120 s once it is a stream) any process of any user can bind the source port an allowed program just closed and send to the same peer: its packets are established traffic and never reach the daemon. The peer is still one an allowed program contacted; the program and user are not checked. |
 | **CAP_NET_RAW packet sockets** | Packet-layer egress can bypass the IP OUTPUT hook. Layer-2 confinement is outside the shipped rules. Docker grants `CAP_NET_RAW` to containers by default. |
-| **Code inside the official app or tray** | The daemon accepts changes only from root and the installed, sealed app and tray, checking the running process. Code already running inside them is the app: a self-unmapping `LD_PRELOAD` payload living in anonymous memory, synthetic input clicking the GUI (X11, XWayland, and Wayland compositors that offer virtual-keyboard to every client), a same-user program that takes over the notification server and answers the tray's prompts, a connection handed back into the app over D-Bus (a race, repeatable), and code patched in by a parent tracing it from exec before it seals itself (deterministic under the default Yama `ptrace_scope = 1`; scope 2 closes it, the daemon warns at startup). Setgid binaries trusted by connect-time gid would close the preloaded payload, the handed-back socket and the tracing route; not done. See [what this still trusts](#the-control-socket-and-who-can-talk-to-it). |
+| **Code inside the official app or tray** | The daemon accepts changes only from root and the installed, sealed app and tray, checking the running process. Code already running inside them is the app: a self-unmapping `LD_PRELOAD` payload living in anonymous memory, synthetic input clicking the GUI (X11, XWayland, and Wayland compositors that offer virtual-keyboard to every client), a same-user program that takes over the notification server and answers the prompts the tray shows there, a connection handed back into the app over D-Bus (a race, repeatable), and code patched in by a parent tracing it from exec before it seals itself (deterministic under the default Yama `ptrace_scope = 1`; scope 2 closes it, the daemon warns at startup). Setgid binaries trusted by connect-time gid would close the preloaded payload, the handed-back socket and the tracing route; not done. See [what this still trusts](#the-control-socket-and-who-can-talk-to-it). |
 | **Prompt fatigue** | Reduced, still open. A program raises one prompt whatever the number of its destinations, and "Block for now" keeps it from raising another for 10 minutes. A malicious installer can start thirty programs, or thirty copies of itself, and each one gets a prompt; that trains the user to click Allow. |
 
 And one tradeoff worth stating plainly: the ruleset is **fail-closed for
@@ -762,8 +762,13 @@ runs inside the installed app is the app:
   echo 'kernel.yama.ptrace_scope = 2' | sudo tee /etc/sysctl.d/60-ptrace-scope.conf
   sudo sysctl --system
   ```
-- the session's notification server, which the tray's prompt buttons go
-  through. The tray takes an answer only from the connection that owns
+- the session's notification server, when it does the asking: because you chose
+  notifications, or because the prompt window could not be shown. The window
+  answers over its own connection to the daemon, which checks it like the app,
+  and nothing else is in between. A same-user program can still end the window,
+  and the prompt then goes to a notification. Choose "Only in this app" under
+  Preferences > Notifications to keep the notification server out of it. In a
+  notification, the tray takes an answer only from the connection that owns
   `org.freedesktop.Notifications` (a button signal any other program emits
   is ignored), but a same-user program that stops the notification daemon
   and takes that name answers for you, Allow included. Any
@@ -780,7 +785,10 @@ runs inside the installed app is the app:
   program for the quiet period but not allow it;
 - synthetic input into the GUI can click its buttons: under X11 or
   XWayland, and on Wayland compositors that offer the virtual-keyboard
-  protocol to every client (Hyprland and sway do; `wtype` uses it). That
+  protocol to every client (Hyprland and sway do; `wtype` uses it). The same
+  goes for the prompt window where a client may move and click the pointer
+  (`wlrctl` does). It never has the keyboard, but on those compositors, and
+  under X11, another client can also draw over it. Synthetic input
   reaches every rule a program-scoped edit can make, not the polkit-guarded
   ones above: from the app, pause, resume and an Allow for every program ask
   for a password every time, and the app never imports rules.
@@ -852,8 +860,8 @@ Two deliberate consequences:
   the MPTCP socket); when it finds none, the same 5-tuple is not searched
   again for 60 seconds.
 
-A UI that subscribes while prompts are pending, such as the window the tray
-opens from a bubble, is sent those prompts with their original deadline and
+A UI that subscribes while prompts are pending, such as the prompt window the
+tray starts for one, is sent those prompts with their original deadline and
 may answer them. A UI that fell behind is sent the prompts it missed again.
 The app, the tray and `cfc prompts` are also told when a prompt they were
 shown is over, whoever answered it.

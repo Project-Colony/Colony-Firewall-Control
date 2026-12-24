@@ -79,6 +79,11 @@ otherwise need one:
   One test adds a service directory of its own, whose service file only
   creates a file in a temporary directory. They print `skipped` and pass
   when `dbus-daemon` is not installed.
+- The prompt window is laid out, drawn and clicked in memory, and one test runs
+  it against a fake daemon on a socket (`crates/cfc-ui/src/prompt_window/tests.rs`).
+  The tray's side runs against a shell script that hangs, crashes or leaves
+  (`crates/cfc-tray/tests/fake-window.sh`). Nothing tests `layer.rs` or the X11
+  window: after a change there, try them on a desktop.
 
 `scripts/vm-bench/run.sh` with `PLAN=smoke` runs an armed regression check in
 a throwaway VM, on a developer machine with KVM; see

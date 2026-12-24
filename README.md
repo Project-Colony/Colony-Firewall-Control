@@ -100,10 +100,11 @@ flowchart TB
 ### The app, the tray and `cfc`
 
 - An iced app with a parchment and burgundy theme, five tabs (Prompts, Rules,
-  Live, Stats, Blocked programs), a countdown on every prompt, and desktop
-  notifications while the window is hidden
+  Live, Stats, Blocked programs) and a countdown on every prompt
 - A tray companion (`colony-firewall-tray`): the status at a glance, a
-  pending-prompt badge with notifications, and pause and resume
+  pending-prompt badge, and pause and resume. It asks about each program in a
+  small window in the corner of the screen that never takes the keyboard, or in
+  a desktop notification where that window cannot be shown (GNOME on Wayland)
 - `cfc` for the status, rule editing, the live feed, prompts, blocked
   programs and the log. `sudo cfc prompts` answers prompts on a headless
   server or over SSH
