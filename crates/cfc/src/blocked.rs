@@ -292,6 +292,7 @@ mod tests {
             reason: proto::BlockedReason::ForNow as i32,
             quiet_until_unix_ms: 1_700_000_600_000,
             cannot_allow_program: true,
+            path_sealed: false,
         }
     }
 

@@ -478,6 +478,8 @@ message BlockedProgram {
   int64 quiet_until_unix_ms = 9;
   // No usable identity: only a Deny can be stored.
   bool cannot_allow_program = 10;
+  // The program ran from this path, and only root can change the file there.
+  bool path_sealed = 11;
 }
 
 message ListBlockedProgramsRequest {}

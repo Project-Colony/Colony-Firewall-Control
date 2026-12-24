@@ -136,6 +136,7 @@ impl Entry {
                 0
             },
             cannot_allow_program: self.cannot_allow(),
+            path_sealed: self.binding.exe.is_some() && !self.binding.hash_expected,
         }
     }
 }
@@ -507,6 +508,31 @@ pub(crate) mod tests {
         assert_eq!(list.count(Viewer::All, &none), MAX_ENTRIES);
         let left = (0..4).map(|uid| list.count(Viewer::Uid(uid), &none));
         assert!(left.clone().all(|n| n >= MAX_ENTRIES_PER_UID - 1));
+    }
+
+    /// The app shows an application's icon for such a path.
+    #[test]
+    fn a_path_is_called_sealed_only_when_it_was_judged_so() {
+        let list = BlockedPrograms::default();
+        let judged = |hash_expected| PromptBinding {
+            exe: Some("/usr/bin/tool".into()),
+            hash_expected,
+            sha256: None,
+        };
+        let bindings = [
+            Some(judged(false)),
+            Some(judged(true)),
+            Some(PromptBinding::default()),
+            // The judgment itself failed.
+            None,
+        ];
+        for (name, binding) in bindings.into_iter().enumerate() {
+            let at_ms = 10 - name as i64;
+            list.record(refused(tool(1000, name), connection(1, at_ms)), binding);
+        }
+        let sealed = list.list(Viewer::All, &engine(vec![]));
+        let sealed: Vec<bool> = sealed.iter().map(|p| p.path_sealed).collect();
+        assert_eq!(sealed, [true, false, false, false]);
     }
 
     #[test]
