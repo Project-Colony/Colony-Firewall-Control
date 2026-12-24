@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "cfc-ebpf-proto"
-version = "0.10.1"
+version = "0.10.2"
 
 [[package]]
 name = "itoa"
