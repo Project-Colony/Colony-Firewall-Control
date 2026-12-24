@@ -867,7 +867,7 @@ async fn deliver(
 ) -> Result<Handled, CliError> {
     let action = answer.action;
     let answered = tokio::select! {
-        answered = submit(client, answer, status) => answered,
+        answered = submit(client, answer, ev, status) => answered,
         _ = signals.wait() => {
             eprintln!("  interrupted before the daemon confirmed the answer");
             return Ok(Handled::Quit);
@@ -941,6 +941,7 @@ fn settle(
 async fn submit(
     client: &mut Client,
     answer: proto::VerdictRequest,
+    ev: &proto::PromptEvent,
     status: &proto::StatusResponse,
 ) -> Result<bool, ClientError> {
     let wanted_rule = answer.persist_scope.is_some();
@@ -964,10 +965,17 @@ async fn submit(
         println!("  note: {note}");
     }
     if outcome.accepted && keep_quiet && status.quiet_seconds > 0 {
-        println!(
-            "  blocked for now: no new prompt about it for {} (cfc blocked lists such programs)",
-            humantime::format_secs(status.quiet_seconds.into())
-        );
+        let period = humantime::format_secs(status.quiet_seconds.into());
+        // The daemon keeps an unidentified program quiet towards this
+        // destination only, and has no name to list it under.
+        if ev.cannot_block_program {
+            println!("  blocked for now: no new prompt about this destination for {period}");
+        } else {
+            println!(
+                "  blocked for now: no new prompt about it for {period} \
+                 (cfc blocked lists such programs)"
+            );
+        }
     }
     Ok(outcome.accepted)
 }

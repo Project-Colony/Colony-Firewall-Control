@@ -69,6 +69,8 @@ struct FakeDaemon {
     verdict_delay: Duration,
     /// Mark every prompt as binding a persisted Allow to the image's digest.
     binds_to_hash: bool,
+    /// Mark every prompt as raised by a program the daemon cannot name.
+    cannot_block_program: bool,
     /// Rule names whose upsert should fail, so a mid-file import failure can be
     /// tested. Without this the fake daemon has no failure mode at all and the
     /// central atomicity claim goes unexercised.
@@ -114,6 +116,7 @@ impl Firewall for FakeDaemon {
         let prompts = self.prompts.max(1);
         let first_prompt_replayed = self.first_prompt_replayed;
         let binds_to_hash = self.binds_to_hash;
+        let cannot_block_program = self.cannot_block_program;
         tokio::spawn(async move {
             for id in 42..42 + prompts {
                 let now = chrono::Utc::now().timestamp_millis();
@@ -152,6 +155,7 @@ impl Firewall for FakeDaemon {
                         now + 60_000
                     },
                     binds_to_hash,
+                    cannot_block_program,
                     undecided_rule_id: String::new(),
                     ..Default::default()
                 };
@@ -830,6 +834,19 @@ async fn block_for_now_is_one_key_and_writes_no_rule() {
     assert!(got[0].scope.is_none(), "{got:?}");
     // A person answers here.
     assert!(!subscriptions.lock().unwrap()[0].unattended);
+
+    // The daemon keeps quiet about this destination only, and lists nothing.
+    let fake = FakeDaemon {
+        cannot_block_program: true,
+        ..grouped(true)
+    };
+    let (_, out) = run_prompts("for-now-unknown", fake, &["--count", "1"], Some("b\n")).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("no new prompt about this destination for 10m"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("cfc blocked"), "{stdout}");
 
     // An older daemon would take it for a deny of one connection.
     let (got, out) = run_prompts(
