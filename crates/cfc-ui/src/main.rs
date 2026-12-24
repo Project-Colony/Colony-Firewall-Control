@@ -79,6 +79,14 @@ fn main() -> iced::Result {
         )
         .default_font(colony_ui::ui_font())
         .title(App::title)
+        // The name of the .desktop file, by which a desktop finds the icon.
+        .window(iced::window::Settings {
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "colony-firewall".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
         .theme(App::theme)
         .subscription(App::subscription)
         .run()
