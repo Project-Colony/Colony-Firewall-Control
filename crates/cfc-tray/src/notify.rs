@@ -326,12 +326,10 @@ impl PromptNotifier {
         ) + ANSWER_GRACE;
         tokio::spawn(async move {
             let icon = match vouched {
-                Some(exe) => tokio::task::spawn_blocking(move || icon_uri(&exe))
-                    .await
-                    .ok(),
+                Some(exe) => icon_in_time(move || icon_uri(&exe)).await,
                 None => None,
             };
-            let shown = await_answer(&bus, bubble, icon.flatten(), &prompt_id, serial, &tx, wait);
+            let shown = await_answer(&bus, bubble, icon, &prompt_id, serial, &tx, wait);
             let answer = match shown.await {
                 Ok(answer) => answer,
                 Err(e) => {
@@ -408,6 +406,16 @@ impl PromptNotifier {
 
 /// How long past a prompt's deadline its bubble's answer is waited for.
 const ANSWER_GRACE: Duration = Duration::from_secs(10);
+
+/// How long a bubble waits for its program's icon. The question matters more:
+/// after that it is shown with the shield.
+const ICON_WAIT: Duration = Duration::from_millis(300);
+
+/// What `look` finds within [`ICON_WAIT`].
+async fn icon_in_time(look: impl FnOnce() -> Option<String> + Send + 'static) -> Option<String> {
+    let found = app_icon::off_thread(look);
+    tokio::time::timeout(ICON_WAIT, found).await.ok()?
+}
 
 /// The icon file of the installed application that starts `exe`, for the
 /// notification server to read. `None` for a path that a URI cannot hold as
@@ -721,6 +729,20 @@ mod tests {
             deadline_unix_ms: now_unix_ms() + 60_000,
             ..Default::default()
         }
+    }
+
+    /// It delays the bubble by [`ICON_WAIT`], and the end of the runtime not
+    /// at all: this test would never return.
+    #[tokio::test]
+    async fn a_lookup_that_never_ends_costs_the_icon_and_not_the_question() {
+        let asked = std::time::Instant::now();
+        let icon = icon_in_time(|| loop {
+            std::thread::park();
+        });
+        assert_eq!(icon.await, None);
+        assert!(asked.elapsed() < 10 * ICON_WAIT, "{:?}", asked.elapsed());
+        let icon = icon_in_time(|| Some("file:///usr/x.png".into()));
+        assert_eq!(icon.await.as_deref(), Some("file:///usr/x.png"));
     }
 
     /// GNOME Shell keeps an expired bubble in its list and reports nothing,

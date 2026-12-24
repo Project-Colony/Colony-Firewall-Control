@@ -95,6 +95,18 @@ pub fn find(exe: &Path) -> Option<AppIcon> {
     .find(exe)
 }
 
+/// Runs `look`, which reads files, on a thread of its own. Not on one of
+/// tokio's: a runtime waits for those when it goes, so a file system that
+/// stopped answering would keep the program from ending.
+pub async fn off_thread<T: Send + 'static>(
+    look: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new().name("cfc-icon".to_string());
+    thread.spawn(move || tx.send(look())).ok()?;
+    rx.await.ok()?
+}
+
 /// The directories programs are installed to by an administrator only.
 struct System {
     usr: PathBuf,

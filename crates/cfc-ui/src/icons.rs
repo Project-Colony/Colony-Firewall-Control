@@ -50,8 +50,8 @@ impl Icons {
 
 /// Finds and decodes the icon of the program at `exe`.
 pub async fn load(exe: String) -> Option<Handle> {
-    let found = move || decode(&cfc_client::app_icon::find(exe.as_ref())?.png);
-    tokio::task::spawn_blocking(found).await.ok()?
+    use cfc_client::app_icon;
+    app_icon::off_thread(move || decode(&app_icon::find(exe.as_ref())?.png)).await
 }
 
 /// Decodes a PNG here and not in the renderer, which would draw nothing for a
