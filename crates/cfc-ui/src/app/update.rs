@@ -261,12 +261,14 @@ impl App {
                 let Some(card) = self
                     .prompts
                     .iter()
-                    .find(|p| p.event.prompt_id == prompt_id && p.answerable())
+                    .find(|p| p.event.prompt_id == prompt_id && p.armed(self.now_ms))
                 else {
                     return Task::none();
                 };
                 let mut editor = RuleEditor::from_prompt(&card.event);
                 editor.grouped_prompt = self.groups_prompts();
+                self.now_ms = now_ms();
+                editor.armed_at_ms = self.now_ms.saturating_add(PROMPT_ARM_MS);
                 self.editor = Some(editor);
                 self.tab = Tab::Rules;
                 Task::none()
@@ -849,10 +851,11 @@ impl App {
 
         // While the editor is open only Esc/Enter apply - everything else
         // would fire under the user's fingers mid-form.
-        if self.editor.is_some() {
+        if let Some(editor) = &self.editor {
+            let armed = self.now_ms >= editor.armed_at_ms;
             return match kp.key {
                 keyboard::Key::Named(Named::Escape) => self.update(Message::CloseEditor),
-                keyboard::Key::Named(Named::Enter) => self.update(Message::SaveRule),
+                keyboard::Key::Named(Named::Enter) if armed => self.update(Message::SaveRule),
                 _ => Task::none(),
             };
         }

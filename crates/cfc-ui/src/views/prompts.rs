@@ -528,8 +528,8 @@ fn prompt_card<'a>(
     let ev = &card.event;
     let grouped = groups(status);
     // Disabled for a moment after the card appears, so a click aimed at
-    // whatever was here before cannot land on a verdict, and while its
-    // verdict is on the way.
+    // whatever was here before cannot land on a verdict, or on Customize,
+    // where Enter saves an Allow, and while its verdict is on the way.
     let armed = card.armed(now_ms);
 
     let marker: Element<'a, Message> = if key_target {
@@ -566,11 +566,7 @@ fn prompt_card<'a>(
         Space::new().into()
     };
 
-    // It gives no verdict, so it needs no arming; but there is nothing left
-    // to customize once an answer is on its way.
-    let customize = card
-        .answerable()
-        .then(|| Message::CustomizePromptRule(ev.prompt_id.clone()));
+    let customize = armed.then(|| Message::CustomizePromptRule(ev.prompt_id.clone()));
     let mut actions: Vec<Element<'a, Message>> = choices(ev, status)
         .into_iter()
         .map(|choice| action_row(choice, ev, armed))
@@ -1369,6 +1365,31 @@ mod tests {
                 assert!(before.last().unwrap().1 > 10.0, "a button has a height");
                 assert_eq!(before, layout(crowded()), "{width}, open: {details_open}");
             }
+        }
+    }
+
+    #[test]
+    fn a_card_that_just_moved_takes_no_click_on_any_of_its_choices() {
+        for status in [grouping_status(), proto::StatusResponse::default()] {
+            let clicks = |now_ms| {
+                let card = PromptCard::new(alone(), 0);
+                let card = prompt_card(&card, &[], Some(&status), now_ms, true);
+                crate::views::clicks(card, 760.0)
+            };
+            let answers = |clicks: &[Message]| {
+                let verdict = |m: &Message| matches!(m, Message::SubmitVerdict { .. });
+                let customize = |m: &Message| matches!(m, Message::CustomizePromptRule(_));
+                (
+                    clicks.iter().any(verdict),
+                    clicks.iter().any(customize),
+                    clicks.len(),
+                )
+            };
+            let (verdict, customize, others) = answers(&clicks(0));
+            assert!(!verdict && !customize);
+            assert!(others > 0, "Copy needs no wait");
+            let (verdict, customize, _) = answers(&clicks(i64::MAX));
+            assert!(verdict && customize);
         }
     }
 

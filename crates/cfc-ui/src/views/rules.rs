@@ -96,7 +96,7 @@ pub struct ListArgs<'a> {
 
 pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
     let body: Element<'_, Message> = match args.editor {
-        Some(ed) => editor_view(ed, args.prompt),
+        Some(ed) => editor_view(ed, args.prompt, args.now_ms),
         None => list_view(args),
     };
 
@@ -371,7 +371,11 @@ fn durations(ed: &RuleEditor, answers_prompt: bool) -> Vec<Choice<Lifetime>> {
     }
 }
 
-fn editor_view<'a>(ed: &'a RuleEditor, prompt: Option<&'a PromptCard>) -> Element<'a, Message> {
+fn editor_view<'a>(
+    ed: &'a RuleEditor,
+    prompt: Option<&'a PromptCard>,
+    now_ms: i64,
+) -> Element<'a, Message> {
     // The prompt may end while the form is open on it: Save then stores a
     // plain new rule.
     let over = prompt.is_some_and(|card| card.resolved && !card.submitting);
@@ -400,7 +404,9 @@ fn editor_view<'a>(ed: &'a RuleEditor, prompt: Option<&'a PromptCard>) -> Elemen
             .size(sz(12))
         )
         .padding([4, 12])
-        .on_press_maybe(ed.saving.is_none().then_some(Message::SaveRule))
+        .on_press_maybe(
+            (ed.saving.is_none() && now_ms >= ed.armed_at_ms).then_some(Message::SaveRule),
+        )
         .style(iced::widget::button::primary),
     ]
     .spacing(8)
@@ -692,6 +698,21 @@ mod tests {
             labels(&timed, false),
             ["Timed (preserve lifetime)", "Until restart"]
         );
+    }
+
+    #[test]
+    fn save_takes_no_click_until_the_form_has_been_up_for_a_moment() {
+        let ed = RuleEditor {
+            armed_at_ms: 5_000,
+            ..RuleEditor::default()
+        };
+        let saves = |now_ms| {
+            crate::views::clicks(editor_view(&ed, None, now_ms), 760.0)
+                .iter()
+                .any(|m| matches!(m, Message::SaveRule))
+        };
+        assert!(!saves(4_999));
+        assert!(saves(5_000));
     }
 
     const fn by(key: SortKey, desc: bool) -> RuleSort {

@@ -1047,6 +1047,26 @@ fn the_verdict_keys_never_start_a_quiet_period() {
     }
 }
 
+/// A click meant for what was there before opened the editor on a program
+/// nobody read about, and the next Enter allowed it for good.
+#[test]
+fn customize_waits_like_the_answers_and_enter_waits_after_it() {
+    let enter = || named(keyboard::key::Named::Enter, keyboard::Modifiers::empty());
+    let (mut app, _) = App::new(Startup::default());
+    let _ = app.update(Message::PromptEvent(prompt("p", "/tmp/evil")));
+    let _ = app.update(Message::CustomizePromptRule("p".into()));
+    assert!(app.editor.is_none(), "the card just appeared");
+
+    app.now_ms += PROMPT_ARM_MS;
+    let _ = app.update(Message::CustomizePromptRule("p".into()));
+    assert!(app.editor.is_some());
+    assert_eq!(app.handle_key(enter()).units(), 0);
+    assert!(!app.prompts[0].submitting);
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(app.handle_key(enter()).units(), 1);
+    assert!(app.prompts[0].submitting);
+}
+
 #[test]
 fn customizing_can_answer_the_shown_connection_without_a_rule() {
     let mut app = app_with_armed_card();

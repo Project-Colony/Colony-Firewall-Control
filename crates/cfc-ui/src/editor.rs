@@ -30,6 +30,10 @@ pub struct RuleEditor {
     /// `App::saving_editor`). Save stays disabled meanwhile: a new rule
     /// has no id yet, so a second click stored a second copy.
     pub saving: Option<u64>,
+    /// Wall clock before which Save and Enter do nothing. Set when a click
+    /// on a prompt opened the editor: its second click, or an Enter typed for
+    /// another window, would store the Allow the form starts with.
+    pub armed_at_ms: i64,
     /// Metadata of the rule being edited, carried through untouched.
     ///
     /// `UpsertRule` overwrites the stored row wholesale, so emitting zeroes
@@ -126,6 +130,7 @@ impl Default for RuleEditor {
             protocol: None,
             validation: None,
             saving: None,
+            armed_at_ms: 0,
             created_at_unix_ms: 0,
             hit_count: 0,
             enabled: true,
@@ -179,6 +184,7 @@ impl RuleEditor {
             protocol,
             validation: None,
             saving: None,
+            armed_at_ms: 0,
             created_at_unix_ms: rule.created_at_unix_ms,
             hit_count: rule.hit_count,
             enabled: rule.enabled,
