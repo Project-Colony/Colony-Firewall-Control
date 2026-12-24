@@ -258,6 +258,16 @@ impl BlockedPrograms {
         entries.insert(entry.program.clone(), entry);
     }
 
+    /// Somebody answered a question about `program` after it timed out, so it
+    /// is asked about at its next connection. "Block for now" stands.
+    pub fn answered_late(&self, program: &ProgramKey) {
+        if let Some(entry) = self.entries.lock().get_mut(program) {
+            if entry.reason != pb::BlockedReason::ForNow {
+                entry.quiet_until_unix_ms = 0;
+            }
+        }
+    }
+
     /// The program will be asked about at its next connection.
     pub fn quiet_lifted(&self, program: &ProgramKey) {
         if let Some(entry) = self.entries.lock().get_mut(program) {
@@ -427,6 +437,23 @@ pub(crate) mod tests {
                 .exe,
             "/home/u/bin/2"
         );
+    }
+
+    #[test]
+    fn a_late_answer_ends_only_the_quiet_time_of_a_missed_question() {
+        use pb::BlockedReason::{ForNow, Unanswered};
+        let none = engine(vec![]);
+        for (reason, left) in [(Unanswered, 0), (ForNow, i64::MAX)] {
+            let list = BlockedPrograms::default();
+            let mut report = refused(tool(1000, 1), connection(1, 1));
+            report.reason = reason;
+            report.quiet_until_unix_ms = i64::MAX;
+            let program = report.program.clone();
+            list.file(report);
+            list.answered_late(&program);
+            let entry = &list.list(Viewer::All, &none)[0];
+            assert_eq!(entry.quiet_until_unix_ms, left, "{reason:?}");
+        }
     }
 
     #[test]

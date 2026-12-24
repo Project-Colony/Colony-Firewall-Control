@@ -1934,6 +1934,26 @@ async fn block_for_now_refuses_all_and_never_goes_with_an_allow() {
     );
 }
 
+/// A rule for one port says nothing about the others, and the user asked for
+/// all of them to be quiet.
+#[tokio::test]
+async fn block_for_now_holds_when_the_answer_stores_a_rule_too() {
+    let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+    let _ui = pending_prompt(&svc).await;
+    let mut req = with_rule(cfc_proto::v1::Action::Deny, OFFICIAL);
+    req.get_mut().keep_quiet = true;
+    let reply = svc.submit_verdict(req).await.unwrap().into_inner();
+    assert!(!reply.persisted_rule_id.is_empty());
+    assert_eq!(svc.engine.rule_count(), 1);
+    assert_eq!(
+        next_outcome(&worker).await,
+        PromptOutcome::RefuseAll {
+            verdict: user(cfc_core::Action::Deny),
+            quiet: true
+        }
+    );
+}
+
 #[tokio::test]
 async fn an_answer_may_ask_for_an_exact_lifetime() {
     use cfc_proto::v1::Duration::{Always, Seconds};
@@ -2279,7 +2299,10 @@ async fn an_answer_after_the_timeout_asks_again_and_authorizes_nothing() {
         .into_inner();
     assert!(!reply.accepted);
     assert_eq!(svc.engine.rule_count(), 0);
-    assert!(matches!(worker.try_recv(), Ok(RouterMessage::LiftQuiet(_))));
+    assert!(matches!(
+        worker.try_recv(),
+        Ok(RouterMessage::AnsweredLate(_))
+    ));
 }
 
 // -- blocked programs ---------------------------------------------------

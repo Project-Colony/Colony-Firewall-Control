@@ -256,6 +256,11 @@ impl FirewallService {
         };
 
         claim.send(match (&stored, shown) {
+            // "Block for now" refuses what its rule does not cover as well.
+            (Ok(_), _) if req.keep_quiet => PromptOutcome::RefuseAll {
+                verdict,
+                quiet: true,
+            },
             (Ok(_), shown) => PromptOutcome::Rejudge { shown },
             // A refusal covers everything that waits, rule or no rule.
             (Err(_), _) if verdict.action != Action::Allow => PromptOutcome::RefuseAll {

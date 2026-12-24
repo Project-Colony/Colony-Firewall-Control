@@ -376,8 +376,12 @@ pub enum RouterMessage {
         prompt_id: u64,
         outcome: PromptOutcome,
     },
-    /// Ask about this program again at its next connection. Authorizes
-    /// nothing.
+    /// Somebody answered a question about this program after it timed out.
+    /// Ask again at its next connection, unless it is blocked for now.
+    /// Authorizes nothing.
+    AnsweredLate(ProgramKey),
+    /// A rule about this program was stored: its quiet period ends, whatever
+    /// started it.
     LiftQuiet(ProgramKey),
 }
 

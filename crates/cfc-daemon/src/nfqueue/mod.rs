@@ -837,11 +837,20 @@ impl<Q: PacketQueue> Worker<Q> {
             RouterMessage::Outcome { prompt_id, outcome } => {
                 self.resolve_prompt(prompt_id, outcome)
             }
+            RouterMessage::AnsweredLate(program) => {
+                self.answered(&program);
+                Ok(())
+            }
             RouterMessage::LiftQuiet(program) => {
                 self.quiet.forget(&program);
                 Ok(())
             }
         }
+    }
+
+    /// See [`QuietTable::answered`].
+    fn answered(&mut self, program: &ProgramKey) {
+        self.quiet.answered(program, Instant::now(), unix_ms());
     }
 
     /// The router side of the verdict channel is gone; no pending prompt
@@ -887,16 +896,16 @@ impl<Q: PacketQueue> Worker<Q> {
         let mut report = None;
         let (shown, others) = match outcome {
             PromptOutcome::AnswerShown(answer) | PromptOutcome::ReleaseShown(answer) => {
-                self.quiet.forget(&program);
+                self.answered(&program);
                 (Some(answer), None)
             }
             PromptOutcome::Rejudge { shown } => {
-                self.quiet.forget(&program);
+                self.answered(&program);
                 (shown, None)
             }
             PromptOutcome::RefuseAll { verdict, quiet } => {
                 let verdict = refusal(verdict);
-                self.quiet.forget(&program);
+                self.answered(&program);
                 if quiet {
                     let until = self.start_quiet(&program, verdict, Cause::ForNow);
                     report = Some((BlockedReason::ForNow, until));
@@ -990,7 +999,8 @@ impl<Q: PacketQueue> Worker<Q> {
             .into_iter()
             .partition(|packet| packet.flow == pending.shown);
         pending.packets = waiting;
-        self.quiet.forget(&pending.program);
+        let program = pending.program.clone();
+        self.answered(&program);
         for packet in answered {
             if let Judged::Verdict {
                 verdict, undecided, ..

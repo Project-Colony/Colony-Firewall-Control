@@ -3134,13 +3134,71 @@ fn no_ui_and_an_allowing_timeout_start_no_quiet_period() {
 fn a_late_answer_lifts_the_quiet_period_and_releases_nothing() {
     let mut h = LoopHarness::new(vec![], vec![], dp_deny());
     miss_a_question(&mut h, 1);
-    let lift = RouterMessage::LiftQuiet(program(&conn_host(1, 1), &firefox()));
-    h.verdict_tx.as_ref().unwrap().send(lift).unwrap();
-    h.worker().drain_verdicts().unwrap();
+    let key = program(&conn_host(1, 1), &firefox());
+    let tell = |h: &mut LoopHarness, message| {
+        h.verdict_tx.as_ref().unwrap().send(message).unwrap();
+        h.worker().drain_verdicts().unwrap();
+    };
+    tell(&mut h, RouterMessage::AnsweredLate(key.clone()));
     assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Drop)]);
     h.park(2, conn_host(1, 1), firefox());
-    assert!(h.prompt_rx.try_recv().is_ok(), "asked again");
-    assert_eq!(h.verdicts().len(), 1, "and it waits");
+    let req = h.only_prompt();
+    assert_eq!(h.verdicts().len(), 1, "asked again, and it waits");
+
+    // "Block for now" on this one. Another late click on the first card does
+    // not undo it; a rule about the program does.
+    h.end(
+        req.prompt_id,
+        PromptOutcome::RefuseAll {
+            verdict: user(Action::Deny),
+            quiet: true,
+        },
+    );
+    tell(&mut h, RouterMessage::AnsweredLate(key.clone()));
+    assert_eq!(quiet_left_secs(&mut h), Some(600));
+    tell(&mut h, RouterMessage::LiftQuiet(key));
+    assert_eq!(quiet_left_secs(&mut h), None);
+}
+
+/// A program that answers prompts is asked in spite of "block for now". The
+/// block is back when it leaves, whatever it did with the question.
+#[test]
+fn an_unattended_answer_leaves_a_block_for_now_in_place() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    let req = restore_session(&mut h, 1);
+    h.end(
+        req.prompt_id,
+        PromptOutcome::RefuseAll {
+            verdict: user(Action::Deny),
+            quiet: true,
+        },
+    );
+    let unattended = h.router.subscribe_as(0, true, true);
+    for (id, outcome) in [
+        PromptOutcome::ReleaseShown(user(Action::Allow)),
+        PromptOutcome::AnswerShown(user(Action::Allow)),
+        PromptOutcome::Rejudge {
+            shown: Some(user(Action::Deny)),
+        },
+        PromptOutcome::RefuseAll {
+            verdict: user(Action::Deny),
+            quiet: false,
+        },
+        PromptOutcome::TimedOut(Verdict::from_policy(Action::Deny)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.park(10 + id as u32, conn_host(2, 1), firefox());
+        let req = h.only_prompt();
+        h.end(req.prompt_id, outcome);
+        h.end(req.prompt_id, PromptOutcome::Rejudge { shown: None });
+        assert_eq!(quiet_left_secs(&mut h), Some(600), "{outcome:?}");
+    }
+    drop(unattended);
+    h.park(20, conn_host(2, 1), firefox());
+    assert_eq!(h.verdicts().last(), Some(&(20, NfqVerdict::Drop)));
+    assert!(h.prompt_rx.try_recv().is_err());
 }
 
 /// `cfc prompts --auto-allow` is not tired of questions. A quiet period for

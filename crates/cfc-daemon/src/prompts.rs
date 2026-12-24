@@ -465,7 +465,11 @@ impl PromptRouter {
             timed_out.remove(at).map(|(_, program)| program)
         };
         if let Some(program) = program {
-            self.lift_quiet(program);
+            self.inner.blocked.answered_late(&program);
+            let _ = self
+                .inner
+                .verdict_tx
+                .send(RouterMessage::AnsweredLate(program));
         }
     }
 
@@ -1353,7 +1357,7 @@ mod tests {
         router.late_answer(1);
         assert_eq!(
             rx.try_recv().unwrap(),
-            RouterMessage::LiftQuiet(req_owned_by(1, 1000).program)
+            RouterMessage::AnsweredLate(req_owned_by(1, 1000).program)
         );
         router.late_answer(1);
         assert!(rx.try_recv().is_err(), "once");

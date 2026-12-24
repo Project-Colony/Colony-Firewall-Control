@@ -64,6 +64,13 @@ impl QuietTable {
         if quiet_secs == 0 || verdict.action == Action::Allow {
             return 0;
         }
+        // An unattended client was asked in the middle of "block for now" and
+        // did not answer: the user's period must not become the shorter one.
+        if let (Cause::Unanswered, Some(chosen)) =
+            (cause, self.blocked_for_now(program, now, now_unix_ms))
+        {
+            return chosen.until_unix_ms;
+        }
         let misses = match cause {
             Cause::ForNow => 0,
             Cause::Unanswered => self.entries.get(program).map_or(0, |q| q.misses) + 1,
@@ -73,7 +80,7 @@ impl QuietTable {
         } else {
             quiet_secs
         };
-        if !self.make_room(program) {
+        if !self.make_room(program, quiet_secs, now) {
             return 0;
         }
         let until_unix_ms = now_unix_ms + i64::from(secs) * 1000;
@@ -90,21 +97,34 @@ impl QuietTable {
         until_unix_ms
     }
 
-    /// Makes room for `program` inside its uid's share, dropping the entry of
-    /// that uid which ends soonest. An ended entry stays until then: it holds
-    /// the count of unanswered questions. `false` when other uids fill the
-    /// table and this one has nothing to give up; the program is then asked
-    /// about again instead.
-    fn make_room(&mut self, program: &ProgramKey) -> bool {
-        if self.entries.contains_key(program) {
+    /// Makes room for `program` inside its uid's share. An ended entry stays
+    /// until then, because it holds the count of unanswered questions: first
+    /// go those of any uid that ended more than `quiet_secs` ago, then the
+    /// entry of this uid which ends soonest. `false` when the periods of other
+    /// uids fill the table and this one has nothing to give up; the program is
+    /// then asked about again instead.
+    fn make_room(&mut self, program: &ProgramKey, quiet_secs: u32, now: Instant) -> bool {
+        if self.entries.contains_key(program) || self.has_room(program.uid) {
             return true;
         }
-        let mine = || self.entries.iter().filter(|(k, _)| k.uid == program.uid);
-        if self.entries.len() < MAX_ENTRIES && mine().count() < MAX_ENTRIES_PER_UID {
+        let kept = Duration::from_secs(quiet_secs.into());
+        self.entries
+            .retain(|_, q| now.saturating_duration_since(q.until) <= kept);
+        if self.has_room(program.uid) {
             return true;
         }
-        let soonest = mine().min_by_key(|(_, q)| q.until).map(|(k, _)| k.clone());
+        let soonest = self
+            .entries
+            .iter()
+            .filter(|(k, _)| k.uid == program.uid)
+            .min_by_key(|(_, q)| q.until)
+            .map(|(k, _)| k.clone());
         soonest.is_some_and(|key| self.entries.remove(&key).is_some())
+    }
+
+    fn has_room(&self, uid: Option<u32>) -> bool {
+        self.entries.len() < MAX_ENTRIES
+            && self.entries.keys().filter(|k| k.uid == uid).count() < MAX_ENTRIES_PER_UID
     }
 
     /// The period `program` is in, if any.
@@ -115,8 +135,28 @@ impl QuietTable {
             .copied()
     }
 
-    /// Somebody answered about `program`: its period and its count of
-    /// unanswered questions are over.
+    /// The "block for now" period `program` is in, if any.
+    fn blocked_for_now(
+        &self,
+        program: &ProgramKey,
+        now: Instant,
+        now_unix_ms: i64,
+    ) -> Option<Quiet> {
+        self.active(program, now, now_unix_ms)
+            .filter(|q| q.cause == Cause::ForNow)
+    }
+
+    /// Somebody answered a question about `program`: its count of unanswered
+    /// ones, and the period they started, are over. A running "block for now"
+    /// stays: the answer came from an unattended client, which is asked in
+    /// spite of it, or is about a question older than the block.
+    pub fn answered(&mut self, program: &ProgramKey, now: Instant, now_unix_ms: i64) {
+        if self.blocked_for_now(program, now, now_unix_ms).is_none() {
+            self.forget(program);
+        }
+    }
+
+    /// Ends the period of `program`, whatever started it.
     pub fn forget(&mut self, program: &ProgramKey) {
         self.entries.remove(program);
     }
@@ -181,8 +221,31 @@ mod tests {
         assert!(table.active(&key, at(600), 604_000).is_none());
         // The machine slept: only the wall clock saw the period pass.
         assert!(table.active(&key, at(1), 605_000).is_none());
-        let next = table.start(&key, deny(), Cause::Unanswered, 600, now, 0);
-        assert_eq!(next, 60_000);
+        let next = table.start(&key, deny(), Cause::Unanswered, 600, at(600), 605_000);
+        assert_eq!(next, 665_000, "the first miss");
+    }
+
+    /// Only the period of a missed question ends with an answer. One the user
+    /// chose is neither ended nor made shorter by a client that answers, or
+    /// fails to, in their place.
+    #[test]
+    fn a_running_block_for_now_outlasts_answers_and_missed_questions() {
+        let (mut table, now, key) = (QuietTable::default(), Instant::now(), program(1, 1));
+        table.start(&key, deny(), Cause::Unanswered, 600, now, 0);
+        table.answered(&key, now, 0);
+        assert_eq!(table.len(), 0);
+
+        table.start(&key, deny(), Cause::ForNow, 600, now, 0);
+        table.answered(&key, now, 1);
+        let until = table.start(&key, deny(), Cause::Unanswered, 600, now, 1);
+        assert_eq!(until, 600_000, "not cut to a minute");
+        assert_eq!(
+            table.active(&key, now, 1).map(|q| q.cause),
+            Some(Cause::ForNow)
+        );
+        // Once it has ended it is like any other.
+        table.answered(&key, now, 600_000);
+        assert_eq!(table.len(), 0);
     }
 
     #[test]
@@ -215,5 +278,12 @@ mod tests {
         // A fifth uid has nothing to give up, so nothing is kept for it.
         assert_eq!(start(&mut table, 5, 1, 50), 0);
         assert!(table.active(&program(5, 1), now, HOUR_MS).is_none());
+        // Periods that ended long ago make room; the first ends after 50 s.
+        let mut later = |secs| {
+            let now = now + Duration::from_secs(secs);
+            table.start(&program(5, 1), deny(), Cause::ForNow, 50, now, 0)
+        };
+        assert_eq!(later(100), 0);
+        assert!(later(101) > 0);
     }
 }
