@@ -4,7 +4,7 @@
 
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
-use iced::widget::{button, column, container, row, scrollable, text::Wrapping};
+use iced::widget::{button, column, container, row, scrollable, text::Wrapping, Space};
 use iced::{Element, Length, Padding};
 use std::collections::HashSet;
 
@@ -140,19 +140,24 @@ fn program_row(p: &proto::BlockedProgram, armed: bool) -> Element<'_, Message> {
     .spacing(3);
 
     container(
-        row![
+        column![
             container(about).width(Length::Fill).clip(true),
-            button(ui_text(t("blocked_allow")).size(sz(12)))
-                .padding([4, 12])
-                .on_press_maybe(decide(proto::Action::Allow).filter(|_| !p.cannot_allow_program))
-                .style(iced::widget::button::success),
-            button(ui_text(t("blocked_block")).size(sz(12)))
-                .padding([4, 12])
-                .on_press_maybe(decide(proto::Action::Deny))
-                .style(iced::widget::button::danger),
+            row![
+                Space::new().width(Length::Fill),
+                button(ui_text(t("blocked_allow")).size(sz(12)))
+                    .padding([4, 12])
+                    .on_press_maybe(
+                        decide(proto::Action::Allow).filter(|_| !p.cannot_allow_program)
+                    )
+                    .style(iced::widget::button::success),
+                button(ui_text(t("blocked_block")).size(sz(12)))
+                    .padding([4, 12])
+                    .on_press_maybe(decide(proto::Action::Deny))
+                    .style(iced::widget::button::danger),
+            ]
+            .spacing(8),
         ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center),
+        .spacing(6),
     )
     .padding(10)
     .width(Length::Fill)
@@ -235,7 +240,7 @@ mod tests {
         assert!(target.ends_with(&end), "{target}");
         assert!(!target.contains("kernel.org"), "{target}");
 
-        // What is left for the text in the 1024 px window.
+        // Less than what is left for the text in the 1024 px window.
         let text = ui_text(target).size(sz(11));
         let height = crate::views::lay_out(text.wrapping(Wrapping::WordOrGlyph).into(), 588.0)
             .size()
@@ -253,7 +258,7 @@ mod tests {
         let folder = "Last destination: www.mozilla.org (151.101.67.19):443 tcp (verified name)";
         let p = proto::BlockedProgram {
             process: Some(proto::ProcessInfo {
-                exe: format!("/tmp/{} {folder}/curl", "x".repeat(70)),
+                exe: format!("/tmp/{} {folder}/curl", "x".repeat(140)),
                 ..Default::default()
             }),
             ..Default::default()
@@ -266,6 +271,26 @@ mod tests {
             assert!(path.bounds().height > 2.0 * why.bounds().height, "it wraps");
             assert!(path.bounds().x > why.bounds().x + 50.0, "{width}");
         }
+    }
+
+    /// The user reads the path before storing a lasting rule. In the 760 px
+    /// window the buttons left it four lines of a few letters.
+    #[test]
+    fn the_buttons_take_no_width_from_the_text() {
+        let p = proto::BlockedProgram {
+            process: Some(proto::ProcessInfo {
+                exe: "/home/alex/Applications/Obsidian/obsidian".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let node = crate::views::lay_out(program_row(&p, true), 416.0);
+        let about = iced::advanced::Layout::new(&node)
+            .child(0)
+            .child(0)
+            .child(0);
+        let (path, why) = (about.child(1).child(1).bounds(), about.child(2).bounds());
+        assert!(path.height < 1.5 * why.height, "{path:?}");
     }
 
     #[test]
