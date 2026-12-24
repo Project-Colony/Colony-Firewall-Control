@@ -545,7 +545,10 @@ impl Term {
         loop {
             let now = chrono::Utc::now().timestamp_millis();
             let left = secs_left(ev.deadline_unix_ms, now);
-            if left == 0 {
+            // A daemon that groups prompts says when one is over. Its timer
+            // stops while the machine sleeps and this clock does not: after a
+            // suspend the prompt is still open.
+            if left == 0 && ev.waiting_connections == 0 {
                 self.clear_line();
                 return Ok(Input::TimedOut);
             }
@@ -567,6 +570,7 @@ impl Term {
                                 println!("{line}");
                             }
                         }
+                        Change::Over if left == 0 => return Ok(Input::TimedOut),
                         Change::Over => return Ok(Input::Over),
                         Change::Lost => return Ok(Input::Lost),
                     }
@@ -1083,6 +1087,17 @@ fn print_prompt(ev: &proto::PromptEvent) {
 mod tests {
     use super::*;
 
+    fn term(keys: UnboundedReceiver<u8>, line_mode: bool) -> Term {
+        Term {
+            keys,
+            line_mode,
+            countdown: false,
+            raw: None,
+            deafen_next: false,
+            deaf_until: None,
+        }
+    }
+
     // Keys typed while no prompt was shown, such as "a32" after one expired or
     // the "[A" an Up arrow leaves, must not answer the next prompt.
     #[test]
@@ -1092,14 +1107,7 @@ mod tests {
             for byte in *b"a32[A" {
                 tx.send(byte).unwrap();
             }
-            let mut term = Term {
-                keys,
-                line_mode,
-                countdown: false,
-                raw: None,
-                deafen_next: false,
-                deaf_until: None,
-            };
+            let mut term = term(keys, line_mode);
             term.discard_typeahead();
             assert_eq!(term.keys.try_recv().is_ok(), line_mode);
         }
@@ -1224,14 +1232,7 @@ mod tests {
         ));
         // Held open: a closed keyboard would end the session instead.
         let (_keyboard, keys) = tokio::sync::mpsc::unbounded_channel();
-        let mut term = Term {
-            keys,
-            line_mode: false,
-            countdown: false,
-            raw: None,
-            deafen_next: false,
-            deaf_until: None,
-        };
+        let mut term = term(keys, false);
         let mut signals = Signals::install().unwrap();
         let mut ev = event("1", Open, 1);
         let input = tokio::time::timeout(
@@ -1261,14 +1262,7 @@ mod tests {
             let feed = (first == "resolved").then_some(StreamItem::Event(resolved));
             let mut p = prompts(futures::stream::iter(feed));
             let (keyboard, keys) = tokio::sync::mpsc::unbounded_channel();
-            let mut term = Term {
-                keys,
-                line_mode,
-                countdown: false,
-                raw: None,
-                deafen_next: false,
-                deaf_until: None,
-            };
+            let mut term = term(keys, line_mode);
             let mut signals = Signals::install().unwrap();
             let mut ev = event("1", proto::PromptState::Open, 1);
             if first != "resolved" {
@@ -1302,6 +1296,32 @@ mod tests {
             let answer = term.choose(&mut signals, &mut p, &mut ev, "", &['b']);
             assert!(matches!(answer.await.unwrap(), Input::Key('b')));
         }
+    }
+
+    // The daemon's timer stands still while the machine sleeps. The prompt was
+    // called expired on waking up, and its updates were then ignored.
+    #[tokio::test]
+    async fn a_grouped_prompt_past_its_deadline_waits_for_the_daemon_to_end_it() {
+        use proto::PromptState::{Open, Resolved, Updated};
+        let past = |state, connections| proto::PromptEvent {
+            deadline_unix_ms: 1,
+            ..event("1", state, connections)
+        };
+        let feed = [past(Updated, 6), event("1", Resolved, 0)].map(StreamItem::Event);
+        let mut p = prompts(futures::stream::iter(feed));
+        let (_keyboard, keys) = tokio::sync::mpsc::unbounded_channel();
+        let mut term = term(keys, false);
+        let mut signals = Signals::install().unwrap();
+        let mut ev = past(Open, 1);
+        let input = term.choose(&mut signals, &mut p, &mut ev, "", &['a']);
+        assert!(matches!(input.await.unwrap(), Input::TimedOut));
+        assert_eq!(ev.waiting_connections, 6, "it was followed to its end");
+
+        // An older daemon never says that a prompt is over.
+        let mut p: Prompts<NoFeed> = prompts(futures::stream::empty());
+        let mut ev = past(Open, 0);
+        let input = term.choose(&mut signals, &mut p, &mut ev, "", &['a']);
+        assert!(matches!(input.await.unwrap(), Input::TimedOut));
     }
 
     #[test]
