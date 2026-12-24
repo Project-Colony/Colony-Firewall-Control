@@ -402,7 +402,17 @@ struct Term {
     /// True when stdout is a terminal and an in-place countdown is useful.
     countdown: bool,
     raw: Option<RawMode>,
+    /// The next prompt starts deaf: a key meant for the last one may still be
+    /// on its way.
+    deafen_next: bool,
+    /// Keys are ignored until then (see [`Term::discard_typeahead`]).
+    deaf_until: Option<tokio::time::Instant>,
 }
+
+/// How long keys are ignored on a prompt that follows one that ended by itself
+/// or on `b`: `b` alone blocks a program, and one pressed too late, or twice,
+/// would block the next. As long as the app holds its buttons.
+const DEAF_FOR: std::time::Duration = std::time::Duration::from_secs(1);
 
 enum Input {
     Key(char),
@@ -457,15 +467,21 @@ impl Term {
             // An in-place countdown (`\r`) needs a terminal.
             countdown: std::io::stdout().is_terminal(),
             raw,
+            deafen_next: false,
+            deaf_until: None,
         })
     }
 
     /// Drops keys typed while no prompt was on screen, and what is left of
     /// an escape sequence, so they cannot answer a prompt nobody has read
-    /// yet. Line mode keeps them: piped input answers prompts in order.
+    /// yet. After a prompt that sets `deafen_next`, those of the next second
+    /// go too. Line mode keeps them: piped input answers prompts in order.
     fn discard_typeahead(&mut self) {
         if self.line_mode {
             return;
+        }
+        if std::mem::take(&mut self.deafen_next) {
+            self.deaf_until = Some(tokio::time::Instant::now() + DEAF_FOR);
         }
         if let Some(raw) = &self.raw {
             raw.discard_input();
@@ -484,7 +500,12 @@ impl Term {
         timeout_action: &str,
     ) -> CliResult<Step> {
         self.announce(label);
-        let handled = match self.choose(signals, prompts, ev, label, valid).await? {
+        let input = self.choose(signals, prompts, ev, label, valid).await?;
+        self.deafen_next = matches!(
+            input,
+            Input::TimedOut | Input::Over | Input::Lost | Input::Key('b')
+        );
+        let handled = match input {
             // Escape, which an arrow key also starts, reads as s.
             Input::Key('s') => {
                 println!("  skipped (the daemon will apply {timeout_action} at the deadline)");
@@ -550,6 +571,9 @@ impl Term {
                         self.clear_line();
                         return Ok(Input::Closed);
                     };
+                    if self.deaf_until.is_some_and(|t| tokio::time::Instant::now() < t) {
+                        continue;
+                    }
                     match tty::classify(byte) {
                         Key::Char(c) if self.line_mode => {
                             // Remember the first character of the line and
@@ -1068,6 +1092,8 @@ mod tests {
                 line_mode,
                 countdown: false,
                 raw: None,
+                deafen_next: false,
+                deaf_until: None,
             };
             term.discard_typeahead();
             assert_eq!(term.keys.try_recv().is_ok(), line_mode);
@@ -1198,6 +1224,8 @@ mod tests {
             line_mode: false,
             countdown: false,
             raw: None,
+            deafen_next: false,
+            deaf_until: None,
         };
         let mut signals = Signals::install().unwrap();
         let mut ev = event("1", Open, 1);
@@ -1211,6 +1239,64 @@ mod tests {
         assert!(matches!(input, Input::Over));
         assert_eq!(ev.waiting_connections, 6);
         assert_eq!(open_ids(&p), [("2", 1)]);
+    }
+
+    // `b` pressed for one program as its prompt ended blocked the program
+    // whose prompt came up in its place.
+    #[tokio::test]
+    async fn a_key_meant_for_a_prompt_that_just_ended_does_not_answer_the_next() {
+        // How the first prompt ends, and whether the second then waits.
+        for (line_mode, first, ignored) in [
+            (false, "resolved", true),
+            (false, "b", true),
+            (false, "a", false),
+            (true, "resolved", false),
+        ] {
+            let resolved = event("1", proto::PromptState::Resolved, 0);
+            let feed = (first == "resolved").then_some(StreamItem::Event(resolved));
+            let mut p = prompts(futures::stream::iter(feed));
+            let (keyboard, keys) = tokio::sync::mpsc::unbounded_channel();
+            let mut term = Term {
+                keys,
+                line_mode,
+                countdown: false,
+                raw: None,
+                deafen_next: false,
+                deaf_until: None,
+            };
+            let mut signals = Signals::install().unwrap();
+            let mut ev = event("1", proto::PromptState::Open, 1);
+            if first != "resolved" {
+                keyboard.send(first.as_bytes()[0]).unwrap();
+            }
+            let step = term
+                .ask(&mut signals, &mut p, &mut ev, "", &['a', 'b'], "deny")
+                .await
+                .unwrap();
+            let answered = matches!(step, Step::Key(_));
+            assert_eq!(answered, first != "resolved");
+
+            let mut p: Prompts<NoFeed> = prompts(futures::stream::empty());
+            let mut ev = event("2", proto::PromptState::Open, 1);
+            term.discard_typeahead();
+            for byte in *b"b\n" {
+                keyboard.send(byte).unwrap();
+            }
+            let answer = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                term.choose(&mut signals, &mut p, &mut ev, "", &['b']),
+            )
+            .await;
+            assert_eq!(answer.is_err(), ignored, "{line_mode} {first}");
+            if !ignored {
+                continue;
+            }
+            // The prompt can be answered once the user has had time to see it.
+            tokio::time::sleep_until(term.deaf_until.unwrap()).await;
+            keyboard.send(b'b').unwrap();
+            let answer = term.choose(&mut signals, &mut p, &mut ev, "", &['b']);
+            assert!(matches!(answer.await.unwrap(), Input::Key('b')));
+        }
     }
 
     #[test]
