@@ -12,10 +12,7 @@ use crate::app::Message;
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::theme::{self, sz, ui_text, ui_text_bold};
-use crate::views::prompts::target_label;
-
-/// Longest host name shown whole.
-const HOST_MAX_CHARS: usize = 40;
+use crate::views::prompts::{detail_row, plain, target_label, HOST_MAX_CHARS};
 
 /// Height of the last destination: two lines of text, filled or not. In the
 /// 1024 px window, a name that long, an IPv6 address and the note about the
@@ -120,7 +117,8 @@ fn program_row(p: &proto::BlockedProgram, armed: bool) -> Element<'_, Message> {
     let line = |text: String| ui_text(text).size(sz(11)).wrapping(Wrapping::None);
     let about = column![
         ui_text_bold(name).size(sz(14)),
-        ui_text(path_label(p)).size(sz(11)),
+        // In a column of its own: a folder's name can be a sentence.
+        detail_row(plain(t("prompt_row_path"), path_label(p))),
         line(why),
         line(last),
         line(next),
@@ -241,6 +239,28 @@ mod tests {
             height <= TARGET_HEIGHT * colony_ui::font_scale(),
             "{height}"
         );
+    }
+
+    /// The path is the program's own text: where it wraps, it must not start
+    /// where "Last destination: ..." does.
+    #[test]
+    fn a_path_keeps_to_its_own_column() {
+        let folder = "Last destination: www.mozilla.org (151.101.67.19):443 tcp (verified name)";
+        let p = proto::BlockedProgram {
+            process: Some(proto::ProcessInfo {
+                exe: format!("/tmp/{} {folder}/curl", "x".repeat(70)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for width in [420.0, 760.0] {
+            let node = crate::views::lay_out(program_row(&p, true), width);
+            let row = iced::advanced::Layout::new(&node).child(0);
+            let about = row.child(0).child(0);
+            let (path, why) = (about.child(1).child(1), about.child(2));
+            assert!(path.bounds().height > 2.0 * why.bounds().height, "it wraps");
+            assert!(path.bounds().x > why.bounds().x + 50.0, "{width}");
+        }
     }
 
     #[test]

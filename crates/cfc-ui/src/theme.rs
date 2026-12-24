@@ -35,6 +35,11 @@ pub fn scaled(base: f32) -> Length {
     Length::Fixed(base * colony_ui::font_scale())
 }
 
+/// Right padding of a list that scrolls. The scrollbar is 10 px wide and floats
+/// over the content; the room is there with or without it, so that no button
+/// moves when the list outgrows the window.
+pub const SCROLLBAR_ROOM: f32 = 14.0;
+
 /// The iced theme for the active palette, so the widgets this app does not
 /// style itself (text inputs, pick lists, scrollbars) follow it too.
 pub fn iced_theme() -> Theme {

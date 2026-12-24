@@ -14,8 +14,10 @@
 
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
-use iced::widget::{button, column, container, progress_bar, row, scrollable, Space};
-use iced::{Element, Length};
+use iced::widget::{
+    button, column, container, progress_bar, row, scrollable, text::Wrapping, Space,
+};
+use iced::{Element, Length, Padding};
 
 use crate::app::{Message, PromptCard};
 use crate::format;
@@ -29,6 +31,12 @@ const URGENT_SECS: i64 = 5;
 /// realistic invocation, narrow enough that one pathological `java -cp ...`
 /// cannot push the action buttons off the card.
 const CMDLINE_MAX_CHARS: usize = 96;
+
+/// Longest host name shown whole.
+pub const HOST_MAX_CHARS: usize = 40;
+
+/// Longest program name put inside a sentence.
+const NAME_MAX_CHARS: usize = 40;
 
 /// Width of the label column, so every value starts at the same x.
 const LABEL_WIDTH: f32 = 104.0;
@@ -104,13 +112,42 @@ pub struct DetailRow {
     pub copy: Option<String>,
 }
 
-fn plain(label: &'static str, value: String) -> DetailRow {
+pub fn plain(label: &'static str, value: String) -> DetailRow {
     DetailRow {
         label,
         value,
         note: "",
         copy: None,
     }
+}
+
+fn cmdline_row(cmdline: &str) -> DetailRow {
+    DetailRow {
+        label: t("prompt_row_cmdline"),
+        value: format::ellipsize(&convert::display_safe(cmdline), CMDLINE_MAX_CHARS),
+        note: "",
+        copy: Some(cmdline.to_string()),
+    }
+}
+
+/// A destination, and how far to trust its name. Whoever owns the domain
+/// chooses how long the name is, so a long one is cut to the end that names
+/// the domain and Copy gives it whole.
+fn remote_row(host: &str, verified: bool, ip: &str, port: u32) -> DetailRow {
+    let shown = format::ellipsize_host(host, HOST_MAX_CHARS);
+    DetailRow {
+        label: t("prompt_row_remote"),
+        value: format::remote_display(&shown, ip, port),
+        note: name_note(host, verified),
+        copy: (shown != host).then(|| host.to_string()),
+    }
+}
+
+/// The "Remote" row of the connection a prompt shows.
+fn shown_remote(ev: &proto::PromptEvent) -> Option<DetailRow> {
+    let c = ev.connection.as_ref()?;
+    let row = remote_row(&c.dst_host, c.dst_host_verified, &c.dst_ip, c.dst_port);
+    (!row.value.is_empty()).then_some(row)
 }
 
 /// Everything needed to judge whether this really is the process you think
@@ -142,12 +179,7 @@ pub fn detail_rows(ev: &proto::PromptEvent) -> Vec<DetailRow> {
         // arguments it was invoked *with* are the point.
         let cmdline = p.cmdline.join(" ");
         if !cmdline.is_empty() && cmdline != p.exe && cmdline != convert::process_display(p) {
-            rows.push(DetailRow {
-                label: t("prompt_row_cmdline"),
-                value: format::ellipsize(&convert::display_safe(&cmdline), CMDLINE_MAX_CHARS),
-                note: "",
-                copy: Some(cmdline),
-            });
+            rows.push(cmdline_row(&cmdline));
         }
 
         if p.pid != 0 || p.ppid != 0 {
@@ -211,16 +243,7 @@ pub fn detail_rows(ev: &proto::PromptEvent) -> Vec<DetailRow> {
             rows.push(plain(t("prompt_row_source"), src));
         }
 
-        let remote = format::remote_display(&c.dst_host, &c.dst_ip, c.dst_port);
-        if !remote.is_empty() {
-            // Same trust label as the tray bubble.
-            rows.push(DetailRow {
-                label: t("prompt_row_remote"),
-                value: remote,
-                note: name_note(&c.dst_host, c.dst_host_verified),
-                copy: None,
-            });
-        }
+        rows.extend(shown_remote(ev));
 
         if !matches!(
             proto::Protocol::try_from(c.protocol).unwrap_or(proto::Protocol::Unspecified),
@@ -315,30 +338,44 @@ pub fn others_line(ev: &proto::PromptEvent) -> String {
     format!("{connections}, {processes}")
 }
 
-/// What [`others_line`] unfolds into: headings and values, one per line.
+/// One line of what [`others_line`] unfolds into.
+///
+/// The program chooses its command lines and the owner of a domain its names.
+/// Such a text wrapped to the left edge read like a heading of the app
+/// followed by a verified destination. So it only ever goes in a [`Value`],
+/// beside the app's own label, and a heading takes nothing from outside.
+///
+/// [`Value`]: JoinedLine::Value
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinedLine {
+    Heading(&'static str),
+    Value(DetailRow),
+}
+
+/// What [`others_line`] unfolds into.
 ///
 /// The command lines matter when several processes ask: allowing `python3`
 /// allows every script it runs, not only the one the card shows.
-pub fn joined_lines(ev: &proto::PromptEvent) -> Vec<String> {
+pub fn joined_lines(ev: &proto::PromptEvent) -> Vec<JoinedLine> {
     let mut lines = Vec::new();
     if ev.process_count > 1 && !ev.command_lines.is_empty() {
-        lines.push(t("prompt_command_lines").to_string());
+        lines.push(JoinedLine::Heading(t("prompt_command_lines")));
         lines.extend(
             ev.command_lines
                 .iter()
-                .map(|line| format!("  {}", convert::display_safe(line))),
+                .map(|line| JoinedLine::Value(cmdline_row(line))),
         );
     }
     if !ev.other_targets.is_empty() {
-        lines.push(t("prompt_other_targets").to_string());
-        lines.extend(
-            ev.other_targets
-                .iter()
-                .map(|target| format!("  {}", target_label(target))),
-        );
+        lines.push(JoinedLine::Heading(t("prompt_other_targets")));
+        lines.extend(ev.other_targets.iter().map(|target| {
+            let mut row = remote_row(&target.host, target.host_verified, &target.ip, target.port);
+            row.value = format!("{} {}", row.value, convert::protocol_label(target.protocol));
+            JoinedLine::Value(row)
+        }));
     } else if ev.waiting_connections > 1 {
         // The daemon lists only the destinations that differ.
-        lines.push(t("prompt_same_target").to_string());
+        lines.push(JoinedLine::Heading(t("prompt_same_target")));
     }
     lines
 }
@@ -363,12 +400,20 @@ fn name_note(host: &str, verified: bool) -> &'static str {
     }
 }
 
-/// Basename used in the action wording ("Always allow curl to connect").
+/// The program's name inside the app's own sentences ("Always allow curl to
+/// connect").
+///
+/// A file name can hold a sentence, which would then read as the app's. One
+/// with a space in it, or a long one, is "this program" there; the Program row
+/// shows it whole.
 pub fn program_label(ev: &proto::PromptEvent) -> String {
     ev.process
         .as_ref()
         .filter(|p| !p.exe.is_empty())
         .map(convert::process_display)
+        .filter(|name| {
+            name.chars().count() <= NAME_MAX_CHARS && !name.contains(char::is_whitespace)
+        })
         .unwrap_or_else(|| t("prompt_this_program").to_string())
 }
 
@@ -649,37 +694,43 @@ fn others_row<'a>(card: &PromptCard) -> Element<'a, Message> {
         (true, false) => t_fmt("prompt_details_show", &[("line", &line)]),
         (true, true) => t_fmt("prompt_details_hide", &[("line", &line)]),
     };
-    let toggle = button(
-        ui_text(label)
-            .size(sz(11))
-            .wrapping(iced::widget::text::Wrapping::None),
-    )
-    .padding([2, 4])
-    .width(Length::Fill)
-    .on_press_maybe(more.then(|| Message::TogglePromptDetails(ev.prompt_id.clone())))
-    .style(if more {
-        theme::link_button
-    } else {
-        theme::subtle_icon
-    });
+    let toggle = button(ui_text(label).size(sz(11)).wrapping(Wrapping::None))
+        .padding([2, 4])
+        .width(Length::Fill)
+        .on_press_maybe(more.then(|| Message::TogglePromptDetails(ev.prompt_id.clone())))
+        .style(if more {
+            theme::link_button
+        } else {
+            theme::subtle_icon
+        });
     if !card.details_open {
         return toggle.into();
     }
     let lines: Vec<Element<'a, Message>> = joined_lines(ev)
         .into_iter()
-        .map(|line| ui_text(line).size(sz(11)).into())
+        .map(|line| match line {
+            JoinedLine::Heading(text) => ui_text_bold(text).size(sz(11)).into(),
+            JoinedLine::Value(row) => detail_row(row),
+        })
         .collect();
+    let lines = column(lines)
+        .spacing(3)
+        .padding(Padding::ZERO.right(theme::SCROLLBAR_ROOM))
+        .width(Length::Fill);
     column![
         toggle,
-        container(scrollable(column(lines).spacing(3).width(Length::Fill)))
-            .padding([2, 8])
+        container(scrollable(lines))
+            .padding([2, 0])
             .width(Length::Fill)
             .height(theme::scaled(JOINED_HEIGHT)),
     ]
     .into()
 }
 
-fn detail_row<'a>(r: DetailRow) -> Element<'a, Message> {
+/// A label of the app and, in a column of its own, a value that may come from
+/// anywhere: however long, it never reaches the edge where the app's own lines
+/// start.
+pub fn detail_row<'a>(r: DetailRow) -> Element<'a, Message> {
     let emphasised = r.label == t(PROGRAM_KEY);
     let value = if emphasised {
         ui_text_bold(r.value).size(sz(14))
@@ -687,26 +738,25 @@ fn detail_row<'a>(r: DetailRow) -> Element<'a, Message> {
         ui_text(r.value).size(sz(11))
     };
 
-    let note: Element<'a, Message> = if r.note.is_empty() {
-        Space::new().into()
-    } else {
+    let note = (!r.note.is_empty()).then(|| {
         ui_text(r.note)
             .size(sz(10))
             .color(Palette::TEXT_MUTED())
             .into()
-    };
-
-    let copy: Element<'a, Message> = match r.copy {
-        Some(full) => copy_button(full),
-        None => Space::new().into(),
-    };
+    });
 
     row![
         container(ui_text(r.label).size(sz(11)).color(Palette::TEXT_MUTED()))
             .width(theme::scaled(LABEL_WIDTH)),
-        value,
-        note,
-        copy,
+        // A note or a Copy button with no room left beside the value goes
+        // below it instead of being crushed.
+        row![value.wrapping(Wrapping::WordOrGlyph)]
+            .extend(note)
+            .extend(r.copy.map(copy_button))
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+            .wrap()
+            .vertical_spacing(1),
     ]
     .spacing(6)
     .align_y(iced::Alignment::Center)
@@ -1330,19 +1380,26 @@ mod tests {
         };
         assert_eq!(others_line(&two), "+1 other connection");
         // Parallel connections to one server: the box is not empty.
-        assert_eq!(joined_lines(&two), ["Same destination as the one shown"]);
+        assert_eq!(
+            joined_lines(&two),
+            [JoinedLine::Heading("Same destination as the one shown")]
+        );
         assert!(joined_lines(&alone()).is_empty());
         let mut many = crowded();
         assert_eq!(others_line(&many), "+49 other connections, 3 processes");
 
         let lines = joined_lines(&many);
         assert_eq!(lines.len(), 12, "two headings, five of each: {lines:?}");
-        assert!(lines.iter().all(|line| !line.contains('\n')));
-        assert_eq!(
-            lines[7],
-            "  example.net (192.0.2.0):443 tcp (verified name)"
-        );
-        assert!(lines[8].ends_with("(unverified name)"));
+        let value = |i: usize| match &lines[i] {
+            JoinedLine::Value(row) => row,
+            heading => panic!("line {i}: {heading:?}"),
+        };
+        assert!((1..6).chain(7..12).all(|i| !value(i).value.contains('\n')));
+        assert_eq!(value(1).value.chars().count(), CMDLINE_MAX_CHARS + 3);
+        assert_eq!(value(1).copy.as_ref(), Some(&many.command_lines[0]));
+        assert_eq!(value(7).value, "example.net (192.0.2.0):443 tcp");
+        assert_eq!(value(7).note, "(verified name)");
+        assert_eq!(value(8).note, "(unverified name)");
 
         // One process: its command line is in the table already.
         many.process_count = 1;
@@ -1352,6 +1409,83 @@ mod tests {
             others_line(&many).ends_with("256+ processes"),
             "the daemon stopped counting there"
         );
+    }
+
+    /// A program picks its command line and the owner of a domain its names.
+    /// Neither may put a line where the app writes its headings.
+    #[test]
+    fn nothing_from_outside_starts_where_the_headings_do() {
+        let heading = t("prompt_other_targets");
+        let forged = format!("{heading} www.mozilla.org (151.101.67.19):443 tcp (verified name)");
+        let mut card = PromptCard::new(crowded(), 0);
+        card.details_open = true;
+        card.event.command_lines = (0..90)
+            .map(|pad| format!("/tmp/x {} {forged}", "a".repeat(pad)))
+            .chain([forged.clone(), "a".repeat(512)])
+            .collect();
+        card.event.other_targets[0].host = "a".repeat(250);
+        for width in [420.0, 660.0, 760.0] {
+            let node = crate::views::lay_out(others_row(&card), width);
+            let list = iced::advanced::Layout::new(&node)
+                .child(1)
+                .child(0)
+                .child(0);
+            let lines = joined_lines(&card.event);
+            assert_eq!(list.children().count(), lines.len());
+            let left = list.bounds().x;
+            for (line, node) in lines.iter().zip(list.children()) {
+                let JoinedLine::Value(row) = line else {
+                    assert_eq!(node.bounds().x, left);
+                    continue;
+                };
+                assert!([t("prompt_row_cmdline"), t("prompt_row_remote")].contains(&row.label));
+                for part in node.child(1).children() {
+                    let part = part.bounds();
+                    assert!(part.x >= left + LABEL_WIDTH, "{width}: {row:?}");
+                    let end = width - theme::SCROLLBAR_ROOM;
+                    assert!(part.x + part.width <= end, "{width}: {row:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_named_like_a_sentence_is_not_quoted_in_one() {
+        let consequence = |name: &str| {
+            let mut ev = event();
+            ev.process.as_mut().unwrap().exe = format!("/tmp/{name}");
+            action_consequence(PromptAction::AllowProgram, &ev)
+        };
+        assert_eq!(consequence("curl"), "Always allow curl to connect");
+        for name in ["curl once and store no rule.", &"x".repeat(200)] {
+            assert_eq!(consequence(name), "Always allow this program to connect");
+        }
+    }
+
+    /// The owner of the domain chooses the length of the name, which crushed
+    /// the warning about it and pushed it out of the card.
+    #[test]
+    fn a_long_value_leaves_its_note_and_copy_button_whole() {
+        let parts = |row: DetailRow, width: f32| {
+            let node = crate::views::lay_out(detail_row(row), width);
+            let value = iced::advanced::Layout::new(&node).child(1);
+            value
+                .children()
+                .map(|part| part.bounds())
+                .collect::<Vec<_>>()
+        };
+        let host = format!("www.kernel.org.{}evil.example", "cdn-edge.".repeat(12));
+        let ip = "2001:db8:1111:2222:3333:4444:5555:6666";
+        let row = remote_row(&host, false, ip, 443);
+        assert!(row.value.ends_with(&format!("evil.example ({ip}):443")));
+        assert_eq!(row.copy.as_ref(), Some(&host));
+        let alone = parts(remote_row("a.example", false, "192.0.2.1", 443), 660.0);
+        for width in [420.0, 660.0] {
+            let long = parts(row.clone(), width);
+            assert_eq!(long.len(), 3, "value, note, Copy");
+            assert_eq!(long[1].size(), alone[1].size(), "the note is not wrapped");
+            assert!(long.iter().all(|part| part.x + part.width <= width));
+        }
     }
 
     /// Lays `card` out for real, at `width`, and returns the top and height

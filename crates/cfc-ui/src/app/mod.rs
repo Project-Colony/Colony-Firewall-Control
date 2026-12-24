@@ -1074,11 +1074,7 @@ impl App {
 
 /// Short "curl -> example.com:443" used in text about a prompt.
 pub fn prompt_label(ev: &proto::PromptEvent) -> String {
-    let proc = ev
-        .process
-        .as_ref()
-        .map(cfc_client::convert::process_display)
-        .unwrap_or_else(|| t("unknown").into());
+    let proc = views::prompts::program_label(ev);
     let dest = ev
         .connection
         .as_ref()
