@@ -14,6 +14,7 @@
 
 use iced::{mouse, Event, Point, Size};
 use smithay_client_toolkit as sctk;
+use std::time::Instant;
 
 use sctk::compositor::{CompositorHandler, CompositorState, Region};
 use sctk::output::{OutputHandler, OutputState};
@@ -37,7 +38,7 @@ use sctk::shell::WaylandSurface as _;
 use sctk::shm::{slot::SlotPool, Shm, ShmHandler};
 
 use crate::prompt_window::{
-    gone, with_shadow, Engine, Failure, Message, Painter, PromptWindow, MARGIN,
+    gone, with_shadow, Engine, Failure, Message, Painter, PromptWindow, Sight, MARGIN,
 };
 use crate::views::prompt_window::RADIUS;
 
@@ -65,6 +66,7 @@ struct Shell {
     scale: i32,
     /// The compositor accepted the surface: it may be drawn.
     configured: bool,
+    sight: Sight,
     /// What the pointer did and where, since the last turn (see
     /// [`Painter::cursor`]).
     events: Vec<(Event, mouse::Cursor)>,
@@ -101,6 +103,7 @@ pub fn run(window: PromptWindow, first: iced::Task<Message>) -> Result<(), Failu
             size: Size::ZERO,
             scale: 1,
             configured: false,
+            sight: Sight::default(),
             events: Vec::new(),
             moved: false,
             redraw: false,
@@ -226,7 +229,7 @@ impl Shell {
             self.follow(qh, window)?;
         }
         if self.surface.is_some() && std::mem::take(&mut self.redraw) {
-            self.draw(window)?;
+            self.draw(qh, window)?;
             window.drawn();
         }
         Ok(())
@@ -256,6 +259,7 @@ impl Shell {
         let (width, height) = (size.width as i32, size.height as i32);
         let surface = self.surface.get_or_insert_with(|| {
             self.scale = 1;
+            self.sight = Sight::default();
             // No screen named: the compositor takes the one in use.
             let layer = self.layers.create_layer_surface(
                 qh,
@@ -283,7 +287,7 @@ impl Shell {
         Ok(())
     }
 
-    fn draw(&mut self, window: &PromptWindow) -> Result<(), Error> {
+    fn draw(&mut self, qh: &QueueHandle<Self>, window: &PromptWindow) -> Result<(), Error> {
         let surface = self.surface.as_ref().ok_or("no surface")?;
         let scale = self.scale.max(1);
         // A compositor too old to be told gets, and shows, one pixel for one.
@@ -312,6 +316,10 @@ impl Shell {
         }
         buffer.attach_to(surface.wl_surface())?;
         surface.wl_surface().damage(0, 0, i32::MAX, i32::MAX);
+        if self.sight.drawn(Instant::now()) {
+            let about = surface.wl_surface().clone();
+            surface.wl_surface().frame(qh, about);
+        }
         surface.commit();
         Ok(())
     }
@@ -322,11 +330,14 @@ impl Shell {
             .is_some_and(|ours| ours.wl_surface() == surface)
     }
 
-    fn pointer_at(&mut self, (x, y): (f64, f64), event: Option<mouse::Event>) {
+    /// Notes `event`, or a move, at a place on the surface. Returns the place
+    /// as [`Painter::cursor`] has it.
+    fn pointer_at(&mut self, (x, y): (f64, f64), event: Option<mouse::Event>) -> Point {
         let position = Point::new(x as f32 - MARGIN, y as f32 - MARGIN - self.tallest);
         let event = event.unwrap_or(mouse::Event::CursorMoved { position });
         self.events
             .push((Event::Mouse(event), mouse::Cursor::Available(position)));
+        position
     }
 }
 
@@ -365,10 +376,16 @@ impl PointerHandler for Shell {
                 continue;
             }
             match event.kind {
-                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    self.pointer_at(event.position, None);
+                PointerEventKind::Enter { .. } => {
+                    let at = self.pointer_at(event.position, None);
+                    self.sight.entered(at, Instant::now());
+                }
+                PointerEventKind::Motion { .. } => {
+                    let to = self.pointer_at(event.position, None);
+                    self.sight.moved(to);
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    self.moved |= self.sight.refuses_press(Instant::now());
                     self.pointer_at(event.position, Some(Mouse::ButtonPressed(Left)));
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
@@ -396,6 +413,7 @@ impl TouchHandler for Shell {
     ) {
         if self.finger.is_none() && self.is_ours(&surface) {
             self.finger = Some(id);
+            self.moved |= self.sight.refuses_press(Instant::now());
             let press = mouse::Event::ButtonPressed(mouse::Button::Left);
             self.pointer_at(position, Some(press));
         }
@@ -497,7 +515,17 @@ impl CompositorHandler for Shell {
     ) {
     }
 
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        if self.is_ours(surface) {
+            self.moved |= self.sight.shown(Instant::now());
+        }
+    }
 
     fn surface_leave(
         &mut self,

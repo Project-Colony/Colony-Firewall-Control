@@ -56,7 +56,7 @@ const DEADLINE_TICK_MS: u64 = 400;
 /// the card above expired, Pause replaced Reconnect) must not land on a
 /// control the user never saw, and neither may typing meant for the window
 /// that had focus.
-const PROMPT_ARM_MS: i64 = 1_000;
+pub const PROMPT_ARM_MS: i64 = 1_000;
 
 /// What `main` settles before the window opens.
 #[derive(Debug, Clone, Default)]
@@ -390,7 +390,7 @@ pub struct HandshakeData {
     pub rules: Vec<proto::RuleInfo>,
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 

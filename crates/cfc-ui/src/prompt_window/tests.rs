@@ -228,6 +228,87 @@ fn the_second_counts_from_the_first_frame() {
     assert!(window.app.prompts[0].armed(window.app.now_ms));
 }
 
+/// A lock screen, or a screen that is off, over a card that keeps being drawn.
+#[test]
+fn a_click_on_a_card_that_was_hidden_until_now_is_refused() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let mut sight = Sight::default();
+    assert!(sight.drawn(start));
+    assert!(!sight.drawn(after(5_000)), "one answer at a time");
+    assert!(sight.refuses_press(after(9_000)), "it never was on screen");
+    assert!(sight.shown(after(30_000)), "its second starts now");
+    assert!(!sight.refuses_press(after(30_000)));
+
+    // From then on each frame is on screen at once, until the screen locks.
+    for ms in [31_000, 32_000] {
+        assert!(sight.drawn(after(ms)));
+        assert!(!sight.shown(after(ms + 16)));
+    }
+    assert!(sight.drawn(after(40_000)));
+    assert!(!sight.refuses_press(after(40_500)));
+    assert!(sight.refuses_press(after(41_000)));
+    assert!(sight.shown(after(60_000)));
+    assert!(!sight.refuses_press(after(60_000)));
+}
+
+/// What unlocking does where a card behind the lock screen counts as shown.
+#[test]
+fn a_click_without_a_move_is_refused_where_the_card_came_under_the_pointer() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let here = Point::new(100.0, -62.0);
+    let entered = || {
+        let mut sight = Sight::default();
+        sight.drawn(start);
+        sight.shown(start);
+        sight.entered(here, start);
+        // Some compositors say again where it is.
+        sight.moved(here);
+        sight
+    };
+    let mut sight = entered();
+    assert!(sight.refuses_press(after(900)));
+    assert!(
+        !sight.refuses_press(after(950)),
+        "once: the buttons are held"
+    );
+    assert!(
+        !entered().refuses_press(after(1_000)),
+        "it was there to see"
+    );
+    let mut sight = entered();
+    sight.moved(Point::new(101.0, -62.0));
+    assert!(!sight.refuses_press(after(100)), "a hand moved it here");
+}
+
+/// The clock goes on while the machine sleeps, and nothing is on screen.
+#[test]
+fn a_card_from_before_a_sleep_waits_its_second_again() {
+    let mut painter = painter();
+    let (mut window, _) = window(&["1"]);
+    pass(&mut window, 2);
+    let slept = |window: &mut PromptWindow| window.awake_ms -= 3_000;
+    // The first news after it is the click, then a tick.
+    let sent = click(&mut painter, &window, Side::Allow);
+    slept(&mut window);
+    for message in sent.clone() {
+        let _ = window.update(message);
+    }
+    assert!(!window.app.prompts[0].submitting);
+    assert!(click(&mut painter, &window, Side::Allow).is_empty());
+    pass(&mut window, 2);
+    slept(&mut window);
+    let _ = window.update(Message::Tick);
+    assert!(click(&mut painter, &window, Side::Allow).is_empty());
+    // Without a sleep the same click answers.
+    pass(&mut window, 2);
+    for message in sent {
+        let _ = window.update(message);
+    }
+    assert!(window.app.prompts[0].submitting);
+}
+
 #[test]
 fn the_next_card_waits_its_own_second() {
     let mut painter = painter();

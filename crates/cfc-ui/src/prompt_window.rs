@@ -30,11 +30,18 @@ use crate::views::prompt_window as card;
 /// How long the process stays after its last card, for the next prompt.
 const IDLE: Duration = Duration::from_secs(30);
 
+/// How long the buttons are held.
+const HOLD: Duration = Duration::from_millis(app::PROMPT_ARM_MS as u64);
+
 /// How long the window says that an answer went wrong, once no card is left.
 const OUTCOME: Duration = Duration::from_secs(5);
 
 /// Between the card and the edges of the screen. On Wayland its shadow is there.
 pub const MARGIN: f32 = 16.0;
+
+/// With no message for longer than this the process did not run: the machine
+/// slept, or somebody stopped it. [`Message::Tick`] comes every second.
+const STOPPED_MS: i64 = 2_000;
 
 /// Why the window ended without being told to.
 #[derive(Debug)]
@@ -87,6 +94,8 @@ pub struct PromptWindow {
     target: Option<(String, i64)>,
     /// Counts the changes of `target`.
     turn: u8,
+    /// The time of the last message.
+    awake_ms: i64,
     /// The corners of the window are square: X11 draws nothing through them.
     square: bool,
     over: bool,
@@ -111,6 +120,7 @@ impl PromptWindow {
             opened: None,
             target: None,
             turn: 0,
+            awake_ms: app::now_ms(),
             square: false,
             over: false,
         };
@@ -118,8 +128,12 @@ impl PromptWindow {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let now = app::now_ms();
+        let stopped = now - std::mem::replace(&mut self.awake_ms, now) > STOPPED_MS;
         let mut task = Task::none();
         match message {
+            // A click from before the pause, or on what was on screen then.
+            Message::App(app::Message::SubmitVerdict { .. }) if stopped => {}
             Message::App(message) => task = self.pass_on(message).map(Message::App),
             Message::Tick => {
                 if self.outcome_at.is_some_and(|at| at.elapsed() >= OUTCOME) {
@@ -150,6 +164,9 @@ impl PromptWindow {
             self.outcome_at = None;
         } else if self.visible && !self.is_empty() {
             self.outcome_at.get_or_insert_with(Instant::now);
+        }
+        if stopped {
+            self.app.disarm_buttons();
         }
         self.follow_target();
         task
@@ -285,6 +302,58 @@ impl PromptWindow {
         self.over |= writeln!(self.out, "{said}")
             .and_then(|()| self.out.flush())
             .is_err();
+    }
+}
+
+/// Whether somebody can have seen the card that a click lands on. Its buttons
+/// are held for a second after it is drawn, but behind a lock screen, or on a
+/// screen that is off, that second passes without anybody.
+#[derive(Default)]
+pub struct Sight {
+    /// When the frame was drawn that the compositor has not shown yet.
+    drawn: Option<Instant>,
+    /// It has shown one since the window came up.
+    seen: bool,
+    /// The pointer came over the card then and there, and has not moved since.
+    rests: Option<(Instant, Point)>,
+}
+
+impl Sight {
+    /// A frame is drawn. Returns whether to ask when it is shown: one answer
+    /// is awaited at a time.
+    pub fn drawn(&mut self, now: Instant) -> bool {
+        let ask = self.drawn.is_none();
+        self.drawn.get_or_insert(now);
+        ask
+    }
+
+    /// That frame is on screen. Returns whether the card was hidden until now.
+    pub fn shown(&mut self, now: Instant) -> bool {
+        let hidden = self.is_hidden(now);
+        self.drawn = None;
+        self.seen = true;
+        hidden
+    }
+
+    fn is_hidden(&self, now: Instant) -> bool {
+        !self.seen || self.drawn.is_some_and(|at| now - at >= HOLD)
+    }
+
+    pub fn entered(&mut self, at: Point, now: Instant) {
+        self.rests = Some((now, at));
+    }
+
+    pub fn moved(&mut self, to: Point) {
+        self.rests.take_if(|(_, at)| *at != to);
+    }
+
+    /// A button is pressed. Returns whether the card may only just have come
+    /// into view: it was hidden, or it came under a pointer that has not moved
+    /// since, less than a second ago. Unlocking the screen does that, and a
+    /// compositor may go on calling a card behind a lock screen shown.
+    pub fn refuses_press(&mut self, now: Instant) -> bool {
+        let rests = self.rests.take().is_some_and(|(at, _)| now - at < HOLD);
+        rests || self.is_hidden(now)
     }
 }
 
