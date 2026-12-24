@@ -6,6 +6,14 @@ After 0.8.0, release-please writes each section from the conventional
 commits merged since the previous release; 0.8.0 and earlier were written by
 hand in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
+## [0.10.2](https://github.com/Project-Colony/Colony-Firewall-Control/compare/v0.10.1...v0.10.2) (2026-12-24)
+
+
+### Fixes
+
+* **deps:** bump rusqlite from 0.43.0 to 0.44.0 ([#122](https://github.com/Project-Colony/Colony-Firewall-Control/issues/122)) ([bad6d30](https://github.com/Project-Colony/Colony-Firewall-Control/commit/bad6d306e7ca2766dccb3b5c9914f72c8637a1d6))
+* **deps:** bump windows-sys from 0.52.0 to 0.59.0 ([#124](https://github.com/Project-Colony/Colony-Firewall-Control/issues/124)) ([8e5f10b](https://github.com/Project-Colony/Colony-Firewall-Control/commit/8e5f10ba9c4055c9368274f0caf34ab7351e232f))
+
 ## [0.10.1](https://github.com/Project-Colony/Colony-Firewall-Control/compare/v0.10.0...v0.10.1) (2026-12-18)
 
 
