@@ -4,8 +4,8 @@
 //! winit, which iced's windows come from, has no layer surfaces, so this is
 //! the little of a window toolkit the card needs: one surface, a pointer and a
 //! finger. It never asks for the keyboard. What the card holds and does is in
-//! [`crate::prompt_window`], which its tests drive without a display; there
-//! is no automatic test of this file.
+//! [`crate::prompt_window`], which its tests drive without a display. Here
+//! only the loop, [`serve`], has a test.
 
 use iced::{mouse, Event, Point, Size};
 use smithay_client_toolkit as sctk;
@@ -17,7 +17,7 @@ use sctk::reexports::client::globals::registry_queue_init;
 use sctk::reexports::client::protocol::{
     wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch,
 };
-use sctk::reexports::client::{Connection, QueueHandle};
+use sctk::reexports::client::{Connection, EventQueue, QueueHandle};
 use sctk::registry::{ProvidesRegistryState, RegistryState};
 use sctk::seat::pointer::{
     CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer, BTN_LEFT,
@@ -67,7 +67,7 @@ struct Shell {
 }
 
 /// Runs `window` until it is over.
-pub fn run(mut window: PromptWindow, first: iced::Task<Message>) -> Result<(), Failure> {
+pub fn run(window: PromptWindow, first: iced::Task<Message>) -> Result<(), Failure> {
     let setup = || -> Result<_, Error> {
         let conn = Connection::connect_to_env()?;
         let (globals, queue) = registry_queue_init::<Shell>(&conn)?;
@@ -96,22 +96,44 @@ pub fn run(mut window: PromptWindow, first: iced::Task<Message>) -> Result<(), F
         };
         Ok((conn, queue, shell))
     };
-    let (conn, mut queue, mut shell) = setup().map_err(|e| Failure::CannotShow(e.to_string()))?;
+    let (conn, queue, mut shell) = setup().map_err(|e| Failure::CannotShow(e.to_string()))?;
     let qh = queue.handle();
+    serve(
+        &conn,
+        queue,
+        window,
+        first,
+        |queue, window, engine, news| {
+            queue.dispatch_pending(&mut shell)?;
+            shell.redraw |= news;
+            shell.turn(&conn, &qh, window, engine)
+        },
+    )
+    .map_err(|e| Failure::Lost(e.to_string()))
+}
 
+/// Calls `turn` whenever the compositor may have said something, or, with
+/// `true`, a message changed `window`, until that is over.
+fn serve<S>(
+    conn: &Connection,
+    mut queue: EventQueue<S>,
+    mut window: PromptWindow,
+    first: iced::Task<Message>,
+    mut turn: impl FnMut(&mut EventQueue<S>, &mut PromptWindow, &mut Engine, bool) -> Result<(), Error>,
+) -> Result<(), Error> {
+    // Not made inside the loop: tokio panics when a runtime goes while another
+    // one runs on the same thread.
+    let mut engine = Engine::new()?;
     let looping = async {
-        let mut engine = Engine::new()?;
         engine.spawn(first);
         engine.follow(&window);
         let socket = conn.backend().poll_fd().try_clone_to_owned()?;
         // SAFETY: an open descriptor of its own, which it closes itself.
         let socket = unsafe { tokio::io::unix::AsyncFd::register(socket) }?;
+        let mut news = false;
         while !window.is_over() {
-            queue.dispatch_pending(&mut shell)?;
-            if shell.closed {
-                return Err("the compositor closed the surface".into());
-            }
-            shell.turn(&conn, &qh, &mut window, &mut engine)?;
+            turn(&mut queue, &mut window, &mut engine, news)?;
+            news = false;
             match conn.flush() {
                 Err(e) if !would_block(&e) => return Err(e.into()),
                 _ => {}
@@ -124,6 +146,10 @@ pub fn run(mut window: PromptWindow, first: iced::Task<Message>) -> Result<(), F
                 ready = socket.readable() => {
                     let mut ready = ready?;
                     match reading.read() {
+                        // With libwayland this too means that there was
+                        // nothing to read. Without it the socket would count
+                        // as ready for ever, and the loop never wait.
+                        Ok(0) => ready.clear_ready(),
                         Ok(_) => {}
                         Err(e) if would_block(&e) => ready.clear_ready(),
                         Err(e) => return Err(e.into()),
@@ -132,18 +158,16 @@ pub fn run(mut window: PromptWindow, first: iced::Task<Message>) -> Result<(), F
                 message = engine.next() => {
                     drop(reading);
                     engine.update(&mut window, message);
-                    shell.redraw = true;
+                    news = true;
                 }
             }
         }
-        Ok::<(), Error>(())
+        Ok(())
     };
-    tokio::runtime::Builder::new_current_thread()
+    let clock = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()
-        .map_err(Error::from)
-        .and_then(|clock| clock.block_on(looping))
-        .map_err(|e| Failure::Lost(e.to_string()))
+        .build()?;
+    clock.block_on(looping)
 }
 
 fn would_block(error: &WaylandError) -> bool {
@@ -159,6 +183,9 @@ impl Shell {
         window: &mut PromptWindow,
         engine: &mut Engine,
     ) -> Result<(), Error> {
+        if self.closed {
+            return Err("the compositor closed the surface".into());
+        }
         if self.redraw {
             self.follow(qh, window)?;
         }
@@ -546,3 +573,64 @@ sctk::delegate_pointer!(Shell);
 sctk::delegate_touch!(Shell);
 sctk::delegate_layer!(Shell);
 sctk::delegate_registry!(Shell);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Startup;
+    use sctk::reexports::client::{protocol::wl_callback, Dispatch};
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Heard(u32);
+
+    impl Dispatch<wl_callback::WlCallback, ()> for Heard {
+        fn event(
+            heard: &mut Self,
+            _: &wl_callback::WlCallback,
+            _: wl_callback::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            heard.0 += 1;
+        }
+    }
+
+    /// The far end of the socket answers one `wl_display.sync` and then says
+    /// nothing more. The loop took a whole processor core from there on, and
+    /// its end was a panic.
+    #[test]
+    fn the_loop_sleeps_when_nothing_happens_and_ends_with_the_tray() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(ours).unwrap();
+        let queue = conn.new_event_queue::<Heard>();
+        conn.display().sync(&queue.handle(), ());
+        let far_end = std::thread::spawn(move || {
+            let mut request = [0; 12];
+            theirs.read_exact(&mut request).unwrap();
+            let id = u32::from_ne_bytes(request[8..].try_into().unwrap());
+            // wl_callback.done: the object, the size and number, the data.
+            for word in [id, 12 << 16, 0] {
+                theirs.write_all(&word.to_ne_bytes()).unwrap();
+            }
+            theirs
+        });
+        let out = Box::new(std::io::sink());
+        let (window, _) = PromptWindow::new(Startup::default(), out);
+        let later = async { tokio::time::sleep(Duration::from_millis(600)).await };
+        let tray_gone = iced::Task::perform(later, |()| Message::TrayGone);
+        let (mut heard, mut turns) = (Heard::default(), 0);
+        let done = serve(&conn, queue, window, tray_gone, |queue, _, _, _| {
+            turns += 1;
+            queue.dispatch_pending(&mut heard)?;
+            Ok(())
+        });
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(heard.0, 1);
+        assert!(turns < 20, "{turns} turns in 0.6 s");
+        drop(far_end.join());
+    }
+}
