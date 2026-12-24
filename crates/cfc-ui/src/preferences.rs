@@ -6,9 +6,10 @@
 //! Read leniently: a value that is missing, unknown or of the wrong type
 //! falls back to its default and the rest of the file is kept.
 
+use cfc_client::asking::AskWith;
 use colony_ui::i18n::{set_locale, Locale};
 use colony_ui::preferences::StandardPreferences;
-use serde::{Deserialize as _, Serialize};
+use serde::{Deserialize as _, Serialize, Serializer};
 use serde_json::Value;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -64,9 +65,13 @@ pub struct Config {
     /// Show the Prompts tab and raise the window for the first prompt of a
     /// burst. Off, only the sidebar badge counts it.
     pub raise_on_prompt: bool,
-    /// Whether the tray shows prompts as notifications it can answer. The
-    /// tray reads it when it starts.
-    pub tray_notifications: bool,
+    /// How the tray asks. It reads this when it starts.
+    #[serde(serialize_with = "ask_with")]
+    pub ask_with: AskWith,
+}
+
+fn ask_with<S: Serializer>(choice: &AskWith, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(choice.saved())
 }
 
 impl Default for Config {
@@ -79,7 +84,7 @@ impl Default for Config {
             },
             language: Language::System,
             raise_on_prompt: true,
-            tray_notifications: true,
+            ask_with: AskWith::default(),
         }
     }
 }
@@ -108,7 +113,10 @@ impl Config {
             standard,
             language: Language::parse(value.get("language").and_then(Value::as_str)),
             raise_on_prompt: flag("raise_on_prompt", defaults.raise_on_prompt),
-            tray_notifications: flag("tray_notifications", defaults.tray_notifications),
+            ask_with: AskWith::from_saved(
+                value.get("ask_with").and_then(Value::as_str),
+                value.get("tray_notifications").and_then(Value::as_bool),
+            ),
         }
     }
 
@@ -171,7 +179,7 @@ mod tests {
         config.standard.reduce_motion = true;
         config.language = Language::Fr;
         config.raise_on_prompt = false;
-        config.tray_notifications = false;
+        config.ask_with = AskWith::Notification;
 
         let json = serde_json::to_string(&config).unwrap();
         assert_eq!(Config::from_json(&json), config);
@@ -179,6 +187,8 @@ mod tests {
         let value: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["selected_theme"], "gruvbox");
         assert_eq!(value["language"], "fr");
+        assert_eq!(value["ask_with"], "notification");
+        assert!(value.get("tray_notifications").is_none());
     }
 
     #[test]
@@ -197,7 +207,8 @@ mod tests {
         assert!(config.standard.high_contrast, "the valid value is kept");
         assert_eq!(config.language, Language::System);
         assert_eq!(config.raise_on_prompt, defaults.raise_on_prompt);
-        assert!(!config.tray_notifications);
+        // The switch 0.10 had for "nowhere but in the app".
+        assert_eq!(config.ask_with, AskWith::App);
     }
 
     #[test]

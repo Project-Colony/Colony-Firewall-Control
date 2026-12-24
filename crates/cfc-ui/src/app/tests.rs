@@ -763,6 +763,7 @@ fn preferences_cover_the_tabs_and_close_the_way_they_opened() {
 #[test]
 fn a_prompt_takes_the_screen_only_when_the_user_wants_it_to() {
     let (mut app, _) = App::new(Startup::default());
+    app.tray_asks = || false;
     app.tab = Tab::Rules;
     app.prefs_open = true;
     let _ = app.update(Message::PromptEvent(prompt("p1", "/usr/bin/curl")));
@@ -778,6 +779,33 @@ fn a_prompt_takes_the_screen_only_when_the_user_wants_it_to() {
     assert_eq!(app.prompts.len(), 1);
 }
 
+/// Its cards are there either way. Who gave up the notifications has only the
+/// app to be asked by.
+#[test]
+fn the_app_stays_back_only_while_the_tray_asks_in_its_own_window() {
+    use AskWith::{App as InApp, Notification, Window};
+    let trays: [fn() -> bool; 2] = [|| false, || true];
+    for (ask_with, tray, raised) in [
+        (Window, true, false),
+        (Window, false, true),
+        (Notification, true, true),
+        (Notification, false, true),
+        (InApp, true, true),
+        (InApp, false, true),
+    ] {
+        let mut startup = Startup::default();
+        startup.config.ask_with = ask_with;
+        let (mut app, _) = App::new(startup);
+        app.tray_asks = trays[usize::from(tray)];
+        app.tab = Tab::Rules;
+        let task = app.update(Message::PromptEvent(prompt("p1", "/usr/bin/curl")));
+        let case = format!("{ask_with:?}, tray: {tray}");
+        assert_eq!(app.tab == Tab::Prompts, raised, "{case}");
+        assert_eq!(task.units() > 0, raised, "{case}");
+        assert_eq!(app.prompts.len(), 1, "{case}");
+    }
+}
+
 #[test]
 fn a_preference_change_is_saved_at_once() {
     let dir = std::env::temp_dir().join(format!("cfc-ui-app-prefs-{}", std::process::id()));
@@ -787,10 +815,10 @@ fn a_preference_change_is_saved_at_once() {
         ..Startup::default()
     });
 
-    let _ = app.update(Message::ToggleTrayNotifications);
+    let _ = app.update(Message::SetAskWith(AskWith::App));
     let _ = app.update(Message::ToggleRaiseOnPrompt);
     let saved = Config::from_json(&std::fs::read_to_string(&path).unwrap());
-    assert!(!saved.tray_notifications);
+    assert_eq!(saved.ask_with, AskWith::App);
     assert!(!saved.raise_on_prompt);
     assert_eq!(saved, app.config);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -800,8 +828,12 @@ fn a_preference_change_is_saved_at_once() {
         prefs_file: Some("/proc/cfc-ui-cannot-write/preferences.json".into()),
         ..Startup::default()
     });
-    let _ = app.update(Message::ToggleTrayNotifications);
-    assert!(!app.config.tray_notifications, "the change still applies");
+    let _ = app.update(Message::SetAskWith(AskWith::App));
+    assert_eq!(
+        app.config.ask_with,
+        AskWith::App,
+        "the change still applies"
+    );
     assert!(
         app.log
             .iter()

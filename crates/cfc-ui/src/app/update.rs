@@ -1,6 +1,6 @@
 //! How the application reacts to a message or a key press.
 
-use cfc_client::proto;
+use cfc_client::{asking::AskWith, proto};
 use iced::{keyboard, Task};
 use tracing::info;
 
@@ -223,8 +223,11 @@ impl App {
                 // A prompt is a held-open connection with a deadline on it;
                 // a card the user only sees if they happen to be looking at
                 // the right tab is not an ask, it is a countdown they lose.
+                // With the prompt window the tray asks, in front of whatever
+                // the user is doing. Without a tray nobody would.
                 let raise = self.config.raise_on_prompt
-                    && should_raise(self.prompts.len(), self.editor.is_some());
+                    && should_raise(self.prompts.len(), self.editor.is_some())
+                    && !(self.config.ask_with == AskWith::Window && (self.tray_asks)());
                 let mut card = PromptCard::new(ev, self.now_ms);
                 card.focus_count = self.focus_count;
                 self.prompts.push(card);
@@ -754,8 +757,8 @@ impl App {
                 self.save_preferences();
                 Task::none()
             }
-            Message::ToggleTrayNotifications => {
-                self.config.tray_notifications = !self.config.tray_notifications;
+            Message::SetAskWith(choice) => {
+                self.config.ask_with = choice;
                 self.save_preferences();
                 Task::none()
             }

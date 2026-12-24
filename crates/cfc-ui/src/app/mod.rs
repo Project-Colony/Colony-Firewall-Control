@@ -6,7 +6,7 @@ mod update;
 #[cfg(test)]
 mod tests;
 
-use cfc_client::{proto, Client, ClientError};
+use cfc_client::{asking, asking::AskWith, proto, Client, ClientError};
 use colony_ui::preferences::Change;
 use iced::keyboard;
 use iced::widget::{button, column, container, row, stack, Space};
@@ -144,6 +144,8 @@ pub struct App {
     /// Shown as a banner until a change goes through, so it does not scroll
     /// out of the status log or live only in the log file.
     pub read_only: Option<String>,
+    /// Whether a running tray asks about prompts. Another answer in tests.
+    pub tray_asks: fn() -> bool,
     /// Cached wall clock, refreshed on every tick so views stay pure.
     pub now_ms: i64,
 }
@@ -367,7 +369,7 @@ pub enum Message {
     Preference(Change),
     SetLanguage(Language),
     ToggleRaiseOnPrompt,
-    ToggleTrayNotifications,
+    SetAskWith(AskWith),
     DismissToast,
 }
 
@@ -441,6 +443,7 @@ impl App {
             pause_pending: false,
             stream_trouble: false,
             read_only: None,
+            tray_asks: asking::tray_asks,
             now_ms: now_ms(),
         };
         let socket = app.socket_path.clone();
