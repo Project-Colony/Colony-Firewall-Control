@@ -323,9 +323,14 @@ pub struct Sight {
     drawn: Option<Instant>,
     /// It has shown one since the window came up.
     seen: bool,
-    /// The pointer came over the card then and there, and has not moved since.
+    /// The pointer came over the card then and there, and has not gone
+    /// [`MOVE`] away since.
     rests: Option<(Instant, Point)>,
 }
+
+/// How far from there a hand has moved the pointer on purpose. Less may be a
+/// touch of the table.
+const MOVE: f32 = 10.0;
 
 /// A press this soon after the pointer came is why it came: sway takes a
 /// pointer it has hidden (`hide_cursor`) off the card, and brings it back for
@@ -358,7 +363,7 @@ impl Sight {
     }
 
     pub fn moved(&mut self, to: Point) {
-        self.rests.take_if(|(_, at)| *at != to);
+        self.rests.take_if(|(_, at)| at.distance(to) >= MOVE);
     }
 
     /// A button is pressed. Returns whether the card may only just have come

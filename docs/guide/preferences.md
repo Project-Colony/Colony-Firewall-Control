@@ -40,7 +40,7 @@ or takes the place of another. That second starts over when the machine has
 slept and, on Wayland, when the compositor reports that the card was hidden
 until then, as behind a lock screen or on a screen that is off. A click is
 refused, once, when the card came under the pointer less than a second before
-and the pointer has not moved since.
+and the pointer is still within 10 px of where it was then.
 
 When an answer fails, the card says why and can be answered again; if the prompt
 is over by then, the window says so for 5 seconds. It uses the theme, the

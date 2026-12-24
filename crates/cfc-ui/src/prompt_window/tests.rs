@@ -347,7 +347,13 @@ fn a_click_without_a_move_is_refused_where_the_card_came_under_the_pointer() {
         "it was there to see"
     );
     let mut sight = entered();
-    sight.moved(Point::new(101.0, -62.0));
+    for x in 101..110 {
+        sight.moved(Point::new(x as f32, -62.0));
+    }
+    assert!(sight.refuses_press(after(100)), "a hand brushed the mouse");
+    let mut sight = entered();
+    sight.moved(Point::new(107.0, -55.0));
+    sight.moved(Point::new(108.0, -54.0));
     assert!(!sight.refuses_press(after(100)), "a hand moved it here");
 }
 
