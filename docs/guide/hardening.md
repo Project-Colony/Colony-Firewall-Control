@@ -281,7 +281,7 @@ before alias validation existed, or whose target a package update later
 turned into a symlink, stays inert until it is edited to name the target.
 
 **Prompts bind an Allow to the binary where its path cannot be trusted.**
-"Allow always" is saved by path only when the daemon confirmed that the path
+A lasting Allow is saved by path only when the daemon confirmed that the path
 names the running image (see [Mount namespaces](#in-detail) below) and the
 file is root-sealed on a host mount without `nosuid`. Any other Allow is saved
 with the SHA-256 of the image the prompt showed, so replacing the file does
@@ -311,12 +311,16 @@ usually past it. For such a program:
   programs are decided by path.
 - On a root-sealed path (root-owned, with root-owned ancestors, as a package
   installs it, on a host mount without `nosuid`), confirmed to name the
-  running image, nothing else changes: "Allow always" saves a path-only rule.
+  running image, nothing else changes: a lasting Allow is saved as a path-only
+  rule.
 - Anywhere else (under a home directory, a user-writable `/opt` tree, a
   `nosuid` mount, a path the daemon could not confirm), an Allow cannot be
-  bound to the image, so "Allow always" applies once and saves no rule (the
-  UI says why), and every new flow, each
-  retransmit included, opens its own prompt. On a path the daemon confirmed,
+  bound to the image, so no lasting Allow is saved. The app and the tray say
+  why and offer an Allow for the connection shown instead. Each process of the
+  program gets a prompt of its own, which holds the connections that process
+  opens in the meantime. An Allow there covers that process and the
+  destination shown, and its other destinations are asked about next. A
+  lasting Block can still be saved. On a path the daemon confirmed,
   a hand-written path-only rule (`sudo cfc rules add --exe <path>`) works,
   but whoever can write that file inherits it. Installing the program
   root-owned is the better fix.
@@ -391,7 +395,7 @@ What defeats it completely:
 | **A reused UDP or ICMP tuple** | Conntrack keys on addresses and ports, not on the socket. Within the conntrack timeout (30 s for UDP, 120 s once it is a stream) any process of any user can bind the source port an allowed program just closed and send to the same peer: its packets are established traffic and never reach the daemon. The peer is still one an allowed program contacted; the program and user are not checked. |
 | **CAP_NET_RAW packet sockets** | Packet-layer egress can bypass the IP OUTPUT hook. Layer-2 confinement is outside the shipped rules. Docker grants `CAP_NET_RAW` to containers by default. |
 | **Code inside the official app or tray** | The daemon accepts changes only from root and the installed, sealed app and tray, checking the running process. Code already running inside them is the app: a self-unmapping `LD_PRELOAD` payload living in anonymous memory, synthetic input clicking the GUI (X11, XWayland, and Wayland compositors that offer virtual-keyboard to every client), a same-user program that takes over the notification server and answers the tray's prompts, a connection handed back into the app over D-Bus (a race, repeatable), and code patched in by a parent tracing it from exec before it seals itself (deterministic under the default Yama `ptrace_scope = 1`; scope 2 closes it, the daemon warns at startup). Setgid binaries trusted by connect-time gid would close the preloaded payload, the handed-back socket and the tracing route; not done. See [what this still trusts](#the-control-socket-and-who-can-talk-to-it). |
-| **Prompt fatigue** | Seen in real use: ten Firefox prompts in a row, all denied, browser lost. A malicious installer generating thirty prompts trains the user to click Allow. |
+| **Prompt fatigue** | Reduced, still open. A program raises one prompt whatever the number of its destinations, and "Block for now" keeps it from raising another for 10 minutes. A malicious installer can start thirty programs, or thirty copies of itself, and each one gets a prompt; that trains the user to click Allow. |
 
 And one tradeoff worth stating plainly: the ruleset is **fail-closed for
 everything except new loopback flows, which are allowed while no daemon
@@ -433,9 +437,13 @@ Each limit above in more detail, and the ones the table does not list:
   allowed interpreter, or code injected with `ptrace` or `LD_PRELOAD` speaks
   with the program's identity and gets its rules. Every application firewall
   shares this, and a lasting Allow widens it.
-- **Prompt fatigue**: a program that triggers prompt after prompt trains
-  whoever answers them to click Allow. Ten Firefox prompts in a row, all
-  denied, have been seen to cost the browser its network. Write rules for the
+- **Prompt fatigue**: prompt after prompt trains whoever answers them to
+  click Allow. When the daemon asked per destination, ten Firefox prompts in a
+  row, all denied, were seen to cost the browser its network. It now asks once
+  per program and user, and "Block for now" refuses the program without a
+  prompt for 10 minutes. A program is told apart by its path and digest, so
+  one that writes copies of itself and starts them still raises a prompt for
+  each, up to 128 open at once per user. Write rules for the
   programs you know in advance (a [profile](profiles.md), `cfc rules add`).
 - **eBPF / unprivileged user namespaces**: a sufficiently privileged user
   can bypass NFQUEUE entirely with `unshare -rn` and a custom net namespace.
@@ -596,8 +604,9 @@ and the daemon checks the caller per RPC:
 | RPC | root (`sudo cfc`) | installed app or tray | any other program |
 |-----|-------------------|-----------------------|-------------------|
 | `ListRules`, `GetStatus`, `ListEvents`, `StreamConnections` | yes | yes | yes |
+| `ListBlockedPrograms` | yes, every user's programs | its own user's programs | its own user's programs |
 | `StreamPrompts` | yes, counts as a UI | yes, counts as a UI | sees its prompts, does **not** count as a UI |
-| `SubmitVerdict`, `UpsertRule`, `DeleteRule` | yes | yes, no password (an Allow that names no program: after polkit authorization) | refused |
+| `SubmitVerdict`, `DecideBlockedProgram`, `UpsertRule`, `DeleteRule` | yes | yes, no password (an Allow that names no program: after polkit authorization) | refused |
 | `SetPaused` (pause **and** resume), `ApplyRules` (import, replace, bundles) | yes, no password | after polkit authorization | refused |
 
 There is no RPC that changes `[default_policy]`: that is root editing
@@ -611,8 +620,8 @@ package, and the host name and rule id are empty. A non-root
 `cfc log --exe X` searches only the caller's own rows. Root (`sudo cfc live`,
 `sudo cfc log`) sees everything. `ListRules` is not scoped: every peer gets
 every rule, with the program paths, digests and destinations that other
-users' prompt answers stored. After the user with uid 1000 answers "Allow
-always" for a program under their home directory, any other member of
+users' prompt answers stored. After the user with uid 1000 stores an Allow
+for a program under their home directory, any other member of
 `colony-firewall` can read that path with `cfc rules list`. Hit counts also rise when another
 user's flow matches a rule.
 
@@ -711,8 +720,10 @@ without polkit, the request is refused with that reason and `sudo cfc` still
 works. The daemon waits 120 s for an answer, then cancels the dialog.
 Answering a prompt and editing a rule that names a program, or a Deny,
 never ask. A customized prompt answer that polkit refuses still applies
-once; only its standing rule is not saved. Save in a prompt's rule editor
-answers the waiting connection only when the saved rule covers it (same
+once; only its standing rule is not saved. The connection shown gets the
+answer before the dialog opens. The program's other connections wait for the
+password at most `prompt_timeout_secs`, then are refused. Save in a prompt's
+rule editor answers the waiting connection only when the saved rule covers it (same
 program, address inside the destination network, same port, protocol and
 direction). Otherwise the app sends no verdict: the editor turns into a plain
 new rule, a second Save stores it, and the connection waits on its card for
@@ -742,7 +753,7 @@ runs inside the installed app is the app:
   through. The tray takes an answer only from the connection that owns
   `org.freedesktop.Notifications` (a button signal any other program emits
   is ignored), but a same-user program that stops the notification daemon
-  and takes that name answers for you, "Always allow app" included. Any
+  and takes that name answers for you, Allow included. Any
   same-user client can also call `Notify` with the tray's bubble id as
   `replaces_id` and put its own buttons under the tray's text. dunst and
   current GNOME Shell send the click on such a relabelled bubble only to the
@@ -751,10 +762,9 @@ runs inside the installed app is the app:
   reading of its source; xfce4-notifyd, swaync and KDE Plasma are not
   checked) let the relabelled click reach the tray. When a click was
   broadcast rather than addressed to the tray's own connection, the tray
-  applies "Always allow app" as Allow once and "Block app" as Deny once,
-  saves no rule, and says so in a short notification; a relabelled click can
-  still give a one-time allow. On those desktops, make standing rules in the
-  Colony Firewall window;
+  answers only "Not now", which refuses. Any other button opens the Colony
+  Firewall window and sends no answer, so a relabelled click can block a
+  program for the quiet period but not allow it;
 - synthetic input into the GUI can click its buttons: under X11 or
   XWayland, and on Wayland compositors that offer the virtual-keyboard
   protocol to every client (Hyprland and sway do; `wtype` uses it). That
@@ -796,7 +806,8 @@ owner uid. Delivery is scoped to it: a `StreamPrompts` subscription is handed
 a prompt only when the subscriber's peer uid matches the owner, and
 `SubmitVerdict` refuses a caller the prompt was not handed to. So another
 logged-in user's session is neither shown the prompt nor able to answer it -
-it never even learns the prompt id.
+it never even learns the prompt id. Two users running the same program get
+separate prompts, quiet periods and entries among the blocked programs.
 
 Exactly what that does and does not promise (for callers that may answer at
 all, see above):
@@ -831,6 +842,8 @@ Two deliberate consequences:
 A UI that subscribes while prompts are pending, such as the window the tray
 opens from a bubble, is sent those prompts with their original deadline and
 may answer them. A UI that fell behind is sent the prompts it missed again.
+The app, the tray and `cfc prompts` are also told when a prompt they were
+shown is over, whoever answered it.
 
 This is prompt-level isolation between sessions, not a privilege boundary:
 any group member's app can still write rules that affect the whole host.
@@ -848,6 +861,7 @@ policy left in place and an error in the journal.
 | `profile`                                          | Live      |
 | `[default_policy] no_ui_action` / `timeout_action` / `inbound_action` | Live |
 | `[default_policy] prompt_timeout_secs`             | Live (next prompt) |
+| `[prompts] quiet_secs`                             | Live (a period already running keeps its end; 0 switches quiet periods off while it is set, and one that has not ended applies again if you raise the value before then) |
 | `[provenance] enabled`                             | Live      |
 | `[nfqueue] queue_num` / `queue_max_len` / `fail_open` | Restart |
 | `[storage] path`                                   | Restart   |
@@ -871,14 +885,15 @@ logged with the calling uid and pid, the target, and the outcome:
 journalctl -u colony-firewalld -g 'rule upserted|rules applied|rule delete|verdict submitted|prompt rule|paused'
 ```
 
-so "who deleted the rule blocking that telemetry endpoint" is answerable
-after the fact. When a prompt answer reaches a waiting connection, the
-daemon writes `verdict submitted` at once (prompt id, action, outcome,
-whether a standing rule was asked for). A standing rule from that answer then
-writes `prompt rule stored` with the rule id, or `prompt rule not stored`
-with the reason. `DeleteRule` writes `rule delete` together with the store
-write. These lines are written even when the client hangs up during a polkit
-dialog or a write.
+so "who deleted the rule blocking that telemetry endpoint" is answerable after
+the fact. When a prompt answer reaches a waiting connection, the daemon writes
+`verdict submitted` at once (prompt id, action, outcome, whether a standing
+rule was asked for). A standing rule from that answer then writes
+`prompt rule stored` with the rule id, or `prompt rule not stored` with the
+reason. A rule stored from the blocked programs writes `prompt rule stored`
+too, with `rpc="DecideBlockedProgram"` and the entry's id. `DeleteRule` writes
+`rule delete` together with the store write. These lines are written even when
+the client hangs up during a polkit dialog or a write.
 
 **2. journald, for parsed NFQUEUE refusals.** Deny and Reject verdicts
 log the action, its source, the executable, pid, uid and destination:
@@ -893,6 +908,14 @@ at debug level only, and one info line per second gives the count:
 by one (journal budget); ...`. The pattern above matches both kinds of line.
 The packet's row is queued for the event log first, then the line is
 written.
+
+A refusal during a quiet period is recorded like any other: here, and in the
+events table with source `user` after "Block for now" or `default` after an
+unanswered prompt. Two kinds of dropped packet are recorded nowhere, because
+their prompt is still open: the older copy of a packet that a waiting
+connection sent again, and a connection that finds no room behind the prompt
+(64 connections per prompt, 512 parked packets per user, 2048 in all). The
+prompt counts the second kind among its connections.
 
 **3. The events table.** Every verdict is written by an asynchronous writer
 that commits in batches; no packet waits for it. Query with `cfc log`:
@@ -912,8 +935,8 @@ journalctl -u colony-firewalld -g 'events were not persisted|event log write fai
 ```
 
 Up to about a second of rows still waiting for their batch is lost on a crash,
-a power cut or a stop. Malformed packets, nftables drops and in-kernel refusals
-are not recorded at all.
+a power cut or a stop. Malformed packets, nftables drops, in-kernel refusals
+and the packets dropped behind an open prompt (above) are not recorded at all.
 
 Both journal sources share journald's per-unit rate limit (by default 10000
 messages per 30 seconds). Refusal lines top out at about 21 a second, about
@@ -1037,9 +1060,11 @@ Order of operations:
 2. `cfc live` and reproduce the failure - the deny verdict will show in
    real time.
 3. `cfc rules list | grep <app>` - is the rule too narrow?
-4. Answer its next prompt with "Allow once" (`a`, then `1` in
-   `sudo cfc prompts`): the connection goes through and no rule is saved.
-5. After it works, narrow the rule back down.
+4. `cfc blocked`: a program listed there with a time under "quiet until" is
+   refused without a prompt until then. Allow it from the list, or wait.
+5. Allow the connection its next prompt shows, without a rule (`a` in the app,
+   `a` then `1` in `sudo cfc prompts`).
+6. After it works, narrow the rule back down.
 
 ## Backups
 

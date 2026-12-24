@@ -89,7 +89,10 @@ were wrong or missing once the happy path worked.
 
 - [x] Out-of-order verdicts: one unanswered prompt no longer blocks
       every other flow
-- [x] Prompt deduplication by flow (exe-or-pid, destination, protocol)
+- [x] One prompt per program and user, holding the connections it opens
+      meanwhile (was: one per process and destination)
+- [x] "Block for now": a quiet period without prompts, and a list of the
+      programs refused without a rule
 - [x] Pause evaluates rules, so Deny/Reject rules stay enforced
 - [x] NFQUEUE open/bind failure exits non-zero (was: silent exit 0 under
       a fail-closed nft rule)
@@ -133,6 +136,8 @@ were wrong or missing once the happy path worked.
 ### CLI & UI
 
 - [x] `cfc prompts` - answer prompts from a terminal (headless machines)
+- [x] `cfc blocked` - list the programs refused without a rule, allow or
+      block one
 - [x] `cfc log`, `--json` everywhere, documented exit codes
 - [x] Actionable connection errors (not running / not in the group /
       stale socket)

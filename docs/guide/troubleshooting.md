@@ -106,8 +106,8 @@ down too. Two things can still cut you off:
   processes, so with no root prompt subscriber they get `no_ui_action` at
   once (a denial under every profile), and while the daemon is down they
   drop. Accounts that resolve locally are unaffected. Find these flows with
-  `sudo cfc prompts` or `cfc log --action deny` and allow each one scoped to
-  its program and server, for example
+  `sudo cfc prompts`, `sudo cfc blocked` or `cfc log --action deny` and allow
+  each one scoped to its program and server, for example
   `sudo cfc rules add --exe <program> --dst-net <server> --dst-port <port> --protocol tcp --name login-ldap`.
 
 Do not exempt port 22 in the outbound chain. It does nothing for reaching
@@ -554,8 +554,9 @@ separately.
 
 ## Prompt timeouts per profile
 
-When a connection matches no rule, the daemon asks the UI and waits. Two
-settings in `daemon.toml` govern what happens when nobody answers:
+When a connection matches no rule, the daemon asks the UI about the program
+and waits. Two settings in `daemon.toml` govern what happens when nobody
+answers:
 
 - `no_ui_action` - the verdict when **no UI is connected at all** (no
   prompt is even shown).
@@ -584,21 +585,92 @@ while nobody is at the keyboard is the easiest way through. If you truly
 want the old allow-on-timeout behaviour, set it explicitly:
 `timeout_action = "Allow"` under `[default_policy]`.
 
+The daemon's timer stops while the machine sleeps. After a suspend, a prompt
+can stand at 0 s in the app or in `cfc prompts`; it still takes an answer until
+the daemon ends it.
+
 Under `strict`, "the UI wasn't running" means "everything was denied" -
 which is the point, but is also why strict on a headless box with no
 pre-seeded rules looks exactly like a dead network. See "Prompts never
 appear on a headless server" below.
 
-Uncommenting a `[default_policy]` field overrides *that one field* and
-leaves the rest of the profile alone - so `profile = "strict"` plus
-`prompt_timeout_secs = 30` is strict with a longer window, not balanced.
-The profile and every `[default_policy]` field (`no_ui_action`,
-`timeout_action`, `prompt_timeout_secs`, `inbound_action`) hot-reload on
-`SIGHUP`, as does `[provenance] enabled`; every other section needs a
+Uncommenting a `[default_policy]` field overrides *that one field* and leaves
+the rest of the profile alone - so `profile = "strict"` plus
+`prompt_timeout_secs = 30` is strict with a longer window, not balanced. The
+profile and every `[default_policy]` field (`no_ui_action`, `timeout_action`,
+`prompt_timeout_secs`, `inbound_action`) hot-reload on `SIGHUP`, as do
+`[prompts] quiet_secs` and `[provenance] enabled`; every other section needs a
 restart. If `daemon.toml` is missing or fails to parse when `SIGHUP` arrives,
 the running policy stays and the daemon logs an error. Action values are read
 in any case (`deny`, `Deny`, `DENY`); a word that names no action reads as
 Deny, with a warning.
+
+## A program is refused without a prompt
+
+Symptom: a program has no network, no rule names it, and no prompt appears.
+It is probably in a quiet period. The daemon refuses a program without asking:
+
+- for 10 minutes after "Block for now" (`b` in `sudo cfc prompts`, "Not now"
+  on a tray bubble);
+- for 60 seconds after a prompt nobody answered in time, and for 10 minutes
+  when the program's next prompt goes unanswered too. Any answer starts that
+  count again.
+
+The 10 minutes are `[prompts] quiet_secs` in `daemon.toml`. A value under 60
+also shortens the 60 seconds, 86400 (one day) is the most it takes, and 0
+switches quiet periods off while it is set. A period that has not ended applies
+again if you raise the value before then. `cfc status` shows the value as
+`block for now`. With `timeout_action = "Allow"`, an unanswered prompt starts no
+quiet period.
+
+List the programs refused without a rule, then settle one:
+
+```sh
+cfc blocked                          # your own programs; sudo lists everyone's
+sudo cfc blocked allow 1f0a5c7e      # a lasting Allow for the program
+sudo cfc blocked block 1f0a --for 2h # any unique start of the id will do
+```
+
+`--duration until-restart` is the other choice, and `--for` takes up to 30
+days. The app's Blocked programs tab shows the same list with Allow and Block
+buttons. Both store a rule about the whole program and end its quiet period. A
+prompt that is open about the program ends too, and the rules decide what
+waited behind it.
+
+For a program on a path someone other than root can change, the Allow is bound
+to the digest of the file that was refused. If the daemon can read the path
+and finds other content there now, it stores nothing and says so: run the
+program again and answer its prompt.
+
+A rule that covers the program takes effect at once, quiet period or not,
+because the daemon reads the rules first. Restarting the daemon ends every
+quiet period. An answer that arrives after a prompt timed out ends the quiet
+period that timeout started: it allows nothing, but the program is asked about
+again at its next connection. "Block for now" ends when its time is up or when
+you allow or block the program from the list, and choosing it again starts its
+time over.
+
+`cfc pause` lets the program through while it lasts, as it does any connection
+no rule decides. A quiet period does not apply to your programs while
+`cfc prompts --auto-allow` or `--auto-deny` runs as root, since no person is
+being asked.
+
+The reason column of `cfc blocked` reads `blocked for now`, `not answered`, or
+`nobody to ask` when no app, tray or `sudo cfc prompts` could show the prompt.
+The last one starts no quiet period: the program is asked about at its next
+connection once something is there to show it. The `refused` column counts
+refusals, so a connection that the program retries counts each time.
+
+The list is empty after a daemon restart and holds 256 programs, 64 per user.
+A user with 64 loses the one refused longest ago when another is added. When
+all 256 places are taken, the user who lists the most loses theirs. The list
+leaves out processes the daemon could not identify and programs started with
+`cfc applications run`; `cfc log --action deny` has their refusals.
+
+A program marked `block only` cannot be allowed from the list, because the
+content of its file could not be identified (over 64 MiB on a path its user can
+write, for one). Allow its connections one at a time when it asks, or see
+[hardening](hardening.md#rule-design-principles).
 
 ## Prompts never appear on a headless server
 
@@ -633,24 +705,46 @@ is for - it subscribes just like the GUI does, so the daemon starts asking
 sudo cfc prompts
 ```
 
-Keys are `a` allow, `d` deny, `r` reject, `s` skip (let it time out), `q`
-quit; then a duration and, for persistent answers, a scope. It works over
-SSH, and falls back to line-at-a-time input when stdin is a pipe.
+Keys are `a` allow, `d` deny, `r` reject, `b` block for now, `s` skip (let it
+time out), `q` quit. After `a`, `d` or `r` comes a duration and, for
+persistent answers, a scope. It works over SSH, and falls back to
+line-at-a-time input when stdin is a pipe. On a terminal, keys are ignored
+during the first second of a prompt that follows a `b`, or a prompt that ended
+before you answered it, because they may have been meant for the one before.
+
+Each prompt is about one program. Connections it opens while the prompt waits
+join it, and a line such as `waiting  +12 other connections, 3 processes`
+follows each change. An answer that stores a rule settles all the connections
+the rule covers. `once` covers the connection shown, and the others come back
+as the next prompt.
 
 Run it for a while, answer the traffic you expect, and you have a rule
 set. For a bounded unattended window - during a package install, say -
 `--auto-allow` or `--auto-deny` answer everything without asking, and
-`--count N` exits after N prompts.
+`--count N` exits after N prompts. They answer connection by connection and
+store no rule. A prompt that was already open when the command started is left
+to whoever is looking at it, until the program opens another connection; from
+then on the command answers that prompt too.
 
-When another UI answered a prompt first, or it expired, `cfc prompts` prints
-`not applied: the prompt was already resolved (answered elsewhere or
-expired); no rule was saved` (JSON: `accepted` false) and keeps answering
-later prompts. An answer that cannot reach the daemon, during a restart for
-instance, is reported on stderr as `answer not delivered: ...` and the
-session goes on. With `--json`, `--auto-allow` and `--auto-deny` also print
+When another UI answers a prompt first, `cfc prompts` closes it with
+`closed: answered elsewhere or expired`. A prompt that reaches its deadline
+prints `expired (daemon applied deny)`. The program is then in a quiet period,
+also when you had pressed `s` (see
+[A program is refused without a prompt](#a-program-is-refused-without-a-prompt)).
+If your answer arrives after the prompt ended, it prints
+`not applied: the prompt was already resolved (answered elsewhere or expired); no rule was saved`
+(JSON: `accepted` false). Either way it goes on with later prompts. An answer
+that cannot reach the daemon, during a restart for instance, is reported on
+stderr as `answer not delivered: ...` and the session goes on. With `--json`,
+`--auto-allow` and `--auto-deny` also print
 `{"event":"not_delivered","prompt_id":...,"error":...}` for it, and that
-prompt does not count toward `--count`. An authorization refusal or any
-other error the daemon returns ends an `--auto-*` run with exit 1.
+prompt does not count toward `--count`. An authorization refusal or any other
+error the daemon returns ends an `--auto-*` run with exit 1.
+
+`--json` without `--auto-*` only watches. It prints one line per prompt, plus
+lines that carry an `event` field: `"event":"updated"` repeats a prompt that
+more connections joined, at most once a second, and
+`{"event":"resolved","prompt_id":...}` says that it is over.
 
 **2. Pre-seed rules and accept the fallback.** `sudo cfc rules
 bundle add system` (also spelled `sudo cfc rules bootstrap-defaults`) covers
@@ -862,16 +956,20 @@ the stored start, and a changed number of seconds runs from the import.
 
 ## A prompt says the program could not be identified
 
-Since 0.8.0 a flow whose program is only partly known (no socket owner
-found, a binary too large to hash, a process that exited first) is asked
-about when a rule naming a program may apply to it, instead of being
-refused in silence. The prompt names that rule and says the program could
-not be fully identified; your answer applies to that connection only. With
-no app, tray or `sudo cfc prompts` connected the flow takes `no_ui_action`,
-and the event log shows it with that rule's id and source `default`.
+Since 0.8.0 a flow whose program is only partly known (no socket owner found,
+a binary too large to hash, a process that exited first) is asked about when a
+rule naming a program may apply to it, instead of being refused in silence.
+The prompt names that rule and says the program could not be fully identified.
+An answer without a rule covers the connection shown. When the program's path
+is known, a lasting Block can still be stored, and it covers the whole program.
+When the process is not known at all, the prompt stands for one destination,
+"Block for now" covers that destination, and `cfc blocked` does not list it.
+With no app, tray or `sudo cfc prompts`
+connected the flow takes `no_ui_action`, and the event log shows it with that
+rule's id and source `default`.
 
 The usual rule named is a program Deny or Reject (`deny --exe X`, often one
-an earlier "Deny always" answer created): since 0.8.0 it beats every
+an earlier "Block this program" answer created): since 0.8.0 it beats every
 generic Allow, so a flow from an unknown program no longer passes a generic
 Allow it matches while that Deny might be about it. Unattributed UDP under
 `allow --uid 1000 --protocol udp --dst-port 53` is the common case. No Allow
