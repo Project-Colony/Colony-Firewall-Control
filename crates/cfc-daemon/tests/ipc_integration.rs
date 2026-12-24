@@ -1514,11 +1514,13 @@ async fn stream_connections_maps_the_live_feed() {
     assert_eq!(event.rule_id, undecided.to_string());
 }
 
-/// Copies /usr/bin/sleep into a tempdir and starts it: the ~/.local/bin shape
-/// the hash-binding tests need - user-owned, small, alive long enough to hash.
+/// Copies /bin/sh into a tempdir and starts it, waiting on its stdin: the
+/// ~/.local/bin shape the hash-binding tests need - user-owned, small, alive
+/// long enough to hash. Not sleep: where the coreutils are uutils (Ubuntu
+/// 26.04), a renamed copy of it exits at once.
 ///
-/// `None` when the test has nothing true to assert here: no sleep binary, or
-/// running as root (the seal judgment legitimately flips).
+/// `None` when the test has nothing true to assert here: running as root (the
+/// seal judgment legitimately flips).
 ///
 /// Copy and spawn happen under one process-wide lock, and the lock is the
 /// point. Tests share one address space and therefore one fd table; `fork`
@@ -1536,18 +1538,15 @@ fn spawn_user_writable_copy() -> Option<(tempfile::TempDir, std::path::PathBuf, 
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let sealed_src = std::path::Path::new("/usr/bin/sleep");
-    if !sealed_src.exists() {
-        return None;
-    }
     let dir = tempfile::tempdir().expect("tempdir");
     let tool = dir.path().join("tool");
-    std::fs::copy(sealed_src, &tool).expect("copying sleep");
+    std::fs::copy("/bin/sh", &tool).expect("copying sh");
     if cfc_core::exe_path::is_root_sealed_image(&tool).unwrap_or(false) {
         return None;
     }
     let child = std::process::Command::new(&tool)
-        .arg("30")
+        .args(["-c", "read _"])
+        .stdin(std::process::Stdio::piped())
         .spawn()
         .expect("spawning the tool");
     Some((dir, tool, child))
@@ -1593,7 +1592,7 @@ async fn a_required_hash_failure_refuses_a_standing_allow() {
 
 #[tokio::test]
 async fn a_user_writable_binary_gets_its_allow_hash_bound() {
-    // End to end, with a real process: a copy of /usr/bin/sleep in a
+    // End to end, with a real process: a copy of /bin/sh in a
     // tempdir is exactly the ~/.local/bin shape - user-owned, small, alive
     // long enough to be hashed. The prompt must announce the binding, the
     // persisted allow must carry the image's digest, and the note must say

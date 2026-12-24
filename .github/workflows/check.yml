@@ -60,11 +60,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
-    # ubuntu-24.04, not ubuntu-latest: on the ubuntu-26.04 image two process
-    # resolution tests (a_deleted_image_keeps_its_suffix_in_another_user_namespace,
-    # a_user_writable_binary_gets_its_allow_hash_bound) resolve the exe of a
-    # copied /usr/bin/sleep as <unknown> (issue #95). Unpin once that is understood.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -87,7 +83,7 @@ jobs:
   # would also strip `default = ["std"]` from cfc-ebpf-proto, which builds
   # today only because feature unification puts it back.
   no-ebpf:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -143,7 +139,7 @@ jobs:
   # tested stable. The env var outranks rust-toolchain.toml, and the
   # assertion step below makes a future regression loud instead of silent.
   msrv:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     env:
       RUSTUP_TOOLCHAIN: "1.100"
     steps:
