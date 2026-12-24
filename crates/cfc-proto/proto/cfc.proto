@@ -86,6 +86,9 @@ service Firewall {
 
   // Stores the rule that settles one entry of ListBlockedPrograms. NOT_FOUND
   // for an id that is unknown, already decided, or another user's.
+  // FAILED_PRECONDITION, with the reason, when no rule can be stored: the
+  // program has no usable identity for an Allow, or its file has changed
+  // since it was refused.
   rpc DecideBlockedProgram(DecideBlockedProgramRequest) returns (DecideBlockedProgramResponse);
 }
 
