@@ -142,8 +142,8 @@ message PromptEvent {
   bool binds_to_hash = 5;
   // Set when a rule may apply but the process identity (exe, uid or digest)
   // is incomplete, so the rule could not be decided: the UI shows the
-  // identity as unknown and names this rule. The answer applies to this
-  // connection. Empty when no rule is about the flow.
+  // identity as unknown and names this rule. An answer without a rule covers
+  // this connection. Empty when no rule is about the flow.
   string undecided_rule_id = 6;
   PromptState state = 7;
   // Grows with every event about this prompt_id.
