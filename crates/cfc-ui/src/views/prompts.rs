@@ -160,15 +160,18 @@ pub fn shown_remote(ev: &proto::PromptEvent) -> Option<DetailRow> {
 ///
 /// A row whose value the daemon could not fill in is dropped rather than
 /// rendered empty - a column of "unknown" teaches the user to stop reading
-/// the table. `Checksum` is the exception: its absence is itself the
+/// the table. `Checksum` is an exception: its absence is itself the
 /// finding, because it says the rule you are about to write cannot be
-/// pinned to this binary.
+/// pinned to this binary. So is `Program`: who asks is the question.
 pub fn detail_rows(ev: &proto::PromptEvent) -> Vec<DetailRow> {
     let mut rows = Vec::with_capacity(11);
 
+    let known = ev.process.as_ref().filter(|p| !p.exe.is_empty());
+    let name = known.map_or_else(|| t("unknown").to_string(), convert::process_display);
+    rows.push(plain(t(PROGRAM_KEY), name));
+
     if let Some(p) = ev.process.as_ref() {
         if !p.exe.is_empty() {
-            rows.push(plain(t(PROGRAM_KEY), convert::process_display(p)));
             // Display values go through `display_safe`; the copy keeps the
             // raw string.
             rows.push(DetailRow {
@@ -1189,12 +1192,18 @@ mod tests {
 
     #[test]
     fn an_event_without_a_process_still_describes_the_connection() {
-        let ev = proto::PromptEvent {
+        let mut ev = proto::PromptEvent {
             process: None,
             ..event()
         };
-        assert_eq!(labels(&ev), vec!["Source", "Remote", "Protocol", "Started"]);
-        assert!(detail_rows(&proto::PromptEvent::default()).is_empty());
+        assert_eq!(
+            labels(&ev),
+            vec!["Program", "Source", "Remote", "Protocol", "Started"]
+        );
+        assert_eq!(value_of(&ev, "Program").unwrap(), "unknown");
+        ev.process = Some(proto::ProcessInfo::default());
+        assert_eq!(value_of(&ev, "Program").unwrap(), "unknown");
+        assert!(!labels(&ev).contains(&"Path"));
     }
 
     #[test]
@@ -1611,6 +1620,12 @@ mod tests {
         assert!(!draws_icon(&card, &icons));
         // An old daemon.
         card.event = event();
+        assert!(!draws_icon(&card, &icons));
+        // Nobody knows who asks.
+        card.event = proto::PromptEvent {
+            process: None,
+            ..alone()
+        };
         assert!(!draws_icon(&card, &icons));
     }
 
