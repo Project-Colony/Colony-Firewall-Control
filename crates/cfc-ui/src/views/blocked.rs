@@ -184,7 +184,7 @@ mod tests {
             ..Default::default()
         };
         let [why, _, next, target] = detail_lines(&p);
-        assert_eq!(why, "Not answered in time. Connections refused: 12");
+        assert_eq!(why, "Not answered in time. Refusals: 12");
         assert_eq!(
             target,
             "Last destination: example.com (93.184.216.34):443 tcp (unverified name)"

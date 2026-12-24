@@ -465,7 +465,7 @@ message BlockedProgram {
   string id = 1;
   ProcessInfo process = 2;
   Direction direction = 3;
-  // Connections refused since first_unix_ms.
+  // Refusals since first_unix_ms; a connection that retries counts each time.
   uint64 refused = 4;
   int64 first_unix_ms = 5;
   int64 last_unix_ms = 6;

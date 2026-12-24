@@ -319,7 +319,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("blocked_reason_unanswered", "Not answered in time"),
     ("blocked_reason_no_ui", "Nobody to ask"),
     ("blocked_reason_unspecified", "No rule"),
-    ("blocked_refused", "{reason}. Connections refused: {count}"),
+    ("blocked_refused", "{reason}. Refusals: {count}"),
     ("blocked_last_target", "Last destination: {target}"),
     ("blocked_last_time", "Last refused: {time}"),
     ("blocked_quiet", "Refused without asking until {time}"),

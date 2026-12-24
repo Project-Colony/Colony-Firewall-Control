@@ -358,7 +358,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("blocked_reason_unanswered", "Demande restée sans réponse"),
     ("blocked_reason_no_ui", "Personne à qui demander"),
     ("blocked_reason_unspecified", "Aucune règle"),
-    ("blocked_refused", "{reason}. Connexions refusées : {count}"),
+    ("blocked_refused", "{reason}. Refus : {count}"),
     ("blocked_last_target", "Dernière destination : {target}"),
     ("blocked_last_time", "Dernier refus : {time}"),
     ("blocked_quiet", "Refusé sans demander jusqu'au {time}"),
