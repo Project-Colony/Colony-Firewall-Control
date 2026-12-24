@@ -21,7 +21,17 @@ pub fn ui_text<'a>(content: impl text::IntoFragment<'a>) -> Text<'a> {
 
 /// [`ui_text`] in the bold weight.
 pub fn ui_text_bold<'a>(content: impl text::IntoFragment<'a>) -> Text<'a> {
-    text(content).font(colony_ui::ui_font_bold())
+    text(content).font(bold_font())
+}
+
+/// The bold weight of the interface font, or its only one. OpenDyslexic has no
+/// bold, and asked for it the text engine takes another font of the machine.
+pub fn bold_font() -> iced::Font {
+    if colony_ui::is_dyslexia_font() {
+        colony_ui::ui_font()
+    } else {
+        colony_ui::ui_font_bold()
+    }
 }
 
 /// The scaled size for a base size: shorthand for [`colony_ui::sz`].
