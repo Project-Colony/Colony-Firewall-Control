@@ -228,6 +228,75 @@ fn the_second_counts_from_the_first_frame() {
     assert!(window.app.prompts[0].armed(window.app.now_ms));
 }
 
+/// A name of 62 letters that no font has, a space after each, takes a second to
+/// draw where 951 fonts are installed. The last card was on screen until then,
+/// and a click on it answered for the next program.
+#[test]
+fn a_card_that_is_slow_to_draw_waits_its_second_once_it_is_drawn() {
+    let mut painter = painter();
+    let (mut window, _) = window(&["1", "2"]);
+    pass(&mut window, 5);
+    over(&mut window, "1");
+    // The second that started with the news of it is over.
+    window.app.prompts[0].armed_at_ms = 0;
+    redraw(&mut painter, &window);
+    window.drawn();
+    tell(&mut window, ForApp::DeadlineTick);
+    assert!(click(&mut painter, &window, Side::Allow).is_empty());
+    // Its next frames do not start it again.
+    window.app.prompts[0].armed_at_ms = 0;
+    window.follow_target();
+    window.drawn();
+    let allowed = answer(click(&mut painter, &window, Side::Allow));
+    assert_eq!(allowed, Some(("2".into(), proto::Action::Allow)));
+    // And for one that comes up after what became of an answer.
+    window.outcomes.push_back(Outcome {
+        about: "x".into(),
+        text: "x".into(),
+    });
+    over(&mut window, "2");
+    window.drawn();
+    tell(&mut window, ForApp::PromptEvent(prompt("2")));
+    window.app.prompts[0].armed_at_ms = 0;
+    window.drawn();
+    assert!(!window.app.prompts[0].armed(window.app.now_ms));
+}
+
+/// On X11 iced draws the window, right after `Screen::update`.
+#[test]
+fn on_x11_a_card_waits_its_second_from_the_update_that_shows_it() {
+    let (window, _) = window(&[]);
+    let mut screen = x11::Screen {
+        window,
+        painter: painter(),
+        open: None,
+    };
+    let mut tell = |message: Message| {
+        let _ = screen.update(message);
+        (screen.window.visible, screen.window.shown.clone())
+    };
+    let news = |prompt| Message::App(ForApp::PromptEvent(prompt));
+    let over = |id| {
+        news(proto::PromptEvent {
+            state: proto::PromptState::Resolved as i32,
+            ..prompt(id)
+        })
+    };
+    assert_eq!(tell(news(prompt("1"))), (false, None), "not opened yet");
+    let one = Some("1".to_string());
+    assert_eq!(tell(Message::Opened), (true, one.clone()));
+    assert_eq!(tell(news(prompt("2"))), (true, one));
+    let two = Some("2".to_string());
+    assert_eq!(tell(over("1")), (true, two.clone()), "in the same window");
+    let taller = proto::PromptEvent {
+        binds_to_hash: true,
+        ..prompt("3")
+    };
+    assert_eq!(tell(news(taller)), (true, two.clone()));
+    assert_eq!(tell(over("2")), (false, two), "in a window to come");
+    assert_eq!(tell(Message::Opened), (true, Some("3".into())));
+}
+
 /// A lock screen, or a screen that is off, over a card that keeps being drawn.
 #[test]
 fn a_click_on_a_card_that_was_hidden_until_now_is_refused() {
@@ -288,7 +357,7 @@ fn a_card_from_before_a_sleep_waits_its_second_again() {
     let mut painter = painter();
     let (mut window, _) = window(&["1"]);
     pass(&mut window, 2);
-    let slept = |window: &mut PromptWindow| window.awake_ms -= 3_000;
+    let slept = |window: &mut PromptWindow| window.awake_ms -= 1_100;
     // The first news after it is the click, then a tick.
     let sent = click(&mut painter, &window, Side::Allow);
     slept(&mut window);
@@ -303,6 +372,7 @@ fn a_card_from_before_a_sleep_waits_its_second_again() {
     assert!(click(&mut painter, &window, Side::Allow).is_empty());
     // Without a sleep the same click answers.
     pass(&mut window, 2);
+    window.awake_ms = app::now_ms();
     for message in sent {
         let _ = window.update(message);
     }

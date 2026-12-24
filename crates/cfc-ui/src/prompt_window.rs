@@ -39,9 +39,10 @@ const OUTCOME: Duration = Duration::from_secs(5);
 /// Between the card and the edges of the screen. On Wayland its shadow is there.
 pub const MARGIN: f32 = 16.0;
 
-/// With no message for longer than this the process did not run: the machine
-/// slept, or somebody stopped it. [`Message::Tick`] comes every second.
-const STOPPED_MS: i64 = 2_000;
+/// With no message for longer than this while a card is up, the process did not
+/// run: the machine slept, or somebody stopped it. The app's clock ticks every
+/// 400 ms then. No longer than [`HOLD`], or that second could pass unseen.
+const STOPPED_MS: i64 = app::PROMPT_ARM_MS;
 
 /// Why the window ended without being told to.
 #[derive(Debug)]
@@ -80,6 +81,8 @@ pub struct PromptWindow {
     said: Vec<String>,
     /// A frame with a card on it was drawn since the window opened.
     visible: bool,
+    /// The prompt on the last frame.
+    shown: Option<String>,
     /// Why the answer to this prompt, which still waits, did not go through.
     failure: Option<(String, String)>,
     /// To say once no card is left, oldest first.
@@ -113,6 +116,7 @@ impl PromptWindow {
             out,
             said: Vec::new(),
             visible: false,
+            shown: None,
             failure: None,
             outcomes: VecDeque::new(),
             busy_at: Instant::now(),
@@ -277,9 +281,14 @@ impl PromptWindow {
 
     /// A frame is on its way to the screen.
     pub fn drawn(&mut self) {
-        if !std::mem::replace(&mut self.visible, true) {
-            // Starting up may have taken longer than the second the buttons
-            // are held for.
+        let first = self.app.prompts.first();
+        let id = first.map(|card| card.event.prompt_id.clone());
+        let same = std::mem::replace(&mut self.visible, true) && id == self.shown;
+        self.shown = id;
+        if !same {
+            // Drawing it, or starting up, may have taken longer than the second
+            // the buttons are held for: a program can choose a name that takes
+            // that long. Until now the last card was on screen.
             self.moved();
         }
         if self.said != self.held() {
@@ -679,10 +688,10 @@ mod x11 {
     use iced::{Element, Length, Point, Size, Task};
     use std::cell::Cell;
 
-    struct Screen {
-        window: PromptWindow,
-        painter: Painter,
-        open: Option<(window::Id, Size)>,
+    pub(super) struct Screen {
+        pub(super) window: PromptWindow,
+        pub(super) painter: Painter,
+        pub(super) open: Option<(window::Id, Size)>,
     }
 
     impl Screen {
@@ -690,7 +699,7 @@ mod x11 {
             self.window.view(Length::Fill)
         }
 
-        fn update(&mut self, message: Message) -> Task<Message> {
+        pub(super) fn update(&mut self, message: Message) -> Task<Message> {
             let task = self.window.update(message);
             if self.window.is_over() {
                 return iced::exit();
@@ -703,6 +712,10 @@ mod x11 {
         fn follow(&mut self) -> Task<Message> {
             let wanted = self.painter.size(&self.window);
             if wanted == self.open.map(|(_, size)| size) {
+                if self.window.visible {
+                    // iced draws it next. Measuring it took most of the time.
+                    self.window.drawn();
+                }
                 return Task::none();
             }
             let close = self
@@ -713,6 +726,7 @@ mod x11 {
                 let (id, opened) = window::open(settings(size));
                 self.open = Some((id, size));
                 self.window.moved();
+                self.window.visible = false;
                 opened.map(|_| Message::Opened)
             });
             Task::batch([close, open])
