@@ -172,11 +172,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_row_started", "Started"),
     (
         "prompt_binding_no_hash",
-        "Image hash unavailable; persistent allow cannot be saved",
+        "File content not identified; no lasting Allow can be saved",
     ),
     (
         "prompt_binding_pinned",
-        "Allow always will pin to this binary",
+        "\"Allow this program\" will be tied to this exact file",
     ),
     ("prompt_note_user_writable", "(user-writable path)"),
     ("prompt_note_not_hashed", "(not hashed)"),

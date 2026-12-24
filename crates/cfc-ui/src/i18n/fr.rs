@@ -189,12 +189,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_row_started", "Début"),
     (
         "prompt_binding_no_hash",
-        "Empreinte du binaire indisponible ; aucune autorisation permanente ne peut être \
-         enregistrée",
+        "Contenu non identifié ; aucune autorisation durable possible",
     ),
     (
         "prompt_binding_pinned",
-        "Toujours autoriser sera lié à ce binaire",
+        "« Autoriser ce programme » sera lié à ce fichier précis",
     ),
     (
         "prompt_note_user_writable",
