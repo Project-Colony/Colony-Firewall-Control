@@ -66,11 +66,14 @@ tray itself runs from, and it leaves 30 seconds after its last card.
 
 On Wayland it is a `wlr-layer-shell` surface on the overlay layer (`layer.rs`),
 made with `smithay-client-toolkit`, which iced's clipboard already brings in;
-winit has no layer surfaces. On X11 it is an iced window with
-`override_redirect`, which no window manager places or focuses. Both use iced's
-software renderer: the first frame comes about 30 ms after the process starts and
-the whole process takes 32 MB, where the graphics card would need 200 ms and
-218 MB.
+winit has no layer surfaces. The surface always has the height of the tallest
+card, with the card at its bottom and clicks beside the card passed through.
+Were it to change height, every button would get another place on it, and a
+compositor does not tell that to a pointer at rest: the next click would land on
+another button. On X11 it is an iced window with `override_redirect`, which no
+window manager places or focuses. Both use iced's software renderer: the first
+frame comes about 30 ms after the process starts and the whole process takes
+32 MB, where the graphics card would need 200 ms and 218 MB.
 
 The tray hears from it over one pipe (`cfc_client::asking`). `held 41 42` names
 the prompts the window has, once they are drawn, at each change and every

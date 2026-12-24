@@ -3,7 +3,8 @@
 //!
 //! The window stands in a corner of the screen by its bottom edge, and the
 //! buttons are at the bottom of the card. So a card that needs a line more
-//! than another grows upward and its buttons stay where they were.
+//! than another grows upward and its buttons stay where they were. None is
+//! taller than [`tallest`].
 //!
 //! The program chooses its file's name and path, and whoever owns a domain the
 //! name of the destination. Each of them has a line of its own, is made safe
@@ -17,7 +18,7 @@ use iced::advanced::text::{Paragraph as _, Text};
 use iced::widget::{
     button, column, container, mouse_area, progress_bar, row, stack, text::Wrapping, Space,
 };
-use iced::{Alignment, Border, Element, Length, Padding, Size};
+use iced::{Alignment, Border, Color, Element, Length, Padding, Size};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
@@ -53,8 +54,12 @@ const CLOCK: f32 = 62.0;
 /// Between the edge of the destination's box and its text.
 const BOX_EDGE: f32 = 12.0;
 
-/// Longest reason of a failed answer, about four lines.
-const FAILURE_MAX_CHARS: usize = 200;
+/// The most lines of a note or of the reason of a failed answer. Our own words
+/// need no more, in the widest font either.
+const NOTE_LINES: usize = 4;
+
+/// The height of a line, in sizes of its letters.
+const LINE_HEIGHT: f32 = 1.3;
 
 /// No line has room for more characters than this. A text with more is cut
 /// before it is measured.
@@ -137,21 +142,45 @@ pub fn view(args: Args<'_>) -> Element<'_, Message> {
 /// prompt that is over: there is no card left to say it on.
 pub fn outcome<'a>(about: &str, text: &str, frame: Frame) -> Element<'a, Message> {
     let room = width() - px(2.0 * EDGE);
-    let about = fit(about, true, sz(14), room, Cut::Middle);
-    let text = format::ellipsize(text, FAILURE_MAX_CHARS);
+    let ink = Palette::TEXT_SECONDARY();
     panel(
         column![
-            line(about, true, sz(14)),
-            ui_text(text)
-                .size(sz(12))
-                .color(Palette::TEXT_SECONDARY())
-                .wrapping(Wrapping::WordOrGlyph),
+            foreign(about, true, sz(14), room, Cut::Middle, None),
+            foreign(text, false, sz(12), room, Cut::Lines, Some(ink)),
         ]
         .spacing(px(6.0))
         .padding(px(EDGE))
         .into(),
         frame,
     )
+}
+
+/// Calls `measure` with the tallest card there can be: it has every line, and
+/// its note as many as a note may have.
+pub fn tallest<T>(measure: impl FnOnce(Element<'_, Message>) -> T) -> T {
+    let event = proto::PromptEvent {
+        process: Some(proto::ProcessInfo {
+            exe: "/x".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (card, icons) = (PromptCard::new(event, 0), Icons::default());
+    measure(view(Args {
+        card: &card,
+        queue: 1,
+        status: None,
+        rules: &[],
+        icons: &icons,
+        now_ms: 0,
+        failure: Some(&["x"; NOTE_LINES].join("\n")),
+        opened: false,
+        turn: false,
+        frame: Frame {
+            square: false,
+            height: Length::Shrink,
+        },
+    }))
 }
 
 /// The window's surface. Its edge is drawn over the countdown bar, which runs
@@ -215,7 +244,7 @@ fn head<'a>(args: &Args<'a>) -> Element<'a, Message> {
         "card_wants"
     };
     let what = column![
-        line(fit(&name, true, sz(20), room, Cut::End), true, sz(20)),
+        foreign(&name, true, sz(20), room, Cut::End, None),
         whole(t(wants), false, sz(13), room).color(Palette::TEXT_SECONDARY()),
     ]
     .width(room);
@@ -283,11 +312,11 @@ fn destination<'a>(ev: &proto::PromptEvent) -> Element<'a, Message> {
         }
         None => (t("card_unknown_target").to_string(), String::new()),
     };
-    let facts = fit(&facts, false, sz(11), room, Cut::Middle);
+    let ink = theme::hint_on(theme::destination_fill());
     let text = column![
         // Whoever owns the domain chooses everything before its end.
-        line(fit(&name, true, sz(15), room, Cut::Start), true, sz(15)),
-        line(facts, false, sz(11)).color(theme::hint_on(theme::destination_fill())),
+        foreign(&name, true, sz(15), room, Cut::Start, None),
+        foreign(&facts, false, sz(11), room, Cut::Middle, Some(ink)),
     ]
     .spacing(px(2.0));
     container(
@@ -308,9 +337,8 @@ fn behind<'a>(ev: &proto::PromptEvent) -> Element<'a, Message> {
     let room = width() - px(2.0 * EDGE);
     let path = known(ev).map(|p| {
         let path = convert::display_safe(&under_home(&p.exe, std::env::home_dir().as_deref()));
-        line(fit(&path, false, sz(11), room, Cut::Middle), false, sz(11))
-            .color(theme::hint_on(Palette::BG_CARD()))
-            .into()
+        let ink = theme::hint_on(Palette::BG_CARD());
+        foreign(&path, false, sz(11), room, Cut::Middle, Some(ink))
     });
     let others = whole(&prompts::others_line(ev), false, sz(12), room);
     column![others.color(Palette::TEXT_SECONDARY())]
@@ -325,20 +353,16 @@ fn note<'a>(args: &Args<'_>) -> Element<'a, Message> {
     let ev = &args.card.event;
     let warning = args
         .failure
-        .map(|why| format::ellipsize(why, FAILURE_MAX_CHARS))
+        .map(str::to_string)
         .or_else(|| prompts::undecided_warning(ev, args.rules));
     let (text, ink) = match warning {
         Some(text) => (text, Palette::ERROR()),
         None => (what_answers_do(args), theme::hint_on(Palette::BG_CARD())),
     };
-    container(
-        ui_text(text)
-            .size(sz(11))
-            .color(ink)
-            .wrapping(Wrapping::WordOrGlyph),
-    )
-    .padding(Padding::ZERO.top(px(8.0)).bottom(px(12.0)))
-    .into()
+    let room = width() - px(2.0 * EDGE);
+    container(foreign(&text, false, sz(11), room, Cut::Lines, Some(ink)))
+        .padding(Padding::ZERO.top(px(8.0)).bottom(px(12.0)))
+        .into()
 }
 
 fn what_answers_do(args: &Args<'_>) -> String {
@@ -473,6 +497,30 @@ enum Cut {
     End,
     Start,
     Middle,
+    /// The end, after [`NOTE_LINES`] lines.
+    Lines,
+}
+
+/// A text that somebody else chose, or may have, cut as by [`fit`].
+fn foreign<'a>(
+    text: &str,
+    bold: bool,
+    size: f32,
+    room: f32,
+    cut: Cut,
+    ink: Option<Color>,
+) -> Element<'a, Message> {
+    line(fit(text, bold, size, room, cut), bold, size)
+        .wrapping(wrapping(cut))
+        .color_maybe(ink)
+        .into()
+}
+
+fn wrapping(cut: Cut) -> Wrapping {
+    match cut {
+        Cut::Lines => Wrapping::WordOrGlyph,
+        _ => Wrapping::None,
+    }
 }
 
 /// `text`, cut to `room` as it is drawn: a program may be named in letters
@@ -506,13 +554,21 @@ fn fit(text: &str, bold: bool, size: f32, room: f32, cut: Cut) -> String {
 
 fn measure_and_cut(text: &str, bold: bool, size: f32, room: f32, cut: Cut) -> String {
     let letters: Vec<char> = text.chars().collect();
-    let fits = |text: &str| text_width(text, bold, size) <= room;
-    if letters.len() <= LINE_MAX_CHARS && fits(text) {
+    let lines = match cut {
+        Cut::Lines => NOTE_LINES,
+        _ => 1,
+    };
+    let most = lines * LINE_MAX_CHARS;
+    let fits = |text: &str| {
+        let taken = text_size(text, bold, size, room, wrapping(cut));
+        taken.width <= room && taken.height < (lines as f32 + 0.5) * LINE_HEIGHT * size
+    };
+    if letters.len() <= most && fits(text) {
         return text.to_string();
     }
     let part = |kept: usize| {
         let (head, tail) = match cut {
-            Cut::End => (kept, 0),
+            Cut::End | Cut::Lines => (kept, 0),
             Cut::Start => (0, kept),
             Cut::Middle => (kept.div_ceil(2), kept / 2),
         };
@@ -521,7 +577,7 @@ fn measure_and_cut(text: &str, bold: bool, size: f32, room: f32, cut: Cut) -> St
         format!("{head}...{tail}")
     };
     // The most letters that fit. None does when `room` is not even three dots.
-    let (mut fit, mut over) = (0, letters.len().min(LINE_MAX_CHARS) + 1);
+    let (mut fit, mut over) = (0, letters.len().min(most) + 1);
     while over - fit > 1 {
         let middle = (fit + over) / 2;
         if fits(&part(middle)) {
@@ -537,15 +593,19 @@ fn measure_and_cut(text: &str, bold: bool, size: f32, room: f32, cut: Cut) -> St
 /// OpenDyslexic they get smaller letters, in a line as high as any other.
 fn whole<'a>(text: &str, bold: bool, size: f32, room: f32) -> iced::widget::Text<'a> {
     let fits = size * (room / text_width(text, bold, size)).min(1.0);
-    line(text, bold, fits).line_height(iced::Pixels(size * 1.3))
+    line(text, bold, fits).line_height(iced::Pixels(size * LINE_HEIGHT))
 }
 
 fn text_width(text: &str, bold: bool, size: f32) -> f32 {
+    text_size(text, bold, size, f32::INFINITY, Wrapping::None).width
+}
+
+fn text_size(text: &str, bold: bool, size: f32, room: f32, wrapping: Wrapping) -> Size {
     Paragraph::with_text(Text {
         content: text,
-        bounds: Size::INFINITE,
+        bounds: Size::new(room, f32::INFINITY),
         size: size.into(),
-        line_height: Default::default(),
+        line_height: LINE_HEIGHT.into(),
         font: if bold {
             theme::bold_font()
         } else {
@@ -554,9 +614,9 @@ fn text_width(text: &str, bold: bool, size: f32) -> f32 {
         align_x: Default::default(),
         align_y: iced::alignment::Vertical::Top,
         shaping: Default::default(),
-        wrapping: Wrapping::None,
+        wrapping,
     })
-    .min_width()
+    .min_bounds()
 }
 
 #[cfg(test)]
@@ -705,6 +765,7 @@ pub(crate) mod tests {
     /// Nothing leaves the card, and what changes while it is up moves nothing.
     /// Called for every language, font and text size.
     pub(crate) fn check_every_card(case: &str) {
+        let tallest = tallest(|card| crate::views::lay_out(card, width()).size().height);
         for ev in [
             alone(),
             hostile(),
@@ -718,6 +779,10 @@ pub(crate) mod tests {
                 process: None,
                 connection: None,
                 ..cannot(alone(), true, true)
+            },
+            proto::PromptEvent {
+                undecided_rule_id: "x".repeat(prompts::NAME_MAX_CHARS),
+                ..alone()
             },
         ] {
             // No line is cut by the edge of its place: `fit` cuts it before,
@@ -736,6 +801,7 @@ pub(crate) mod tests {
             for (bounds, text) in texts(&ev) {
                 let size = bounds.height / 1.3;
                 let note = size > sz(20) + 0.1 || text.contains(' ') && text.len() > 60;
+                assert!(!note || !text.ends_with("..."), "{case}: {text}");
                 if note || ours.contains(&text) || text == others {
                     continue;
                 }
@@ -779,7 +845,13 @@ pub(crate) mod tests {
             let failed = parts(&ev, &failed);
             // The last two parts are the edge drawn over the others.
             let last = |parts: &[iced::Rectangle]| height(parts) - parts[parts.len() - 3].y;
-            assert!(height(&failed) > height(&before), "{case}");
+            assert!(height(&failed) >= height(&before), "{case}");
+            // A window as tall as this holds every card, whatever the reason.
+            for part in ["x ", "\n", "\u{fdfd}", "\u{6f22}"] {
+                let failure = Some(part.repeat(300));
+                let failed = parts(&ev, &Shown { failure, ..ARMED });
+                assert!(height(&failed) <= tallest + 0.01, "{case}: {part:?}");
+            }
             assert!((last(&before) - last(&failed)).abs() < 0.1, "{case}");
         }
     }

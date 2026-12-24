@@ -99,15 +99,19 @@ fn pass(window: &mut PromptWindow, secs: i64) {
 enum Side {
     Allow,
     Block,
+    NotNow,
 }
 
-/// The middle of one of the two large buttons.
-fn button(size: Size, side: Side) -> Point {
-    let x = match side {
-        Side::Allow => 0.25,
-        Side::Block => 0.75,
+/// A place on one of the buttons, from the bottom left corner of the card.
+fn button(side: Side) -> Point {
+    let (x, up) = match side {
+        Side::Allow => (100.0, 62.0),
+        Side::Block => (300.0, 62.0),
+        // Its upper edge, close to Allow.
+        Side::NotNow => (40.0, 34.0),
     };
-    Point::new(size.width * x, size.height - 62.0 * colony_ui::font_scale())
+    let scale = colony_ui::font_scale();
+    Point::new(x * scale, -up * scale)
 }
 
 fn at(point: Point, event: mouse::Event) -> (Event, Cursor) {
@@ -117,15 +121,60 @@ fn at(point: Point, event: mouse::Event) -> (Event, Cursor) {
 fn press(painter: &mut Painter, window: &PromptWindow, side: Side) -> Vec<Message> {
     let size = painter.size(window).unwrap();
     let event = mouse::Event::ButtonPressed(mouse::Button::Left);
-    let events = vec![at(button(size, side), event)];
+    let events = vec![at(button(side), event)];
     painter.handle(window, size, events).0
 }
 
 fn release(painter: &mut Painter, window: &PromptWindow, side: Side) -> Vec<Message> {
     let size = painter.size(window).unwrap();
     let event = mouse::Event::ButtonReleased(mouse::Button::Left);
-    let events = vec![at(button(size, side), event)];
+    let events = vec![at(button(side), event)];
     painter.handle(window, size, events).0
+}
+
+/// Whoever clicks twice in the same place must not have moved the mouse to
+/// mean the same button: the pointer is told nothing when the card changes.
+#[test]
+fn a_pointer_at_rest_is_on_the_same_button_of_a_card_of_another_height() {
+    let mut painter = painter();
+    let tall = |id: &str| proto::PromptEvent {
+        binds_to_hash: true,
+        ..prompt(id)
+    };
+    for (first, next) in [(prompt("1"), tall("2")), (tall("1"), prompt("2"))] {
+        for side in [Side::Allow, Side::Block, Side::NotNow] {
+            let (mut window, _) = window(&[]);
+            tell(&mut window, ForApp::PromptEvent(first.clone()));
+            tell(&mut window, ForApp::PromptEvent(next.clone()));
+            window.drawn();
+            pass(&mut window, 2);
+            let before = painter.size(&window).unwrap();
+            let one = click(&mut painter, &window, side);
+            over(&mut window, "1");
+            assert_ne!(before, painter.size(&window).unwrap());
+            pass(&mut window, 2);
+            let other = click(&mut painter, &window, side);
+            let [(_, one), (_, other)] = [one, other].map(|sent| meant(&sent));
+            assert_eq!(one, other);
+            assert_eq!(one.2, matches!(side, Side::NotNow));
+        }
+    }
+}
+
+/// The prompt and what the one answer in `messages` does to it: the action,
+/// whether it stores a rule, and whether it is "Not now".
+fn meant(messages: &[Message]) -> (String, (proto::Action, bool, bool)) {
+    let [Message::App(ForApp::SubmitVerdict {
+        prompt_id,
+        action,
+        scope,
+        keep_quiet,
+        ..
+    })] = messages
+    else {
+        panic!("not one answer: {messages:?}");
+    };
+    (prompt_id.clone(), (*action, scope.is_some(), *keep_quiet))
 }
 
 fn click(painter: &mut Painter, window: &PromptWindow, side: Side) -> Vec<Message> {
@@ -412,17 +461,17 @@ fn a_hovered_button_is_drawn_again_and_shows_a_hand() {
         let moved = mouse::Event::CursorMoved { position: point };
         vec![at(point, moved)]
     };
-    let icon = over(Point::new(40.0, 40.0));
+    let icon = over(Point::new(40.0, 40.0 - size.height));
     let (_, changed, shape) = painter.handle(&window, size, icon);
     assert!(!changed && shape != Interaction::Pointer);
-    let allow = over(button(size, Side::Allow));
+    let allow = over(button(Side::Allow));
     let (_, changed, shape) = painter.handle(&window, size, allow.clone());
     assert!(changed && shape == Interaction::Pointer);
     painter.draw(&window, size, 1);
     let (_, changed, _) = painter.handle(&window, size, allow);
     assert!(!changed, "still the same button");
     // Straight from one button to the other.
-    let block = over(button(size, Side::Block));
+    let block = over(button(Side::Block));
     let (_, changed, _) = painter.handle(&window, size, block);
     assert!(changed);
 }

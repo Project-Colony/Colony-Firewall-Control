@@ -16,7 +16,7 @@ use cfc_client::asking::{Said, EXIT_CANNOT_SHOW, HELD_EVERY};
 use futures::{channel::mpsc, StreamExt as _};
 use iced::advanced::renderer::{Headless as _, Style};
 use iced::mouse::{Cursor, Interaction};
-use iced::{window, Color, Element, Event, Length, Size, Subscription, Task};
+use iced::{window, Color, Element, Event, Length, Size, Subscription, Task, Vector};
 use iced_runtime::futures::{subscription::into_recipes, Runtime};
 use iced_runtime::user_interface::{Cache, State, UserInterface};
 use iced_runtime::{task, Action};
@@ -292,7 +292,9 @@ impl PromptWindow {
 pub struct Painter {
     renderer: iced::Renderer,
     cache: Cache,
-    /// Where the pointer was at the last event.
+    /// Where the pointer was at the last event, from the bottom left corner of
+    /// the card. The buttons stay there when a card of another height comes,
+    /// and a pointer that does not move is told nothing.
     pub cursor: Cursor,
 }
 
@@ -309,17 +311,22 @@ impl Painter {
 
     /// The size of what `window` shows, in whole pixels; `None` for nothing.
     pub fn size(&mut self, window: &PromptWindow) -> Option<Size> {
+        (!window.is_empty()).then(|| self.measure(window.view(Length::Shrink)))
+    }
+
+    /// The height of the tallest card there can be.
+    pub fn tallest(&self) -> f32 {
+        card::tallest(|card| self.measure(card).height)
+    }
+
+    fn measure(&self, mut view: Element<'_, Message>) -> Size {
         use iced::advanced::{layout::Limits, widget::Tree};
-        if window.is_empty() {
-            return None;
-        }
-        let mut view = window.view(Length::Shrink);
         let mut tree = Tree::new(view.as_widget());
         let limits = Limits::new(Size::ZERO, Size::new(card::width(), f32::INFINITY));
         let layout = view
             .as_widget_mut()
             .layout(&mut tree, &self.renderer, &limits);
-        Some(Size::new(card::width(), layout.size().height.ceil()))
+        Size::new(card::width(), layout.size().height.ceil())
     }
 
     fn build<'a>(
@@ -331,9 +338,9 @@ impl Painter {
         UserInterface::build(window.view(Length::Fill), size, cache, &mut self.renderer)
     }
 
-    /// Hands `events` to the view, each with where the pointer was. Returns
-    /// what was pressed, whether anything looks different now, and the shape
-    /// the pointer should have.
+    /// Hands `events` to the view, each with where the pointer was (see
+    /// [`Self::cursor`]). Returns what was pressed, whether anything looks
+    /// different now, and the shape the pointer should have.
     pub fn handle(
         &mut self,
         window: &PromptWindow,
@@ -351,7 +358,7 @@ impl Painter {
             self.cursor = cursor;
             let (state, _) = ui.update(
                 &[event],
-                cursor,
+                cursor + from_top(size),
                 &mut self.renderer,
                 &mut iced::advanced::clipboard::Null,
                 &mut messages,
@@ -377,9 +384,10 @@ impl Painter {
     pub fn draw(&mut self, window: &PromptWindow, size: Size, scale: u32) -> Vec<u8> {
         let mut ui = self.build(window, size);
         let now = Event::Window(window::Event::RedrawRequested(Instant::now()));
+        let cursor = self.cursor + from_top(size);
         let _ = ui.update(
             &[now],
-            self.cursor,
+            cursor,
             &mut self.renderer,
             &mut iced::advanced::clipboard::Null,
             &mut Vec::new(),
@@ -391,7 +399,7 @@ impl Painter {
             &mut self.renderer,
             &crate::theme::iced_theme(),
             &style,
-            self.cursor,
+            cursor,
         );
         self.cache = ui.into_cache();
         let pixels = Size::new(size.width as u32 * scale, size.height as u32 * scale);
@@ -401,6 +409,12 @@ impl Painter {
         cut_corners(&mut rgba, pixels, card::RADIUS * scale as f32);
         rgba
     }
+}
+
+/// From a place on a card of this size counted from its bottom to the same
+/// place counted from its top, as iced does.
+fn from_top(size: Size) -> Vector {
+    Vector::new(0.0, size.height)
 }
 
 /// Fades out the pixels outside corners of `radius`. The renderer clips what

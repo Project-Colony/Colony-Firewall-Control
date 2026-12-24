@@ -6,6 +6,11 @@
 //! finger. It never asks for the keyboard. What the card holds and does is in
 //! [`crate::prompt_window`], which its tests drive without a display. Here
 //! only the loop, [`serve`], has a test.
+//!
+//! The surface is as tall as the tallest card, with the card at its bottom.
+//! Places on a surface count from its top, and a pointer at rest is not told
+//! that they changed: on a surface that grew with its card, the next click
+//! landed on another button than the one under the pointer.
 
 use iced::{mouse, Event, Point, Size};
 use smithay_client_toolkit as sctk;
@@ -51,12 +56,15 @@ struct Shell {
     finger: Option<i32>,
     /// `None` while there is nothing to show.
     surface: Option<LayerSurface>,
-    /// The card's size. The surface has [`MARGIN`] more on every side.
     size: Size,
+    /// The height the surface has room for. It has [`MARGIN`] more on every
+    /// side.
+    tallest: f32,
     scale: i32,
     /// The compositor accepted the surface: it may be drawn.
     configured: bool,
-    /// What the pointer did and where, since the last turn.
+    /// What the pointer did and where, since the last turn (see
+    /// [`Painter::cursor`]).
     events: Vec<(Event, mouse::Cursor)>,
     /// The surface came up or changed screens.
     moved: bool,
@@ -73,6 +81,7 @@ pub fn run(window: PromptWindow, first: iced::Task<Message>) -> Result<(), Failu
         let (globals, queue) = registry_queue_init::<Shell>(&conn)?;
         let qh = queue.handle();
         let shm = Shm::bind(&globals, &qh)?;
+        let painter = Painter::new().ok_or("no software renderer")?;
         let shell = Shell {
             registry: RegistryState::new(&globals),
             seats: SeatState::new(&globals, &qh),
@@ -81,7 +90,8 @@ pub fn run(window: PromptWindow, first: iced::Task<Message>) -> Result<(), Failu
             layers: LayerShell::bind(&globals, &qh)?,
             pool: SlotPool::new(4096, &shm)?,
             shm,
-            painter: Painter::new().ok_or("no software renderer")?,
+            tallest: painter.tallest(),
+            painter,
             pointer: None,
             touch: None,
             finger: None,
@@ -220,7 +230,7 @@ impl Shell {
         Ok(())
     }
 
-    /// Opens, resizes or closes the surface.
+    /// Opens or closes the surface, or makes room on it for another card.
     fn follow(&mut self, qh: &QueueHandle<Self>, window: &PromptWindow) -> Result<(), Error> {
         let Some(size) = self.painter.size(window) else {
             self.surface = None;
@@ -234,8 +244,14 @@ impl Shell {
         if self.surface.is_some() && size == self.size {
             return Ok(());
         }
+        if size.height > self.tallest {
+            // A notification can still ask.
+            return Err("a card taller than its surface".into());
+        }
         self.size = size;
         self.redraw = true;
+        let margin = MARGIN as i32;
+        let (width, height) = (size.width as i32, size.height as i32);
         let surface = self.surface.get_or_insert_with(|| {
             self.scale = 1;
             // No screen named: the compositor takes the one in use.
@@ -248,18 +264,18 @@ impl Shell {
             );
             layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            let height = self.tallest as i32;
+            layer.set_size((width + 2 * margin) as u32, (height + 2 * margin) as u32);
             layer
         });
-        let (width, height) = (size.width as i32, size.height as i32);
-        let margin = MARGIN as i32;
-        surface.set_size((width + 2 * margin) as u32, (height + 2 * margin) as u32);
-        // A click on the shadow goes to what is under it.
+        // A click beside the card goes to what is under the surface.
         let card = Region::new(&self.compositor)?;
-        card.add(margin, margin, width, height);
+        let above = self.tallest as i32 - height;
+        card.add(margin, margin + above, width, height);
         surface.set_input_region(Some(card.wl_region()));
         if !self.configured {
-            // The compositor answers before anything may be drawn. Later
-            // sizes go with the frame that has them.
+            // The compositor answers before anything may be drawn. Another
+            // card's region goes with the frame that shows it.
             surface.commit();
         }
         Ok(())
@@ -278,12 +294,15 @@ impl Shell {
         );
         let margin = MARGIN as u32 * scale as u32;
         let rgba = with_shadow(&card, pixels, margin, RADIUS * scale as f32);
+        let above = (self.tallest - self.size.height) as i32 * scale;
         let (width, height) = (
             (pixels.width + 2 * margin) as i32,
-            (pixels.height + 2 * margin) as i32,
+            (pixels.height + 2 * margin) as i32 + above,
         );
         let format = wl_shm::Format::Argb8888;
         let (buffer, canvas) = self.pool.create_buffer(width, height, width * 4, format)?;
+        let (empty, canvas) = canvas.split_at_mut((above * width * 4) as usize);
+        empty.fill(0);
         // That format is little-endian: blue first.
         let (to, from) = (canvas.as_chunks_mut().0, rgba.as_chunks().0);
         for (to, [red, green, blue, alpha]) in to.iter_mut().zip(from) {
@@ -302,7 +321,7 @@ impl Shell {
     }
 
     fn pointer_at(&mut self, (x, y): (f64, f64), event: Option<mouse::Event>) {
-        let position = Point::new(x as f32 - MARGIN, y as f32 - MARGIN);
+        let position = Point::new(x as f32 - MARGIN, y as f32 - MARGIN - self.tallest);
         let event = event.unwrap_or(mouse::Event::CursorMoved { position });
         self.events
             .push((Event::Mouse(event), mouse::Cursor::Available(position)));
@@ -396,14 +415,15 @@ impl TouchHandler for Shell {
         }
         // Where it was last: a finger that left has no place of its own.
         let release = mouse::Event::ButtonReleased(mouse::Button::Left);
-        let left = mouse::Event::CursorLeft;
         let last = self
             .events
             .last()
             .map_or_else(|| self.painter.cursor, |(_, at)| *at);
         self.events.push((Event::Mouse(release), last));
-        self.events
-            .push((Event::Mouse(left), mouse::Cursor::Unavailable));
+        self.events.push((
+            Event::Mouse(mouse::Event::CursorLeft),
+            mouse::Cursor::Unavailable,
+        ));
     }
 
     fn motion(
