@@ -340,7 +340,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("editor_name", "Name"),
     (
         "editor_name_from_daemon",
-        "Name (set by the daemon; rename it later from the list)",
+        "The rule will be named \"{name}\"; you can rename it from the list later.",
     ),
     ("editor_action", "Action"),
     ("editor_duration", "Duration"),
@@ -349,6 +349,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "editor_answers_prompt",
         "Save also answers the waiting connection with this action, if this rule covers it. \
          If it does not, the connection stays on its card.",
+    ),
+    (
+        "editor_answers_program",
+        "Save applies this rule to every connection of this program that waits. Those it does \
+         not cover become a new prompt. If it does not cover the connection shown, the prompt \
+         stays on its card.",
     ),
     (
         "editor_answers_once",
@@ -389,6 +395,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "editor_dst_net",
         "Destination IP / CIDR (/32 for IPv4, /128 for IPv6 endpoint)",
     ),
+    ("editor_use_shown_address", "Use the address shown"),
     ("editor_dst_port", "Destination port"),
     (
         "editor_carried",

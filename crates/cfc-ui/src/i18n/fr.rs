@@ -383,7 +383,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("editor_name", "Nom"),
     (
         "editor_name_from_daemon",
-        "Nom (donné par le démon ; renommez la règle plus tard depuis la liste)",
+        "La règle s'appellera « {name} » ; vous pourrez la renommer ensuite depuis la liste.",
     ),
     ("editor_action", "Action"),
     ("editor_duration", "Durée"),
@@ -392,6 +392,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "editor_answers_prompt",
         "Enregistrer répond aussi à la connexion en attente avec cette action, si cette règle \
          la couvre. Sinon, la connexion reste sur sa carte.",
+    ),
+    (
+        "editor_answers_program",
+        "Enregistrer applique cette règle à toutes les connexions en attente de ce programme. \
+         Celles qu'elle ne couvre pas feront l'objet d'une nouvelle demande. Si elle ne couvre \
+         pas la connexion affichée, la demande reste sur sa carte.",
     ),
     (
         "editor_answers_once",
@@ -435,6 +441,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "editor_dst_net",
         "IP / CIDR de destination (/32 pour une adresse IPv4, /128 pour une adresse IPv6)",
     ),
+    ("editor_use_shown_address", "Utiliser l'adresse affichée"),
     ("editor_dst_port", "Port de destination"),
     (
         "editor_carried",

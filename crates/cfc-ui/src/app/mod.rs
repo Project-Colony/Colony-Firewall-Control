@@ -790,6 +790,7 @@ impl App {
                     let id = ed.prompt_id.as_ref()?;
                     self.prompts.iter().find(|c| c.event.prompt_id == *id)
                 }),
+                status: self.status.as_ref(),
                 sort: self.rules_sort,
                 pending_delete: self.pending_delete.as_ref(),
                 now_ms: self.now_ms,

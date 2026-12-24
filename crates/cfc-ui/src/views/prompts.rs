@@ -147,7 +147,7 @@ fn remote_row(host: &str, verified: bool, ip: &str, port: u32) -> DetailRow {
 }
 
 /// The "Remote" row of the connection a prompt shows.
-fn shown_remote(ev: &proto::PromptEvent) -> Option<DetailRow> {
+pub fn shown_remote(ev: &proto::PromptEvent) -> Option<DetailRow> {
     let c = ev.connection.as_ref()?;
     let row = remote_row(&c.dst_host, c.dst_host_verified, &c.dst_ip, c.dst_port);
     (!row.value.is_empty()).then_some(row)
@@ -825,7 +825,7 @@ fn choice_button<'a>(
     .into()
 }
 
-fn countdown_row<'a>(
+pub fn countdown_row<'a>(
     card: &PromptCard,
     status: Option<&proto::StatusResponse>,
     now_ms: i64,

@@ -46,10 +46,14 @@ programs tab when they may have moved: a card or a listed program went away, or
 a line of the status log or a banner came or went. The form that Customize
 opens ignores Save and Enter for its first second.
 
-A rule saved from a prompt's editor is named `user prompt <id>` by the
-daemon, so the name field is read-only there; rename the rule from the Rules
-tab afterwards. The Rules tab shows at most 200 rows (busiest first by
-default) and says how many matched; the search box reaches the rest, and
+The Customize form shows the connection of the card and the time left to
+answer. It starts with a rule for the program on that port, whatever the
+address; "Use the address shown" limits the rule to the address of that
+connection. The daemon names a rule saved there `user prompt <id>`, so the form
+has no name field; rename the rule from the Rules tab afterwards.
+
+The Rules tab shows at most 200 rows (busiest first by default) and says how
+many matched; the search box reaches the rest, and
 `cfc rules list` lists them all. The editor will not change the program of a
 rule pinned to a sha256: add a new rule (`cfc rules add --exe ... --pin-hash`,
 or the app) and delete the old one. A stored protocol or action the editor
