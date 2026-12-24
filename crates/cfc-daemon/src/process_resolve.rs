@@ -1616,6 +1616,11 @@ mod tests {
         let budget = Instant::now() + Duration::from_secs(2);
         let owner = pid_owning_inode(inode, Some(std::process::id()), budget).unwrap();
         let generation = (owner.pid, owner.starttime);
+        // The memo counts from the start of a read. The first one in a process
+        // fills the caches under it, and on a busy machine that alone can take
+        // longer than the memo lasts.
+        owner.resolve();
+        IDENTITY_MEMO.lock().remove(&generation);
         let first = owner.resolve();
         assert!(first.exe_is_known());
         let (key, _) = IDENTITY_MEMO
