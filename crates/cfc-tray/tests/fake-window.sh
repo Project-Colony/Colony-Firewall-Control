@@ -29,6 +29,10 @@ dies-once)
     }
     hold 1
     ;;
+hangs-up)
+    echo "held 1"
+    exec sleep 60
+    ;;
 # Its last prompt was over; a new one crossed its exit.
 leaves-once)
     [ "$(wc -l <"$here/starts")" -gt 1 ] || exit 0

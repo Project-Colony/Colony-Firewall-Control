@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 /// How long the window may go without naming an open prompt.
 pub const TAKE: Duration = Duration::from_secs(3);
 
+/// How long the window may stay with no prompt open and without a word. It
+/// leaves by itself after 30 s; one that hangs keeps its last card on the
+/// screen, above everything.
+const IDLE: Duration = Duration::from_secs(40);
+
 /// How often [`Asking::tick`] looks.
 pub const TICK: Duration = Duration::from_millis(500);
 
@@ -58,6 +63,8 @@ pub struct Asking {
     /// Its process is alive.
     window: bool,
     killed: bool,
+    /// It was told to leave.
+    closing: bool,
     /// Whether a notification can be answered: a server runs and draws
     /// buttons. The main loop keeps it up to date.
     pub bubbles_work: bool,
@@ -65,6 +72,9 @@ pub struct Asking {
     bubbles: bool,
     open: Vec<Open>,
     ticked: Option<Instant>,
+    /// The first tick with no prompt open since the window last had one or said
+    /// something.
+    idle: Option<Instant>,
 }
 
 impl Asking {
@@ -74,10 +84,12 @@ impl Asking {
             failures: 0,
             window: false,
             killed: false,
+            closing: false,
             bubbles_work: true,
             bubbles: false,
             open: Vec::new(),
             ticked: None,
+            idle: None,
         }
     }
 
@@ -87,11 +99,12 @@ impl Asking {
 
     /// Whether [`Self::tick`] has something to look at.
     pub fn watches(&self) -> bool {
-        self.window && !self.killed && !self.open.is_empty()
+        self.window && !self.killed
     }
 
     /// A prompt that is open, new or sent again with other numbers.
     pub fn opened(&mut self, event: &PromptEvent, now: Instant) -> Vec<Do> {
+        self.idle = None;
         let known = self
             .open
             .iter_mut()
@@ -118,6 +131,7 @@ impl Asking {
 
     /// The window named these prompts.
     pub fn held(&mut self, ids: &[String], now: Instant) {
+        self.idle = None;
         for open in &mut self.open {
             if ids.contains(&open.event.prompt_id) {
                 open.asked = now;
@@ -130,18 +144,26 @@ impl Asking {
         // After a stall of ours the window's lines may still be unread.
         let on_time = |last: Instant| now.duration_since(last) < 2 * TICK;
         let on_time = self.ticked.replace(now).is_some_and(on_time);
-        let late = |open: &Open| now.duration_since(open.asked) > TAKE;
-        if !on_time || !self.watches() || !self.open.iter().any(late) {
+        if !on_time || !self.watches() {
             return Vec::new();
         }
-        self.killed = true;
-        vec![Do::Kill]
+        let since = |at: Instant| now.duration_since(at);
+        let late = if self.open.is_empty() {
+            let stay = if self.closing { TAKE } else { IDLE };
+            since(*self.idle.get_or_insert(now)) > stay
+        } else {
+            self.open.iter().any(|open| since(open.asked) > TAKE)
+        };
+        self.killed = late;
+        late.then_some(Do::Kill).into_iter().collect()
     }
 
     /// The window's process is gone. The only place where the notifications
     /// take over, so they never ask beside a window.
     pub fn ended(&mut self, end: End) -> Vec<Do> {
         self.window = false;
+        self.closing = false;
+        self.idle = None;
         let failed = std::mem::take(&mut self.killed) || end == End::Failed;
         if failed || !self.open.is_empty() {
             self.failures += 1;
@@ -162,6 +184,7 @@ impl Asking {
     pub fn disconnected(&mut self) -> Vec<Do> {
         self.open.clear();
         self.bubbles = false;
+        self.closing = self.window;
         self.window.then_some(Do::Close).into_iter().collect()
     }
 
@@ -258,6 +281,46 @@ mod tests {
         // The third in a row: the main loop stops asking (see `app::run`).
         asking.ended(End::Failed);
         assert!(!asking.usable());
+    }
+
+    /// Its last prompt was answered in the app, or the daemon restarted.
+    #[test]
+    fn a_window_that_hangs_with_nothing_to_ask_is_ended_too() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        // Returns when the window is killed, looked at every half second.
+        let killed = |asking: &mut Asking, from: u64| {
+            let ticks = (from..from + 60_000).step_by(500);
+            let mut kills = ticks.filter(|ms| !asking.tick(after(*ms)).is_empty());
+            let first = kills.next().map(|ms| ms - from);
+            assert_eq!(kills.next(), None, "once");
+            first
+        };
+        let up = || {
+            let mut asking = Asking::new(true);
+            asking.opened(&prompt("1"), start);
+            asking.held(&["1".into()], start);
+            asking
+        };
+        let mut asking = up();
+        assert_eq!(asking.disconnected(), [Do::Close]);
+        assert_eq!(killed(&mut asking, 0), Some(4_000));
+        assert_eq!(asking.ended(End::Failed), []);
+
+        let mut asking = up();
+        asking.over("1");
+        for ms in (0..30_000).step_by(500) {
+            assert_eq!(asking.tick(after(ms)), []);
+        }
+        // It still says how an answer went, or a prompt came and went.
+        asking.held(&[], after(30_000));
+        assert_eq!(killed(&mut asking, 30_000), Some(40_500));
+
+        let mut asking = up();
+        asking.over("1");
+        asking.tick(after(0));
+        assert_eq!(asking.ended(End::Left), [], "it left by itself");
+        assert_eq!(killed(&mut asking, 500), None);
     }
 
     /// A binary that leaves at once, prompt or not, must not be started

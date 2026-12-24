@@ -343,6 +343,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_window_that_hangs_as_the_daemon_goes_does_not_stay() {
+        let Some(mut desk) = Desk::with("hangs-up").await else {
+            return;
+        };
+        desk.asker.on_prompt(&prompt("1", 1));
+        assert_eq!(desk.run(Duration::from_millis(500)).await, []);
+        desk.asker.on_disconnect();
+        assert_eq!(desk.run(LONG_ENOUGH).await, [Watched::WindowEnded]);
+        assert_eq!(desk.bubbles(), []);
+    }
+
+    #[tokio::test]
     async fn details_opens_the_app_and_a_lost_daemon_closes_the_window() {
         let Some(mut desk) = Desk::with("opens").await else {
             return;
