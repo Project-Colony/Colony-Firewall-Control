@@ -526,8 +526,8 @@ pub fn verdict_for(choice: PromptAction, ev: &proto::PromptEvent) -> Option<Verd
     })
 }
 
-/// Scope matching just the executable.
-fn exe_scope(ev: &proto::PromptEvent) -> Option<proto::RuleScope> {
+/// Scope matching just the executable, or `None` when it is unknown.
+pub fn exe_scope(ev: &proto::PromptEvent) -> Option<proto::RuleScope> {
     let p = ev.process.as_ref()?;
     if !cfc_client::convert::exe_is_rule_scopable(&p.exe) {
         return None;

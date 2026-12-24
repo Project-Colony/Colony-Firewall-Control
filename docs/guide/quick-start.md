@@ -22,7 +22,7 @@ lasting Allow can be stored then; Customize opens on "This connection only" for
 the same reason. An answer for one connection covers that process and that
 destination; the program's other connections are asked about next. When the
 daemon cannot tell which program asks, the prompt and "Block for now" are about
-one destination.
+one destination, and Customize opens on a rule for its address and port.
 
 A prompt nobody answers in time ends in a refusal under every profile, and the
 program is then refused without a new prompt for a minute, or for the whole 10

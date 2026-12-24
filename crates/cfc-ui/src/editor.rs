@@ -230,8 +230,10 @@ impl RuleEditor {
                 .map(|p| p.sha256.clone())
                 .unwrap_or_default();
         }
-        if ev.cannot_allow_program {
-            // The form opens on Allow, and the daemon stores no lasting one.
+        if ev.cannot_allow_program && !editor.exe.is_empty() {
+            // The form opens on Allow, and the daemon stores no lasting one
+            // for this path. Without a path the rule is on the address, which
+            // it does store.
             editor.duration = proto::Duration::Once;
         }
         editor
@@ -913,6 +915,28 @@ pub(crate) mod tests {
             undecided_rule_id: String::new(),
             ..Default::default()
         }
+    }
+
+    /// Customize is the only way to a lasting answer for a program nobody
+    /// could name, and it opened with the prepared rule hidden.
+    #[test]
+    fn customizing_an_unknown_program_opens_on_a_rule_for_the_address() {
+        let mut event = prompt_event();
+        event.cannot_allow_program = true;
+        event.cannot_block_program = true;
+        for exe in ["", cfc_core::UNKNOWN_EXE] {
+            event.process.as_mut().unwrap().exe = exe.into();
+            let editor = RuleEditor::from_prompt(&event);
+            assert_eq!(editor.duration, proto::Duration::Always);
+            let scope = build_rule_from_editor(&editor).unwrap().scope.unwrap();
+            assert_eq!(scope.dst_net, "93.184.216.34/32");
+            assert_eq!((scope.exe_path.as_str(), scope.dst_port), ("", 443));
+            assert!(scope_covers_prompt(&scope, &event));
+        }
+        // A path that is not UTF-8 arrives altered: a rule on it never fires.
+        event.process.as_mut().unwrap().exe = "/opt/\u{fffd}app".into();
+        let editor = RuleEditor::from_prompt(&event);
+        assert_eq!(editor.duration, proto::Duration::Once);
     }
 
     #[test]

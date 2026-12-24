@@ -478,8 +478,10 @@ fn editor_view<'a>(
     .wrap();
 
     // Why the form does not open on a lasting Allow, and why Save refuses one.
+    // Not for an unknown program: a rule on its address can be saved.
     let missing: Element<'_, Message> = match prompt
         .filter(|_| ed.grouped_prompt && ed.action == proto::Action::Allow)
+        .filter(|card| prompts::exe_scope(&card.event).is_some())
         .and_then(|card| prompts::missing_answer(&card.event, true))
     {
         Some(why) => ui_text(why).size(sz(11)).color(Palette::ERROR()).into(),
@@ -844,6 +846,35 @@ mod tests {
                 assert!(bounds.x + bounds.width <= end, "{width}");
             }
         }
+    }
+
+    /// A rule on the address can be stored for a program nobody could name,
+    /// so the form must not say that nothing can.
+    #[test]
+    fn only_a_known_program_is_said_to_have_no_lasting_answer() {
+        let says_why = |exe: &str| {
+            let mut event = proto::PromptEvent {
+                cannot_allow_program: true,
+                cannot_block_program: true,
+                ..crate::editor::tests::prompt_event()
+            };
+            event.process.as_mut().unwrap().exe = exe.into();
+            let mut ed = RuleEditor {
+                grouped_prompt: true,
+                ..RuleEditor::from_prompt(&event)
+            };
+            let card = PromptCard::new(event, 0);
+            let height = |ed: &RuleEditor| {
+                let form = editor_view(ed, Some(&card), None, 0);
+                crate::views::lay_out(form, 760.0).size().height
+            };
+            let allow = height(&ed);
+            ed.action = proto::Action::Deny;
+            height(&ed) < allow
+        };
+        assert!(!says_why(""));
+        assert!(!says_why(cfc_core::UNKNOWN_EXE));
+        assert!(says_why("/opt/\u{fffd}app"));
     }
 
     const fn by(key: SortKey, desc: bool) -> RuleSort {
