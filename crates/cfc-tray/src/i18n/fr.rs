@@ -100,8 +100,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "notify_no_hash",
-        "Empreinte du binaire indisponible ; aucune autorisation permanente ne peut être \
-         enregistrée",
+        "Contenu du fichier non identifié ; aucune autorisation durable ne peut être enregistrée",
     ),
     (
         "notify_undecided",

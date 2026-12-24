@@ -95,7 +95,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "notify_no_hash",
-        "Image hash unavailable; persistent allow cannot be saved",
+        "File content not identified; no lasting Allow can be saved",
     ),
     (
         "notify_undecided",
