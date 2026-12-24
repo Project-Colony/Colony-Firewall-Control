@@ -60,14 +60,17 @@ pub fn view<'a>(
     .extend(blocked.map(|count| nav_entry(&typo, t("tab_blocked"), Tab::Blocked, tab, count)))
     .spacing(2);
 
+    // Not the kit's `nav_hint`, the faintest text of each theme: with a prompt
+    // open, only these lines say what the keys do.
+    let hint = |text: &'static str| ui_text(text).size(typo.sz(10)).color(theme::sidebar_hint());
     let hints = column![
-        widgets::nav_hint(&typo, t(switch_hint)),
-        widgets::nav_hint(&typo, t("hint_keys_title")),
-        widgets::nav_hint(&typo, t("hint_allow_once")),
-        widgets::nav_hint(&typo, t(block_hint)),
-        widgets::nav_hint(&typo, t("hint_allow_program")),
-        widgets::nav_hint(&typo, t("hint_block_program")),
-        widgets::nav_hint(&typo, &format!("v{}", env!("CARGO_PKG_VERSION"))),
+        hint(t(switch_hint)),
+        hint(t("hint_keys_title")),
+        hint(t("hint_allow_once")),
+        hint(t(block_hint)),
+        hint(t("hint_allow_program")),
+        hint(t("hint_block_program")),
+        hint(concat!("v", env!("CARGO_PKG_VERSION"))),
     ]
     .spacing(1);
 

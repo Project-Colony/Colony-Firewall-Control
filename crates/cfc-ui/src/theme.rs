@@ -6,7 +6,7 @@
 //! sizes from [`colony_ui::sz`] (both text-size preferences), so a theme or
 //! scale change redraws everything with no restart.
 
-use colony_ui::{contrast_on, Palette};
+use colony_ui::{contrast_on, contrast_ratio, Palette};
 use iced::widget::{button, container, progress_bar, text, Text};
 use iced::{Background, Border, Color, Length, Shadow, Theme, Vector};
 
@@ -49,6 +49,20 @@ pub fn iced_theme() -> Theme {
             danger: Palette::ERROR(),
         },
     )
+}
+
+/// The quietest text colour of the theme that can be read on the sidebar at a
+/// small size: 4.5 to 1, the WCAG minimum. A few themes have none.
+pub fn sidebar_hint() -> Color {
+    let page = Palette::BG_SIDEBAR();
+    [
+        Palette::TEXT_MUTED(),
+        Palette::TEXT_SECONDARY(),
+        Palette::TEXT_PRIMARY(),
+    ]
+    .into_iter()
+    .find(|ink| contrast_ratio(*ink, page) >= 4.5)
+    .unwrap_or_else(|| contrast_on(page))
 }
 
 /// A colour at `alpha`, for tints laid over the page.
@@ -339,6 +353,19 @@ mod tests {
         for (i, (a, b)) in parchment.2.iter().zip(&gruvbox.2).enumerate() {
             assert_ne!(a, b, "progress style #{i} ignores the theme");
         }
+    }
+
+    #[test]
+    fn the_sidebar_hints_can_be_read_in_every_theme() {
+        let _lock = theme_lock();
+        for family in colony_ui::THEME_FAMILIES {
+            for variant in family.variants {
+                colony_ui::set_active_theme(family.key, variant.key);
+                let ratio = contrast_ratio(sidebar_hint(), Palette::BG_SIDEBAR());
+                assert!(ratio >= 4.5, "{}/{}: {ratio}", family.key, variant.key);
+            }
+        }
+        colony_ui::set_active_theme("parchment", "light");
     }
 
     /// Badge text is picked for its fill, not fixed to white: white on a
