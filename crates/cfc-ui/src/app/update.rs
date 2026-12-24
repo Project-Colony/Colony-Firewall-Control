@@ -5,12 +5,14 @@ use iced::{keyboard, Task};
 use tracing::info;
 
 use super::{
-    asks_for_admin, delete_rule, fetch_rules, fetch_status, now_ms, prompt_label, raise_window,
-    set_paused, should_raise, submit_verdict, upsert_rule, App, DaemonState, KeyPress, Message,
-    PromptCard, Tab, CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS, RULES_REFRESH_EVERY_TICKS,
-    STATUS_FAILURES_BEFORE_DEAD,
+    asks_for_admin, decide_blocked, delete_rule, fetch_blocked, fetch_rules, fetch_status, now_ms,
+    prompt_label, raise_window, set_paused, should_raise, submit_verdict, upsert_rule, App,
+    DaemonState, KeyPress, Message, PromptCard, Tab, CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS,
+    RULES_REFRESH_EVERY_TICKS, STATUS_FAILURES_BEFORE_DEAD,
 };
-use crate::editor::{build_rule_from_editor, scope_covers_prompt, toggled_rule, RuleEditor};
+use crate::editor::{
+    build_rule_from_editor, prompt_answer, scope_covers_prompt, toggled_rule, RuleEditor,
+};
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::views::{self, prompts::PromptAction};
@@ -22,6 +24,11 @@ impl App {
             Message::TabSelected(tab) => {
                 self.tab = tab;
                 self.prefs_open = false;
+                if tab == Tab::Blocked && self.connected() {
+                    // Read again, in the daemon's order.
+                    self.blocked = None;
+                    return self.fetch_blocked_task();
+                }
                 Task::none()
             }
             Message::Reconnect => {
@@ -32,7 +39,7 @@ impl App {
                 self.now_ms = now_ms();
                 self.pause_shown_at_ms = self.now_ms;
                 self.daemon = DaemonState::Connected;
-                self.status = Some(data.status);
+                self.set_status(data.status);
                 self.rules = data.rules;
                 self.status_failures = 0;
                 self.retry_attempts = 0;
@@ -92,7 +99,7 @@ impl App {
                 if self.status.as_ref().is_some_and(|old| old.paused) && !s.paused {
                     self.pause_shown_at_ms = self.now_ms;
                 }
-                self.status = Some(s);
+                self.set_status(s);
                 self.status_failures = 0;
                 self.stream_trouble = false;
                 Task::none()
@@ -122,6 +129,9 @@ impl App {
                         fetch_rules(self.socket_path.clone()),
                         Message::RulesLoaded,
                     ));
+                }
+                if self.tab == Tab::Blocked {
+                    tasks.push(self.fetch_blocked_task());
                 }
                 Task::batch(tasks)
             }
@@ -161,18 +171,41 @@ impl App {
                 info!("live stream interrupted: {e}");
                 Task::none()
             }
+            Message::PromptStreamConnected => {
+                self.stream_trouble = false;
+                // A card kept from before the gap may be about a prompt that
+                // ended during it, and nothing will say so any more.
+                let edited = self.editor.as_ref().and_then(|ed| ed.prompt_id.clone());
+                self.retire_cards(|card| {
+                    card.submitting || edited.as_ref() == Some(&card.event.prompt_id)
+                });
+                self.sync_key_target();
+                Task::none()
+            }
             Message::PromptEvent(ev) => {
                 // No desktop notification here: the tray owns prompt
                 // notifications now - two bubbles per prompt would train
                 // users to ignore them. The GUI shows its card either way.
                 self.stream_trouble = false;
-                // A new stream replays every prompt still pending, and a
-                // reconnect after a failed status poll keeps the old cards.
-                if self
+                if ev.state() == proto::PromptState::Resolved {
+                    self.prompt_resolved(&ev.prompt_id);
+                    return Task::none();
+                }
+                // In place: the shown connection and program never change, so
+                // neither does what a button means. The same prompt may also
+                // come again as it was, when the daemon resends the open ones.
+                if let Some(card) = self
                     .prompts
-                    .iter()
-                    .any(|card| card.event.prompt_id == ev.prompt_id)
+                    .iter_mut()
+                    .find(|card| card.event.prompt_id == ev.prompt_id)
                 {
+                    if ev.revision > card.event.revision {
+                        card.event = ev;
+                    }
+                    return Task::none();
+                }
+                // Late news about a card answered or expired here.
+                if ev.state() == proto::PromptState::Updated {
                     return Task::none();
                 }
                 // The arming deadline is measured from now, not from the
@@ -205,12 +238,27 @@ impl App {
                 info!("prompt stream interrupted: {e}");
                 Task::none()
             }
+            Message::TogglePromptDetails(prompt_id) => {
+                if let Some(card) = self
+                    .prompts
+                    .iter_mut()
+                    .find(|p| p.event.prompt_id == prompt_id)
+                {
+                    card.details_open = !card.details_open;
+                }
+                Task::none()
+            }
             Message::CustomizePromptRule(prompt_id) => {
-                let Some(card) = self.prompts.iter().find(|p| p.event.prompt_id == prompt_id)
+                let Some(card) = self
+                    .prompts
+                    .iter()
+                    .find(|p| p.event.prompt_id == prompt_id && p.answerable())
                 else {
                     return Task::none();
                 };
-                self.editor = Some(RuleEditor::from_prompt(&card.event));
+                let mut editor = RuleEditor::from_prompt(&card.event);
+                editor.grouped_prompt = self.groups_prompts();
+                self.editor = Some(editor);
                 self.tab = Tab::Rules;
                 Task::none()
             }
@@ -219,21 +267,30 @@ impl App {
                 action,
                 scope,
                 duration,
+                keep_quiet,
             } => {
                 // One verdict per card at a time. The card stays, disabled,
                 // until the daemon confirms (see `settle_card`).
                 let Some(card) = self
                     .prompts
                     .iter_mut()
-                    .find(|p| p.event.prompt_id == prompt_id && !p.submitting)
+                    .find(|p| p.event.prompt_id == prompt_id && p.answerable())
                 else {
                     return Task::none();
                 };
                 card.submitting = true;
                 self.sync_key_target();
                 let socket = self.socket_path.clone();
+                let request = proto::VerdictRequest {
+                    prompt_id,
+                    action: action as i32,
+                    duration: duration as i32,
+                    persist_scope: scope,
+                    duration_seconds: 0,
+                    keep_quiet,
+                };
                 Task::perform(
-                    submit_verdict(socket, prompt_id, action, scope, duration, false),
+                    submit_verdict(socket, request, false),
                     Message::VerdictSubmitted,
                 )
             }
@@ -266,11 +323,10 @@ impl App {
             }
             Message::VerdictSubmitted(Err(failure)) => {
                 self.note_denial(&failure.message);
-                self.settle_card(&failure.prompt_id, failure.applied);
-                let key = if failure.applied {
-                    "log_verdict_failed"
-                } else {
+                let key = if self.settle_card(&failure.prompt_id, failure.applied) {
                     "log_verdict_failed_pending"
+                } else {
+                    "log_verdict_failed"
                 };
                 self.log
                     .error(t_fmt(key, &[("error", &failure.message)]), self.now_ms);
@@ -419,12 +475,10 @@ impl App {
                 }
                 Task::none()
             }
-            Message::EditorDuration(d) => {
+            Message::EditorDuration(d, seconds) => {
                 if let Some(ed) = &mut self.editor {
                     ed.duration = d;
-                    if d != proto::Duration::Seconds {
-                        ed.duration_seconds = 0;
-                    }
+                    ed.duration_seconds = seconds;
                 }
                 Task::none()
             }
@@ -459,7 +513,9 @@ impl App {
                 Task::none()
             }
             Message::SaveRule => {
-                // The prompt may have expired since the last tick.
+                // The prompt may have expired since the last tick, or ended
+                // while the editor was open on it: Save then stores a rule.
+                self.retire_cards(|card| !card.resolved || card.submitting);
                 self.detach_orphaned_editor();
                 let Some(editor) = &mut self.editor else {
                     return Task::none();
@@ -469,23 +525,28 @@ impl App {
                 }
                 self.saves_sent = self.saves_sent.wrapping_add(1);
                 let save = self.saves_sent;
-                match build_rule_from_editor(editor) {
+                // An answer without a rule: the scope fields say nothing.
+                let once = editor.prompt_id.is_some() && editor.duration == proto::Duration::Once;
+                let built = if once {
+                    Ok(proto::RuleInfo::default())
+                } else {
+                    build_rule_from_editor(editor)
+                };
+                match built {
                     Ok(rule) => {
                         editor.validation = None;
                         // Said only once a request is on its way.
                         let admin_line = asks_for_admin(&rule).then(|| t("log_waiting_for_admin"));
                         let socket = self.socket_path.clone();
                         if let Some(prompt_id) = editor.prompt_id.clone() {
-                            let action = editor.action;
-                            let duration = editor.duration;
-                            let scope = rule.scope;
+                            let request = prompt_answer(editor, prompt_id.clone(), rule.scope);
                             // Held, not dropped, until the daemon answers:
                             // a dropped card closed this editor on the next
                             // tick and took a failed save's banner with it.
                             let Some(card) = self
                                 .prompts
                                 .iter_mut()
-                                .find(|c| c.event.prompt_id == prompt_id && !c.submitting)
+                                .find(|c| c.event.prompt_id == prompt_id && c.answerable())
                             else {
                                 return Task::none();
                             };
@@ -494,10 +555,8 @@ impl App {
                             // when the rule covers that flow. An Allow
                             // narrowed to the LAN must not let the prompted
                             // connection to the internet out.
-                            if !scope
-                                .as_ref()
-                                .is_some_and(|s| scope_covers_prompt(s, &card.event))
-                            {
+                            let covered = |s| scope_covers_prompt(s, &card.event);
+                            if !once && !request.persist_scope.as_ref().is_some_and(covered) {
                                 editor.prompt_id = None;
                                 let line = t_fmt(
                                     "editor_rule_misses_prompt",
@@ -513,10 +572,9 @@ impl App {
                             if let Some(line) = admin_line {
                                 self.log.info(line, self.now_ms);
                             }
-                            Task::perform(
-                                submit_verdict(socket, prompt_id, action, scope, duration, true),
-                                move |result| Message::PromptRuleSaved(save, result),
-                            )
+                            Task::perform(submit_verdict(socket, request, !once), move |result| {
+                                Message::PromptRuleSaved(save, result)
+                            })
                         } else {
                             editor.saving = Some(save);
                             if let Some(line) = admin_line {
@@ -574,6 +632,75 @@ impl App {
                 }
                 let socket = self.socket_path.clone();
                 Task::perform(fetch_rules(socket), Message::RulesLoaded)
+            }
+            Message::BlockedLoaded(Ok(programs)) => {
+                self.show_blocked(programs);
+                Task::none()
+            }
+            Message::BlockedLoaded(Err(e)) => {
+                self.log.warn(
+                    t_fmt("log_list_blocked_failed", &[("error", &e)]),
+                    self.now_ms,
+                );
+                Task::none()
+            }
+            Message::DecideBlocked { id, action } => {
+                let Some(exe) = self
+                    .blocked
+                    .iter()
+                    .flatten()
+                    .find(|p| p.id == id)
+                    .map(views::blocked::path_label)
+                else {
+                    return Task::none();
+                };
+                if !self.blocked_deciding.insert(id.clone()) {
+                    return Task::none();
+                }
+                let saved = t_fmt(
+                    "log_rule_saved",
+                    &[
+                        (
+                            "summary",
+                            &format!("{} {exe}", format::action_label(action as i32)),
+                        ),
+                        ("duration", t("duration_always")),
+                    ],
+                );
+                let socket = self.socket_path.clone();
+                Task::perform(
+                    decide_blocked(socket, id.clone(), action, saved),
+                    move |result| Message::BlockedDecided(id.clone(), result),
+                )
+            }
+            Message::BlockedDecided(id, result) => {
+                self.blocked_deciding.remove(&id);
+                match result {
+                    Ok(lines) => {
+                        self.read_only = None;
+                        for line in lines {
+                            self.log.info(line, self.now_ms);
+                        }
+                        if let Some(mut rest) = self.blocked.clone() {
+                            rest.retain(|p| p.id != id);
+                            self.show_blocked(rest);
+                        }
+                    }
+                    Err(e) => {
+                        self.note_denial(&e);
+                        self.log.error(
+                            t_fmt("log_decide_blocked_failed", &[("error", &e)]),
+                            self.now_ms,
+                        );
+                    }
+                }
+                // Either way: the rule list may have changed, and a refused
+                // entry may be gone.
+                let socket = self.socket_path.clone();
+                Task::batch([
+                    Task::perform(fetch_rules(socket), Message::RulesLoaded),
+                    self.fetch_blocked_task(),
+                ])
             }
             Message::TogglePreferences => {
                 self.prefs_open = !self.prefs_open;
@@ -650,6 +777,13 @@ impl App {
                 Task::perform(fetch_rules(socket), Message::RulesLoaded)
             }
         }
+    }
+
+    fn fetch_blocked_task(&self) -> Task<Message> {
+        Task::perform(
+            fetch_blocked(self.socket_path.clone()),
+            Message::BlockedLoaded,
+        )
     }
 
     /// The open editor, if it is the one that sent save number `save`. A
@@ -729,31 +863,20 @@ impl App {
                     self.hold_keys();
                     return Task::none();
                 }
-                let shift = kp.modifiers.shift();
-                let on_prompts = self.tab == Tab::Prompts;
-                match c.to_lowercase().as_str() {
-                    // The verdict keys only work where the card they answer
-                    // is on screen.
-                    "a" if on_prompts => self.answer_key_target(
-                        if shift {
-                            PromptAction::AllowProgram
-                        } else {
-                            PromptAction::AllowOnce
-                        },
-                        confirming,
-                    ),
-                    "d" if on_prompts => self.answer_key_target(
-                        if shift {
-                            PromptAction::BlockProgram
-                        } else {
-                            PromptAction::BlockOnce
-                        },
-                        confirming,
-                    ),
+                let letter = c.to_lowercase();
+                // The verdict keys only work where the card they answer is on
+                // screen.
+                if let Some(choice) =
+                    verdict_key(&letter, kp.modifiers.shift()).filter(|_| self.tab == Tab::Prompts)
+                {
+                    return self.answer_key_target(choice, confirming);
+                }
+                match letter.as_str() {
                     "1" => self.update(Message::TabSelected(Tab::Prompts)),
                     "2" => self.update(Message::TabSelected(Tab::Rules)),
                     "3" => self.update(Message::TabSelected(Tab::Live)),
                     "4" => self.update(Message::TabSelected(Tab::Stats)),
+                    "5" if self.groups_prompts() => self.update(Message::TabSelected(Tab::Blocked)),
                     _ => {
                         self.hold_keys();
                         Task::none()
@@ -804,6 +927,18 @@ impl App {
         choice: PromptAction,
         confirming: Option<(String, PromptAction, i64)>,
     ) -> Task<Message> {
+        match self.key_answer(choice, confirming) {
+            Some(answer) => self.update(answer),
+            None => Task::none(),
+        }
+    }
+
+    /// The answer [`Self::answer_key_target`] sends, if any.
+    pub(super) fn key_answer(
+        &mut self,
+        choice: PromptAction,
+        confirming: Option<(String, PromptAction, i64)>,
+    ) -> Option<Message> {
         self.sync_key_target();
         if !self
             .key_target
@@ -812,22 +947,21 @@ impl App {
         {
             // A press that answered nothing is typing too.
             self.hold_keys();
-            return Task::none();
+            return None;
         }
-        let Some(card) = self.key_target_card() else {
-            return Task::none();
-        };
+        let card = self.key_target_card()?;
         let ev = &card.event;
         let focused_on_arrival = card.focus_count == self.focus_count;
         let fallback = match choice {
-            PromptAction::AllowProgram | PromptAction::AllowOnce => PromptAction::AllowOnce,
-            PromptAction::BlockProgram | PromptAction::BlockOnce => PromptAction::BlockOnce,
+            PromptAction::AllowProgram
+            | PromptAction::AllowOnce
+            | PromptAction::AllowConnection => PromptAction::AllowOnce,
+            PromptAction::BlockProgram
+            | PromptAction::BlockOnce
+            | PromptAction::BlockForNow { .. } => PromptAction::BlockOnce,
         };
-        let Some(verdict) = views::prompts::verdict_for(choice, ev)
-            .or_else(|| views::prompts::verdict_for(fallback, ev))
-        else {
-            return Task::none();
-        };
+        let verdict = views::prompts::verdict_for(choice, ev)
+            .or_else(|| views::prompts::verdict_for(fallback, ev))?;
         let prompt_id = ev.prompt_id.clone();
         if verdict.scope.is_some() {
             if !focused_on_arrival {
@@ -835,14 +969,11 @@ impl App {
                     "log_always_needs_button",
                     &[(
                         "consequence",
-                        &views::prompts::action_consequence(
-                            choice,
-                            &views::prompts::program_label(ev),
-                        ),
+                        &views::prompts::action_consequence(choice, ev),
                     )],
                 );
                 self.log.info(line, self.now_ms);
-                return Task::none();
+                return None;
             }
             let confirmed = confirming.is_some_and(|(id, first, at)| {
                 id == prompt_id && first == choice && self.now_ms.saturating_sub(at) <= CONFIRM_MS
@@ -857,22 +988,33 @@ impl App {
                     key,
                     &[(
                         "consequence",
-                        &views::prompts::action_consequence(
-                            choice,
-                            &views::prompts::program_label(ev),
-                        ),
+                        &views::prompts::action_consequence(choice, ev),
                     )],
                 );
                 self.pending_always = Some((prompt_id, choice, self.now_ms));
                 self.log.info(line, self.now_ms);
-                return Task::none();
+                return None;
             }
         }
-        self.update(Message::SubmitVerdict {
+        Some(Message::SubmitVerdict {
             prompt_id,
             action: verdict.action,
             scope: verdict.scope,
             duration: verdict.duration,
+            keep_quiet: verdict.keep_quiet,
         })
+    }
+}
+
+/// The answer a verdict key gives: for the shown connection alone, for the
+/// program with Shift. Never "block for now", which refuses more than what is
+/// on screen without a second press to confirm it.
+pub(super) fn verdict_key(letter: &str, shift: bool) -> Option<PromptAction> {
+    match (letter, shift) {
+        ("a", false) => Some(PromptAction::AllowOnce),
+        ("a", true) => Some(PromptAction::AllowProgram),
+        ("d", false) => Some(PromptAction::BlockOnce),
+        ("d", true) => Some(PromptAction::BlockProgram),
+        _ => None,
     }
 }

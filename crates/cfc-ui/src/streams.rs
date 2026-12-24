@@ -32,7 +32,7 @@ fn map_live(item: StreamItem<proto::ConnectionEvent>) -> Message {
 
 fn map_prompts(item: StreamItem<proto::PromptEvent>) -> Message {
     match item {
-        StreamItem::Connected => Message::StreamConnected,
+        StreamItem::Connected => Message::PromptStreamConnected,
         StreamItem::Event(ev) => Message::PromptEvent(ev),
         StreamItem::Disconnected(err) => Message::PromptStreamEnded(err.to_string()),
     }
@@ -48,10 +48,16 @@ fn live_stream(path: PathBuf) -> impl Stream<Item = Message> + Send {
     .flatten()
 }
 
-/// See [`live_stream`] for why construction is deferred.
+/// See [`live_stream`] for why construction is deferred. `updates` keeps a
+/// card current and tells when its prompt is over; a daemon that predates it
+/// sends each prompt once.
 fn prompts_stream(path: PathBuf) -> impl Stream<Item = Message> + Send {
+    let options = proto::SubscribeRequest {
+        updates: true,
+        unattended: false,
+    };
     stream::once(async move {
-        cfc_client::stream_resilient::<proto::PromptEvent>(path).map(map_prompts)
+        cfc_client::stream_resilient_with::<proto::PromptEvent>(path, options).map(map_prompts)
     })
     .flatten()
 }
@@ -81,7 +87,7 @@ mod tests {
     fn prompt_items_map_onto_the_ui_messages() {
         assert!(matches!(
             map_prompts(StreamItem::Connected),
-            Message::StreamConnected
+            Message::PromptStreamConnected
         ));
         assert!(matches!(
             map_prompts(StreamItem::Event(proto::PromptEvent::default())),
@@ -91,6 +97,37 @@ mod tests {
             Message::PromptStreamEnded(e) => assert!(e.contains("stream closed"), "{e}"),
             other => panic!("expected PromptStreamEnded, got {other:?}"),
         }
+    }
+
+    /// Without `updates` the daemon never says that a prompt is over, and an
+    /// answer given by the tray would leave its card up until the deadline.
+    #[test]
+    fn the_prompt_feed_asks_for_updates_and_has_a_person_behind_it() {
+        use tokio::io::AsyncReadExt;
+        let dir = std::env::temp_dir().join(format!("cfc-ui-feed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cfc.sock");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let feed = prompts_stream(path.clone());
+            let requested = async {
+                let (mut daemon, _) = listener.accept().await.unwrap();
+                let mut sent = Vec::new();
+                // The gRPC frame of `SubscribeRequest { updates: true }`: not
+                // compressed, two bytes long, field 2 set to 1.
+                while !sent.windows(7).any(|w| w == [0, 0, 0, 0, 2, 0x10, 1]) {
+                    assert_ne!(daemon.read_buf(&mut sent).await.unwrap(), 0, "{sent:?}");
+                }
+            };
+            let limit = std::time::Duration::from_secs(10);
+            tokio::select! {
+                () = requested => {}
+                () = feed.for_each(|_| async {}) => unreachable!("the feed reconnects forever"),
+                () = tokio::time::sleep(limit) => panic!("no request asking for updates"),
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// iced keeps one stream per identity, so two feeds on one socket must

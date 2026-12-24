@@ -17,9 +17,17 @@ const SIDEBAR_WIDTH: f32 = 250.0;
 /// The name in the identity button, as the desktop entry and the tray say it.
 const APP_NAME: &str = "Colony Firewall";
 
-/// `pending_prompts` is shown as a badge on the Prompts entry. While
-/// Preferences are open no tab is marked, and the app name is.
-pub fn view<'a>(tab: Tab, pending_prompts: usize, prefs_open: bool) -> Element<'a, Message> {
+/// `pending_prompts` is shown as a badge on the Prompts entry, `blocked` on
+/// the blocked programs. `blocked` is `None` with a daemon that keeps no such
+/// list and asks per connection: the entry is hidden, and the hints say what
+/// the keys do there. While Preferences are open no tab is marked, and the
+/// app name is.
+pub fn view<'a>(
+    tab: Tab,
+    pending_prompts: usize,
+    blocked: Option<u64>,
+    prefs_open: bool,
+) -> Element<'a, Message> {
     let typo = Typography::current();
     let title_block = container(widgets::identity_button(
         &typo,
@@ -32,19 +40,31 @@ pub fn view<'a>(tab: Tab, pending_prompts: usize, prefs_open: bool) -> Element<'
     // No tab reads as current while Preferences cover them.
     let tab = (!prefs_open).then_some(tab);
 
+    let (switch_hint, block_hint) = match blocked {
+        Some(_) => ("hint_switch_tab_blocked", "hint_deny_once"),
+        None => ("hint_switch_tab", "hint_block_once"),
+    };
+
     let nav = column![
-        nav_entry(&typo, t("tab_prompts"), Tab::Prompts, tab, pending_prompts),
+        nav_entry(
+            &typo,
+            t("tab_prompts"),
+            Tab::Prompts,
+            tab,
+            pending_prompts as u64
+        ),
         nav_entry(&typo, t("tab_rules"), Tab::Rules, tab, 0),
         nav_entry(&typo, t("tab_live"), Tab::Live, tab, 0),
         nav_entry(&typo, t("tab_stats"), Tab::Stats, tab, 0),
     ]
+    .extend(blocked.map(|count| nav_entry(&typo, t("tab_blocked"), Tab::Blocked, tab, count)))
     .spacing(2);
 
     let hints = column![
-        widgets::nav_hint(&typo, t("hint_switch_tab")),
+        widgets::nav_hint(&typo, t(switch_hint)),
         widgets::nav_hint(&typo, t("hint_keys_title")),
         widgets::nav_hint(&typo, t("hint_allow_once")),
-        widgets::nav_hint(&typo, t("hint_block_once")),
+        widgets::nav_hint(&typo, t(block_hint)),
         widgets::nav_hint(&typo, t("hint_allow_program")),
         widgets::nav_hint(&typo, t("hint_block_program")),
         widgets::nav_hint(&typo, &format!("v{}", env!("CARGO_PKG_VERSION"))),
@@ -71,14 +91,15 @@ pub fn view<'a>(tab: Tab, pending_prompts: usize, prefs_open: bool) -> Element<'
         .into()
 }
 
-/// One tab entry: the kit's `nav_item`, plus the pending-prompt count when
-/// there is one, styled the same way.
+/// One tab entry: the kit's `nav_item`, plus a count when there is one,
+/// styled the same way. Only prompts wait for an answer, so only their count
+/// is red.
 fn nav_entry<'a>(
     typo: &Typography,
     name: &'a str,
     this: Tab,
     current: Option<Tab>,
-    badge: usize,
+    badge: u64,
 ) -> Element<'a, Message> {
     let selected = current == Some(this);
     if badge == 0 {
@@ -90,7 +111,11 @@ fn nav_entry<'a>(
             Space::new().width(Length::Fill),
             container(ui_text(badge.to_string()).size(typo.sz(11)))
                 .padding([1, 7])
-                .style(theme::badge_err),
+                .style(if this == Tab::Prompts {
+                    theme::badge_err
+                } else {
+                    theme::badge_warn
+                }),
         ]
         .align_y(Alignment::Center),
     )

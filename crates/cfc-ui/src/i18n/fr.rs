@@ -7,11 +7,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("tab_rules", "Règles"),
     ("tab_live", "En direct"),
     ("tab_stats", "Statistiques"),
+    ("tab_blocked", "Programmes bloqués"),
     ("nav_views", "Vues"),
     ("hint_switch_tab", "1-4  changer d'onglet"),
+    ("hint_switch_tab_blocked", "1-5  changer d'onglet"),
     ("hint_keys_title", "Touches pour la demande du haut :"),
     ("hint_allow_once", "A  autoriser une fois"),
     ("hint_block_once", "D  bloquer pour l'instant"),
+    ("hint_deny_once", "D  bloquer une fois"),
     ("hint_allow_program", "Maj+A deux fois  toujours autoriser"),
     ("hint_block_program", "Maj+D deux fois  toujours bloquer"),
     // Header and status log
@@ -35,6 +38,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "{prompt} : demande expirée -> {verdict} par défaut",
     ),
     (
+        "log_prompt_answered_elsewhere",
+        "{prompt} : réponse donnée en dehors de cette fenêtre",
+    ),
+    (
         "log_customized_prompt_gone",
         "la demande en cours de personnalisation a disparu ; Enregistrer crée désormais une \
          nouvelle règle",
@@ -42,6 +49,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "log_list_rules_failed",
         "échec de la lecture des règles : {error}",
+    ),
+    (
+        "log_list_blocked_failed",
+        "échec de la lecture des programmes bloqués : {error}",
+    ),
+    (
+        "log_decide_blocked_failed",
+        "aucune règle n'a été enregistrée pour le programme bloqué : {error}",
     ),
     ("log_rule_deleted", "règle supprimée"),
     (
@@ -153,6 +168,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          Maj+A deux fois pour toujours autoriser ce programme, Maj+D deux fois pour toujours le \
          bloquer, sur une demande arrivée pendant que cette fenêtre avait le focus.",
     ),
+    (
+        "prompts_empty_keys_grouped",
+        "Clavier, sur la demande du haut : A autorise et D bloque la connexion affichée, une \
+         seule fois ; Maj+A deux fois pour toujours autoriser le programme, Maj+D deux fois pour \
+         toujours le bloquer, sur une demande arrivée pendant que cette fenêtre avait le focus.",
+    ),
     ("prompt_row_program", "Programme"),
     ("prompt_row_path", "Chemin"),
     ("prompt_row_cmdline", "Commande"),
@@ -192,10 +213,40 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_incoming", "Connexion entrante"),
     ("prompt_outgoing", "Connexion sortante"),
     ("prompt_this_program", "ce programme"),
+    ("prompt_others_none", "Aucune autre connexion"),
+    ("prompt_others_one", "+1 autre connexion"),
+    ("prompt_others", "+{count} autres connexions"),
+    ("prompt_processes", "{count} processus"),
+    ("prompt_details_show", "{line} (afficher)"),
+    ("prompt_details_hide", "{line} (masquer)"),
+    ("prompt_command_lines", "Commandes différentes, 5 au plus :"),
+    ("prompt_other_targets", "Autres destinations, les 5 dernières :"),
+    ("prompt_over", "Cette demande est terminée"),
+    ("prompt_answering", "Réponse envoyée, en attente du démon"),
     ("prompt_action_allow_program", "Autoriser ce programme"),
     ("prompt_action_block_program", "Bloquer ce programme"),
     ("prompt_action_block_once", "Bloquer pour l'instant"),
     ("prompt_action_allow_once", "Autoriser une fois"),
+    (
+        "prompt_action_allow_connection",
+        "Autoriser cette connexion uniquement",
+    ),
+    (
+        "prompt_consequence_allow_connection",
+        "Aucune règle créée ; une nouvelle demande couvre les autres connexions de {program}",
+    ),
+    (
+        "prompt_consequence_block_for",
+        "Refuser {program} sans demander pendant {time}, puis redemander",
+    ),
+    (
+        "prompt_consequence_block_destination_for",
+        "Refuser cette destination sans demander pendant {time}, puis redemander",
+    ),
+    (
+        "prompt_consequence_block_now",
+        "Refuser ce qui attend et redemander à la prochaine connexion",
+    ),
     (
         "prompt_consequence_allow_program",
         "Toujours autoriser {program} à se connecter",
@@ -213,6 +264,25 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Autoriser cette connexion uniquement et redemander la prochaine fois",
     ),
     ("prompt_key_target", "A / D répondent à cette demande"),
+    (
+        "prompt_key_target_once",
+        "A / D répondent pour la connexion affichée",
+    ),
+    ("prompt_customize_title", "Personnaliser"),
+    (
+        "prompt_customize_consequence",
+        "Choisir la durée, une destination ou cette connexion uniquement",
+    ),
+    (
+        "prompt_cannot_allow",
+        "Le contenu du fichier de ce programme n'a pas pu être identifié : aucune autorisation \
+         durable ne peut être enregistrée pour lui, mais un blocage durable le peut.",
+    ),
+    (
+        "prompt_cannot_block",
+        "Aucune règle ne peut désigner ce programme : il n'y a pas de réponse durable pour lui \
+         ici.",
+    ),
     (
         "prompt_customize",
         "Personnaliser cette règle avant de la créer",
@@ -264,6 +334,39 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("rules_delete", "Supprimer"),
     ("rules_edit", "Modifier"),
     ("rules_unnamed", "(sans nom)"),
+    // Blocked programs
+    ("blocked_loading", "Lecture de la liste..."),
+    ("blocked_empty_title", "Aucun programme bloqué"),
+    (
+        "blocked_empty_body",
+        "Un programme apparaît ici quand ses connexions ont été refusées sans règle : bloqué \
+         pour l'instant, demande restée sans réponse, ou aucune application ni icône lancée \
+         pour demander.",
+    ),
+    (
+        "blocked_intro",
+        "Refusés sans règle. Autoriser et Bloquer enregistrent une règle durable pour le \
+         programme. Le démon oublie cette liste à son redémarrage.",
+    ),
+    ("blocked_reason_for_now", "Bloqué pour l'instant"),
+    ("blocked_reason_unanswered", "Demande restée sans réponse"),
+    ("blocked_reason_no_ui", "Personne à qui demander"),
+    ("blocked_reason_unspecified", "Aucune règle"),
+    ("blocked_refused", "{reason}. Connexions refusées : {count}"),
+    ("blocked_last_target", "Dernière destination : {target}"),
+    ("blocked_last_time", "Dernier refus : {time}"),
+    ("blocked_quiet", "Refusé sans demander jusqu'au {time}"),
+    (
+        "blocked_asks_again",
+        "Sa prochaine connexion fera l'objet d'une demande",
+    ),
+    (
+        "blocked_cannot_allow",
+        "Le fichier de ce programme n'a pas pu être identifié : il peut seulement être bloqué \
+         ici.",
+    ),
+    ("blocked_allow", "Autoriser"),
+    ("blocked_block", "Bloquer"),
     // Rule editor
     ("editor_edit_title", "Modifier la règle"),
     ("editor_new_title", "Nouvelle règle"),
@@ -283,6 +386,15 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "editor_answers_prompt",
         "Enregistrer répond aussi à la connexion en attente avec cette action, si cette règle \
          la couvre. Sinon, la connexion reste sur sa carte.",
+    ),
+    (
+        "editor_answers_once",
+        "Enregistrer répond à cette connexion uniquement ({prompt}) et ne crée aucune règle.",
+    ),
+    (
+        "editor_prompt_over",
+        "La demande est terminée : aucune connexion n'attend plus cette réponse. Enregistrer \
+         crée une nouvelle règle.",
     ),
     (
         "editor_rule_misses_prompt",
@@ -333,6 +445,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("option_timed", "Temporisée (durée conservée)"),
     ("option_until_restart", "Jusqu'au redémarrage"),
     ("option_always", "Toujours"),
+    ("option_one_hour", "1 heure"),
+    ("option_this_connection", "Cette connexion uniquement"),
     ("scope_inbound", "entrant"),
     ("scope_outbound", "sortant"),
     ("scope_direction_unknown", "direction ?"),
@@ -349,6 +463,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "error_saved_duration",
         "une règle enregistrée doit durer « Jusqu'au redémarrage » ou « Toujours »",
+    ),
+    (
+        "error_once_without_prompt",
+        "la connexion en attente a disparu, il n'y a donc plus rien à quoi répondre une fois ; \
+         choisissez une autre durée pour enregistrer une règle",
     ),
     (
         "error_timed",
@@ -435,7 +554,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_language_en", "English"),
     ("preferences_language_fr", "Français"),
     ("preferences_section_arrival", "À l'arrivée d'une demande"),
-    ("preferences_arrival_desc", "Une demande retient une connexion jusqu'à votre réponse ou jusqu'à l'expiration de son délai."),
+    ("preferences_arrival_desc", "Une demande retient les connexions d'un programme jusqu'à votre réponse ou jusqu'à l'expiration de son délai."),
     ("preferences_raise_on_prompt", "Mettre la fenêtre au premier plan"),
     ("preferences_raise_on_prompt_desc", "Affiche l'onglet Demandes et met la fenêtre au premier plan à la première demande d'une série. Désactivé, seul le badge de la barre latérale la compte."),
     ("preferences_section_timeout", "Demandes sans réponse"),
@@ -449,7 +568,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_section_tray", "Icône de notification"),
     ("preferences_tray_desc", "L'icône lit ce réglage à son démarrage : quittez-la depuis son menu et relancez-la pour appliquer un changement."),
     ("preferences_tray_notifications", "Afficher les demandes en notifications"),
-    ("preferences_tray_notifications_desc", "Chaque demande reçoit une notification avec les boutons Autoriser et Refuser. Désactivé, répondez dans cette fenêtre ; sans fenêtre ouverte, le démon applique aussitôt sa règle."),
+    ("preferences_tray_notifications_desc", "Chaque demande reçoit une notification avec des boutons pour y répondre. Désactivé, répondez dans cette fenêtre ; sans fenêtre ouverte, le démon applique aussitôt sa règle."),
     ("preferences_about_version", "Version"),
     ("preferences_about_version_desc", "Colony Firewall Control, cette application."),
     ("preferences_about_daemon", "Démon"),

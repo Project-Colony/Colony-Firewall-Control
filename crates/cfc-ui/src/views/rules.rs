@@ -3,7 +3,7 @@ use iced::widget::{button, column, container, pick_list, row, scrollable, text_i
 use iced::{Element, Length};
 use std::cmp::Ordering;
 
-use crate::app::{Message, CONFIRM_MS};
+use crate::app::{prompt_label, Message, PromptCard, CONFIRM_MS};
 use crate::editor::{hidden_scope_is_set, hidden_scope_summary, RuleEditor};
 use crate::format;
 use crate::i18n::{t, t_fmt};
@@ -86,6 +86,8 @@ pub struct ListArgs<'a> {
     pub rules: &'a [proto::RuleInfo],
     pub filter: &'a str,
     pub editor: Option<&'a RuleEditor>,
+    /// The card the editor is open on, when it was opened from one.
+    pub prompt: Option<&'a PromptCard>,
     pub sort: RuleSort,
     /// Rule id whose Delete button is armed, and when it was armed.
     pub pending_delete: Option<&'a (String, i64)>,
@@ -94,7 +96,7 @@ pub struct ListArgs<'a> {
 
 pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
     let body: Element<'_, Message> = match args.editor {
-        Some(ed) => editor_view(ed),
+        Some(ed) => editor_view(ed, args.prompt),
         None => list_view(args),
     };
 
@@ -350,7 +352,32 @@ fn rule_row<'a>(
     .into()
 }
 
-fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
+/// How long an answer given from Customize, or a saved rule, may last.
+///
+/// Once is offered only where there is a connection to answer: the daemon
+/// rejects a persisted Once rule.
+fn durations(ed: &RuleEditor, answers_prompt: bool) -> Vec<Choice<Lifetime>> {
+    if ed.grouped_prompt {
+        let mut choices = vec![ALWAYS, ONE_HOUR, UNTIL_RESTART];
+        if answers_prompt {
+            choices.push(THIS_CONNECTION);
+        }
+        choices
+    } else if ed.duration == proto::Duration::Seconds {
+        let kept = (proto::Duration::Seconds, ed.duration_seconds);
+        vec![Choice(kept, "option_timed"), UNTIL_RESTART]
+    } else {
+        vec![UNTIL_RESTART, ALWAYS]
+    }
+}
+
+fn editor_view<'a>(ed: &'a RuleEditor, prompt: Option<&'a PromptCard>) -> Element<'a, Message> {
+    // The prompt may end while the form is open on it: Save then stores a
+    // plain new rule.
+    let over = prompt.is_some_and(|card| card.resolved && !card.submitting);
+    let answers_prompt = ed.prompt_id.is_some() && !over;
+    let once = answers_prompt && ed.duration == proto::Duration::Once;
+
     let title = row![
         ui_text(t(if ed.editing_id.is_some() {
             "editor_edit_title"
@@ -383,7 +410,7 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
     // A rule stored with a prompt's answer is named by the daemon: the
     // verdict carries no name, and a typed one would be dropped. Shown, not
     // editable, until the editor stops answering the prompt.
-    let name_field = match &ed.prompt_id {
+    let name_field = match ed.prompt_id.as_ref().filter(|_| answers_prompt) {
         Some(id) => column![
             ui_text(t("editor_name_from_daemon")).size(sz(11)),
             text_input(&format!("user prompt {id}"), "")
@@ -402,18 +429,14 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
     .placeholder(t("editor_not_listed"))
     .font(colony_ui::ui_font())
     .text_size(sz(13));
-    // Once is intentionally absent: the daemon rejects a persisted Once
-    // rule, so offering it here would only produce an error.
-    let durations = if ed.duration == proto::Duration::Seconds {
-        vec![TIMED, UNTIL_RESTART]
-    } else {
-        vec![UNTIL_RESTART, ALWAYS]
-    };
-    let duration_now = selected(&durations, ed.duration);
-    let duration_pick = pick_list(durations, duration_now, |c| Message::EditorDuration(c.0))
-        .placeholder(t("editor_not_listed"))
-        .font(colony_ui::ui_font())
-        .text_size(sz(13));
+    let durations = durations(ed, answers_prompt);
+    let duration_now = selected(&durations, (ed.duration, ed.duration_seconds));
+    let duration_pick = pick_list(durations, duration_now, |c| {
+        Message::EditorDuration(c.0 .0, c.0 .1)
+    })
+    .placeholder(t("editor_not_listed"))
+    .font(colony_ui::ui_font())
+    .text_size(sz(13));
     let protocol_pick = pick_list(PROTOCOLS, selected(&PROTOCOLS, ed.protocol), |c| {
         Message::EditorProtocol(c.0)
     })
@@ -423,14 +446,21 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
 
     let policy_row = row![
         labeled(action_pick.into(), t("editor_action"), 200.0),
-        labeled(duration_pick.into(), t("editor_duration"), 200.0),
-        labeled(protocol_pick.into(), t("editor_protocol"), 200.0),
+        labeled(duration_pick.into(), t("editor_duration"), 250.0),
     ]
+    .extend((!once).then(|| labeled(protocol_pick.into(), t("editor_protocol"), 200.0)))
     .spacing(12);
 
     // Save on a customized prompt also answers the waiting connection; say
     // so, since the title reads like a plain new rule.
-    let answers_prompt: Element<'_, Message> = if ed.prompt_id.is_some() {
+    let consequence: Element<'_, Message> = if over {
+        ui_text(t("editor_prompt_over")).size(sz(11)).into()
+    } else if once {
+        let shown = prompt.map_or_else(String::new, |card| prompt_label(&card.event));
+        ui_text(t_fmt("editor_answers_once", &[("prompt", &shown)]))
+            .size(sz(11))
+            .into()
+    } else if answers_prompt {
         ui_text(t("editor_answers_prompt")).size(sz(11)).into()
     } else {
         Space::new().into()
@@ -481,6 +511,16 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
         None => Space::new().into(),
     };
 
+    // No rule is stored, so nothing below says anything about the answer.
+    if once {
+        return container(scrollable(
+            column![title, consequence, policy_row, validation]
+                .spacing(10)
+                .padding(8),
+        ))
+        .into();
+    }
+
     // This rule restricts more than the fields above can show. Saving keeps
     // those predicates, but the user should know they are there rather than
     // read the visible fields as the whole rule.
@@ -507,7 +547,7 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
     container(scrollable(
         column![
             title,
-            answers_prompt,
+            consequence,
             name_field,
             policy_row,
             scope_intro,
@@ -575,10 +615,14 @@ const PROTOCOLS: [Choice<Option<proto::Protocol>>; 4] = [
     Choice(Some(proto::Protocol::Udp), "protocol_udp"),
     Choice(Some(proto::Protocol::Icmp), "protocol_icmp"),
 ];
-const TIMED: Choice<proto::Duration> = Choice(proto::Duration::Seconds, "option_timed");
-const UNTIL_RESTART: Choice<proto::Duration> =
-    Choice(proto::Duration::UntilRestart, "option_until_restart");
-const ALWAYS: Choice<proto::Duration> = Choice(proto::Duration::Always, "option_always");
+/// A duration, and its seconds when it is `Seconds`.
+type Lifetime = (proto::Duration, u32);
+const UNTIL_RESTART: Choice<Lifetime> =
+    Choice((proto::Duration::UntilRestart, 0), "option_until_restart");
+const ALWAYS: Choice<Lifetime> = Choice((proto::Duration::Always, 0), "option_always");
+const ONE_HOUR: Choice<Lifetime> = Choice((proto::Duration::Seconds, 3_600), "option_one_hour");
+const THIS_CONNECTION: Choice<Lifetime> =
+    Choice((proto::Duration::Once, 0), "option_this_connection");
 
 /// The entry for `value`, or none: a value the list does not offer (a
 /// stored `other` protocol, an unset action) must not be shown under another
@@ -609,8 +653,44 @@ mod tests {
             Some("Reject".to_string())
         );
         assert_eq!(
-            selected(&[UNTIL_RESTART, ALWAYS], proto::Duration::Seconds),
+            selected(&[UNTIL_RESTART, ALWAYS], (proto::Duration::Seconds, 90)),
             None
+        );
+    }
+
+    #[test]
+    fn customize_offers_the_durations_the_daemon_can_answer_with() {
+        let labels = |ed: &RuleEditor, answers| {
+            durations(ed, answers)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        let mut ed = RuleEditor {
+            prompt_id: Some("p1".into()),
+            ..RuleEditor::default()
+        };
+        assert_eq!(labels(&ed, true), ["Until restart", "Always"], "old daemon");
+        ed.grouped_prompt = true;
+        assert_eq!(
+            labels(&ed, true),
+            ["Always", "1 hour", "Until restart", "This connection only"]
+        );
+        // The prompt ended: there is no connection left to answer.
+        assert_eq!(labels(&ed, false), ["Always", "1 hour", "Until restart"]);
+
+        // A stored timed rule keeps its own lifetime.
+        let timed = RuleEditor {
+            editing_id: Some("r1".into()),
+            duration: proto::Duration::Seconds,
+            duration_seconds: 90,
+            ..RuleEditor::default()
+        };
+        let choices = durations(&timed, false);
+        assert_eq!(choices[0].0, (proto::Duration::Seconds, 90));
+        assert_eq!(
+            labels(&timed, false),
+            ["Timed (preserve lifetime)", "Until restart"]
         );
     }
 

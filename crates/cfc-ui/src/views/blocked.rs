@@ -1,0 +1,226 @@
+//! The programs the daemon refused although no rule decided them: blocked for
+//! now, not answered in time, or asked about while nothing was listening.
+//! Allow and Block store the rule that settles one of them.
+
+use cfc_client::{convert, proto};
+use colony_ui::Palette;
+use iced::widget::{button, column, container, row, scrollable};
+use iced::{Element, Length};
+use std::collections::HashSet;
+
+use crate::app::Message;
+use crate::format;
+use crate::i18n::{t, t_fmt};
+use crate::theme::{self, sz, ui_text, ui_text_bold};
+use crate::views::prompts::target_label;
+
+pub struct ListArgs<'a> {
+    /// `None` until the daemon has sent the list.
+    pub programs: Option<&'a [proto::BlockedProgram]>,
+    /// Entries whose Allow or Block is on its way.
+    pub deciding: &'a HashSet<String>,
+    /// False for a moment after the rows appeared or moved.
+    pub armed: bool,
+}
+
+pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
+    let body: Element<'_, Message> = match args.programs {
+        None => ui_text(t("blocked_loading")).size(sz(12)).into(),
+        Some([]) => column![
+            ui_text(t("blocked_empty_title")).size(sz(18)),
+            ui_text(t("blocked_empty_body")).size(sz(12)),
+        ]
+        .spacing(8)
+        .into(),
+        Some(programs) => {
+            let rows: Vec<Element<'_, Message>> = programs
+                .iter()
+                .map(|p| program_row(p, args.armed && !args.deciding.contains(&p.id)))
+                .collect();
+            column![
+                ui_text(t("blocked_intro")).size(sz(11)),
+                scrollable(column(rows).spacing(8)).height(Length::Fill),
+            ]
+            .spacing(10)
+            .into()
+        }
+    };
+    container(body)
+        .padding(16)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// The program's path, safe to display.
+pub fn path_label(p: &proto::BlockedProgram) -> String {
+    p.process
+        .as_ref()
+        .map(|process| convert::display_safe(&process.exe))
+        .unwrap_or_default()
+}
+
+/// Why, how often, where to and until when. Always four lines: a row that
+/// grew or shrank at a refresh would slide the Allow button of the row below
+/// under the cursor.
+pub fn detail_lines(p: &proto::BlockedProgram) -> [String; 4] {
+    let reason = t(match p.reason() {
+        proto::BlockedReason::ForNow => "blocked_reason_for_now",
+        proto::BlockedReason::Unanswered => "blocked_reason_unanswered",
+        proto::BlockedReason::NoUi => "blocked_reason_no_ui",
+        proto::BlockedReason::Unspecified => "blocked_reason_unspecified",
+    });
+    let target = p
+        .targets
+        .first()
+        .map_or_else(|| t("unknown").to_string(), target_label);
+    let last = format::format_local_ms(p.last_unix_ms);
+    [
+        t_fmt(
+            "blocked_refused",
+            &[("reason", reason), ("count", &p.refused.to_string())],
+        ),
+        t_fmt("blocked_last_target", &[("target", &target)]),
+        t_fmt("blocked_last_time", &[("time", &last)]),
+        if p.quiet_until_unix_ms > 0 {
+            let until = format::format_local_ms(p.quiet_until_unix_ms);
+            t_fmt("blocked_quiet", &[("time", &until)])
+        } else {
+            t("blocked_asks_again").to_string()
+        },
+    ]
+}
+
+fn program_row(p: &proto::BlockedProgram, armed: bool) -> Element<'_, Message> {
+    let decide = |action| {
+        armed.then(|| Message::DecideBlocked {
+            id: p.id.clone(),
+            action,
+        })
+    };
+    let name = p
+        .process
+        .as_ref()
+        .map_or_else(|| t("unknown").to_string(), convert::process_display);
+    // Cut at the edge rather than wrapped, for the same reason.
+    let details = detail_lines(p).into_iter().map(|line| {
+        ui_text(line)
+            .size(sz(11))
+            .wrapping(iced::widget::text::Wrapping::None)
+            .into()
+    });
+    let about = column![
+        ui_text_bold(name).size(sz(14)),
+        ui_text(path_label(p)).size(sz(11)),
+    ]
+    .extend(details)
+    .extend(p.cannot_allow_program.then(|| {
+        ui_text(t("blocked_cannot_allow"))
+            .size(sz(11))
+            .color(Palette::ERROR())
+            .into()
+    }))
+    .spacing(3);
+
+    container(
+        row![
+            container(about).width(Length::Fill).clip(true),
+            button(ui_text(t("blocked_allow")).size(sz(12)))
+                .padding([4, 12])
+                .on_press_maybe(decide(proto::Action::Allow).filter(|_| !p.cannot_allow_program))
+                .style(iced::widget::button::success),
+            button(ui_text(t("blocked_block")).size(sz(12)))
+                .padding([4, 12])
+                .on_press_maybe(decide(proto::Action::Deny))
+                .style(iced::widget::button::danger),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding(10)
+    .width(Length::Fill)
+    .style(theme::panel)
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_says_why_how_often_and_where_to() {
+        let mut p = proto::BlockedProgram {
+            process: Some(proto::ProcessInfo {
+                exe: "/opt/\u{202e}app".into(),
+                ..Default::default()
+            }),
+            refused: 12,
+            last_unix_ms: 1_700_000_000_000,
+            targets: vec![
+                proto::PromptTarget {
+                    ip: "93.184.216.34".into(),
+                    port: 443,
+                    protocol: proto::Protocol::Tcp as i32,
+                    host: "example.com".into(),
+                    host_verified: false,
+                },
+                proto::PromptTarget::default(),
+            ],
+            reason: proto::BlockedReason::Unanswered as i32,
+            ..Default::default()
+        };
+        let [why, target, _, next] = detail_lines(&p);
+        assert_eq!(why, "Not answered in time. Connections refused: 12");
+        assert_eq!(
+            target,
+            "Last destination: example.com (93.184.216.34):443 tcp (unverified name)"
+        );
+        assert_eq!(next, "Its next connection asks again");
+        assert!(!path_label(&p).contains('\u{202e}'));
+
+        p.quiet_until_unix_ms = 1_700_000_600_000;
+        p.targets.clear();
+        let [_, target, _, next] = detail_lines(&p);
+        assert_eq!(target, "Last destination: unknown");
+        assert!(next.starts_with("Refused without asking until 2023-11-1"));
+
+        // Each reason has words of its own.
+        let mut reasons: Vec<String> = (0..4)
+            .map(|reason| {
+                p.reason = reason;
+                detail_lines(&p)[0].clone()
+            })
+            .collect();
+        reasons.sort();
+        reasons.dedup();
+        assert_eq!(reasons.len(), 4);
+    }
+
+    #[test]
+    fn a_row_keeps_its_height_when_the_daemon_refuses_more() {
+        let mut p = proto::BlockedProgram {
+            process: Some(proto::ProcessInfo {
+                exe: "/usr/bin/curl".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let height = |p: &proto::BlockedProgram| {
+            crate::views::lay_out(program_row(p, true), 420.0)
+                .size()
+                .height
+        };
+        let before = height(&p);
+        assert!(before > 50.0, "{before}");
+        p.refused = 1_000_000;
+        p.quiet_until_unix_ms = 1_700_000_600_000;
+        p.last_unix_ms = 1_700_000_000_000;
+        p.targets = vec![proto::PromptTarget {
+            ip: "2001:db8:1111:2222:3333:4444:5555:6666".into(),
+            port: 443,
+            host: "a-long-name.".repeat(20),
+            ..Default::default()
+        }];
+        assert_eq!(before, height(&p));
+    }
+}

@@ -1,4 +1,7 @@
-//! The prompt queue: one card per flow the daemon is holding open.
+//! The prompt queue: one card per question the daemon is asking. A question
+//! covers every connection its program has waiting; with a daemon that
+//! predates grouping it covers one flow, and the card keeps the answers it
+//! had then.
 //!
 //! Laid out the way Windows Firewall Control lays out its connection
 //! prompt, because the shape works: a title that says what happened and
@@ -30,6 +33,13 @@ const CMDLINE_MAX_CHARS: usize = 96;
 /// Width of the label column, so every value starts at the same x.
 const LABEL_WIDTH: f32 = 104.0;
 
+/// Height of the unfolded list of other connections. Fixed, and scrolled
+/// inside, so a connection that joins never moves the buttons below it.
+const JOINED_HEIGHT: f32 = 130.0;
+
+/// Where the daemon stops counting the processes behind a prompt.
+const PROCESS_COUNT_MAX: u32 = 256;
+
 /// The one row rendered large: it is the answer to "what is asking?".
 const PROGRAM_KEY: &str = "prompt_row_program";
 
@@ -44,7 +54,12 @@ pub fn view<'a>(
             column![
                 ui_text(t("prompts_empty_title")).size(sz(18)),
                 ui_text(t("prompts_empty_body")).size(sz(12)),
-                ui_text(t("prompts_empty_keys")).size(sz(11)),
+                ui_text(t(if groups(status) {
+                    "prompts_empty_keys_grouped"
+                } else {
+                    "prompts_empty_keys"
+                }))
+                .size(sz(11)),
             ]
             .spacing(8),
         )
@@ -54,27 +69,13 @@ pub fn view<'a>(
         .into();
     }
 
-    let timeout_action = status
-        .map(|s| s.timeout_action)
-        .unwrap_or(proto::Action::Unspecified as i32);
-    let timeout_secs = status.map(|s| s.prompt_timeout_secs).unwrap_or(0);
-
-    // The top card not already being answered is the one the A/D keys
+    // The top card that can still be answered is the one the A/D keys
     // answer (see `App::answer_key_target`), so it carries the marker.
-    let target = prompts.iter().position(|c| !c.submitting);
+    let target = prompts.iter().position(PromptCard::answerable);
     let cards: Vec<Element<'a, Message>> = prompts
         .iter()
         .enumerate()
-        .map(|(i, c)| {
-            prompt_card(
-                c,
-                rules,
-                timeout_action,
-                timeout_secs,
-                now_ms,
-                Some(i) == target,
-            )
-        })
+        .map(|(i, c)| prompt_card(c, rules, status, now_ms, Some(i) == target))
         .collect();
 
     container(scrollable(column(cards).spacing(12).padding(8)).height(Length::Fill))
@@ -83,6 +84,12 @@ pub fn view<'a>(
 }
 
 // --- Pure model ---------------------------------------------------------
+
+/// Whether the daemon asks one question per program. False for a daemon that
+/// predates it, which would not understand the answers that came with it.
+pub fn groups(status: Option<&proto::StatusResponse>) -> bool {
+    status.is_some_and(|s| s.groups_prompts)
+}
 
 /// One row of the detail table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,16 +213,11 @@ pub fn detail_rows(ev: &proto::PromptEvent) -> Vec<DetailRow> {
 
         let remote = format::remote_display(&c.dst_host, &c.dst_ip, c.dst_port);
         if !remote.is_empty() {
-            // Same trust label as the tray bubble: a name from an observed
-            // DNS answer is whatever the answering server said.
+            // Same trust label as the tray bubble.
             rows.push(DetailRow {
                 label: t("prompt_row_remote"),
                 value: remote,
-                note: match (c.dst_host.is_empty(), c.dst_host_verified) {
-                    (true, _) => "",
-                    (false, true) => t("prompt_note_verified_name"),
-                    (false, false) => t("prompt_note_unverified_name"),
-                },
+                note: name_note(&c.dst_host, c.dst_host_verified),
                 copy: None,
             });
         }
@@ -286,6 +288,71 @@ pub fn heading(ev: &proto::PromptEvent) -> String {
     }
 }
 
+/// `"+49 other connections, 3 processes"`: what waits behind the connection
+/// shown. Always one line, so it takes the same height whatever it says.
+pub fn others_line(ev: &proto::PromptEvent) -> String {
+    let connections = match ev.waiting_connections.saturating_sub(1) {
+        0 => t("prompt_others_none").to_string(),
+        1 => t("prompt_others_one").to_string(),
+        n => t_fmt("prompt_others", &[("count", &n.to_string())]),
+    };
+    if ev.process_count <= 1 {
+        return connections;
+    }
+    let count = if ev.process_count >= PROCESS_COUNT_MAX {
+        format!("{PROCESS_COUNT_MAX}+")
+    } else {
+        ev.process_count.to_string()
+    };
+    let processes = t_fmt("prompt_processes", &[("count", &count)]);
+    format!("{connections}, {processes}")
+}
+
+/// What [`others_line`] unfolds into: headings and values, one per line.
+///
+/// The command lines matter when several processes ask: allowing `python3`
+/// allows every script it runs, not only the one the card shows.
+pub fn joined_lines(ev: &proto::PromptEvent) -> Vec<String> {
+    let mut lines = Vec::new();
+    if ev.process_count > 1 && !ev.command_lines.is_empty() {
+        lines.push(t("prompt_command_lines").to_string());
+        lines.extend(
+            ev.command_lines
+                .iter()
+                .map(|line| format!("  {}", convert::display_safe(line))),
+        );
+    }
+    if !ev.other_targets.is_empty() {
+        lines.push(t("prompt_other_targets").to_string());
+        lines.extend(
+            ev.other_targets
+                .iter()
+                .map(|target| format!("  {}", target_label(target))),
+        );
+    }
+    lines
+}
+
+/// `"example.com (93.184.216.34):443 tcp (unverified name)"`.
+pub fn target_label(target: &proto::PromptTarget) -> String {
+    let remote = format::remote_display(&target.host, &target.ip, target.port);
+    let label = format!("{remote} {}", convert::protocol_label(target.protocol));
+    match name_note(&target.host, target.host_verified) {
+        "" => label,
+        note => format!("{label} {note}"),
+    }
+}
+
+/// How far to trust a destination's name: one from an observed DNS answer is
+/// whatever the answering server said.
+fn name_note(host: &str, verified: bool) -> &'static str {
+    match (host.is_empty(), verified) {
+        (true, _) => "",
+        (false, true) => t("prompt_note_verified_name"),
+        (false, false) => t("prompt_note_unverified_name"),
+    }
+}
+
 /// Basename used in the action wording ("Always allow curl to connect").
 pub fn program_label(ev: &proto::PromptEvent) -> String {
     ev.process
@@ -295,7 +362,8 @@ pub fn program_label(ev: &proto::PromptEvent) -> String {
         .unwrap_or_else(|| t("prompt_this_program").to_string())
 }
 
-/// The four answers a card offers, in render order.
+/// The answers a card or a key can give. Which ones a card shows is
+/// [`choices`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptAction {
     /// Allow, forever, for this executable.
@@ -306,20 +374,59 @@ pub enum PromptAction {
     BlockOnce,
     /// Allow this flow and ask again next time.
     AllowOnce,
+    /// [`Self::AllowOnce`] as a grouped card words it: the program's other
+    /// connections become a question of their own.
+    AllowConnection,
+    /// Refuse everything the prompt holds, then the program without asking
+    /// for `quiet_secs`; 0 when the daemon has quiet periods switched off.
+    BlockForNow { quiet_secs: u32 },
 }
 
-/// A fully-formed answer: exactly the triple `SubmitVerdict` carries.
+/// The buttons of a card, in render order.
+///
+/// A program that cannot have a standing Allow gets "this connection only" in
+/// its place, and no Block button when no rule can name it either. Otherwise
+/// "this connection only" is a duration in Customize.
+pub fn choices(
+    ev: &proto::PromptEvent,
+    status: Option<&proto::StatusResponse>,
+) -> Vec<PromptAction> {
+    let Some(status) = status.filter(|s| s.groups_prompts) else {
+        return vec![
+            PromptAction::AllowProgram,
+            PromptAction::BlockProgram,
+            PromptAction::BlockOnce,
+            PromptAction::AllowOnce,
+        ];
+    };
+    let mut choices = vec![if verdict_for(PromptAction::AllowProgram, ev).is_some() {
+        PromptAction::AllowProgram
+    } else {
+        PromptAction::AllowConnection
+    }];
+    if verdict_for(PromptAction::BlockProgram, ev).is_some() {
+        choices.push(PromptAction::BlockProgram);
+    }
+    choices.push(PromptAction::BlockForNow {
+        quiet_secs: status.quiet_seconds,
+    });
+    choices
+}
+
+/// A fully-formed answer: exactly what `SubmitVerdict` carries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Verdict {
     pub action: proto::Action,
     pub duration: proto::Duration,
     pub scope: Option<proto::RuleScope>,
+    /// "Block for now": see `VerdictRequest.keep_quiet`.
+    pub keep_quiet: bool,
 }
 
 /// The verdict a choice submits, or `None` when the daemon gave us nothing
 /// to scope a program rule on.
 ///
-/// Two invariants live here rather than in the view, so no button and no
+/// Three invariants live here rather than in the view, so no button and no
 /// keyboard shortcut can route around them:
 ///
 /// * `Once` never carries a scope. The daemon answers a persisted `Once`
@@ -329,13 +436,18 @@ pub struct Verdict {
 ///   path matches every program on the machine, and the placeholder shown for
 ///   an unidentified process matches every flow that cannot be attributed -
 ///   which is every inbound flow. See
-///   [`cfc_client::convert::exe_is_rule_scopable`].
+///   [`cfc_client::convert::exe_is_rule_scopable`]. Nor is one offered when
+///   the daemon said it could not store it.
+/// * only "block for now" starts a quiet period, never the D key's one-off
+///   block.
 pub fn verdict_for(choice: PromptAction, ev: &proto::PromptEvent) -> Option<Verdict> {
     let (action, program_scoped) = match choice {
+        PromptAction::AllowProgram if ev.cannot_allow_program => return None,
+        PromptAction::BlockProgram if ev.cannot_block_program => return None,
         PromptAction::AllowProgram => (proto::Action::Allow, true),
         PromptAction::BlockProgram => (proto::Action::Deny, true),
-        PromptAction::BlockOnce => (proto::Action::Deny, false),
-        PromptAction::AllowOnce => (proto::Action::Allow, false),
+        PromptAction::BlockOnce | PromptAction::BlockForNow { .. } => (proto::Action::Deny, false),
+        PromptAction::AllowOnce | PromptAction::AllowConnection => (proto::Action::Allow, false),
     };
 
     if !program_scoped {
@@ -343,6 +455,7 @@ pub fn verdict_for(choice: PromptAction, ev: &proto::PromptEvent) -> Option<Verd
             action,
             duration: proto::Duration::Once,
             scope: None,
+            keep_quiet: matches!(choice, PromptAction::BlockForNow { .. }),
         });
     }
 
@@ -350,6 +463,7 @@ pub fn verdict_for(choice: PromptAction, ev: &proto::PromptEvent) -> Option<Verd
         action,
         duration: proto::Duration::Always,
         scope: Some(exe_scope(ev)?),
+        keep_quiet: false,
     })
 }
 
@@ -370,20 +484,34 @@ pub fn action_title(choice: PromptAction) -> &'static str {
     t(match choice {
         PromptAction::AllowProgram => "prompt_action_allow_program",
         PromptAction::BlockProgram => "prompt_action_block_program",
-        PromptAction::BlockOnce => "prompt_action_block_once",
+        PromptAction::BlockOnce | PromptAction::BlockForNow { .. } => "prompt_action_block_once",
         PromptAction::AllowOnce => "prompt_action_allow_once",
+        PromptAction::AllowConnection => "prompt_action_allow_connection",
     })
 }
 
 /// Second line - the consequence, in the same words the rule will have.
-pub fn action_consequence(choice: PromptAction, program: &str) -> String {
+pub fn action_consequence(choice: PromptAction, ev: &proto::PromptEvent) -> String {
+    let mut time = String::new();
     let key = match choice {
         PromptAction::AllowProgram => "prompt_consequence_allow_program",
         PromptAction::BlockProgram => "prompt_consequence_block_program",
         PromptAction::BlockOnce => "prompt_consequence_block_once",
         PromptAction::AllowOnce => "prompt_consequence_allow_once",
+        PromptAction::AllowConnection => "prompt_consequence_allow_connection",
+        PromptAction::BlockForNow { quiet_secs: 0 } => "prompt_consequence_block_now",
+        PromptAction::BlockForNow { quiet_secs } => {
+            time = format::span(quiet_secs);
+            // The daemon keeps an unidentified program quiet towards the
+            // destination it asked for, not everywhere.
+            if ev.cannot_block_program {
+                "prompt_consequence_block_destination_for"
+            } else {
+                "prompt_consequence_block_for"
+            }
+        }
     };
-    t_fmt(key, &[("program", program)])
+    t_fmt(key, &[("program", &program_label(ev)), ("time", &time)])
 }
 
 // --- Rendering ----------------------------------------------------------
@@ -393,23 +521,26 @@ type ButtonStyle = fn(&iced::Theme, iced::widget::button::Status) -> iced::widge
 fn prompt_card<'a>(
     card: &'a PromptCard,
     rules: &[proto::RuleInfo],
-    timeout_action: i32,
-    timeout_secs: u32,
+    status: Option<&proto::StatusResponse>,
     now_ms: i64,
     key_target: bool,
 ) -> Element<'a, Message> {
     let ev = &card.event;
-    let program = program_label(ev);
+    let grouped = groups(status);
     // Disabled for a moment after the card appears, so a click aimed at
     // whatever was here before cannot land on a verdict, and while its
     // verdict is on the way.
     let armed = card.armed(now_ms);
 
     let marker: Element<'a, Message> = if key_target {
-        ui_text(t("prompt_key_target"))
-            .size(sz(10))
-            .color(Palette::TEXT_MUTED())
-            .into()
+        ui_text(t(if grouped {
+            "prompt_key_target_once"
+        } else {
+            "prompt_key_target"
+        }))
+        .size(sz(10))
+        .color(Palette::TEXT_MUTED())
+        .into()
     } else {
         Space::new().into()
     };
@@ -419,7 +550,7 @@ fn prompt_card<'a>(
         marker
     ]
     .align_y(iced::Alignment::Center);
-    let countdown = countdown_row(card, timeout_action, timeout_secs, now_ms);
+    let countdown = countdown_row(card, status, now_ms);
 
     let table = column(
         detail_rows(ev)
@@ -429,57 +560,52 @@ fn prompt_card<'a>(
     )
     .spacing(3);
 
-    let customize = button(ui_text(t("prompt_customize")).size(sz(11)))
-        .padding([2, 4])
-        .on_press(Message::CustomizePromptRule(ev.prompt_id.clone()))
-        .style(theme::link_button);
+    let others: Element<'a, Message> = if grouped {
+        others_row(card)
+    } else {
+        Space::new().into()
+    };
 
-    let actions = column![
-        action_row(
-            PromptAction::AllowProgram,
-            ev,
-            &program,
-            iced::widget::button::success,
-            true,
-            armed
-        ),
-        action_row(
-            PromptAction::BlockProgram,
-            ev,
-            &program,
-            iced::widget::button::danger,
-            true,
-            armed
-        ),
-        action_row(
-            PromptAction::BlockOnce,
-            ev,
-            &program,
-            iced::widget::button::secondary,
-            true,
-            armed
-        ),
-        action_row(
-            PromptAction::AllowOnce,
-            ev,
-            &program,
+    // It gives no verdict, so it needs no arming; but there is nothing left
+    // to customize once an answer is on its way.
+    let customize = card
+        .answerable()
+        .then(|| Message::CustomizePromptRule(ev.prompt_id.clone()));
+    let mut actions: Vec<Element<'a, Message>> = choices(ev, status)
+        .into_iter()
+        .map(|choice| action_row(choice, ev, armed))
+        .collect();
+    let customize_link: Element<'a, Message> = if grouped {
+        actions.push(choice_button(
+            t("prompt_customize_title"),
+            t("prompt_customize_consequence").to_string(),
             theme::action_secondary,
             false,
-            armed
-        ),
-    ]
-    .spacing(6);
-
-    // Without an exe path the two program rows are dead: say why, once,
-    // rather than leaving the user clicking a button that does nothing.
-    let unscopable: Element<'a, Message> = if verdict_for(PromptAction::AllowProgram, ev).is_some()
-    {
+            customize,
+        ));
         Space::new().into()
     } else {
-        ui_text(t("prompt_unscopable"))
-            .size(sz(10))
-            .color(Palette::ERROR())
+        button(ui_text(t("prompt_customize")).size(sz(11)))
+            .padding([2, 4])
+            .on_press_maybe(customize)
+            .style(theme::link_button)
             .into()
+    };
+
+    // Say once why a program row is dead or missing, rather than leaving the
+    // user looking for it.
+    let missing = match (
+        verdict_for(PromptAction::AllowProgram, ev).is_some(),
+        verdict_for(PromptAction::BlockProgram, ev).is_some(),
+    ) {
+        (true, true) => None,
+        _ if !grouped => Some("prompt_unscopable"),
+        (_, true) => Some("prompt_cannot_allow"),
+        (_, false) => Some("prompt_cannot_block"),
+    };
+    let missing: Element<'a, Message> = match missing {
+        Some(key) => ui_text(t(key)).size(sz(10)).color(Palette::ERROR()).into(),
+        None => Space::new().into(),
     };
 
     let undecided: Element<'a, Message> = match undecided_warning(ev, rules) {
@@ -488,10 +614,62 @@ fn prompt_card<'a>(
     };
 
     container(
-        column![header, countdown, undecided, table, customize, actions, unscopable].spacing(9),
+        column![
+            header,
+            countdown,
+            undecided,
+            table,
+            others,
+            customize_link,
+            column(actions).spacing(6),
+            missing
+        ]
+        .spacing(9),
     )
     .padding(12)
     .style(theme::panel)
+    .into()
+}
+
+/// [`others_line`], which unfolds [`joined_lines`] when there is something to
+/// unfold. The button is there either way, so the row keeps its height when
+/// the first other connection joins.
+fn others_row<'a>(card: &PromptCard) -> Element<'a, Message> {
+    let ev = &card.event;
+    let line = others_line(ev);
+    let more = ev.waiting_connections > 1 || ev.process_count > 1;
+    let label = match (more, card.details_open) {
+        (false, _) => line,
+        (true, false) => t_fmt("prompt_details_show", &[("line", &line)]),
+        (true, true) => t_fmt("prompt_details_hide", &[("line", &line)]),
+    };
+    let toggle = button(
+        ui_text(label)
+            .size(sz(11))
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding([2, 4])
+    .width(Length::Fill)
+    .on_press_maybe(more.then(|| Message::TogglePromptDetails(ev.prompt_id.clone())))
+    .style(if more {
+        theme::link_button
+    } else {
+        theme::subtle_icon
+    });
+    if !card.details_open {
+        return toggle.into();
+    }
+    let lines: Vec<Element<'a, Message>> = joined_lines(ev)
+        .into_iter()
+        .map(|line| ui_text(line).size(sz(11)).into())
+        .collect();
+    column![
+        toggle,
+        container(scrollable(column(lines).spacing(3).width(Length::Fill)))
+            .padding([2, 8])
+            .width(Length::Fill)
+            .height(theme::scaled(JOINED_HEIGHT)),
+    ]
     .into()
 }
 
@@ -529,16 +707,10 @@ fn detail_row<'a>(r: DetailRow) -> Element<'a, Message> {
     .into()
 }
 
-/// A full-width choice: what it does on line one, what it persists on line
-/// two. `prominent` is the difference between one of the three decisions
-/// and the subordinate "Allow once" beneath them. Rendered disabled until
-/// `armed`.
+/// The button of `choice`. Rendered disabled until `armed`.
 fn action_row<'a>(
     choice: PromptAction,
     ev: &proto::PromptEvent,
-    program: &str,
-    style: ButtonStyle,
-    prominent: bool,
     armed: bool,
 ) -> Element<'a, Message> {
     let press = verdict_for(choice, ev)
@@ -548,8 +720,37 @@ fn action_row<'a>(
             action: v.action,
             scope: v.scope,
             duration: v.duration,
+            keep_quiet: v.keep_quiet,
         });
+    let (style, prominent): (ButtonStyle, bool) = match choice {
+        PromptAction::AllowProgram | PromptAction::AllowConnection => {
+            (iced::widget::button::success, true)
+        }
+        PromptAction::BlockProgram => (iced::widget::button::danger, true),
+        PromptAction::BlockOnce | PromptAction::BlockForNow { .. } => {
+            (iced::widget::button::secondary, true)
+        }
+        PromptAction::AllowOnce => (theme::action_secondary, false),
+    };
+    choice_button(
+        action_title(choice),
+        action_consequence(choice, ev),
+        style,
+        prominent,
+        press,
+    )
+}
 
+/// A full-width choice: what it does on line one, what it persists on line
+/// two. `prominent` is the difference between one of the main decisions and
+/// a subordinate one beneath them.
+fn choice_button<'a>(
+    title: &'static str,
+    consequence: String,
+    style: ButtonStyle,
+    prominent: bool,
+    press: Option<Message>,
+) -> Element<'a, Message> {
     let (title_size, sub_size) = if prominent { (14, 11) } else { (12, 10) };
     let padding: iced::Padding = if prominent {
         [9u16, 12u16].into()
@@ -559,8 +760,8 @@ fn action_row<'a>(
 
     button(
         column![
-            ui_text(action_title(choice)).size(sz(title_size)),
-            ui_text(action_consequence(choice, program)).size(sz(sub_size)),
+            ui_text(title).size(sz(title_size)),
+            ui_text(consequence).size(sz(sub_size)),
         ]
         .spacing(1),
     )
@@ -573,14 +774,25 @@ fn action_row<'a>(
 
 fn countdown_row<'a>(
     card: &PromptCard,
-    timeout_action: i32,
-    timeout_secs: u32,
+    status: Option<&proto::StatusResponse>,
     now_ms: i64,
 ) -> Element<'a, Message> {
+    // The daemon's timer no longer decides these two.
+    let settled = if card.resolved {
+        Some(t("prompt_over"))
+    } else if card.submitting {
+        Some(t("prompt_answering"))
+    } else {
+        None
+    };
     let Some(left) = format::remaining_secs(card.event.deadline_unix_ms, now_ms) else {
-        return ui_text(t("prompt_no_deadline")).size(sz(10)).into();
+        return ui_text(settled.unwrap_or_else(|| t("prompt_no_deadline")))
+            .size(sz(10))
+            .into();
     };
 
+    let timeout_action = status.map_or(proto::Action::Unspecified as i32, |s| s.timeout_action);
+    let timeout_secs = status.map_or(0, |s| s.prompt_timeout_secs);
     let fraction = format::countdown_fraction(card.event.deadline_unix_ms, now_ms, timeout_secs);
     let style = if left <= URGENT_SECS {
         theme::countdown_bar_urgent
@@ -588,14 +800,19 @@ fn countdown_row<'a>(
         theme::countdown_bar
     };
 
-    let label = ui_text(t_fmt(
-        "prompt_countdown",
-        &[
-            ("verb", format::fallback_verb(timeout_action)),
-            ("time", &format::format_countdown(left)),
-        ],
-    ))
-    .size(sz(10));
+    let label = settled.map_or_else(
+        || {
+            t_fmt(
+                "prompt_countdown",
+                &[
+                    ("verb", format::fallback_verb(timeout_action)),
+                    ("time", &format::format_countdown(left)),
+                ],
+            )
+        },
+        str::to_string,
+    );
+    let label = ui_text(label).size(sz(10));
     // A bar shrinking on every tick is motion: with reduced motion (or
     // effects off) the seconds left are said in text only.
     if !colony_ui::effects_enabled() {
@@ -953,17 +1170,207 @@ mod tests {
             "this program"
         );
         assert_eq!(
-            action_consequence(PromptAction::AllowProgram, &program_label(&event())),
+            action_consequence(PromptAction::AllowProgram, &event()),
             "Always allow curl to connect"
         );
     }
 
-    const ALL: [PromptAction; 4] = [
+    const ALL: [PromptAction; 7] = [
         PromptAction::AllowProgram,
         PromptAction::BlockProgram,
         PromptAction::BlockOnce,
         PromptAction::AllowOnce,
+        PromptAction::AllowConnection,
+        PromptAction::BlockForNow { quiet_secs: 600 },
+        PromptAction::BlockForNow { quiet_secs: 0 },
     ];
+
+    fn grouping_status() -> proto::StatusResponse {
+        proto::StatusResponse {
+            groups_prompts: true,
+            quiet_seconds: 600,
+            ..Default::default()
+        }
+    }
+
+    const FOR_NOW: PromptAction = PromptAction::BlockForNow { quiet_secs: 600 };
+
+    #[test]
+    fn a_daemon_without_grouping_keeps_the_answers_it_had() {
+        let before = [
+            PromptAction::AllowProgram,
+            PromptAction::BlockProgram,
+            PromptAction::BlockOnce,
+            PromptAction::AllowOnce,
+        ];
+        assert_eq!(choices(&event(), None), before);
+        // Whatever else it reports: it would ignore `keep_quiet`.
+        let old = proto::StatusResponse {
+            quiet_seconds: 600,
+            ..Default::default()
+        };
+        assert_eq!(choices(&event(), Some(&old)), before);
+    }
+
+    #[test]
+    fn a_grouped_card_offers_only_what_the_daemon_can_store() {
+        let status = grouping_status();
+        let offered = |edit: fn(&mut proto::PromptEvent)| {
+            let mut ev = event();
+            edit(&mut ev);
+            choices(&ev, Some(&status))
+        };
+        assert_eq!(
+            offered(|_| {}),
+            [
+                PromptAction::AllowProgram,
+                PromptAction::BlockProgram,
+                FOR_NOW
+            ]
+        );
+        assert_eq!(
+            offered(|ev| ev.cannot_allow_program = true),
+            [
+                PromptAction::AllowConnection,
+                PromptAction::BlockProgram,
+                FOR_NOW
+            ]
+        );
+        let neither = [PromptAction::AllowConnection, FOR_NOW];
+        assert_eq!(
+            offered(|ev| {
+                ev.cannot_allow_program = true;
+                ev.cannot_block_program = true;
+            }),
+            neither
+        );
+        assert_eq!(offered(|ev| ev.process = None), neither);
+    }
+
+    #[test]
+    fn only_block_for_now_starts_a_quiet_period_and_it_says_how_long() {
+        let ev = event();
+        for choice in ALL {
+            let v = verdict_for(choice, &ev).unwrap();
+            let for_now = matches!(choice, PromptAction::BlockForNow { .. });
+            assert_eq!(v.keep_quiet, for_now, "{choice:?}");
+            assert!(!v.keep_quiet || v.action == proto::Action::Deny);
+        }
+        assert_eq!(
+            action_consequence(FOR_NOW, &ev),
+            "Refuse curl without asking for 10 min, then ask again"
+        );
+        // Quiet periods switched off: no duration to promise.
+        let off = action_consequence(PromptAction::BlockForNow { quiet_secs: 0 }, &ev);
+        assert_eq!(
+            off,
+            "Refuse what is waiting and ask again at the next connection"
+        );
+        // An unidentified program is kept quiet towards one destination.
+        let unknown = proto::PromptEvent {
+            cannot_block_program: true,
+            ..ev
+        };
+        assert_eq!(
+            action_consequence(FOR_NOW, &unknown),
+            "Refuse this destination without asking for 10 min, then ask again"
+        );
+    }
+
+    /// `event` once 49 more connections, from three scripts, have joined.
+    fn crowded() -> proto::PromptEvent {
+        proto::PromptEvent {
+            waiting_connections: 50,
+            process_count: 3,
+            command_lines: (0..5)
+                .map(|i| format!("python3 /home/u/\n{i}.py {}", "--flag ".repeat(60)))
+                .collect(),
+            other_targets: (0..5)
+                .map(|i| proto::PromptTarget {
+                    ip: format!("192.0.2.{i}"),
+                    port: 443,
+                    protocol: proto::Protocol::Tcp as i32,
+                    host: "example.net".into(),
+                    host_verified: i == 0,
+                })
+                .collect(),
+            ..alone()
+        }
+    }
+
+    fn alone() -> proto::PromptEvent {
+        proto::PromptEvent {
+            waiting_connections: 1,
+            process_count: 1,
+            ..event()
+        }
+    }
+
+    #[test]
+    fn what_joined_is_counted_and_named() {
+        assert_eq!(others_line(&alone()), "No other connection");
+        let two = proto::PromptEvent {
+            waiting_connections: 2,
+            ..alone()
+        };
+        assert_eq!(others_line(&two), "+1 other connection");
+        let mut many = crowded();
+        assert_eq!(others_line(&many), "+49 other connections, 3 processes");
+
+        let lines = joined_lines(&many);
+        assert_eq!(lines.len(), 12, "two headings, five of each: {lines:?}");
+        assert!(lines.iter().all(|line| !line.contains('\n')));
+        assert_eq!(
+            lines[7],
+            "  example.net (192.0.2.0):443 tcp (verified name)"
+        );
+        assert!(lines[8].ends_with("(unverified name)"));
+
+        // One process: its command line is in the table already.
+        many.process_count = 1;
+        assert_eq!(joined_lines(&many).len(), 6);
+        many.process_count = PROCESS_COUNT_MAX;
+        assert!(
+            others_line(&many).ends_with("256+ processes"),
+            "the daemon stopped counting there"
+        );
+    }
+
+    /// Lays `card` out for real, at `width`, and returns the top and height
+    /// of the card and of each of its parts.
+    fn laid_out(card: &PromptCard, width: f32) -> Vec<(f32, f32)> {
+        let status = grouping_status();
+        let element = prompt_card(card, &[], Some(&status), 0, true);
+        let node = crate::views::lay_out(element, width);
+        let card = iced::advanced::Layout::new(&node);
+        let parts = card.child(0);
+        let actions = parts.child(6);
+        [card]
+            .into_iter()
+            .chain(parts.children())
+            .chain(actions.children())
+            .map(|part| (part.bounds().y, part.bounds().height))
+            .collect()
+    }
+
+    /// A counter that changes must not slide Block under a cursor that is
+    /// about to click Allow, on this card or on the one below.
+    #[test]
+    fn a_card_keeps_its_height_whatever_joins() {
+        for width in [420.0, 760.0] {
+            for details_open in [false, true] {
+                let layout = |event| {
+                    let mut card = PromptCard::new(event, 0);
+                    card.details_open = details_open;
+                    laid_out(&card, width)
+                };
+                let before = layout(alone());
+                assert_eq!(before.len(), 1 + 8 + 4, "a card, its parts, its buttons");
+                assert!(before.last().unwrap().1 > 10.0, "a button has a height");
+                assert_eq!(before, layout(crowded()), "{width}, open: {details_open}");
+            }
+        }
+    }
 
     #[test]
     fn each_action_maps_to_its_documented_verdict() {
@@ -1042,12 +1449,12 @@ mod tests {
     fn every_action_is_worded_as_a_decision_plus_a_consequence() {
         for choice in ALL {
             assert!(!action_title(choice).is_empty());
-            let c = action_consequence(choice, "curl");
+            let c = action_consequence(choice, &event());
             assert!(!c.is_empty(), "{choice:?}");
             assert!(c != action_title(choice), "{choice:?} repeats itself");
         }
         assert_eq!(
-            action_consequence(PromptAction::BlockProgram, "curl"),
+            action_consequence(PromptAction::BlockProgram, &event()),
             "Always block curl from connecting"
         );
     }

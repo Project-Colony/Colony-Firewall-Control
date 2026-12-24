@@ -43,6 +43,25 @@ pub fn format_countdown(secs: i64) -> String {
     }
 }
 
+/// `"45 s"`, `"10 min"`, `"1 h 30 min"`: a configured length of time, in
+/// units that read the same in both languages.
+pub fn span(secs: u32) -> String {
+    let parts: Vec<String> = [
+        (secs / 3600, "h"),
+        (secs % 3600 / 60, "min"),
+        (secs % 60, "s"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, unit)| format!("{n} {unit}"))
+    .collect();
+    if parts.is_empty() {
+        "0 s".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 /// Fraction of the prompt's lifetime still remaining, in `0.0..=1.0`.
 pub fn countdown_fraction(deadline_unix_ms: i64, now_ms: i64, total_secs: u32) -> f32 {
     let total = if total_secs == 0 {
@@ -94,7 +113,7 @@ pub fn action_label(action: i32) -> &'static str {
 /// How long a rule lasts, with a timed rule's exact lifetime.
 pub fn duration_label(rule: &proto::RuleInfo) -> String {
     match proto::Duration::try_from(rule.duration).unwrap_or(proto::Duration::Unspecified) {
-        proto::Duration::Seconds => format!("{}s", rule.duration_seconds),
+        proto::Duration::Seconds => span(rule.duration_seconds),
         proto::Duration::Once => t("duration_once").into(),
         proto::Duration::UntilRestart => t("duration_until_restart").into(),
         proto::Duration::Always => t("duration_always").into(),
@@ -238,15 +257,20 @@ pub fn format_clock_ms(ms: i64) -> String {
 /// most of them. The live feed stays UTC, where the point is ordering rather
 /// than recognition.
 pub fn format_local_clock_ms(ms: i64) -> String {
+    local_time(ms, "%H:%M:%S")
+}
+
+/// Date and time in the user's own timezone, for a time that may be days old.
+pub fn format_local_ms(ms: i64) -> String {
+    local_time(ms, "%Y-%m-%d %H:%M")
+}
+
+fn local_time(ms: i64, format: &str) -> String {
     if ms <= 0 {
         return "?".to_string();
     }
     chrono::DateTime::from_timestamp_millis(ms)
-        .map(|d| {
-            d.with_timezone(&chrono::Local)
-                .format("%H:%M:%S")
-                .to_string()
-        })
+        .map(|d| d.with_timezone(&chrono::Local).format(format).to_string())
         .unwrap_or_else(|| "?".to_string())
 }
 
@@ -336,6 +360,20 @@ mod tests {
     }
 
     #[test]
+    fn a_span_names_only_the_units_it_needs() {
+        for (secs, want) in [
+            (0, "0 s"),
+            (45, "45 s"),
+            (600, "10 min"),
+            (3_600, "1 h"),
+            (5_430, "1 h 30 min 30 s"),
+            (86_400, "24 h"),
+        ] {
+            assert_eq!(span(secs), want);
+        }
+    }
+
+    #[test]
     fn countdown_fraction_is_bounded() {
         assert_eq!(countdown_fraction(20_000, 10_000, 20), 0.5);
         assert_eq!(countdown_fraction(20_000, 20_000, 20), 0.0);
@@ -398,7 +436,7 @@ mod tests {
             duration_seconds: 90,
             ..Default::default()
         };
-        assert_eq!(duration_label(&timed), "90s");
+        assert_eq!(duration_label(&timed), "1 min 30 s");
     }
 
     #[test]
@@ -454,6 +492,11 @@ mod tests {
         // header line depends on rather than a fixed hour.
         assert_eq!(format_local_clock_ms(0), "?");
         assert_eq!(format_local_clock_ms(-1), "?");
+        assert_eq!(format_local_ms(0), "?");
+        assert_eq!(
+            format_local_ms(1_700_000_000_000).len(),
+            "2023-11-14 22:13".len()
+        );
         let s = format_local_clock_ms(1_700_000_000_000);
         assert_eq!(s.len(), 8, "{s}");
         let parts: Vec<&str> = s.split(':').collect();

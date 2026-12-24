@@ -7,11 +7,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("tab_rules", "Rules"),
     ("tab_live", "Live"),
     ("tab_stats", "Stats"),
+    ("tab_blocked", "Blocked programs"),
     ("nav_views", "Views"),
     ("hint_switch_tab", "1-4  switch tab"),
+    ("hint_switch_tab_blocked", "1-5  switch tab"),
     ("hint_keys_title", "Keys answer the top prompt:"),
     ("hint_allow_once", "A  allow once"),
     ("hint_block_once", "D  block for now"),
+    ("hint_deny_once", "D  block once"),
     ("hint_allow_program", "Shift+A twice  always allow program"),
     ("hint_block_program", "Shift+D twice  always block program"),
     // Header and status log
@@ -35,10 +38,22 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "{prompt}: prompt expired -> {verdict} by default",
     ),
     (
+        "log_prompt_answered_elsewhere",
+        "{prompt}: answered outside this window",
+    ),
+    (
         "log_customized_prompt_gone",
         "the prompt being customized is gone; Save now stores a new rule",
     ),
     ("log_list_rules_failed", "listing rules failed: {error}"),
+    (
+        "log_list_blocked_failed",
+        "listing blocked programs failed: {error}",
+    ),
+    (
+        "log_decide_blocked_failed",
+        "no rule was saved for the blocked program: {error}",
+    ),
     ("log_rule_deleted", "rule deleted"),
     (
         "log_rule_already_gone",
@@ -136,6 +151,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          allows this program, Shift+D twice always blocks it, on a prompt that arrived while \
          this window had focus.",
     ),
+    (
+        "prompts_empty_keys_grouped",
+        "Keyboard, on the top prompt: A allows and D blocks the connection shown, once; Shift+A \
+         twice always allows the program, Shift+D twice always blocks it, on a prompt that \
+         arrived while this window had focus.",
+    ),
     ("prompt_row_program", "Program"),
     ("prompt_row_path", "Path"),
     ("prompt_row_cmdline", "Command line"),
@@ -171,10 +192,37 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_incoming", "Incoming connection"),
     ("prompt_outgoing", "Outgoing connection"),
     ("prompt_this_program", "this program"),
+    ("prompt_others_none", "No other connection"),
+    ("prompt_others_one", "+1 other connection"),
+    ("prompt_others", "+{count} other connections"),
+    ("prompt_processes", "{count} processes"),
+    ("prompt_details_show", "{line} (show)"),
+    ("prompt_details_hide", "{line} (hide)"),
+    ("prompt_command_lines", "Different command lines, 5 at most:"),
+    ("prompt_other_targets", "Other destinations, the last 5:"),
+    ("prompt_over", "This prompt is over"),
+    ("prompt_answering", "Answer sent, waiting for the daemon"),
     ("prompt_action_allow_program", "Allow this program"),
     ("prompt_action_block_program", "Block this program"),
     ("prompt_action_block_once", "Block for now"),
     ("prompt_action_allow_once", "Allow once"),
+    ("prompt_action_allow_connection", "Allow this connection only"),
+    (
+        "prompt_consequence_allow_connection",
+        "Store no rule; a new prompt covers the other connections of {program}",
+    ),
+    (
+        "prompt_consequence_block_for",
+        "Refuse {program} without asking for {time}, then ask again",
+    ),
+    (
+        "prompt_consequence_block_destination_for",
+        "Refuse this destination without asking for {time}, then ask again",
+    ),
+    (
+        "prompt_consequence_block_now",
+        "Refuse what is waiting and ask again at the next connection",
+    ),
     (
         "prompt_consequence_allow_program",
         "Always allow {program} to connect",
@@ -192,6 +240,24 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Permit this connection only and ask again next time",
     ),
     ("prompt_key_target", "A / D answer this prompt"),
+    (
+        "prompt_key_target_once",
+        "A / D answer the connection shown",
+    ),
+    ("prompt_customize_title", "Customize"),
+    (
+        "prompt_customize_consequence",
+        "Choose how long, a destination, or this connection only",
+    ),
+    (
+        "prompt_cannot_allow",
+        "The content of this program's file could not be identified, so no lasting Allow can be \
+         stored for it. A lasting Block can.",
+    ),
+    (
+        "prompt_cannot_block",
+        "No rule can name this program, so there is no lasting answer for it here.",
+    ),
     ("prompt_customize", "Customize this rule before creating it"),
     (
         "prompt_unscopable",
@@ -231,6 +297,34 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("rules_delete", "Delete"),
     ("rules_edit", "Edit"),
     ("rules_unnamed", "(unnamed)"),
+    // Blocked programs
+    ("blocked_loading", "Reading the list..."),
+    ("blocked_empty_title", "No blocked programs"),
+    (
+        "blocked_empty_body",
+        "A program is listed here when its connections were refused without a rule: blocked for \
+         now, not answered in time, or asked about while no app or tray was running.",
+    ),
+    (
+        "blocked_intro",
+        "Refused without a rule. Allow and Block store a lasting rule for the program. The \
+         daemon forgets this list when it restarts.",
+    ),
+    ("blocked_reason_for_now", "Blocked for now"),
+    ("blocked_reason_unanswered", "Not answered in time"),
+    ("blocked_reason_no_ui", "Nobody to ask"),
+    ("blocked_reason_unspecified", "No rule"),
+    ("blocked_refused", "{reason}. Connections refused: {count}"),
+    ("blocked_last_target", "Last destination: {target}"),
+    ("blocked_last_time", "Last refused: {time}"),
+    ("blocked_quiet", "Refused without asking until {time}"),
+    ("blocked_asks_again", "Its next connection asks again"),
+    (
+        "blocked_cannot_allow",
+        "This program's file could not be identified, so it can only be blocked here.",
+    ),
+    ("blocked_allow", "Allow"),
+    ("blocked_block", "Block"),
     // Rule editor
     ("editor_edit_title", "Edit rule"),
     ("editor_new_title", "New rule"),
@@ -250,6 +344,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "editor_answers_prompt",
         "Save also answers the waiting connection with this action, if this rule covers it. \
          If it does not, the connection stays on its card.",
+    ),
+    (
+        "editor_answers_once",
+        "Save answers this connection only ({prompt}) and stores no rule.",
+    ),
+    (
+        "editor_prompt_over",
+        "The prompt is over, so no connection waits for this answer. Save stores a new rule.",
     ),
     (
         "editor_rule_misses_prompt",
@@ -298,6 +400,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("option_timed", "Timed (preserve lifetime)"),
     ("option_until_restart", "Until restart"),
     ("option_always", "Always"),
+    ("option_one_hour", "1 hour"),
+    ("option_this_connection", "This connection only"),
     ("scope_inbound", "inbound"),
     ("scope_outbound", "outbound"),
     ("scope_direction_unknown", "direction ?"),
@@ -311,6 +415,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "error_saved_duration",
         "a saved rule needs \"Until restart\" or \"Always\"",
+    ),
+    (
+        "error_once_without_prompt",
+        "the waiting connection is gone, so there is nothing to answer once; pick another \
+         duration to store a rule",
     ),
     (
         "error_timed",
@@ -394,7 +503,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_language_en", "English"),
     ("preferences_language_fr", "Français"),
     ("preferences_section_arrival", "When a prompt arrives"),
-    ("preferences_arrival_desc", "A prompt holds a connection open until you answer it or its time runs out."),
+    ("preferences_arrival_desc", "A prompt holds a program's connections open until you answer it or its time runs out."),
     ("preferences_raise_on_prompt", "Bring the window forward"),
     ("preferences_raise_on_prompt_desc", "Shows the Prompts tab and raises the window for the first prompt of a burst. Off, only the sidebar badge counts it."),
     ("preferences_section_timeout", "Unanswered prompts"),
@@ -408,7 +517,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_section_tray", "Tray"),
     ("preferences_tray_desc", "The tray reads this when it starts: quit it from its menu and start it again to apply a change."),
     ("preferences_tray_notifications", "Show prompts as notifications"),
-    ("preferences_tray_notifications_desc", "Each prompt gets a notification with Allow and Deny buttons. Off, answer prompts in this window; with no window open, the daemon applies its policy at once."),
+    ("preferences_tray_notifications_desc", "Each prompt gets a notification with buttons to answer it. Off, answer prompts in this window; with no window open, the daemon applies its policy at once."),
     ("preferences_about_version", "Version"),
     ("preferences_about_version_desc", "Colony Firewall Control, this app."),
     ("preferences_about_daemon", "Daemon"),
