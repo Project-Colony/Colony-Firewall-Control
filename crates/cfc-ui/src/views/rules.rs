@@ -1,7 +1,7 @@
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
 use iced::widget::{button, column, container, pick_list, row, scrollable, text_input, Space};
-use iced::{Element, Length};
+use iced::{Element, Length, Padding};
 use std::cmp::Ordering;
 
 use crate::app::{prompt_label, Message, PromptCard, CONFIRM_MS};
@@ -396,6 +396,12 @@ fn editor_view<'a>(
         .size(sz(18)),
         Space::new().width(Length::Fill),
         ui_text(t("editor_keys")).size(sz(10)),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+    // Under the title: beside it, large text left no room for Save.
+    let buttons = row![
+        Space::new().width(Length::Fill),
         button(ui_text(t("editor_cancel")).size(sz(12)))
             .padding([4, 10])
             .on_press(Message::CloseEditor)
@@ -414,9 +420,8 @@ fn editor_view<'a>(
         )
         .style(iced::widget::button::primary),
     ]
-    .spacing(8)
-    .padding(6)
-    .align_y(iced::Alignment::Center);
+    .spacing(8);
+    let title = column![title, buttons].spacing(6).padding(6);
 
     // What the answer is about and how long the prompt still waits for it, as
     // on the card this form hides. An empty element without one: were it
@@ -469,7 +474,8 @@ fn editor_view<'a>(
         labeled(duration_pick.into(), t("editor_duration"), 250.0),
     ]
     .extend((!once).then(|| labeled(protocol_pick.into(), t("editor_protocol"), 200.0)))
-    .spacing(12);
+    .spacing(12)
+    .wrap();
 
     // Why the form does not open on a lasting Allow, and why Save refuses one.
     let missing: Element<'_, Message> = match prompt
@@ -561,12 +567,13 @@ fn editor_view<'a>(
         None => Space::new().into(),
     };
 
+    let padding = Padding::new(8.0).right(theme::SCROLLBAR_ROOM);
     // No rule is stored, so nothing below says anything about the answer.
     if once {
         return container(scrollable(
             column![title, shown, consequence, policy_row, missing, validation]
                 .spacing(10)
-                .padding(8),
+                .padding(padding),
         ))
         .into();
     }
@@ -611,7 +618,7 @@ fn editor_view<'a>(
             validation,
         ]
         .spacing(10)
-        .padding(8),
+        .padding(padding),
     ))
     .into()
 }
@@ -806,6 +813,37 @@ mod tests {
         let mut over = card.clone();
         over.resolved = true;
         assert_eq!(parts(&card), parts(&over));
+    }
+
+    /// 300 px is about what the largest text size leaves of the 1024 px window,
+    /// brought back to the default size. Save was not drawn there.
+    #[test]
+    fn a_narrow_form_draws_every_control() {
+        let ed = RuleEditor::from_prompt(&crate::editor::tests::prompt_event());
+        for width in [300.0, 760.0] {
+            let sent = crate::views::clicks(editor_view(&ed, None, None, 0), width);
+            assert!(
+                sent.iter().any(|m| matches!(m, Message::CloseEditor)),
+                "{width}"
+            );
+            assert!(
+                sent.iter().any(|m| matches!(m, Message::SaveRule)),
+                "{width}"
+            );
+
+            let node = crate::views::lay_out(editor_view(&ed, None, None, 0), width);
+            let form = iced::advanced::Layout::new(&node).child(0).child(0);
+            let end = width - theme::SCROLLBAR_ROOM;
+            for part in form.children() {
+                assert!(part.bounds().x + part.bounds().width <= end, "{width}");
+            }
+            // Action, duration, protocol.
+            for pick in form.child(4).children() {
+                let bounds = pick.bounds();
+                assert!(bounds.width >= 200.0 * colony_ui::font_scale(), "{width}");
+                assert!(bounds.x + bounds.width <= end, "{width}");
+            }
+        }
     }
 
     const fn by(key: SortKey, desc: bool) -> RuleSort {
