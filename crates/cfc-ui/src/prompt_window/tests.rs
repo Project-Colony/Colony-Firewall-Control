@@ -399,6 +399,7 @@ fn a_finger_or_a_pointer_that_is_gone_leaves_no_button_pressed() {
 /// Marks stacked on letters, and letters of scripts taller than ours.
 #[test]
 fn what_a_program_is_called_is_drawn_in_its_own_lines_only() {
+    let _lock = crate::theme::tests::theme_lock();
     let mut painter = painter();
     let mut draw = |name: &str| {
         let mut ev = prompt("1");

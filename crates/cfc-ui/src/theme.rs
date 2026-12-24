@@ -375,11 +375,12 @@ pub fn action_secondary(_theme: &Theme, status: button::Status) -> button::Style
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// The active theme is process-wide, and tests run in parallel.
-    fn theme_lock() -> std::sync::MutexGuard<'static, ()> {
+    /// The active theme is process-wide, and tests run in parallel. For those
+    /// that change it and those that compare colours.
+    pub(crate) fn theme_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
