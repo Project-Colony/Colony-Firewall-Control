@@ -1095,6 +1095,38 @@ fn customize_waits_like_the_answers_and_enter_waits_after_it() {
     assert!(app.prompts[0].submitting);
 }
 
+/// The form opened on a lasting Allow, which the daemon cannot store for such
+/// a program: every Save was refused while the prompt ran out.
+#[test]
+fn customize_opens_on_an_answer_the_daemon_accepts() {
+    let mut app = app_with_armed_card();
+    app.status = Some(grouping_status());
+    let event = &mut app.prompts[0].event;
+    event.binds_to_hash = true;
+    event.cannot_allow_program = true;
+    event.process.as_mut().unwrap().sha256.clear();
+    let _ = app.update(Message::CustomizePromptRule("top".into()));
+    let opened = app.editor.clone().unwrap();
+    assert_eq!(opened.action, proto::Action::Allow);
+    assert_eq!(opened.duration, proto::Duration::Once);
+
+    // A lasting Allow is still refused, in words the form uses.
+    for (duration, seconds) in [
+        (proto::Duration::Always, 0),
+        (proto::Duration::Seconds, 3_600),
+        (proto::Duration::UntilRestart, 0),
+    ] {
+        let _ = app.update(Message::EditorDuration(duration, seconds));
+        assert_eq!(app.update(Message::SaveRule).units(), 0);
+        let refusal = app.editor.as_ref().unwrap().validation.clone().unwrap();
+        assert!(refusal.contains(t("option_this_connection")), "{refusal}");
+    }
+
+    app.editor = Some(opened);
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+    assert!(app.prompts[0].submitting);
+}
+
 /// A path or an error in the log can be long, and what wraps must not start
 /// where the time of an entry does.
 #[test]

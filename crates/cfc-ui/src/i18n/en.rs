@@ -432,7 +432,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "error_hash_required",
-        "the prompted image could not be hashed; only a one-time Allow is available",
+        "this program's file could not be identified, so an Allow can only cover \"This \
+         connection only\"",
     ),
     (
         "error_pinned_program",

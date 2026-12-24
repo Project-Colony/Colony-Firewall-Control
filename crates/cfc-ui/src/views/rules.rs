@@ -1,4 +1,5 @@
 use cfc_client::{convert, proto};
+use colony_ui::Palette;
 use iced::widget::{button, column, container, pick_list, row, scrollable, text_input, Space};
 use iced::{Element, Length};
 use std::cmp::Ordering;
@@ -8,6 +9,7 @@ use crate::editor::{hidden_scope_is_set, hidden_scope_summary, RuleEditor};
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::theme::{self, sz, ui_text};
+use crate::views::prompts;
 
 /// Which column the list is ordered by, and in which direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,6 +459,15 @@ fn editor_view<'a>(
     .extend((!once).then(|| labeled(protocol_pick.into(), t("editor_protocol"), 200.0)))
     .spacing(12);
 
+    // Why the form does not open on a lasting Allow, and why Save refuses one.
+    let missing: Element<'_, Message> = match prompt
+        .filter(|_| ed.grouped_prompt && ed.action == proto::Action::Allow)
+        .and_then(|card| prompts::missing_answer(&card.event, true))
+    {
+        Some(why) => ui_text(why).size(sz(11)).color(Palette::ERROR()).into(),
+        None => Space::new().into(),
+    };
+
     // Save on a customized prompt also answers the waiting connection; say
     // so, since the title reads like a plain new rule.
     let consequence: Element<'_, Message> = if over {
@@ -520,7 +531,7 @@ fn editor_view<'a>(
     // No rule is stored, so nothing below says anything about the answer.
     if once {
         return container(scrollable(
-            column![title, consequence, policy_row, validation]
+            column![title, consequence, policy_row, missing, validation]
                 .spacing(10)
                 .padding(8),
         ))
@@ -556,6 +567,7 @@ fn editor_view<'a>(
             consequence,
             name_field,
             policy_row,
+            missing,
             scope_intro,
             exe_field,
             host_field,

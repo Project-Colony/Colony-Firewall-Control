@@ -18,10 +18,11 @@ buttons on the card:
 
 "Allow this connection only" takes the place of "Allow this program" when the
 daemon could not identify the content of the program's file, because no
-lasting Allow can be stored then. An answer for one connection covers that
-process and that destination; the program's other connections are asked about
-next. When the daemon cannot tell which program asks, the prompt and "Block for
-now" are about one destination.
+lasting Allow can be stored then; Customize opens on "This connection only" for
+the same reason. An answer for one connection covers that process and that
+destination; the program's other connections are asked about next. When the
+daemon cannot tell which program asks, the prompt and "Block for now" are about
+one destination.
 
 A prompt nobody answers in time ends in a refusal under every profile, and the
 program is then refused without a new prompt for a minute, or for the whole 10

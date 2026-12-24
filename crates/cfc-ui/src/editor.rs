@@ -230,6 +230,10 @@ impl RuleEditor {
                 .map(|p| p.sha256.clone())
                 .unwrap_or_default();
         }
+        if ev.cannot_allow_program {
+            // The form opens on Allow, and the daemon stores no lasting one.
+            editor.duration = proto::Duration::Once;
+        }
         editor
     }
 
@@ -427,7 +431,13 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
         && ed.pins_prompted_image(&exe)
         && ed.carried_scope.exe_sha256.is_empty()
     {
-        return Err(t("error_hash_required").into());
+        // "This connection only" is offered while the prompt waits.
+        return Err(t(if ed.grouped_prompt && ed.prompt_id.is_some() {
+            "error_hash_required"
+        } else {
+            "prompt_cannot_allow"
+        })
+        .into());
     }
 
     // Every field this form shows is rebuilt from it; everything else is

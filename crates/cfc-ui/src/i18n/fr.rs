@@ -481,8 +481,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "error_hash_required",
-        "le binaire de la demande n'a pas pu être haché ; seule une autorisation ponctuelle \
-         est possible",
+        "le fichier de ce programme n'a pas pu être identifié : une autorisation ne peut porter \
+         que sur « Cette connexion uniquement »",
     ),
     (
         "error_pinned_program",

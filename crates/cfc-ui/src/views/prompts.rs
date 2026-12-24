@@ -539,7 +539,7 @@ fn exe_scope(ev: &proto::PromptEvent) -> Option<proto::RuleScope> {
 }
 
 /// Why the card has no working button for a lasting answer, said once rather
-/// than leaving the user looking for it.
+/// than leaving the user looking for it. Customize says it too.
 pub fn missing_answer(ev: &proto::PromptEvent, grouped: bool) -> Option<&'static str> {
     let key = match (
         verdict_for(PromptAction::AllowProgram, ev).is_some(),
