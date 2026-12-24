@@ -12,6 +12,7 @@
 //! that they changed: on a surface that grew with its card, the next click
 //! landed on another button than the one under the pointer.
 
+use futures::FutureExt as _;
 use iced::{mouse, Event, Point, Size};
 use smithay_client_toolkit as sctk;
 use std::time::Instant;
@@ -150,7 +151,13 @@ fn serve<S>(
                 }
                 message = engine.next() => {
                     drop(reading);
-                    engine.update(&mut window, message);
+                    // With all that wait: a frame takes 14 ms at 2x, and 128
+                    // prompts may come at once.
+                    let mut next = Some(message);
+                    while let Some(message) = next {
+                        engine.update(&mut window, message);
+                        next = engine.next().now_or_never();
+                    }
                     news = true;
                 }
             }
@@ -715,6 +722,29 @@ mod tests {
         assert_eq!(heard.0, 1);
         assert!(turns < 20, "{turns} turns in 0.6 s");
         drop(far_end.join());
+    }
+
+    /// The daemon holds up to 128 prompts for a user. With a frame for each,
+    /// the last was named to the tray only after the 3 s that one waits.
+    #[test]
+    fn everything_that_waits_is_taken_in_before_the_next_frame() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(ours).unwrap();
+        let out = Box::new(std::io::sink());
+        let (window, _) = PromptWindow::new(Startup::default(), out);
+        let all = std::iter::repeat_n(Message::Tick, 128).chain([Message::TrayGone]);
+        let first = iced::Task::run(futures::stream::iter(all), |message| message);
+        let mut frames = 0;
+        let queue = conn.new_event_queue::<Heard>();
+        let done = serve(&conn, queue, window, first, |_, _, _, news| {
+            if news {
+                frames += 1;
+                std::thread::sleep(Duration::from_millis(14));
+            }
+            Ok(())
+        });
+        assert!(done.is_ok(), "{done:?}");
+        assert!(frames < 20, "{frames} frames for 129 messages");
     }
 
     /// As little of a compositor as [`Shell::new`] and two seats need: it says
