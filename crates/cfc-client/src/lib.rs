@@ -13,6 +13,7 @@ use tokio_stream::Stream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
+pub mod app_icon;
 pub mod convert;
 
 pub use cfc_proto::v1 as proto;

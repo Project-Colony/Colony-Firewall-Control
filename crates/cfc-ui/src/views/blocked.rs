@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use crate::app::Message;
 use crate::format;
 use crate::i18n::{t, t_fmt};
+use crate::icons::{self, Icons};
 use crate::theme::{self, sz, ui_text, ui_text_bold};
 use crate::views::prompts::{detail_row, plain, target_label, HOST_MAX_CHARS};
 
@@ -26,6 +27,7 @@ pub struct ListArgs<'a> {
     pub deciding: &'a HashSet<String>,
     /// False for a moment after the rows appeared or moved.
     pub armed: bool,
+    pub icons: &'a Icons,
 }
 
 pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
@@ -40,7 +42,10 @@ pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
         Some(programs) => {
             let rows: Vec<Element<'_, Message>> = programs
                 .iter()
-                .map(|p| program_row(p, args.armed && !args.deciding.contains(&p.id)))
+                .map(|p| {
+                    let armed = args.armed && !args.deciding.contains(&p.id);
+                    program_row(p, args.icons, armed)
+                })
                 .collect();
             column![
                 ui_text(t("blocked_intro")).size(sz(11)),
@@ -68,6 +73,13 @@ pub fn path_label(p: &proto::BlockedProgram) -> String {
         .as_ref()
         .map(|process| convert::display_safe(&process.exe))
         .unwrap_or_default()
+}
+
+/// The program's path, when the daemon says that no ordinary user can replace
+/// the file there.
+pub fn vouched_exe(p: &proto::BlockedProgram) -> Option<&str> {
+    let process = p.process.as_ref().filter(|_| p.path_sealed);
+    process.map(|process| process.exe.as_str())
 }
 
 /// Why, how often, until when and where to. Always four parts of a fixed
@@ -106,7 +118,11 @@ pub fn detail_lines(p: &proto::BlockedProgram) -> [String; 4] {
     ]
 }
 
-fn program_row(p: &proto::BlockedProgram, armed: bool) -> Element<'_, Message> {
+fn program_row<'a>(
+    p: &'a proto::BlockedProgram,
+    icons: &Icons,
+    armed: bool,
+) -> Element<'a, Message> {
     let decide = |action| {
         armed.then(|| Message::DecideBlocked {
             id: p.id.clone(),
@@ -121,7 +137,12 @@ fn program_row(p: &proto::BlockedProgram, armed: bool) -> Element<'_, Message> {
     // Cut at the edge rather than wrapped, for the same reason.
     let line = |text: String| ui_text(text).size(sz(11)).wrapping(Wrapping::None);
     let about = column![
-        ui_text_bold(name).size(sz(14)),
+        row![
+            icons::place(vouched_exe(p).and_then(|exe| icons.get(exe))),
+            ui_text_bold(name).size(sz(14)),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center),
         // In a column of its own: a folder's name can be a sentence.
         detail_row(plain(t("prompt_row_path"), path_label(p))),
         line(why),
@@ -264,7 +285,7 @@ mod tests {
             ..Default::default()
         };
         for width in [420.0, 760.0] {
-            let node = crate::views::lay_out(program_row(&p, true), width);
+            let node = crate::views::lay_out(program_row(&p, &Icons::default(), true), width);
             let row = iced::advanced::Layout::new(&node).child(0);
             let about = row.child(0).child(0);
             let (path, why) = (about.child(1).child(1), about.child(2));
@@ -284,13 +305,37 @@ mod tests {
             }),
             ..Default::default()
         };
-        let node = crate::views::lay_out(program_row(&p, true), 416.0);
+        let node = crate::views::lay_out(program_row(&p, &Icons::default(), true), 416.0);
         let about = iced::advanced::Layout::new(&node)
             .child(0)
             .child(0)
             .child(0);
         let (path, why) = (about.child(1).child(1).bounds(), about.child(2).bounds());
         assert!(path.height < 1.5 * why.height, "{path:?}");
+    }
+
+    #[test]
+    fn an_icon_moves_nothing_and_belongs_to_a_sealed_path_only() {
+        let mut p = proto::BlockedProgram {
+            process: Some(proto::ProcessInfo {
+                exe: "/usr/bin/curl".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let icons = crate::icons::with("/usr/bin/curl");
+        let row = |p: &proto::BlockedProgram, icons: &Icons| {
+            let node = crate::views::lay_out(program_row(p, icons, true), 420.0);
+            let row = iced::advanced::Layout::new(&node);
+            let place = row.child(0).child(0).child(0).child(0).child(0);
+            let fills = place.child(0).bounds().width == place.bounds().width;
+            (fills, row.bounds().size())
+        };
+        let (icon, unsealed) = row(&p, &icons);
+        assert!(!icon);
+        p.path_sealed = true;
+        assert_eq!(row(&p, &icons), (true, unsealed));
+        assert_eq!(row(&p, &Icons::default()), (false, unsealed));
     }
 
     #[test]
@@ -303,7 +348,7 @@ mod tests {
             ..Default::default()
         };
         let height = |p: &proto::BlockedProgram| {
-            crate::views::lay_out(program_row(p, true), 420.0)
+            crate::views::lay_out(program_row(p, &Icons::default(), true), 420.0)
                 .size()
                 .height
         };

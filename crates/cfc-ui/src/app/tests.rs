@@ -1294,3 +1294,42 @@ fn the_blocked_programs_are_only_there_with_a_daemon_that_lists_them() {
     let _ = app.update(Message::StatusLoaded(Ok(proto::StatusResponse::default())));
     assert_eq!(app.tab, Tab::Rules);
 }
+
+/// Once per program, on a card or in the list, and never for a path the daemon
+/// does not vouch for.
+#[test]
+fn the_icon_of_a_program_is_looked_up_once() {
+    let (mut app, _) = App::new(Startup::default());
+    let icon = crate::icons::with("x").get("x").cloned();
+    app.config.raise_on_prompt = false;
+    let grouped = |id: &str, exe: &str| proto::PromptEvent {
+        waiting_connections: 1,
+        ..prompt(id, exe)
+    };
+    let mut asks = |event| app.update(Message::PromptEvent(event)).units();
+    assert_eq!(asks(grouped("1", "/usr/bin/curl")), 1);
+    assert_eq!(asks(grouped("2", "/usr/bin/curl")), 0);
+    let mut home = grouped("3", "/home/u/firefox");
+    home.binds_to_hash = true;
+    assert_eq!(asks(home), 0);
+    assert_eq!(asks(prompt("4", "/usr/bin/wget")), 0, "an old daemon");
+
+    let mut listed = blocked(&["a", "b"]);
+    assert_eq!(
+        app.update(Message::BlockedLoaded(Ok(listed.clone())))
+            .units(),
+        0
+    );
+    for program in &mut listed {
+        program.path_sealed = true;
+        program.process.as_mut().unwrap().exe = format!("/usr/bin/{}", program.id);
+    }
+    listed[0].process.as_mut().unwrap().exe = "/usr/bin/curl".into();
+    let load = Message::BlockedLoaded(Ok(listed));
+    assert_eq!(app.update(load.clone()).units(), 1, "only the new one");
+    assert_eq!(app.update(load).units(), 0);
+
+    assert!(app.icons.get("/usr/bin/curl").is_none());
+    let _ = app.update(Message::IconLoaded("/usr/bin/curl".into(), icon));
+    assert!(app.icons.get("/usr/bin/curl").is_some());
+}

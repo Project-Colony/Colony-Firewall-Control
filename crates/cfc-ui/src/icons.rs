@@ -1,0 +1,141 @@
+//! The icons of the programs on screen: loaded once each, off the interface
+//! thread, and drawn in a place that has the same size with and without one.
+
+use colony_ui::Palette;
+use iced::widget::{container, image, image::Handle, text};
+use iced::Element;
+use std::collections::{HashMap, HashSet};
+
+use crate::theme::{self, sz};
+
+/// Programs remembered at once: more than the daemon lists for one user.
+const MAX_PROGRAMS: usize = 256;
+
+/// The side of an icon's place at a text scale of 1.0.
+const SIDE: f32 = cfc_client::app_icon::DRAWN_PIXELS as f32;
+
+/// Stands for every program without an icon: a file of ones and zeros, a Nerd
+/// Font glyph like those colony-ui draws.
+const NEUTRAL: &str = "\u{eae8}";
+
+/// What was found for each program, by path. `None` while it is looked for
+/// and when it has no icon.
+#[derive(Debug, Default)]
+pub struct Icons(HashMap<String, Option<Handle>>);
+
+impl Icons {
+    pub fn get(&self, exe: &str) -> Option<&Handle> {
+        self.0.get(exe)?.as_ref()
+    }
+
+    /// Notes the programs `on_screen` that were never looked up and returns
+    /// them. When the cache is full, the programs no longer on screen go.
+    pub fn missing(&mut self, on_screen: &HashSet<String>) -> Vec<String> {
+        let unknown = on_screen.iter().filter(|exe| !self.0.contains_key(*exe));
+        let mut missing: Vec<String> = unknown.cloned().collect();
+        if self.0.len() + missing.len() > MAX_PROGRAMS {
+            self.0.retain(|exe, _| on_screen.contains(exe));
+            missing.truncate(MAX_PROGRAMS.saturating_sub(self.0.len()));
+        }
+        self.0.extend(missing.iter().map(|exe| (exe.clone(), None)));
+        missing
+    }
+
+    pub fn loaded(&mut self, exe: &str, icon: Option<Handle>) {
+        if let Some(entry) = self.0.get_mut(exe) {
+            *entry = icon;
+        }
+    }
+}
+
+/// Finds and decodes the icon of the program at `exe`.
+pub async fn load(exe: String) -> Option<Handle> {
+    let found = move || decode(&cfc_client::app_icon::find(exe.as_ref())?.png);
+    tokio::task::spawn_blocking(found).await.ok()?
+}
+
+/// Decodes a PNG here and not in the renderer, which would draw nothing for a
+/// broken one. iced offers its decoder for window icons only.
+fn decode(png: &[u8]) -> Option<Handle> {
+    let icon = iced::window::icon::from_file_data(png, None).ok()?;
+    let (pixels, size) = icon.into_raw();
+    Some(Handle::from_rgba(size.width, size.height, pixels))
+}
+
+/// The place of a program's icon, with the neutral symbol when it has none.
+pub fn place<'a, Message: 'a>(icon: Option<&Handle>) -> Element<'a, Message> {
+    let side = theme::scaled(SIDE);
+    let content: Element<'a, Message> = match icon {
+        Some(icon) => image(icon.clone()).width(side).height(side).into(),
+        None => text(NEUTRAL)
+            .font(colony_ui::fonts::glyph_font())
+            .size(sz(24))
+            .color(Palette::TEXT_MUTED())
+            .into(),
+    };
+    container(content).center(side).into()
+}
+
+/// A whole PNG of one opaque pixel.
+#[cfg(test)]
+const PIXEL: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x10, 0x50, 0x30, 0xf8,
+    0x0f, 0x00, 0x02, 0x04, 0x01, 0x60, 0x52, 0xe2, 0xa9, 0x61, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+/// A cache that holds an icon for the program at `exe`.
+#[cfg(test)]
+pub fn with(exe: &str) -> Icons {
+    Icons(HashMap::from([(exe.to_string(), decode(PIXEL))]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_file_is_no_icon() {
+        assert!(decode(PIXEL).is_some());
+        assert!(decode(&PIXEL[..50]).is_none(), "cut in its pixels");
+        assert!(decode(b"").is_none());
+    }
+
+    #[test]
+    fn a_program_is_looked_up_once_and_the_cache_is_bounded() {
+        let screen = |programs: std::ops::Range<usize>| -> HashSet<String> {
+            programs.map(|n| format!("/usr/bin/{n}")).collect()
+        };
+        let mut icons = Icons::default();
+        assert_eq!(icons.missing(&screen(0..1)), ["/usr/bin/0"]);
+        assert!(icons.missing(&screen(0..1)).is_empty(), "on its way");
+        icons.loaded("/usr/bin/0", decode(PIXEL));
+        assert!(icons.get("/usr/bin/0").is_some());
+        icons.loaded("/usr/bin/1", decode(PIXEL));
+        assert!(icons.get("/usr/bin/1").is_none(), "nobody asked");
+
+        assert_eq!(icons.missing(&screen(0..MAX_PROGRAMS)).len(), 255);
+        // Full: what is no longer on screen makes room, the rest stays.
+        assert_eq!(
+            icons
+                .missing(&screen(0..1).union(&screen(300..310)).cloned().collect())
+                .len(),
+            10
+        );
+        assert_eq!(icons.0.len(), 11);
+        assert!(icons.get("/usr/bin/0").is_some());
+        // More on screen than fits.
+        icons.missing(&screen(1000..2000));
+        assert_eq!(icons.0.len(), MAX_PROGRAMS);
+    }
+
+    #[test]
+    fn the_place_has_one_size_with_and_without_an_icon() {
+        let size = |icon: Option<&Handle>| crate::views::lay_out(place(icon), 420.0).size();
+        let side = SIDE * colony_ui::font_scale();
+        assert_eq!(size(None), iced::Size::new(side, side));
+        assert_eq!(size(decode(PIXEL).as_ref()), size(None));
+    }
+}

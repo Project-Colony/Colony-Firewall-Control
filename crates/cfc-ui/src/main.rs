@@ -4,6 +4,7 @@ mod app;
 mod editor;
 mod format;
 mod i18n;
+mod icons;
 mod preferences;
 mod session_stats;
 mod status_log;

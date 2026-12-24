@@ -776,6 +776,7 @@ dependencies = [
  "dirs 7.0.0",
  "hyper-util",
  "libc",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",

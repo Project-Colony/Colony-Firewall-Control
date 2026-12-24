@@ -22,3 +22,6 @@ thiserror = { workspace = true }
 libc = { workspace = true }
 # The config directory for `preferences_file`, asked the way colony-ui asks.
 dirs = "7.0.0"
+
+[dev-dependencies]
+tempfile = { workspace = true }

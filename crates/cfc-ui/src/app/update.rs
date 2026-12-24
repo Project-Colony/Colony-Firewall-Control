@@ -229,12 +229,13 @@ impl App {
                 card.focus_count = self.focus_count;
                 self.prompts.push(card);
                 self.sync_key_target();
+                let icons = self.load_icons();
                 if raise {
                     self.tab = Tab::Prompts;
                     self.prefs_open = false;
-                    raise_window()
+                    Task::batch([raise_window(), icons])
                 } else {
-                    Task::none()
+                    icons
                 }
             }
             Message::PromptStreamEnded(e) => {
@@ -646,6 +647,10 @@ impl App {
             }
             Message::BlockedLoaded(Ok(programs)) => {
                 self.show_blocked(programs);
+                self.load_icons()
+            }
+            Message::IconLoaded(exe, icon) => {
+                self.icons.loaded(&exe, icon);
                 Task::none()
             }
             Message::BlockedLoaded(Err(e)) => {

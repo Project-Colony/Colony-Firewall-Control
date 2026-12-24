@@ -15,13 +15,14 @@
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
 use iced::widget::{
-    button, column, container, progress_bar, row, scrollable, text::Wrapping, Space,
+    button, column, container, image::Handle, progress_bar, row, scrollable, text::Wrapping, Space,
 };
 use iced::{Element, Length, Padding};
 
 use crate::app::{Message, PromptCard};
 use crate::format;
 use crate::i18n::{t, t_fmt};
+use crate::icons::{self, Icons};
 use crate::theme::{self, sz, ui_text, ui_text_bold};
 
 /// Below this many seconds the countdown turns amber.
@@ -55,6 +56,7 @@ pub fn view<'a>(
     prompts: &'a [PromptCard],
     rules: &'a [proto::RuleInfo],
     status: Option<&'a proto::StatusResponse>,
+    icons: &'a Icons,
     now_ms: i64,
 ) -> Element<'a, Message> {
     if prompts.is_empty() {
@@ -83,7 +85,7 @@ pub fn view<'a>(
     let cards: Vec<Element<'a, Message>> = prompts
         .iter()
         .enumerate()
-        .map(|(i, c)| prompt_card(c, rules, status, now_ms, Some(i) == target))
+        .map(|(i, c)| prompt_card(c, rules, status, icons, now_ms, Some(i) == target))
         .collect();
 
     let cards = column(cards)
@@ -596,6 +598,7 @@ fn prompt_card<'a>(
     card: &'a PromptCard,
     rules: &[proto::RuleInfo],
     status: Option<&proto::StatusResponse>,
+    icons: &Icons,
     now_ms: i64,
     key_target: bool,
 ) -> Element<'a, Message> {
@@ -626,10 +629,19 @@ fn prompt_card<'a>(
     .align_y(iced::Alignment::Center);
     let countdown = countdown_row(card, status, now_ms);
 
+    // Asked for every card: another program can show the same path, from a
+    // container for one, without the daemon vouching for it.
+    let icon = cfc_client::app_icon::vouched_exe(ev).and_then(|exe| icons.get(exe));
     let table = column(
         detail_rows(ev)
             .into_iter()
-            .map(detail_row)
+            .map(|row| {
+                if row.label == t(PROGRAM_KEY) {
+                    program_row(row, icon)
+                } else {
+                    detail_row(row)
+                }
+            })
             .collect::<Vec<_>>(),
     )
     .spacing(3);
@@ -724,17 +736,32 @@ fn others_row<'a>(card: &PromptCard) -> Element<'a, Message> {
     .into()
 }
 
+/// The label column of the detail table.
+fn row_label<'a>(label: &'static str) -> Element<'a, Message> {
+    container(ui_text(label).size(sz(11)).color(Palette::TEXT_MUTED()))
+        .width(theme::scaled(LABEL_WIDTH))
+        .into()
+}
+
+/// The program's name, large, after its icon.
+fn program_row<'a>(r: DetailRow, icon: Option<&Handle>) -> Element<'a, Message> {
+    row![
+        row_label(r.label),
+        icons::place(icon),
+        ui_text_bold(r.value)
+            .size(sz(14))
+            .wrapping(Wrapping::WordOrGlyph),
+    ]
+    .spacing(6)
+    .align_y(iced::Alignment::Center)
+    .into()
+}
+
 /// A label of the app and, in a column of its own, a value that may come from
 /// anywhere: however long, it never reaches the edge where the app's own lines
 /// start.
 pub fn detail_row<'a>(r: DetailRow) -> Element<'a, Message> {
-    let emphasised = r.label == t(PROGRAM_KEY);
-    let value = if emphasised {
-        ui_text_bold(r.value).size(sz(14))
-    } else {
-        ui_text(r.value).size(sz(11))
-    };
-
+    let value = ui_text(r.value).size(sz(11));
     let note = (!r.note.is_empty()).then(|| {
         ui_text(r.note)
             .size(sz(10))
@@ -743,8 +770,7 @@ pub fn detail_row<'a>(r: DetailRow) -> Element<'a, Message> {
     });
 
     row![
-        container(ui_text(r.label).size(sz(11)).color(Palette::TEXT_MUTED()))
-            .width(theme::scaled(LABEL_WIDTH)),
+        row_label(r.label),
         // A note or a Copy button with no room left beside the value goes
         // below it instead of being crushed.
         row![value.wrapping(Wrapping::WordOrGlyph)]
@@ -1509,8 +1535,12 @@ mod tests {
     /// Lays `card` out for real, at `width`, and returns the top and height
     /// of the card and of each of its parts.
     fn laid_out(card: &PromptCard, width: f32) -> Vec<(f32, f32)> {
+        laid_out_with(card, &Icons::default(), width)
+    }
+
+    fn laid_out_with(card: &PromptCard, icons: &Icons, width: f32) -> Vec<(f32, f32)> {
         let status = grouping_status();
-        let element = prompt_card(card, &[], Some(&status), 0, true);
+        let element = prompt_card(card, &[], Some(&status), icons, 0, true);
         let node = crate::views::lay_out(element, width);
         let card = iced::advanced::Layout::new(&node);
         let parts = card.child(0);
@@ -1550,12 +1580,40 @@ mod tests {
         }
     }
 
+    /// Whether the Program row of the card draws an application's icon.
+    fn draws_icon(card: &PromptCard, icons: &Icons) -> bool {
+        let status = grouping_status();
+        let node =
+            crate::views::lay_out(prompt_card(card, &[], Some(&status), icons, 0, true), 760.0);
+        let parts = iced::advanced::Layout::new(&node).child(0);
+        let place = parts.child(2).child(0).child(1);
+        // An icon fills its place, the symbol does not.
+        place.child(0).bounds().width == place.bounds().width
+    }
+
+    #[test]
+    fn an_icon_moves_nothing_and_belongs_to_a_vouched_path_only() {
+        let icons = crate::icons::with("/usr/bin/curl");
+        let mut card = PromptCard::new(alone(), 0);
+        assert!(draws_icon(&card, &icons));
+        assert!(!draws_icon(&card, &Icons::default()));
+        for width in [420.0, 760.0] {
+            assert_eq!(laid_out(&card, width), laid_out_with(&card, &icons, width));
+        }
+        // The same path from a container, or in a place a user can write to.
+        card.event.binds_to_hash = true;
+        assert!(!draws_icon(&card, &icons));
+        // An old daemon.
+        card.event = event();
+        assert!(!draws_icon(&card, &icons));
+    }
+
     #[test]
     fn a_card_that_just_moved_takes_no_click_on_any_of_its_choices() {
         for status in [grouping_status(), proto::StatusResponse::default()] {
             let clicks = |now_ms| {
                 let card = PromptCard::new(alone(), 0);
-                let card = prompt_card(&card, &[], Some(&status), now_ms, true);
+                let card = prompt_card(&card, &[], Some(&status), &Icons::default(), now_ms, true);
                 crate::views::clicks(card, 760.0)
             };
             let answers = |clicks: &[Message]| {

@@ -18,6 +18,7 @@ use tracing::info;
 
 use crate::editor::{saved_rule_line, RuleEditor};
 use crate::i18n::{t, t_fmt};
+use crate::icons::{self, Icons};
 use crate::preferences::{Config, Language};
 use crate::session_stats::SessionStats;
 use crate::status_log::{LogEntry, StatusLog};
@@ -120,6 +121,8 @@ pub struct App {
     pub blocked_armed_at_ms: i64,
     /// Entries whose Allow or Block is on its way to the daemon.
     pub blocked_deciding: HashSet<String>,
+    /// The icons of the programs on the cards and in that list.
+    pub icons: Icons,
     /// Consecutive `StatusLoaded(Err)` since the last success.
     pub status_failures: u32,
     pub status_ticks: u32,
@@ -355,6 +358,8 @@ pub enum Message {
     },
     /// The entry's id, and the lines that say what was stored.
     BlockedDecided(String, Result<Vec<String>, String>),
+    /// The icon found for the program at this path, if any.
+    IconLoaded(String, Option<iced::widget::image::Handle>),
     /// Sent by the app name in the sidebar and by the page's Close button.
     TogglePreferences,
     PreferencesCategory(usize),
@@ -427,6 +432,7 @@ impl App {
             blocked: None,
             blocked_armed_at_ms: 0,
             blocked_deciding: HashSet::new(),
+            icons: Icons::default(),
             status_failures: 0,
             status_ticks: 0,
             retry_attempts: 0,
@@ -489,6 +495,20 @@ impl App {
             status.blocked_programs = programs.len() as u64;
         }
         self.blocked = Some(programs);
+    }
+
+    /// Looks up the icons of the programs that just came on screen.
+    fn load_icons(&mut self) -> Task<Message> {
+        let cards = self.prompts.iter();
+        let cards = cards.filter_map(|card| cfc_client::app_icon::vouched_exe(&card.event));
+        let listed = self.blocked.iter().flatten();
+        let listed = listed.filter_map(views::blocked::vouched_exe);
+        let on_screen = cards.chain(listed).map(str::to_string).collect();
+        Task::batch(self.icons.missing(&on_screen).into_iter().map(|exe| {
+            Task::perform(icons::load(exe.clone()), move |icon| {
+                Message::IconLoaded(exe.clone(), icon)
+            })
+        }))
     }
 
     /// Pause takes the place of Reconnect, at the right end of the header,
@@ -780,6 +800,7 @@ impl App {
                 &self.prompts,
                 &self.rules,
                 self.status.as_ref(),
+                &self.icons,
                 self.now_ms,
             ),
             Tab::Rules => views::rules::view(views::rules::ListArgs {
@@ -807,6 +828,7 @@ impl App {
                 programs: self.blocked.as_deref(),
                 deciding: &self.blocked_deciding,
                 armed: self.now_ms >= self.blocked_armed_at_ms,
+                icons: &self.icons,
             }),
         };
 
