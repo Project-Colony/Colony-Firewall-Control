@@ -3,6 +3,7 @@
 //! This is what the two programs have to agree on.
 
 use std::fs::File;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -92,14 +93,14 @@ fn asking_file() -> Option<PathBuf> {
     Some(dirs::runtime_dir()?.join("cfc-tray").join("asking"))
 }
 
-fn open_lock(path: &Path) -> std::io::Result<File> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+/// Never waits, whatever another program of the user put there: opening a pipe
+/// that nobody reads fails.
+fn open_lock(path: &Path, create: bool) -> std::io::Result<File> {
     File::options()
-        .create(true)
+        .create(create)
         .truncate(false)
         .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
 }
 
@@ -109,11 +110,20 @@ pub fn say_tray_asks() -> Option<File> {
     asking_file().and_then(|path| hold(&path))
 }
 
-/// Shared, so that a second tray does not wait for the first.
+/// Shared, so that a second tray can hold it too. The tray's main loop calls
+/// this, so it does not wait for a program that keeps the file locked. An app
+/// that looks (see [`is_held`]) has it for a moment: hence several tries.
 fn hold(path: &Path) -> Option<File> {
-    let file = open_lock(path).ok()?;
-    file.lock_shared().ok()?;
-    Some(file)
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let file = open_lock(path, true).ok()?;
+    let held = (0..10).any(|_| {
+        let held = file.try_lock_shared().is_ok();
+        if !held {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        held
+    });
+    held.then_some(file)
 }
 
 /// Whether a running tray asks about prompts. With none the app has to come
@@ -123,9 +133,7 @@ pub fn tray_asks() -> bool {
 }
 
 fn is_held(path: &Path) -> bool {
-    File::options()
-        .write(true)
-        .open(path)
+    open_lock(path, false)
         .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
@@ -192,5 +200,24 @@ mod tests {
         assert!(is_held(&path), "the second tray still asks");
         drop(second);
         assert!(!is_held(&path));
+    }
+
+    /// The tray stopped at its first prompt, and the app at its next, for as
+    /// long as another program of the user liked.
+    #[test]
+    fn a_lock_or_a_pipe_put_there_by_another_program_stops_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tell, done) = std::sync::mpsc::channel();
+        let (locked, pipe) = (dir.path().join("locked"), dir.path().join("pipe"));
+        let theirs = File::create(&locked).unwrap();
+        theirs.lock().unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        std::thread::spawn(move || {
+            let _ = tell.send([&locked, &pipe].map(|path| (hold(path).is_some(), is_held(path))));
+        });
+        let answers = done.recv_timeout(Duration::from_secs(10));
+        assert_eq!(answers.expect("it waits"), [(false, true), (false, false)]);
+        drop(theirs);
     }
 }
