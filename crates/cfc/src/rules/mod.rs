@@ -7,7 +7,7 @@ mod catalog;
 mod export;
 mod opensnitch;
 
-pub use add::{add, ActionArg, AddArgs};
+pub use add::{add, ActionArg, AddArgs, DurationArg};
 pub use bundles::{bootstrap_defaults, bundle_add, bundle_list, bundle_remove};
 pub use export::{export, import};
 pub use opensnitch::import_opensnitch;

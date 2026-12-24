@@ -1,5 +1,6 @@
 //! Colony Firewall Control - CLI control tool.
 
+mod blocked;
 mod commands;
 mod confinement;
 mod error;

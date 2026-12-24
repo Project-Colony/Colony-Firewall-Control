@@ -24,6 +24,13 @@ struct StatusJson {
     timeout_action: String,
     no_ui_action: String,
     prompt_timeout_secs: u32,
+    /// How long "block for now" lasts; 0 when switched off or not supported.
+    quiet_seconds: u32,
+    /// Entries of `cfc blocked` for this caller.
+    blocked_programs: u64,
+    /// One prompt per program; false for a daemon that asks per destination
+    /// and has neither quiet periods nor a blocked list.
+    groups_prompts: bool,
     warnings: Vec<String>,
 }
 
@@ -47,6 +54,9 @@ fn status_json(s: &proto::StatusResponse, now_unix_ms: i64) -> StatusJson {
         timeout_action: convert::action_label(s.timeout_action).to_string(),
         no_ui_action: convert::action_label(s.no_ui_action).to_string(),
         prompt_timeout_secs: s.prompt_timeout_secs,
+        quiet_seconds: s.quiet_seconds,
+        blocked_programs: s.blocked_programs,
+        groups_prompts: s.groups_prompts,
         warnings: status_warnings(s),
     }
 }
@@ -67,6 +77,28 @@ fn status_warnings(s: &proto::StatusResponse) -> Vec<String> {
         ));
     }
     w
+}
+
+/// The lines about quiet periods and blocked programs. Empty for a daemon
+/// that has neither, where a zero would read as an answer.
+fn quiet_lines(s: &proto::StatusResponse) -> Vec<String> {
+    if !s.groups_prompts {
+        return Vec::new();
+    }
+    let period = if s.quiet_seconds == 0 {
+        "off".to_string()
+    } else {
+        humantime::format_secs(s.quiet_seconds.into())
+    };
+    let hint = if s.blocked_programs == 0 {
+        ""
+    } else {
+        " (cfc blocked lists them)"
+    };
+    vec![
+        format!("block for now    {period}"),
+        format!("blocked programs {}{hint}", s.blocked_programs),
+    ]
 }
 
 /// The paused cell: "no", or "yes (resumes in 4m 30s at 18:20:11)".
@@ -140,6 +172,9 @@ pub async fn cmd_status(client: &mut Client, format: OutputFormat) -> CliResult 
         convert::action_label(s.timeout_action),
         convert::action_label(s.no_ui_action)
     );
+    for line in quiet_lines(&s) {
+        println!("{line}");
+    }
     for w in status_warnings(&s) {
         eprintln!("warning: {w}");
     }
@@ -247,11 +282,35 @@ mod tests {
     }
 
     #[test]
+    fn quiet_lines_say_the_period_and_count_or_nothing_on_an_old_daemon() {
+        let mut s = status(false, 0);
+        assert!(quiet_lines(&s).is_empty());
+
+        s.groups_prompts = true;
+        assert_eq!(
+            quiet_lines(&s),
+            ["block for now    off", "blocked programs 0"]
+        );
+        s.quiet_seconds = 600;
+        s.blocked_programs = 3;
+        assert_eq!(
+            quiet_lines(&s),
+            [
+                "block for now    10m",
+                "blocked programs 3 (cfc blocked lists them)"
+            ]
+        );
+    }
+
+    #[test]
     fn status_json_shape_carries_the_wave_three_fields() {
         let now = 1_700_000_000_000;
         let mut s = status(true, now + 60_000);
         s.skipped_rules = 2;
         s.enforcing = false;
+        s.groups_prompts = true;
+        s.quiet_seconds = 600;
+        s.blocked_programs = 3;
         let v = serde_json::to_value(status_json(&s, now)).unwrap();
 
         assert_eq!(v["version"], "0.1.0");
@@ -263,6 +322,9 @@ mod tests {
         assert_eq!(v["timeout_action"], "deny");
         assert_eq!(v["no_ui_action"], "allow");
         assert_eq!(v["prompt_timeout_secs"], 15);
+        assert_eq!(v["quiet_seconds"], 600);
+        assert_eq!(v["blocked_programs"], 3);
+        assert_eq!(v["groups_prompts"], true);
         assert_eq!(v["warnings"].as_array().unwrap().len(), 2);
     }
 
