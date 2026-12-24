@@ -33,13 +33,13 @@ pub fn is_expired(deadline_unix_ms: i64, now_ms: i64) -> bool {
     deadline_unix_ms > 0 && now_ms >= deadline_unix_ms
 }
 
-/// `"8s"` / `"1m 05s"`.
+/// `"8 s"` / `"1 min 05 s"`, in the units of [`span`].
 pub fn format_countdown(secs: i64) -> String {
     let secs = secs.max(0);
     if secs < 60 {
-        format!("{secs}s")
+        format!("{secs} s")
     } else {
-        format!("{}m {:02}s", secs / 60, secs % 60)
+        format!("{} min {:02} s", secs / 60, secs % 60)
     }
 }
 
@@ -75,7 +75,7 @@ pub fn countdown_fraction(deadline_unix_ms: i64, now_ms: i64, total_secs: u32) -
     (left as f32 / total as f32).clamp(0.0, 1.0)
 }
 
-/// Present tense, for "…&nbsp;allows automatically in 8s".
+/// Present tense, for "…&nbsp;allows automatically in 8 s".
 pub fn fallback_verb(action: i32) -> &'static str {
     t(
         match proto::Action::try_from(action).unwrap_or(proto::Action::Unspecified) {
@@ -250,7 +250,7 @@ pub fn format_unix_ms(ms: i64) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-/// Clock time only, for the live feed and the status log.
+/// Clock time only, for the live feed.
 pub fn format_clock_ms(ms: i64) -> String {
     if ms <= 0 {
         return "?".to_string();
@@ -262,11 +262,11 @@ pub fn format_clock_ms(ms: i64) -> String {
 
 /// Clock time in the *user's own* timezone.
 ///
-/// The prompt card is the one place the UI has to agree with the wall clock
-/// on the wall: "Outgoing connection - 14:33:04" is how the user correlates
-/// the popup with what they just clicked, and UTC would be off by hours for
-/// most of them. The live feed stays UTC, where the point is ordering rather
-/// than recognition.
+/// The prompt card and the status log have to agree with the clock on the
+/// wall: "Outgoing connection - 14:33:04" is how the user correlates the popup
+/// with what they just clicked, and UTC would be off by hours for most of
+/// them. The live feed stays UTC, where the point is ordering rather than
+/// recognition.
 pub fn format_local_clock_ms(ms: i64) -> String {
     local_time(ms, "%H:%M:%S")
 }
@@ -325,7 +325,7 @@ pub fn unreachable_log_line(detail: &str) -> String {
     }
 }
 
-/// "resumes in 4m 32s" for a paused daemon, using the deadline the daemon
+/// "resumes in 4 min 32 s" for a paused daemon, using the deadline the daemon
 /// actually reported rather than whatever the UI asked for.
 pub fn format_resume_in(resume_at_unix_ms: i64, now_ms: i64) -> String {
     match remaining_secs(resume_at_unix_ms, now_ms) {
@@ -361,13 +361,13 @@ mod tests {
 
     #[test]
     fn countdown_formatting() {
-        assert_eq!(format_countdown(-3), "0s");
-        assert_eq!(format_countdown(0), "0s");
-        assert_eq!(format_countdown(8), "8s");
-        assert_eq!(format_countdown(59), "59s");
-        assert_eq!(format_countdown(60), "1m 00s");
-        assert_eq!(format_countdown(65), "1m 05s");
-        assert_eq!(format_countdown(600), "10m 00s");
+        assert_eq!(format_countdown(-3), "0 s");
+        assert_eq!(format_countdown(0), "0 s");
+        assert_eq!(format_countdown(8), "8 s");
+        assert_eq!(format_countdown(59), "59 s");
+        assert_eq!(format_countdown(60), "1 min 00 s");
+        assert_eq!(format_countdown(65), "1 min 05 s");
+        assert_eq!(format_countdown(600), "10 min 00 s");
     }
 
     #[test]
@@ -623,6 +623,6 @@ mod tests {
     fn resume_phrasing() {
         assert_eq!(format_resume_in(0, 1_000), "until resumed manually");
         assert_eq!(format_resume_in(1_000, 1_000), "resuming...");
-        assert_eq!(format_resume_in(61_000, 1_000), "resumes in 1m 00s");
+        assert_eq!(format_resume_in(61_000, 1_000), "resumes in 1 min 00 s");
     }
 }

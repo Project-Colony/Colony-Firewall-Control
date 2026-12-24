@@ -887,13 +887,17 @@ impl App {
             lines.push(
                 row![
                     ui_text(format!(
-                        "{} {} {}",
+                        "{} {}",
                         entry.severity.glyph(),
-                        format::format_clock_ms(entry.at_ms),
-                        entry.display()
+                        format::format_local_clock_ms(entry.at_ms),
                     ))
                     .size(sz(11)),
-                    Space::new().width(Length::Fill),
+                    // In a column of its own: a line may quote a path or an
+                    // error, and what wraps must not read as another entry.
+                    ui_text(entry.display())
+                        .size(sz(11))
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill),
                     button(ui_text("×").size(sz(11)))
                         .padding([0, 6])
                         .on_press(Message::DismissLogEntry(i))

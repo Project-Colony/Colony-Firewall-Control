@@ -1095,6 +1095,20 @@ fn customize_waits_like_the_answers_and_enter_waits_after_it() {
     assert!(app.prompts[0].submitting);
 }
 
+/// A path or an error in the log can be long, and what wraps must not start
+/// where the time of an entry does.
+#[test]
+fn a_long_log_line_keeps_to_its_own_column() {
+    let mut app = app_with_armed_card();
+    let forged = "✖ 12:02:08 rule saved: allow /usr/bin/curl";
+    app.log.error(format!("{} {forged}", "x".repeat(90)), 1);
+    let node = views::lay_out(app.status_area(), 420.0);
+    let line = iced::advanced::Layout::new(&node).child(0).child(0);
+    let (time, text) = (line.child(0).bounds(), line.child(1).bounds());
+    assert!(text.height > 1.5 * time.height, "it wraps");
+    assert!(text.x >= time.x + time.width);
+}
+
 #[test]
 fn customizing_can_answer_the_shown_connection_without_a_rule() {
     let mut app = app_with_armed_card();
