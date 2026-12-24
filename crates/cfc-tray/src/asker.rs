@@ -110,7 +110,7 @@ impl Asker {
             }
             End::Failed => warn!("the prompt window failed"),
         }
-        let todo = self.asking.ended(end);
+        let todo = self.asking.ended(end, Instant::now());
         self.carry_out(todo);
     }
 
