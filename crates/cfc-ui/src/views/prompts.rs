@@ -747,10 +747,16 @@ fn row_label<'a>(label: &'static str) -> Element<'a, Message> {
 fn program_row<'a>(r: DetailRow, icon: Option<&Handle>) -> Element<'a, Message> {
     row![
         row_label(r.label),
-        icons::place(icon),
-        ui_text_bold(r.value)
-            .size(sz(14))
-            .wrapping(Wrapping::WordOrGlyph),
+        // A name with no room left beside the icon goes below it.
+        row![
+            icons::place(icon),
+            ui_text_bold(r.value)
+                .size(sz(14))
+                .wrapping(Wrapping::WordOrGlyph),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center)
+        .wrap(),
     ]
     .spacing(6)
     .align_y(iced::Alignment::Center)
@@ -1586,7 +1592,7 @@ mod tests {
         let node =
             crate::views::lay_out(prompt_card(card, &[], Some(&status), icons, 0, true), 760.0);
         let parts = iced::advanced::Layout::new(&node).child(0);
-        let place = parts.child(2).child(0).child(1);
+        let place = parts.child(2).child(0).child(1).child(0);
         // An icon fills its place, the symbol does not.
         place.child(0).bounds().width == place.bounds().width
     }
@@ -1606,6 +1612,24 @@ mod tests {
         // An old daemon.
         card.event = event();
         assert!(!draws_icon(&card, &icons));
+    }
+
+    /// The largest text makes the label and the icon 1.68 times wider. In a
+    /// window of 760 px that leaves the row the room of 137 px at the size
+    /// the tests draw.
+    #[test]
+    fn a_name_with_no_room_beside_the_icon_goes_below_it() {
+        let name = |width| {
+            let row = program_row(plain("Program", "firefox".into()), None);
+            let node = crate::views::lay_out(row, width);
+            let row = iced::advanced::Layout::new(&node);
+            let [place, name] = [0, 1].map(|n| row.child(1).child(n).bounds());
+            assert!(name.width > 0.0 && name.height > 0.0, "{width}: {name:?}");
+            assert!(name.x + name.width <= width + 0.5, "{width}: {name:?}");
+            (name.y >= place.y + place.height, name.x > place.x)
+        };
+        assert_eq!(name(137.0), (true, false), "below");
+        assert_eq!(name(420.0), (false, true), "beside");
     }
 
     #[test]
