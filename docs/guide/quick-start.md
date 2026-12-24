@@ -16,6 +16,12 @@ buttons on the card:
 | Block for now | refuses everything that waits, then refuses the program without asking for 10 minutes (`[prompts] quiet_secs`) |
 | Customize | opens the rule editor: a destination, a duration (always, 1 hour, until restart), or this connection only |
 
+The icon beside the program's name, on a card and in the Blocked programs tab,
+comes from the installed application whose menu entry starts that program. A
+program in a home directory, an interpreter such as Python and a program with no
+menu entry all show the same plain symbol instead (see
+[hardening](hardening.md#rule-design-principles)).
+
 "Allow this connection only" takes the place of "Allow this program" when the
 daemon could not identify the content of the program's file, because no
 lasting Allow can be stored then; Customize opens on "This connection only" for

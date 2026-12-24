@@ -296,6 +296,14 @@ next. And `cfc rules add` does not bind on its own: an explicit command
 stores what it says, and `--pin-hash` asks for the binding, since a package
 update invalidates a hash-bound rule.
 
+**An icon names an installed application, and its absence proves nothing.** The
+app and the tray show one only when the path is root-sealed and confirmed as
+above, and an entry in `/usr/share/applications` or
+`/usr/local/share/applications` starts that file, or starts a wrapper of the
+same file name that no other entry shares. A copy of Firefox in a home directory
+gets the neutral symbol, and so does a packaged application whose icon exists
+only as SVG or outside the hicolor theme and `/usr/share/pixmaps`.
+
 **Executables over 64 MiB have no digest.** The daemon does not hash an
 image larger than 64 MiB, and Chromium, Electron apps and VS Code are
 usually past it. For such a program:
