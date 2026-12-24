@@ -515,7 +515,7 @@ mod tests {
             m.link(&format!("{dir}/firefox"), curl);
             let exec = m.path(dir).join("firefox");
             m.entry("firefox", &format!("{} %u", exec.display()), "firefox");
-            let icon = Some(m.icon("firefox")).filter(|_| dir.starts_with("opt"));
+            let icon = dir.starts_with("opt").then_some(m.icon("firefox"));
             assert_eq!(m.found(curl), icon, "{dir}: the administrator's link");
             m.open(dir);
             assert_eq!(m.found(curl), None, "{dir}");
