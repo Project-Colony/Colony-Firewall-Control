@@ -90,17 +90,17 @@ profile = "balanced"
 # # Reject, "balanced" and "strict" use Deny.
 # inbound_action = "Deny"
 
-# Reloads on SIGHUP. A quiet period that already runs keeps its end, except
-# that setting 0 stops them all.
+# Reloads on SIGHUP. A quiet period that already runs keeps its end.
 [prompts]
 # A prompt stands for a program, not for a destination: connections the
 # program opens while its prompt waits are held behind it, up to 64 at a time.
 #
 # How long, in seconds, a program is refused without a new prompt after you
 # chose "Block for now". Refusals in that time are logged like any other, and
-# the program is listed under blocked programs (`ListBlockedPrograms`), where
-# it can be allowed or blocked for good. A rule about the program always comes
-# first, so a quiet period can only keep closed what no rule opens.
+# the program is listed by `cfc blocked` and in the app's Blocked programs tab,
+# where it can be allowed or blocked for good (`sudo cfc blocked allow <id>`).
+# A rule about the program always comes first, so a quiet period can only keep
+# closed what no rule opens.
 #
 # A prompt nobody answered makes the program quiet too: for 60 seconds the
 # first time (less if this value is lower), for the whole period when its next
@@ -108,8 +108,10 @@ profile = "balanced"
 # timeout_action = "Allow" there is nothing to keep quiet, so no period starts.
 #
 # At most 86400 (one day); a higher value is cut to that with a warning. 0
-# switches quiet periods off: the program is asked about at its next
-# connection. They are kept in memory and end when the daemon restarts.
+# switches quiet periods off while it is set: a program is asked about at its
+# next connection. A period that has not ended applies again if you raise the
+# value before then. Quiet periods are kept in memory and end when the daemon
+# restarts.
 quiet_secs = 600
 
 # Needs a restart (the queue is bound once, at startup).
