@@ -876,6 +876,7 @@ dependencies = [
  "colony-ui",
  "futures",
  "iced",
+ "image",
  "ipnet",
  "serde",
  "serde_json",

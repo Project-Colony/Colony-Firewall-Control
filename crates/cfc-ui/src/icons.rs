@@ -1,8 +1,9 @@
 //! The icons of the programs on screen: loaded once each, off the interface
 //! thread, and drawn in a place that has the same size with and without one.
 
+use cfc_client::app_icon::{self, WANTED_PIXELS};
 use colony_ui::Palette;
-use iced::widget::{container, image, image::Handle, text};
+use iced::widget::{container, image::Handle, text};
 use iced::Element;
 use std::collections::{HashMap, HashSet};
 
@@ -12,7 +13,7 @@ use crate::theme::{self, sz};
 const MAX_PROGRAMS: usize = 256;
 
 /// The side of an icon's place at a text scale of 1.0.
-const SIDE: f32 = cfc_client::app_icon::DRAWN_PIXELS as f32;
+const SIDE: f32 = app_icon::DRAWN_PIXELS as f32;
 
 /// Stands for every program without an icon: a file of ones and zeros, a Nerd
 /// Font glyph like those colony-ui draws.
@@ -50,23 +51,32 @@ impl Icons {
 
 /// Finds and decodes the icon of the program at `exe`.
 pub async fn load(exe: String) -> Option<Handle> {
-    use cfc_client::app_icon;
     app_icon::off_thread(move || decode(&app_icon::find(exe.as_ref())?.png)).await
 }
 
 /// Decodes a PNG here and not in the renderer, which would draw nothing for a
-/// broken one. iced offers its decoder for window icons only.
+/// broken one, and skips pixels when it shrinks a large one.
 fn decode(png: &[u8]) -> Option<Handle> {
-    let icon = iced::window::icon::from_file_data(png, None).ok()?;
-    let (pixels, size) = icon.into_raw();
-    Some(Handle::from_rgba(size.width, size.height, pixels))
+    let mut icon = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+    if icon.width().max(icon.height()) > WANTED_PIXELS {
+        icon = icon.thumbnail(WANTED_PIXELS, WANTED_PIXELS);
+    }
+    let icon = icon.into_rgba8();
+    Some(Handle::from_rgba(
+        icon.width(),
+        icon.height(),
+        icon.into_raw(),
+    ))
 }
 
 /// The place of a program's icon, with the neutral symbol when it has none.
 pub fn place<'a, Message: 'a>(icon: Option<&Handle>) -> Element<'a, Message> {
     let side = theme::scaled(SIDE);
     let content: Element<'a, Message> = match icon {
-        Some(icon) => image(icon.clone()).width(side).height(side).into(),
+        Some(icon) => iced::widget::image(icon.clone())
+            .width(side)
+            .height(side)
+            .into(),
         None => text(NEUTRAL)
             .font(colony_ui::fonts::glyph_font())
             .size(sz(24))
@@ -101,6 +111,21 @@ mod tests {
         assert!(decode(PIXEL).is_some());
         assert!(decode(&PIXEL[..50]).is_none(), "cut in its pixels");
         assert!(decode(b"").is_none());
+    }
+
+    #[test]
+    fn a_large_icon_is_kept_at_the_size_it_is_drawn_at() {
+        for (width, height, kept) in [(512, 256, (64, 32)), (64, 64, (64, 64)), (16, 16, (16, 16))]
+        {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(width, height)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let Some(Handle::Rgba { width, height, .. }) = decode(png.get_ref()) else {
+                panic!("not decoded");
+            };
+            assert_eq!((width, height), kept);
+        }
     }
 
     #[test]

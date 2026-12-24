@@ -18,6 +18,8 @@ cfc-core = { workspace = true }
 cfc-client = { workspace = true }
 
 iced = { workspace = true }
+# Decodes and shrinks the icons of applications. iced builds this version too.
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 tokio = { workspace = true }
 futures = { workspace = true }
 

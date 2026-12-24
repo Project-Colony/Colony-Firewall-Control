@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 pub const DRAWN_PIXELS: u32 = 32;
 
 /// The size looked for, enough for a 2x screen.
-const WANTED_PIXELS: u32 = 2 * DRAWN_PIXELS;
+pub const WANTED_PIXELS: u32 = 2 * DRAWN_PIXELS;
 
 /// A PNG wider or taller than this is not decoded.
 const MAX_PIXELS: u32 = 512;
