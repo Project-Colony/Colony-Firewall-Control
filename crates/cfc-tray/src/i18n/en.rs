@@ -21,6 +21,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("status_prompt_waiting", "{count} prompt waiting"),
     ("status_prompts_waiting", "{count} prompts waiting"),
     (
+        "status_program_blocked",
+        "{count} program blocked without a rule",
+    ),
+    (
+        "status_programs_blocked",
+        "{count} programs blocked without a rule",
+    ),
+    (
         "hint_socket_missing",
         "daemon not running? (systemctl status colony-firewalld)",
     ),
@@ -46,6 +54,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("action_allow_always", "Always allow app"),
     ("action_deny", "Deny"),
     ("action_block", "Block app"),
+    ("action_allow_program", "Allow"),
+    ("action_block_program", "Block"),
+    ("action_not_now", "Not now"),
     ("action_details", "Details"),
     ("notify_unknown_process", "An unknown process"),
     ("notify_wants_to_connect", "{name} wants to connect"),
@@ -56,6 +67,23 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "notify_allow_covers_all",
         "Always allow app covers all destinations until the rule is removed.",
+    ),
+    (
+        "notify_rule_covers_all",
+        "Allow and Block cover all destinations until the rule is removed.",
+    ),
+    (
+        "notify_block_covers_all",
+        "Block covers all destinations until the rule is removed.",
+    ),
+    ("notify_waiting", "Connections waiting: {count}"),
+    (
+        "notify_waiting_processes",
+        "Connections waiting: {count} ({processes} processes)",
+    ),
+    (
+        "notify_not_now",
+        "Not now blocks it for {time} without asking again.",
     ),
     (
         "notify_pin_to_binary",
@@ -70,24 +98,28 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "A rule may apply, but the program could not be fully identified; your answer \
          applies to this connection.",
     ),
+    (
+        "notify_undecided_program",
+        "A rule may apply, but the program could not be fully identified.",
+    ),
     ("notify_verdict_needed", "Colony Firewall: verdict needed"),
     (
         "notify_pending_one",
-        "{count} connection waiting for a verdict - open Colony Firewall",
+        "{count} prompt waiting for a verdict - open Colony Firewall",
     ),
     (
         "notify_pending_many",
-        "{count} connections waiting for a verdict - open Colony Firewall",
+        "{count} prompts waiting for a verdict - open Colony Firewall",
     ),
-    ("overflow_title", "Several connections are waiting"),
+    ("overflow_title", "Several prompts are waiting"),
     (
         "overflow_one",
-        "{count} more connection waiting. Open Colony Firewall to answer it; otherwise the \
+        "{count} more prompt waiting. Open Colony Firewall to answer it; otherwise the \
          default applies when it times out.",
     ),
     (
         "overflow_many",
-        "{count} more connections waiting. Open Colony Firewall to answer them; otherwise the \
+        "{count} more prompts waiting. Open Colony Firewall to answer them; otherwise the \
          default applies when they time out.",
     ),
     // Follow-ups
@@ -100,18 +132,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "rule_not_saved_why",
         "{name}: the answer applied, but no lasting rule was saved ({reason})",
-    ),
-    (
-        "answered_once_allow",
-        "Allowed once, not always: this notification server sends button clicks to every app, \
-         so a rule from it could be forged. To allow {name} always, add the rule in Colony \
-         Firewall.",
-    ),
-    (
-        "answered_once_block",
-        "Denied once, not always: this notification server sends button clicks to every app, \
-         so a rule from it could be forged. To block {name} always, add the rule in Colony \
-         Firewall.",
     ),
     ("verdict_refused", "Your answer was not accepted: {reason}"),
     (

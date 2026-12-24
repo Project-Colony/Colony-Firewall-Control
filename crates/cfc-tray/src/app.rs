@@ -12,7 +12,7 @@ use tokio_stream::{Stream, StreamExt as _};
 use tracing::{debug, info, warn};
 
 use crate::i18n::{t, t_fmt};
-use crate::model::{self, DaemonView, Notifications, NotifyGate, PromptChoice};
+use crate::model::{self, DaemonView, Notifications, NotifyGate, PromptChoice, Reaction};
 use crate::notify::{
     notify_brief, notify_pending, probe_actions_supported, with_note, PromptNotifier,
 };
@@ -57,6 +57,8 @@ async fn poll_once(client: &mut Option<Client>, socket: &Path) -> DaemonView {
             paused: s.paused,
             resume_at_unix_ms: s.resume_at_unix_ms,
             prompts_pending: s.prompts_pending,
+            blocked_programs: s.blocked_programs,
+            quiet_seconds: s.quiet_seconds,
         },
         Err(e) => {
             debug!("GetStatus failed: {e}");
@@ -81,6 +83,7 @@ async fn refresh(
     socket: &Path,
     gate: &mut NotifyGate,
     was_reachable: &mut Option<bool>,
+    notifier: &mut PromptNotifier,
     generic_notify: bool,
 ) -> bool {
     let view = poll_once(client, socket).await;
@@ -95,9 +98,12 @@ async fn refresh(
     }
 
     if let DaemonView::Reachable {
-        prompts_pending, ..
+        prompts_pending,
+        quiet_seconds,
+        ..
     } = view
     {
+        notifier.quiet_seconds = quiet_seconds;
         if generic_notify && gate.on_poll(prompts_pending, now_unix_ms()) {
             notify_pending(prompts_pending);
         }
@@ -173,19 +179,14 @@ fn open_gui() {
 
 /// Sends the verdict for one answered prompt. Late answers (the daemon
 /// already applied its default) surface as a brief follow-up; a created
-/// block rule gets a brief confirmation. Allow/Deny once succeed silently,
-/// except when they stand in for a persisted choice whose answer was
-/// broadcast: that gets a brief explanation.
-///
-/// `addressed` is [`crate::answers::Answer::addressed`]: a broadcast press of
-/// a persisted choice is applied once and saves no rule.
+/// block rule gets a brief confirmation. Allow/Deny once and "Not now"
+/// succeed silently.
 async fn submit_prompt_verdict(
     client: &mut Option<Client>,
     socket: &Path,
     prompt_id: &str,
-    pressed: PromptChoice,
+    choice: PromptChoice,
     exe: &str,
-    addressed: bool,
 ) {
     // A RuleScope with an empty exe_path matches EVERYTHING. As a deny that
     // is a machine with no network; as an allow it is a firewall that permits
@@ -193,16 +194,15 @@ async fn submit_prompt_verdict(
     // rather than only the block one - the buttons are not offered for
     // prompts whose exe cannot scope a rule, but a notification server is not
     // something to trust that far.
-    if model::rule_without_scope(pressed, exe) {
+    if model::rule_without_scope(choice, exe) {
         warn!(
             prompt_id,
-            ?pressed,
+            ?choice,
             exe,
             "persisted verdict for an exe that cannot scope a rule ignored"
         );
         return;
     }
-    let choice = model::answer_choice(pressed, addressed);
     if client.is_none() {
         match Client::connect(socket).await {
             Ok(c) => *client = Some(c),
@@ -213,8 +213,10 @@ async fn submit_prompt_verdict(
         }
     }
     let c = client.as_mut().expect("connected above");
-    let (action, duration, scope) = model::verdict_for(choice, exe);
-    match c.submit_verdict(prompt_id, action, duration, scope).await {
+    match c
+        .answer_prompt(model::verdict_request(prompt_id, choice, exe))
+        .await
+    {
         Ok(o) if o.accepted => {
             debug!(prompt_id, ?choice, "verdict accepted");
             // Both persisted choices confirm. Allow now grants standing
@@ -228,15 +230,7 @@ async fn submit_prompt_verdict(
             // that does not exist is worse than announcing nothing - the user
             // stops watching for the prompt that will come back.
             match (choice, o.rule_persisted) {
-                (PromptChoice::DenyOnce | PromptChoice::AllowOnce, _) if choice != pressed => {
-                    info!(
-                        prompt_id,
-                        ?pressed,
-                        "broadcast answer applied once; no rule saved"
-                    );
-                    notify_brief(model::answered_once(pressed, exe));
-                }
-                (PromptChoice::DenyOnce | PromptChoice::AllowOnce, _) => {}
+                (PromptChoice::DenyOnce | PromptChoice::AllowOnce | PromptChoice::NotNow, _) => {}
                 // `None` here is a daemon that did not say - an older build,
                 // most likely one not yet restarted after an upgrade.
                 // Reporting a loss on silence would cry wolf on every single
@@ -390,7 +384,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                     told_replaced = true;
                     notify_brief(model::replaced_body());
                 }
-                if !refresh(&handle, &mut client, &socket, &mut gate, &mut was_reachable, generic).await {
+                if !refresh(&handle, &mut client, &socket, &mut gate, &mut was_reachable, &mut notifier, generic).await {
                     break;
                 }
             }
@@ -436,23 +430,21 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                     // Refresh immediately so the menu flips to "Resume
                     // now" without waiting out the poll interval.
                     let generic = notify_prompts && notifications != Notifications::Actionable;
-                    if !refresh(&handle, &mut client, &socket, &mut gate, &mut was_reachable, generic).await {
+                    if !refresh(&handle, &mut client, &socket, &mut gate, &mut was_reachable, &mut notifier, generic).await {
                         break;
                     }
                 }
                 Some(Cmd::PromptResult { prompt_id, serial, exe, answer }) => {
                     // Slot freed regardless of outcome, unless it is gone
                     // already or held by a newer bubble of this prompt.
-                    let current = model::take_slot(&mut notifier.active, &prompt_id, serial);
-                    if answer.key == model::KEY_DEFAULT {
-                        open_gui();
-                    } else if current {
-                        if let Some(choice) = model::choice_from_key(&answer.key) {
-                            submit_prompt_verdict(&mut client, &socket, &prompt_id, choice, &exe, answer.addressed).await;
+                    let held = notifier.on_prompt_result(&prompt_id, serial);
+                    match model::reaction(&answer.key, answer.addressed, held) {
+                        Reaction::Ignore => {}
+                        Reaction::OpenApp => open_gui(),
+                        Reaction::Submit(choice) => {
+                            submit_prompt_verdict(&mut client, &socket, &prompt_id, choice, &exe).await;
                         }
                     }
-                    // KEY_CLOSED / anything else: dismissed or expired -
-                    // the daemon's timeout_action covers it.
                 }
                 Some(Cmd::PromptShown { prompt_id, serial, id }) => notifier.on_prompt_shown(&prompt_id, serial, id),
                 Some(Cmd::Probed(probe)) => {
@@ -482,8 +474,15 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
 /// fast path - worth it exactly when the tray can answer them, harmful when
 /// it cannot.
 fn prompt_stream(socket: &Path) -> PromptStream {
-    Box::pin(cfc_client::stream_resilient::<proto::PromptEvent>(
+    // With updates, the bubbles follow their prompts to the end. An older
+    // daemon ignores the option and sends each prompt once.
+    let options = proto::SubscribeRequest {
+        updates: true,
+        ..Default::default()
+    };
+    Box::pin(cfc_client::stream_resilient_with::<proto::PromptEvent>(
         socket.to_path_buf(),
+        options,
     ))
 }
 

@@ -40,9 +40,10 @@ const PATH: &str = "/org/freedesktop/Notifications";
 
 /// One bubble, as `Notify` takes it. [`Answers::show`] adds the tray's app
 /// name, icon and image.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bubble {
-    /// The server id of the bubble this one replaces, 0 for a new one.
+    /// The server id of the bubble this one replaces, 0 for a new one. A
+    /// replacement asks the server not to play its sound again.
     pub replaces_id: u32,
     pub summary: String,
     pub body: String,
@@ -113,7 +114,11 @@ impl Answers {
             .iter()
             .flat_map(|&(key, label)| [key, label])
             .collect();
-        let hints = HashMap::from([("image-data", image_data())]);
+        let mut hints = HashMap::from([("image-data", image_data())]);
+        if bubble.replaces_id != 0 {
+            // Servers without sounds ignore it.
+            hints.insert("suppress-sound", Variant::from(true));
+        }
         let (conn, owner) = (self.conn.clone(), self.owner.clone());
         let call = async move {
             conn.call_method(
