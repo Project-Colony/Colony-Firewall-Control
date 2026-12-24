@@ -20,6 +20,15 @@ closes-its-output)
     ;;
 cannot) exit 3 ;;
 crashes) kill -9 $$ ;;
+# Shown, until the screen it was on is unplugged.
+dies-once)
+    [ "$(wc -l <"$here/starts")" -gt 1 ] || {
+        echo "held 1"
+        sleep 0.3
+        exit 1
+    }
+    hold 1
+    ;;
 # Its last prompt was over; a new one crossed its exit.
 leaves-once)
     [ "$(wc -l <"$here/starts")" -gt 1 ] || exit 0

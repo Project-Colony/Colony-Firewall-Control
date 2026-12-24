@@ -371,7 +371,9 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        let can_ask = asker.window_usable() || notifications == Notifications::Actionable;
+        let bubbles_work = notifications == Notifications::Actionable;
+        asker.set_bubbles_work(bubbles_work);
+        let can_ask = asker.window_usable() || bubbles_work;
         if can_ask && feed.is_none() {
             feed = Some(Feed::subscribe(&socket));
         } else if !can_ask && feed.take().is_some() {

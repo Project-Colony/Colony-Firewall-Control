@@ -58,7 +58,10 @@ Where the window can be shown:
 Where it cannot be shown, the tray uses notifications until it is started again.
 It does the same after three windows in a row that failed. A prompt the window
 does not show within 3 seconds, or stops showing, goes to a notification; the
-tray ends the window first, so no prompt is asked twice.
+tray ends the window first, so no prompt is asked twice. Where no notification
+can be answered, because no server runs or it draws no buttons, the tray starts
+the window again instead. After the third failure it no longer asks, and an open
+app comes forward by itself.
 
 While the tray asks in this window, the app does not come forward for a prompt.
 It does when no tray is running.

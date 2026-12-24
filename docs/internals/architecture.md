@@ -83,9 +83,11 @@ direction, and the window leaves when its input ends. Its logs go to stderr.
 `Asking`, in the tray, decides who asks. A prompt that the window has not named
 for 3 seconds gets the window killed, and once the process is gone every open
 prompt becomes a notification. Notifications then go on until no prompt is open.
-After a window that says it cannot be shown (exit code 3), or three in a row that
-fail, the tray starts no other. A prompt is therefore either in a bubble or in a
-window that named it a moment ago.
+Where they cannot be answered, for want of a server or of buttons, another window
+is started in their place. After a window that says it cannot be shown (exit
+code 3), or three in a row that fail, the tray starts no other. A prompt is
+therefore in a bubble, in a window that named it a moment ago, or in one that is
+starting.
 
 An app that is already open does not come forward while the tray asks. The tray
 holds a lock on `$XDG_RUNTIME_DIR/cfc-tray/asking` for as long as it is

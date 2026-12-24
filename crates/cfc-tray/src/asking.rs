@@ -4,10 +4,11 @@
 //! returns, and tells it what happened.
 //!
 //! No prompt is lost: each one has a bubble, or a live window named it less
-//! than [`TAKE`] ago, or it is about to get a bubble. That covers a window
-//! that never starts, is slow, hangs, crashes, misses a prompt or leaves just
-//! as one arrives. None is asked twice either: bubbles need the window's
-//! process to be gone, and a window starts only while no prompt has a bubble.
+//! than [`TAKE`] ago, or it is about to get a bubble, or another window where
+//! notifications cannot ask. That covers a window that never starts, is slow,
+//! hangs, crashes, misses a prompt or leaves just as one arrives. None is asked
+//! twice either: bubbles need the window's process to be gone, and a window
+//! starts only while no prompt has a bubble.
 
 use cfc_client::proto::{PromptEvent, PromptState};
 use std::time::{Duration, Instant};
@@ -57,6 +58,9 @@ pub struct Asking {
     /// Its process is alive.
     window: bool,
     killed: bool,
+    /// Whether a notification can be answered: a server runs and draws
+    /// buttons. The main loop keeps it up to date.
+    pub bubbles_work: bool,
     /// The notifications ask, until no prompt is open.
     bubbles: bool,
     open: Vec<Open>,
@@ -70,6 +74,7 @@ impl Asking {
             failures: 0,
             window: false,
             killed: false,
+            bubbles_work: true,
             bubbles: false,
             open: Vec::new(),
             ticked: None,
@@ -144,10 +149,10 @@ impl Asking {
         self.usable &= end != End::Cannot && self.failures < FAILURES;
         if self.open.is_empty() {
             Vec::new()
-        } else if failed {
+        } else if failed && self.bubbles_work {
             self.bubble_all()
         } else {
-            // It left just as a prompt arrived.
+            // It left just as a prompt arrived, or nothing else can ask.
             self.ask()
         }
     }
@@ -235,6 +240,24 @@ mod tests {
             asking.over(id);
         }
         assert!(!asking.usable(), "2, 3 and 4 failed");
+    }
+
+    /// No notification server runs, or it draws no buttons.
+    #[test]
+    fn where_notifications_cannot_ask_another_window_does() {
+        let now = Instant::now();
+        let mut asking = Asking::new(true);
+        asking.bubbles_work = false;
+        assert_eq!(asking.opened(&prompt("1"), now), [Do::Start]);
+        // One that worked until the screen it was on was unplugged.
+        asking.held(&["1".into()], now);
+        assert_eq!(asking.ended(End::Failed), [Do::Start]);
+        assert_eq!(asking.ended(End::Failed), [Do::Start]);
+        assert!(asking.usable());
+        assert_eq!(asking.opened(&prompt("2"), now), []);
+        // The third in a row: the main loop stops asking (see `app::run`).
+        asking.ended(End::Failed);
+        assert!(!asking.usable());
     }
 
     /// A binary that leaves at once, prompt or not, must not be started
@@ -325,6 +348,8 @@ mod tests {
         rng: Rng,
         /// 0: the window is sound; 2: this desktop may not show it either.
         faulty: u64,
+        /// Notifications can be answered here.
+        server: bool,
         asking: Asking,
         window: Option<Window>,
         /// The open prompts, and when each was last asked by a window.
@@ -363,6 +388,8 @@ mod tests {
                     Do::Kill => self.window.as_mut().unwrap().end = Some(End::Failed),
                     Do::Bubble(event) => {
                         assert!(self.window.is_none(), "a bubble beside the window");
+                        let last_resort = !self.asking.usable();
+                        assert!(self.server || last_resort, "nobody can answer it");
                         assert!(self.open.contains_key(&event.prompt_id), "it is over");
                         assert!(self.bubbles.insert(event.prompt_id), "asked twice");
                         self.bubbled += 1;
@@ -409,10 +436,14 @@ mod tests {
         let (mut starts, mut bubbled, mut longest) = (0, 0, 0);
         for seed in 1..=1_000u64 {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let server = rng.below(4) > 0;
+            let mut asking = Asking::new(true);
+            asking.bubbles_work = server;
             let mut world = World {
                 faulty: rng.below(3),
+                server,
                 rng,
-                asking: Asking::new(true),
+                asking,
                 window: None,
                 open: HashMap::new(),
                 bubbles: HashSet::new(),
@@ -455,10 +486,16 @@ mod tests {
                     let todo = world.asking.ended(end);
                     world.carry_out(todo, ms);
                 }
+                if !server && !world.asking.usable() {
+                    // The tray says that it no longer asks.
+                    break;
+                }
+                // Without notifications, until the third window that fails.
+                let limit = if server { 6_000 } else { 18_000 };
                 for (id, asked) in &world.open {
                     if !world.bubbles.contains(id) {
                         longest = longest.max(ms - asked);
-                        assert!(ms - asked <= 6_000, "{id} is lost, seed {seed}");
+                        assert!(ms - asked <= limit, "{id} is lost, seed {seed}");
                     }
                 }
             }

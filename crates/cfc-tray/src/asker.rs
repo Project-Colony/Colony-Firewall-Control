@@ -47,6 +47,11 @@ impl Asker {
         self.asking.usable()
     }
 
+    /// Whether notifications could take over from the window, as far as known.
+    pub fn set_bubbles_work(&mut self, work: bool) {
+        self.asking.bubbles_work = work;
+    }
+
     /// One event of the prompt stream.
     pub fn on_prompt(&mut self, ev: &proto::PromptEvent) {
         if ev.state() == proto::PromptState::Resolved {
@@ -103,7 +108,7 @@ impl Asker {
             End::Cannot => {
                 info!("the prompt window cannot be shown here; asking in notifications");
             }
-            End::Failed => warn!("the prompt window failed; notifications take over"),
+            End::Failed => warn!("the prompt window failed"),
         }
         let todo = self.asking.ended(end);
         self.carry_out(todo);
@@ -310,6 +315,31 @@ mod tests {
         assert_eq!(desk.run(LONG_ENOUGH).await, [Watched::WindowEnded]);
         assert_eq!(desk.bubbles(), []);
         assert_eq!(desk.starts().len(), 2);
+    }
+
+    /// No notification server runs, or it draws no buttons.
+    #[tokio::test]
+    async fn where_notifications_cannot_ask_a_new_window_covers_a_lost_one() {
+        let Some(mut desk) = Desk::with("dies-once").await else {
+            return;
+        };
+        desk.asker.set_bubbles_work(false);
+        desk.asker.on_prompt(&prompt("1", 1));
+        assert_eq!(desk.run(LONG_ENOUGH).await, [Watched::WindowEnded]);
+        assert_eq!(desk.starts().len(), 2);
+        assert_eq!(desk.bubbles(), []);
+        assert!(desk.asker.window_usable());
+
+        // The main loop then says that the tray no longer asks.
+        let Some(mut desk) = Desk::with("crashes").await else {
+            return;
+        };
+        desk.asker.set_bubbles_work(false);
+        desk.asker.on_prompt(&prompt("1", 1));
+        let seen = desk.run(Duration::from_millis(1_500)).await;
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(desk.starts().len(), 3);
+        assert!(!desk.asker.window_usable());
     }
 
     #[tokio::test]
