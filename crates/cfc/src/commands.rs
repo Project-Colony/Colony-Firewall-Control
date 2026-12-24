@@ -25,9 +25,10 @@ Anywhere a rule id is accepted you may also pass a unique id prefix or the
 rule's name.
 
 Changing the firewall (adding, editing, removing or importing rules, pause and
-resume, answering prompts, settling a blocked program) needs root: run cfc with sudo, or use the Colony
-Firewall app or tray. As a regular user cfc is read-only and the daemon
-answers a change with the reason it refused it (exit 1).";
+resume, answering prompts, settling a blocked program) needs root: run cfc
+with sudo, or use the Colony Firewall app or tray. As a regular user cfc is
+read-only and the daemon answers a change with the reason it refused it
+(exit 1).";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -97,15 +98,20 @@ enum Command {
     /// connection shown; what no rule decides among the others is asked
     /// about next. "Block for now" refuses everything that waits and raises
     /// no prompt about the program for the daemon's quiet period
-    /// (`cfc status` shows it); `cfc blocked` lists such programs.
+    /// (`cfc status` shows it); `cfc blocked` lists such programs. When the
+    /// daemon cannot tell which program asks, both the prompt and "block for
+    /// now" are about one destination, and `cfc blocked` does not list it.
     ///
-    /// On a terminal each key takes effect immediately. When stdin is a
-    /// pipe there is no raw mode, so answers are read a line at a time and
-    /// must be confirmed with Enter. With --json no questions are asked:
-    /// prompts are printed as NDJSON and only --auto-allow / --auto-deny
-    /// answer them. Without those, a line with "event":"updated" repeats a
-    /// prompt that more connections joined, and one with "event":"resolved"
-    /// says a prompt is over.
+    /// On a terminal each key takes effect immediately, except in the first
+    /// second of a prompt that follows a "b" or a prompt that ended by
+    /// itself: keys are ignored then, because they may have been meant for
+    /// the one before. When stdin is a pipe there is no raw mode, so answers
+    /// are read a line at a time and must be confirmed with Enter.
+    ///
+    /// With --json no questions are asked: prompts are printed as NDJSON and
+    /// only --auto-allow / --auto-deny answer them. Without those, a line
+    /// with "event":"updated" repeats a prompt that more connections joined,
+    /// and one with "event":"resolved" says a prompt is over.
     Prompts(prompts::PromptArgs),
     /// List the programs refused without a rule, and settle one.
     ///
@@ -116,10 +122,10 @@ enum Command {
     /// memory and is empty after a restart; a program leaves it once a rule
     /// decides it.
     ///
-    /// `allow` and `block` store a rule about the whole program and end its
-    /// quiet period. A program marked "block only" cannot be allowed here:
-    /// its file could not be identified, so allow its connections one at a
-    /// time when it asks.
+    /// `allow` and `block` store a rule about the whole program, and end its
+    /// quiet period and its open prompt. A program marked "block only" cannot
+    /// be allowed here: its file could not be identified, so allow its
+    /// connections one at a time when it asks.
     Blocked {
         #[command(subcommand)]
         cmd: Option<blocked::BlockedCmd>,
