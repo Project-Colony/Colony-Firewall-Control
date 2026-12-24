@@ -113,6 +113,12 @@ fn judge_again(process: &Process, at_refusal: &PromptBinding) -> Result<PromptBi
     })
 }
 
+/// The same words for an id that never existed, one a rule has decided, and
+/// another user's: an id must not tell whether it exists.
+fn no_such_entry() -> Status {
+    Status::not_found("no such blocked program; it may have been settled already")
+}
+
 impl FirewallService {
     /// `SubmitVerdict`, for a peer that may change the firewall.
     pub(super) async fn answer_prompt(
@@ -247,7 +253,7 @@ impl FirewallService {
                 };
                 match allowed {
                     Ok(()) => {
-                        self.store_answer_rule(peer, "SubmitVerdict", &req.prompt_id, answer)
+                        self.store_answer_rule(peer, "SubmitVerdict", &req.prompt_id, answer, None)
                             .await
                     }
                     Err(error) => Err(error),
@@ -323,13 +329,15 @@ impl FirewallService {
 
     /// Writes the rule of an answer. `Ok` carries its id and a note for the
     /// user, `Err` the reason no rule was stored. `about` is the prompt or
-    /// blocked program it settles, for the journal.
+    /// blocked program it settles, for the journal. `blocked` is that program:
+    /// nothing is stored when another rule has decided it in the meantime.
     async fn store_answer_rule(
         &self,
         peer: PeerId,
         rpc: &'static str,
         about: &str,
         AnswerRule { mut rule, bound }: AnswerRule,
+        blocked: Option<Entry>,
     ) -> Result<(uuid::Uuid, String), String> {
         let id = rule.id;
         let about = about.to_string();
@@ -344,6 +352,9 @@ impl FirewallService {
             self.mutate(move |engine, store| {
                 if write_taken.swap(true, Ordering::SeqCst) {
                     return Err(Status::deadline_exceeded("the write was given up"));
+                }
+                if blocked.is_some_and(|entry| entry.is_decided(engine)) {
+                    return Err(no_such_entry());
                 }
                 store
                     .upsert(&rule)
@@ -408,19 +419,18 @@ impl FirewallService {
         // Taken out while it is settled, so two clicks store one rule.
         let entry = uuid::Uuid::parse_str(&req.id)
             .ok()
-            .and_then(|id| self.router.blocked().take(id, self.viewer(peer)))
-            .ok_or_else(|| {
-                // The same words for another user's entry: an id must not
-                // tell whether it exists.
-                Status::not_found("no such blocked program; it may have been settled already")
-            })?;
+            .and_then(|id| {
+                let blocked = self.router.blocked();
+                blocked.take(id, self.viewer(peer), &self.engine)
+            })
+            .ok_or_else(no_such_entry)?;
         // On its own task for the same reason as a prompt's answer: a client
         // that hangs up must not lose the entry halfway.
         let service = self.clone();
         tokio::spawn(async move {
             let settled = service.settle_blocked(peer, &req, action, &entry).await;
             match &settled {
-                Ok(_) => service.router.lift_quiet(entry.program),
+                Ok(_) => service.router.rule_stored(entry.program),
                 Err(_) => service.router.blocked().put_back(entry),
             }
             settled
@@ -473,9 +483,21 @@ impl FirewallService {
         )
         .map_err(Status::invalid_argument)?;
         let (id, note) = self
-            .store_answer_rule(peer, "DecideBlockedProgram", &req.id, answer)
+            .store_answer_rule(
+                peer,
+                "DecideBlockedProgram",
+                &req.id,
+                answer,
+                Some(entry.clone()),
+            )
             .await
-            .map_err(|error| Status::internal(format!("the rule was not stored: {error}")))?;
+            .map_err(|error| {
+                if entry.is_decided(&self.engine) {
+                    no_such_entry()
+                } else {
+                    Status::internal(format!("the rule was not stored: {error}"))
+                }
+            })?;
         Ok(DecideBlockedProgramResponse {
             rule_id: id.to_string(),
             note,

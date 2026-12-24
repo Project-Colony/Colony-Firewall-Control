@@ -2444,6 +2444,66 @@ async fn blocked_programs_are_listed_counted_and_settled_by_their_owner_only() {
     assert_eq!(svc.engine.rule_count(), 2);
 }
 
+/// A click on a row that a rule has settled since it was drawn. An Allow is
+/// pinned to a digest, so it would win over the newer Deny for the path.
+#[tokio::test]
+async fn a_program_a_rule_has_decided_is_no_longer_there_to_decide() {
+    use cfc_proto::v1::Action::Allow;
+    let deny = || {
+        let mut scope = cfc_core::RuleScope::any();
+        scope.exe_path = Some("/home/u/bin/1".into());
+        cfc_core::Rule::new("block it", cfc_core::Action::Deny, scope)
+    };
+    let gone = |status: Status| {
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+    };
+    let svc = service(true);
+    let id = block(&svc, crate::blocked::tests::tool(1000, 1), false);
+    svc.engine.upsert_rule(deny());
+    gone(decide(&svc, OFFICIAL, &id, Allow).await.unwrap_err());
+    assert_eq!(svc.engine.rule_count(), 1);
+
+    // The Deny arrives while the Allow is being judged and written.
+    let svc = service(true);
+    let id = block(&svc, crate::blocked::tests::tool(1000, 1), false);
+    let stalled = stall_rule_writes(&svc);
+    let call = tokio::spawn({
+        let svc = svc.clone();
+        async move { decide(&svc, OFFICIAL, &id, Allow).await }
+    });
+    while svc.router.blocked().count(Viewer::All, &svc.engine) > 0 {
+        tokio::task::yield_now().await;
+    }
+    svc.engine.upsert_rule(deny());
+    drop(stalled);
+    gone(call.await.unwrap().unwrap_err());
+    assert_eq!(svc.engine.rule_count(), 1);
+    assert_eq!(svc.store.snapshot().unwrap().rules.len(), 0);
+}
+
+/// The program asked again before its row was clicked. The rule settles the
+/// question too, instead of leaving its connections to the timeout.
+#[tokio::test]
+async fn deciding_a_blocked_program_ends_its_open_question() {
+    let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+    let program = crate::blocked::tests::tool(1000, 1);
+    let id = block(&svc, program.clone(), false);
+    let mut stream = open_stream(&svc, OFFICIAL, true).await;
+    let _ui = queue(&svc, prompt_about(5, program)).await;
+    decide(&svc, OFFICIAL, &id, cfc_proto::v1::Action::Allow)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_outcome(&worker).await,
+        PromptOutcome::Rejudge { shown: None }
+    );
+    assert!(matches!(worker.try_recv(), Ok(RouterMessage::LiftQuiet(_))));
+    assert_eq!(svc.stats.prompts_pending(), 0);
+    for state in [PromptState::Open, PromptState::Resolved] {
+        assert_eq!(next_event(&mut stream).await.unwrap().state(), state);
+    }
+}
+
 #[tokio::test]
 async fn a_blocked_program_is_judged_again_when_it_is_allowed() {
     use cfc_proto::v1::Action::{Allow, Deny};

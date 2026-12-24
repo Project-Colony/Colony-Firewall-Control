@@ -473,9 +473,21 @@ impl PromptRouter {
         }
     }
 
-    /// Ends the quiet period of `program`, if one runs.
-    pub fn lift_quiet(&self, program: ProgramKey) {
-        self.inner.blocked.quiet_lifted(&program);
+    /// A rule about `program` was stored outside of a prompt. Its open
+    /// question, if it has one, ends with the rules judging what waits, and
+    /// so does its quiet period. A question somebody is answering is left to
+    /// its [`Claim`], whose outcome reads the rules again too.
+    pub fn rule_stored(&self, program: ProgramKey) {
+        let open = self
+            .inner
+            .pending
+            .lock()
+            .iter()
+            .find(|(_, question)| question.program == program)
+            .map(|(id, _)| id.to_string());
+        if let Some(mut claim) = open.and_then(|id| self.claim(&id)) {
+            claim.send(PromptOutcome::Rejudge { shown: None });
+        }
         let _ = self
             .inner
             .verdict_tx
@@ -1361,6 +1373,36 @@ mod tests {
         );
         router.late_answer(1);
         assert!(rx.try_recv().is_err(), "once");
+    }
+
+    #[tokio::test]
+    async fn a_rule_stored_elsewhere_ends_the_programs_open_question() {
+        let (router, rx, _sub, _) = open_question(3600);
+        let program = req_owned_by(1, 1000).program;
+        let other = req(3).program;
+        router.rule_stored(other.clone());
+        assert_eq!(rx.try_recv().unwrap(), RouterMessage::LiftQuiet(other));
+        assert!(router.is_pending(1), "not about this program");
+
+        router.rule_stored(program.clone());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            RouterMessage::Outcome {
+                prompt_id: 1,
+                outcome: PromptOutcome::Rejudge { shown: None }
+            }
+        );
+        let lift = RouterMessage::LiftQuiet(program.clone());
+        assert_eq!(rx.try_recv().unwrap(), lift);
+        assert!(!router.is_pending(1));
+
+        // One somebody is answering keeps that answer.
+        let (router, rx, _sub, _) = open_question(3600);
+        let claim = router.claim("1").unwrap();
+        router.rule_stored(program);
+        assert_eq!(rx.try_recv().unwrap(), lift);
+        assert!(rx.try_recv().is_err() && router.is_pending(1));
+        drop(claim);
     }
 
     #[tokio::test(start_paused = true)]

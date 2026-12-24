@@ -112,6 +112,14 @@ impl Entry {
         matches!(self.program.origin, Origin::Process { .. }) || self.binding.cannot_allow()
     }
 
+    /// Whether a rule decides the program's last connection now.
+    pub fn is_decided(&self, engine: &Engine) -> bool {
+        matches!(
+            engine.peek(&self.connection, &self.process),
+            Decision::Resolved(verdict) if matches!(verdict.source, VerdictSource::Rule(_))
+        )
+    }
+
     fn to_pb(&self, now_unix_ms: i64) -> pb::BlockedProgram {
         pb::BlockedProgram {
             id: self.id.to_string(),
@@ -173,9 +181,7 @@ impl BlockedPrograms {
             entry.quiet_until_unix_ms = refused.quiet_until_unix_ms;
             return;
         }
-        if !make_room(&mut entries, refused.program.uid) {
-            return;
-        }
+        make_room(&mut entries, refused.program.uid);
         // Without a judgment of the path, the strict one: bound to a digest.
         let binding = binding.unwrap_or_else(|| PromptBinding {
             exe: Some(refused.process.exe.clone()),
@@ -230,9 +236,11 @@ impl BlockedPrograms {
     }
 
     /// Takes the entry `id` out, to settle it. `None` when there is no such
-    /// entry or `viewer` may not see it; the two are not told apart.
-    pub fn take(&self, id: Uuid, viewer: Viewer) -> Option<Entry> {
+    /// entry, a rule has decided it since it was listed, or `viewer` may not
+    /// see it; the three are not told apart.
+    pub fn take(&self, id: Uuid, viewer: Viewer, engine: &Engine) -> Option<Entry> {
         let mut entries = self.entries.lock();
+        drop_decided(&mut entries, engine);
         let program = entries
             .values()
             .find(|e| e.id == id && viewer.may_see(&e.program))
@@ -252,8 +260,8 @@ impl BlockedPrograms {
             entry.last_unix_ms = newer.last_unix_ms;
             entry.reason = newer.reason;
             entry.quiet_until_unix_ms = newer.quiet_until_unix_ms;
-        } else if !make_room(&mut entries, entry.program.uid) {
-            return;
+        } else {
+            make_room(&mut entries, entry.program.uid);
         }
         entries.insert(entry.program.clone(), entry);
     }
@@ -267,36 +275,41 @@ impl BlockedPrograms {
             }
         }
     }
-
-    /// The program will be asked about at its next connection.
-    pub fn quiet_lifted(&self, program: &ProgramKey) {
-        if let Some(entry) = self.entries.lock().get_mut(program) {
-            entry.quiet_until_unix_ms = 0;
-        }
-    }
 }
 
 /// Makes room for one more program of `uid` by dropping the one refused
-/// longest ago inside that uid's share. `false` when other uids fill the list
-/// and this one has nothing to give up.
-fn make_room(entries: &mut HashMap<ProgramKey, Entry>, uid: Option<u32>) -> bool {
-    let mine = || entries.iter().filter(|(k, _)| k.uid == uid);
-    if entries.len() < MAX_ENTRIES && mine().count() < MAX_ENTRIES_PER_UID {
-        return true;
+/// longest ago: of `uid` itself at its share, else, when the list is full, of
+/// the uid that lists the most. Entries do not expire, so without the second
+/// part a few uids could fill the list and hide everyone else's programs for
+/// good. A program pushed out comes back at its next refusal.
+fn make_room(entries: &mut HashMap<ProgramKey, Entry>, uid: Option<u32>) {
+    let mut listed: HashMap<Option<u32>, usize> = HashMap::new();
+    for key in entries.keys() {
+        *listed.entry(key.uid).or_default() += 1;
     }
-    let oldest = mine()
+    let at_share = listed.get(&uid).is_some_and(|n| *n >= MAX_ENTRIES_PER_UID);
+    if entries.len() < MAX_ENTRIES && !at_share {
+        return;
+    }
+    let most = listed.values().max().copied();
+    let oldest = entries
+        .iter()
+        .filter(|(k, _)| {
+            if at_share {
+                k.uid == uid
+            } else {
+                listed.get(&k.uid).copied() == most
+            }
+        })
         .min_by_key(|(_, e)| e.last_unix_ms)
         .map(|(k, _)| k.clone());
-    oldest.is_some_and(|key| entries.remove(&key).is_some())
+    if let Some(key) = oldest {
+        entries.remove(&key);
+    }
 }
 
 fn drop_decided(entries: &mut HashMap<ProgramKey, Entry>, engine: &Engine) {
-    entries.retain(|_, entry| {
-        !matches!(
-            engine.peek(&entry.connection, &entry.process),
-            Decision::Resolved(verdict) if matches!(verdict.source, VerdictSource::Rule(_))
-        )
-    });
+    entries.retain(|_, entry| !entry.is_decided(engine));
 }
 
 /// Files the worker's reports. Judging a path reads the filesystem, which
@@ -406,10 +419,15 @@ pub(crate) mod tests {
         assert_eq!(list.count(Viewer::Uid(1000), &none), 1);
         assert_eq!(list.count(Viewer::Uid(1002), &none), 0);
         let theirs: Uuid = list.list(Viewer::Uid(1001), &none)[0].id.parse().unwrap();
-        assert!(list.take(theirs, Viewer::Uid(1000)).is_none());
-        assert!(list.take(Uuid::new_v4(), Viewer::All).is_none());
-        let entry = list.take(theirs, Viewer::Uid(1001)).expect("its own");
-        assert!(list.take(theirs, Viewer::All).is_none(), "taken once");
+        assert!(list.take(theirs, Viewer::Uid(1000), &none).is_none());
+        assert!(list.take(Uuid::new_v4(), Viewer::All, &none).is_none());
+        let entry = list
+            .take(theirs, Viewer::Uid(1001), &none)
+            .expect("its own");
+        assert!(
+            list.take(theirs, Viewer::All, &none).is_none(),
+            "taken once"
+        );
 
         // Refused again while it was being settled, then put back.
         list.file(refused(tool(1001, 1), connection(2, 9)));
@@ -427,7 +445,15 @@ pub(crate) mod tests {
         list.file(refused(tool(1000, 2), connection(1, 1)));
         let mut scope = RuleScope::any();
         scope.exe_path = Some("/home/u/bin/1".into());
+        let undecided = engine(vec![]);
         let engine = engine(vec![Rule::new("block it", Action::Deny, scope)]);
+        let listed = list.list(Viewer::All, &undecided);
+        let decided = listed
+            .iter()
+            .find(|e| e.process.as_ref().unwrap().exe == "/home/u/bin/1")
+            .unwrap();
+        let id = decided.id.parse().unwrap();
+        assert!(list.take(id, Viewer::All, &engine).is_none(), "a stale row");
         assert_eq!(list.count(Viewer::All, &engine), 1);
         assert_eq!(
             list.list(Viewer::All, &engine)[0]
@@ -457,7 +483,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_uid_evicts_only_its_own_oldest_entry() {
+    fn a_uid_at_its_share_evicts_its_own_oldest_entry_and_a_newcomer_always_fits() {
         let list = BlockedPrograms::default();
         let none = engine(vec![]);
         for uid in 0..4 {
@@ -472,9 +498,15 @@ pub(crate) mod tests {
         assert!(mine[0].process.as_ref().unwrap().exe.ends_with("/9999"));
         assert_eq!(mine.last().unwrap().first_unix_ms, 1, "the oldest went");
         assert_eq!(list.count(Viewer::Uid(1), &none), MAX_ENTRIES_PER_UID);
-        // A fifth uid finds the list full of other users' programs.
-        list.file(refused(tool(5, 1), connection(1, 1)));
-        assert_eq!(list.count(Viewer::Uid(5), &none), 0);
+        // The others fill the list. A fifth uid is listed all the same, and
+        // whoever lists the most gives up its oldest.
+        for name in 0..3 {
+            list.file(refused(tool(5, name), connection(1, 10_000)));
+        }
+        assert_eq!(list.count(Viewer::Uid(5), &none), 3);
+        assert_eq!(list.count(Viewer::All, &none), MAX_ENTRIES);
+        let left = (0..4).map(|uid| list.count(Viewer::Uid(uid), &none));
+        assert!(left.clone().all(|n| n >= MAX_ENTRIES_PER_UID - 1));
     }
 
     #[test]
