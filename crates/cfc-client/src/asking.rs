@@ -199,7 +199,13 @@ mod tests {
         drop(first);
         assert!(is_held(&path), "the second tray still asks");
         drop(second);
-        assert!(!is_held(&path));
+        // Not at once: a process that another test starts just now has every
+        // lock of this one, until it runs its own program.
+        let released = (0..1_000).any(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            !is_held(&path)
+        });
+        assert!(released);
     }
 
     /// The tray stopped at its first prompt, and the app at its next, for as
