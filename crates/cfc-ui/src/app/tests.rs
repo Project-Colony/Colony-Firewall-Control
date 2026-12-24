@@ -949,6 +949,34 @@ fn a_card_being_answered_does_not_expire_on_its_own() {
     assert!(app.prompts.is_empty());
 }
 
+/// The daemon's timer stands still while the machine sleeps. The card used to
+/// go at the first tick after a suspend, and the program was then refused
+/// with nothing on screen to answer.
+#[test]
+fn a_card_past_its_deadline_waits_for_the_daemon_to_end_it() {
+    use proto::PromptState::{Open, Resolved, Updated};
+    let asleep = |state, revision| proto::PromptEvent {
+        deadline_unix_ms: 1,
+        ..follow_up("p", state, revision)
+    };
+    let (mut app, _) = App::new(Startup::default());
+    app.daemon = DaemonState::Connected;
+    let _ = app.update(Message::PromptEvent(asleep(Open, 1)));
+    let _ = app.update(Message::DeadlineTick);
+    let _ = app.update(Message::PromptEvent(asleep(Updated, 2)));
+    assert_eq!(app.prompts[0].event.waiting_connections, 2);
+    assert!(app.log.is_empty());
+    let _ = app.update(Message::PromptEvent(follow_up("p", Resolved, 3)));
+    assert!(app.prompts.is_empty());
+    assert!(logged(&app, "expired"));
+
+    // Nothing tells it any more once the connection is lost.
+    let _ = app.update(Message::PromptEvent(asleep(Open, 1)));
+    app.daemon = DaemonState::Failed("socket gone".into());
+    let _ = app.update(Message::RetryTick);
+    assert!(app.prompts.is_empty());
+}
+
 #[test]
 fn a_prompt_that_ends_while_it_is_customized_leaves_the_edits_as_a_new_rule() {
     use proto::PromptState::Resolved;

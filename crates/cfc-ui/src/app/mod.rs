@@ -530,7 +530,7 @@ impl App {
 
     /// Per-tick maintenance that does not touch the network: expire log
     /// entries, expire the armed delete, and retire prompts the daemon has
-    /// already answered on its own.
+    /// already answered on its own without saying so.
     fn housekeeping(&mut self) {
         self.log.prune(self.now_ms);
 
@@ -541,11 +541,18 @@ impl App {
         }
 
         let now = self.now_ms;
+        let connected = self.connected();
         let mut expired: Vec<String> = Vec::new();
         self.retire_cards(|p| {
+            // A daemon that groups prompts says when one is over. Its timer
+            // stops while the machine sleeps and this clock does not: after a
+            // suspend the prompt is still open, and the program's other
+            // connections still join it.
+            let daemon_tells = connected && p.event.waiting_connections > 0;
             // An answer that reached the daemon stops its timer, and the
             // reply says how it ended. A prompt that is over was logged then.
-            if p.answerable() && format::is_expired(p.event.deadline_unix_ms, now) {
+            if p.answerable() && !daemon_tells && format::is_expired(p.event.deadline_unix_ms, now)
+            {
                 expired.push(prompt_label(&p.event));
                 false
             } else {
