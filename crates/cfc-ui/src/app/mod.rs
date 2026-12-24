@@ -586,7 +586,8 @@ impl App {
     }
 
     /// The daemon said a prompt is over: answered here, by the tray or by
-    /// `cfc prompts`, or timed out.
+    /// `cfc prompts`, settled by a rule stored in the Blocked programs tab, or
+    /// timed out. It does not say which.
     fn prompt_resolved(&mut self, prompt_id: &str) {
         self.now_ms = now_ms();
         let Some(card) = self
@@ -604,7 +605,7 @@ impl App {
             if format::is_expired(card.event.deadline_unix_ms, self.now_ms) {
                 self.log_expired(&label);
             } else {
-                let line = t_fmt("log_prompt_answered_elsewhere", &[("prompt", &label)]);
+                let line = t_fmt("log_prompt_over", &[("prompt", &label)]);
                 self.log.info(line, self.now_ms);
             }
         }

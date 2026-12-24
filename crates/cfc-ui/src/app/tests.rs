@@ -883,7 +883,7 @@ fn a_prompt_that_is_over_takes_its_card_down_and_says_why() {
         "the card that moved up is disarmed"
     );
     assert_eq!(app.key_target.as_ref().unwrap().0, "below");
-    assert!(logged(&app, "answered outside this window"));
+    assert!(logged(&app, "this prompt is over, no answer needed"));
 
     // Past its deadline, it was the daemon that answered.
     app.log.clear();

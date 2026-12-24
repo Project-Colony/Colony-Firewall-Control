@@ -38,8 +38,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "{prompt}: prompt expired -> {verdict} by default",
     ),
     (
-        "log_prompt_answered_elsewhere",
-        "{prompt}: answered outside this window",
+        "log_prompt_over",
+        "{prompt}: this prompt is over, no answer needed",
     ),
     (
         "log_customized_prompt_gone",
