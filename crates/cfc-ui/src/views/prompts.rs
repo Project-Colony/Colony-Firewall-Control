@@ -36,7 +36,7 @@ const CMDLINE_MAX_CHARS: usize = 96;
 pub const HOST_MAX_CHARS: usize = 40;
 
 /// Longest program name put inside a sentence.
-const NAME_MAX_CHARS: usize = 40;
+pub const NAME_MAX_CHARS: usize = 40;
 
 /// Width of the label column, so every value starts at the same x.
 const LABEL_WIDTH: f32 = 104.0;

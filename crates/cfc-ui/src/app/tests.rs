@@ -1127,6 +1127,23 @@ fn customize_opens_on_an_answer_the_daemon_accepts() {
     assert!(app.prompts[0].submitting);
 }
 
+/// The log has no Program row beside it: "this program" there names nothing.
+#[test]
+fn text_about_a_prompt_names_a_program_with_a_space_in_quotes() {
+    let label = |exe: &str| {
+        let label = prompt_label(&prompt("p", exe));
+        label.split_once(" -> ").unwrap().0.to_string()
+    };
+    assert_eq!(label("/usr/bin/curl"), "curl");
+    assert_eq!(label("/opt/Plex Media Server"), "\"Plex Media Server\"");
+    assert_eq!(label("/tmp/a\" rule saved"), "\"a' rule saved\"");
+    assert_eq!(
+        label(&format!("/tmp/{}", "a".repeat(60))),
+        format!("{}...", "a".repeat(40))
+    );
+    assert_eq!(label(""), "this program");
+}
+
 /// A path or an error in the log can be long, and what wraps must not start
 /// where the time of an entry does.
 #[test]

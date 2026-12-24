@@ -1074,8 +1074,22 @@ impl App {
 }
 
 /// Short "curl -> example.com:443" used in text about a prompt.
+///
+/// Nothing else there names the program, so a name with a space in it stays, in
+/// quotes that it cannot close.
 pub fn prompt_label(ev: &proto::PromptEvent) -> String {
-    let proc = views::prompts::program_label(ev);
+    let proc = match ev.process.as_ref().filter(|p| !p.exe.is_empty()) {
+        Some(p) => {
+            let name = cfc_client::convert::process_display(p);
+            let name = format::ellipsize(&name, views::prompts::NAME_MAX_CHARS);
+            if name.contains(char::is_whitespace) {
+                format!("\"{}\"", name.replace('"', "'"))
+            } else {
+                name
+            }
+        }
+        None => t("prompt_this_program").to_string(),
+    };
     let dest = ev
         .connection
         .as_ref()
