@@ -13,6 +13,8 @@ use tokio_stream::Stream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
+pub mod app_icon;
+pub mod asking;
 pub mod convert;
 
 pub use cfc_proto::v1 as proto;
@@ -309,13 +311,25 @@ impl Client {
         duration: proto::Duration,
         persist_scope: Option<proto::RuleScope>,
     ) -> Result<VerdictOutcome, ClientError> {
-        let wanted_rule = persist_scope.is_some();
-        let req = proto::VerdictRequest {
+        self.answer_prompt(proto::VerdictRequest {
             prompt_id: prompt_id.to_string(),
             action: action as i32,
             duration: duration as i32,
             persist_scope,
-        };
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// [`Self::submit_verdict`] with every field of the request: a rule with
+    /// an exact lifetime (`duration_seconds`), or "block for now"
+    /// (`keep_quiet`). A daemon that predates those fields ignores them:
+    /// offer them only when `StatusResponse.groups_prompts` is set.
+    pub async fn answer_prompt(
+        &mut self,
+        req: proto::VerdictRequest,
+    ) -> Result<VerdictOutcome, ClientError> {
+        let wanted_rule = req.persist_scope.is_some();
         let resp = self.inner.submit_verdict(req).await?.into_inner();
         let said_something = !resp.persisted_rule_id.is_empty() || !resp.persist_error.is_empty();
         Ok(VerdictOutcome {
@@ -336,12 +350,35 @@ impl Client {
         })
     }
 
+    /// The programs refused without a rule that this peer may see, last
+    /// refused first.
+    pub async fn list_blocked_programs(
+        &mut self,
+    ) -> Result<Vec<proto::BlockedProgram>, ClientError> {
+        let resp = self
+            .inner
+            .list_blocked_programs(proto::ListBlockedProgramsRequest {})
+            .await?;
+        Ok(resp.into_inner().programs)
+    }
+
+    /// Stores the rule that settles one entry of
+    /// [`Self::list_blocked_programs`]. The note is display-safe.
+    pub async fn decide_blocked_program(
+        &mut self,
+        req: proto::DecideBlockedProgramRequest,
+    ) -> Result<proto::DecideBlockedProgramResponse, ClientError> {
+        let mut resp = self.inner.decide_blocked_program(req).await?.into_inner();
+        resp.note = convert::display_safe(&resp.note);
+        Ok(resp)
+    }
+
     pub async fn stream_connections(
         &mut self,
     ) -> Result<tonic::Streaming<proto::ConnectionEvent>, ClientError> {
         let resp = self
             .inner
-            .stream_connections(proto::SubscribeRequest {})
+            .stream_connections(proto::SubscribeRequest::default())
             .await?;
         Ok(resp.into_inner())
     }
@@ -349,11 +386,17 @@ impl Client {
     pub async fn stream_prompts(
         &mut self,
     ) -> Result<tonic::Streaming<proto::PromptEvent>, ClientError> {
-        let resp = self
-            .inner
-            .stream_prompts(proto::SubscribeRequest {})
-            .await?;
-        Ok(resp.into_inner())
+        self.stream_prompts_with(proto::SubscribeRequest::default())
+            .await
+    }
+
+    /// [`Self::stream_prompts`] with options: `updates` to follow each prompt
+    /// to its end, `unattended` when a program answers instead of a person.
+    pub async fn stream_prompts_with(
+        &mut self,
+        options: proto::SubscribeRequest,
+    ) -> Result<tonic::Streaming<proto::PromptEvent>, ClientError> {
+        Ok(self.inner.stream_prompts(options).await?.into_inner())
     }
 }
 
@@ -438,7 +481,7 @@ pub fn version_line(
 pub const PREFERENCES_PROGRAM: &str = "Colony Firewall Control";
 
 /// Where the app saves its preferences, and where the tray reads the two it
-/// follows (the language and whether it shows prompts as notifications):
+/// follows (the language and [how to ask](asking::AskWith)):
 /// `$XDG_CONFIG_HOME/Colony/Colony Firewall Control/preferences.json`, or
 /// under `~/.config` when that is unset or relative.
 ///
@@ -483,18 +526,26 @@ pub fn next_backoff(current: Duration) -> Duration {
 pub trait ResilientSubscription: Sized + Send + 'static {
     fn subscribe(
         client: &mut Client,
+        options: proto::SubscribeRequest,
     ) -> impl std::future::Future<Output = Result<tonic::Streaming<Self>, ClientError>> + Send;
 }
 
 impl ResilientSubscription for proto::ConnectionEvent {
-    async fn subscribe(client: &mut Client) -> Result<tonic::Streaming<Self>, ClientError> {
+    /// The connection feed has no options.
+    async fn subscribe(
+        client: &mut Client,
+        _: proto::SubscribeRequest,
+    ) -> Result<tonic::Streaming<Self>, ClientError> {
         client.stream_connections().await
     }
 }
 
 impl ResilientSubscription for proto::PromptEvent {
-    async fn subscribe(client: &mut Client) -> Result<tonic::Streaming<Self>, ClientError> {
-        client.stream_prompts().await
+    async fn subscribe(
+        client: &mut Client,
+        options: proto::SubscribeRequest,
+    ) -> Result<tonic::Streaming<Self>, ClientError> {
+        client.stream_prompts_with(options).await
     }
 }
 
@@ -510,6 +561,7 @@ enum PumpOutcome {
 /// Connect, subscribe, and forward events until something breaks.
 async fn pump_once<T: ResilientSubscription>(
     path: &Path,
+    options: proto::SubscribeRequest,
     tx: &tokio::sync::mpsc::Sender<StreamItem<T>>,
 ) -> PumpOutcome {
     let mut client = match Client::connect(path).await {
@@ -521,7 +573,7 @@ async fn pump_once<T: ResilientSubscription>(
             }
         }
     };
-    let mut stream = match T::subscribe(&mut client).await {
+    let mut stream = match T::subscribe(&mut client, options).await {
         Ok(s) => s,
         Err(err) => {
             return PumpOutcome::Lost {
@@ -572,12 +624,23 @@ async fn pump_once<T: ResilientSubscription>(
 pub fn stream_resilient<T: ResilientSubscription>(
     socket_path: impl AsRef<Path>,
 ) -> impl Stream<Item = StreamItem<T>> {
+    stream_resilient_with(socket_path, proto::SubscribeRequest::default())
+}
+
+/// [`stream_resilient`] with subscription options, sent again at every
+/// reconnect. A reconnect may have missed the end of a prompt: on
+/// [`StreamItem::Connected`], drop the prompts shown so far. An answering
+/// client is sent the ones still open again.
+pub fn stream_resilient_with<T: ResilientSubscription>(
+    socket_path: impl AsRef<Path>,
+    options: proto::SubscribeRequest,
+) -> impl Stream<Item = StreamItem<T>> {
     let path = socket_path.as_ref().to_path_buf();
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     tokio::spawn(async move {
         let mut backoff = RECONNECT_INITIAL;
         loop {
-            match pump_once::<T>(&path, &tx).await {
+            match pump_once::<T>(&path, options, &tx).await {
                 PumpOutcome::ConsumerGone => return,
                 PumpOutcome::Lost { err, connected } => {
                     // A subscription that actually came up resets the
@@ -852,6 +915,18 @@ mod tests {
                 &self,
                 _: Request<proto::ListEventsRequest>,
             ) -> Result<Response<proto::ListEventsResponse>, Status> {
+                unreachable!()
+            }
+            async fn list_blocked_programs(
+                &self,
+                _: Request<proto::ListBlockedProgramsRequest>,
+            ) -> Result<Response<proto::ListBlockedProgramsResponse>, Status> {
+                unreachable!()
+            }
+            async fn decide_blocked_program(
+                &self,
+                _: Request<proto::DecideBlockedProgramRequest>,
+            ) -> Result<Response<proto::DecideBlockedProgramResponse>, Status> {
                 unreachable!()
             }
         }

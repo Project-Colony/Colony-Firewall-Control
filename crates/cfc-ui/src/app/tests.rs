@@ -342,6 +342,7 @@ fn a_verdict_that_was_not_applied_leaves_the_prompt_answerable() {
         action: proto::Action::Deny,
         scope: None,
         duration: proto::Duration::Once,
+        keep_quiet: false,
     };
     assert_eq!(app.update(submit()).units(), 1);
     assert!(app.prompts[0].submitting, "held until the daemon confirms");
@@ -604,6 +605,7 @@ fn a_card_that_moves_up_is_disarmed_again() {
         action: proto::Action::Allow,
         scope: None,
         duration: proto::Duration::Always,
+        keep_quiet: false,
     });
     let _ = app.update(Message::VerdictSubmitted(Ok(done("top", true, false))));
     // The second click of a double-click lands on the card that took
@@ -611,6 +613,58 @@ fn a_card_that_moves_up_is_disarmed_again() {
     assert_eq!(app.prompts[0].event.prompt_id, "below");
     assert!(!app.prompts[0].armed(app.now_ms));
     assert!(app.prompts[0].armed(app.now_ms + PROMPT_ARM_MS));
+}
+
+/// With the list scrolled to its end, the cards above a dropped one move down
+/// into its place.
+#[test]
+fn the_cards_above_a_dropped_one_are_disarmed_too() {
+    let (mut app, _) = App::new(Startup::default());
+    for id in ["1", "2", "3"] {
+        app.prompts
+            .push(PromptCard::new(prompt(id, "/usr/bin/curl"), 0));
+    }
+    app.prompts[2].submitting = true;
+    let _ = app.update(Message::VerdictSubmitted(Ok(done("3", true, false))));
+    assert_eq!(app.prompts.len(), 2);
+    assert!(app.prompts.iter().all(|card| !card.armed(app.now_ms)));
+
+    // A tick that drops nothing leaves them armed.
+    let armed_at = app.prompts[0].armed_at_ms;
+    let _ = app.update(Message::DeadlineTick);
+    assert_eq!(app.prompts[0].armed_at_ms, armed_at);
+}
+
+/// The status log and the banner take their height from the lists between
+/// them, which then move under the cursor.
+#[test]
+fn a_line_that_comes_or_goes_around_the_lists_disarms_their_buttons() {
+    let (mut app, _) = App::new(Startup::default());
+    app.prompts
+        .push(PromptCard::new(prompt("p", "/usr/bin/curl"), 0));
+    let moved = |app: &mut App, message| {
+        app.prompts[0].armed_at_ms = 0;
+        app.blocked_armed_at_ms = 0;
+        let _ = app.update(message);
+        let card = !app.prompts[0].armed(app.now_ms);
+        assert_eq!(card, app.now_ms < app.blocked_armed_at_ms);
+        card
+    };
+    assert!(!moved(&mut app, Message::DeadlineTick));
+    assert!(moved(
+        &mut app,
+        Message::RuleDeleted(Ok(("r".into(), true)))
+    ));
+    assert!(!moved(&mut app, Message::DeadlineTick), "the line stays");
+    app.log.prune(i64::MAX);
+    app.log.info("old", now_ms() - status_log::TTL_MS);
+    assert!(moved(&mut app, Message::DeadlineTick), "the line expired");
+
+    // The banner alone: this answer writes no line.
+    app.read_only = Some("banner".into());
+    let accepted = Message::VerdictSubmitted(Ok(done("other", true, false)));
+    assert!(moved(&mut app, accepted));
+    assert!(app.read_only.is_none() && app.log.is_empty());
 }
 
 #[test]
@@ -709,6 +763,7 @@ fn preferences_cover_the_tabs_and_close_the_way_they_opened() {
 #[test]
 fn a_prompt_takes_the_screen_only_when_the_user_wants_it_to() {
     let (mut app, _) = App::new(Startup::default());
+    app.tray_asks = || false;
     app.tab = Tab::Rules;
     app.prefs_open = true;
     let _ = app.update(Message::PromptEvent(prompt("p1", "/usr/bin/curl")));
@@ -724,6 +779,94 @@ fn a_prompt_takes_the_screen_only_when_the_user_wants_it_to() {
     assert_eq!(app.prompts.len(), 1);
 }
 
+/// Its cards are there either way. Who gave up the notifications has only the
+/// app to be asked by.
+#[test]
+fn the_app_stays_back_only_while_the_tray_asks_in_its_own_window() {
+    use AskWith::{App as InApp, Notification, Window};
+    let trays: [fn() -> bool; 2] = [|| false, || true];
+    for (ask_with, tray, raised) in [
+        (Window, true, false),
+        (Window, false, true),
+        (Notification, true, true),
+        (Notification, false, true),
+        (InApp, true, true),
+        (InApp, false, true),
+    ] {
+        let mut startup = Startup::default();
+        startup.config.ask_with = ask_with;
+        let (mut app, _) = App::new(startup);
+        app.tray_asks = trays[usize::from(tray)];
+        app.tab = Tab::Rules;
+        let task = app.update(Message::PromptEvent(prompt("p1", "/usr/bin/curl")));
+        let case = format!("{ask_with:?}, tray: {tray}");
+        assert_eq!(app.tab == Tab::Prompts, raised, "{case}");
+        assert_eq!(task.units() > 0, raised, "{case}");
+        assert_eq!(app.prompts.len(), 1, "{case}");
+    }
+}
+
+/// The tray crashed, was quit, or gave its window up, with a prompt open.
+#[test]
+fn the_app_comes_forward_when_the_tray_stops_asking() {
+    let start = || {
+        let (mut app, _) = App::new(Startup::default());
+        app.daemon = DaemonState::Connected;
+        app.tray_asks = || true;
+        app.tab = Tab::Rules;
+        let _ = app.update(Message::PromptEvent(prompt("p1", "/usr/bin/curl")));
+        let _ = app.update(Message::StatusTick);
+        assert_eq!(app.tab, Tab::Rules, "the tray asks");
+        app.tray_asks = || false;
+        app
+    };
+    let mut app = start();
+    app.prompts[0].armed_at_ms = 0;
+    app.key_target.as_mut().unwrap().1 = 0;
+    let _ = app.update(Message::StatusTick);
+    assert_eq!(app.tab, Tab::Prompts);
+    assert!(!app.prompts[0].armed(app.now_ms), "it is new to the screen");
+    assert!(app.key_target.as_ref().unwrap().1 > app.now_ms);
+    app.tab = Tab::Rules;
+    let _ = app.update(Message::StatusTick);
+    assert_eq!(app.tab, Tab::Rules, "once");
+
+    // Not over a rule being written, but after it.
+    let mut app = start();
+    app.editor = Some(RuleEditor::default());
+    let _ = app.update(Message::StatusTick);
+    assert_eq!(app.tab, Tab::Rules);
+    app.editor = None;
+    let _ = app.update(Message::StatusTick);
+    assert_eq!(app.tab, Tab::Prompts);
+
+    let mut app = start();
+    app.prompts.clear();
+    let _ = app.update(Message::StatusTick);
+    assert_eq!(app.tab, Tab::Rules, "nothing waits");
+
+    // The user is in the preferences: a tray that runs goes on as it started,
+    // and who wants the app to stay back means it.
+    let another_way: [fn(&mut App); 3] = [
+        |app| {
+            app.tray_asks = || true;
+            app.config.ask_with = AskWith::Notification;
+        },
+        |app| {
+            app.tray_asks = || true;
+            app.config.ask_with = AskWith::App;
+        },
+        |app| app.config.raise_on_prompt = false,
+    ];
+    for (case, choose) in another_way.into_iter().enumerate() {
+        let mut app = start();
+        app.prefs_open = true;
+        choose(&mut app);
+        let _ = app.update(Message::StatusTick);
+        assert!(app.prefs_open && app.tab == Tab::Rules, "case {case}");
+    }
+}
+
 #[test]
 fn a_preference_change_is_saved_at_once() {
     let dir = std::env::temp_dir().join(format!("cfc-ui-app-prefs-{}", std::process::id()));
@@ -733,10 +876,10 @@ fn a_preference_change_is_saved_at_once() {
         ..Startup::default()
     });
 
-    let _ = app.update(Message::ToggleTrayNotifications);
+    let _ = app.update(Message::SetAskWith(AskWith::App));
     let _ = app.update(Message::ToggleRaiseOnPrompt);
     let saved = Config::from_json(&std::fs::read_to_string(&path).unwrap());
-    assert!(!saved.tray_notifications);
+    assert_eq!(saved.ask_with, AskWith::App);
     assert!(!saved.raise_on_prompt);
     assert_eq!(saved, app.config);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -746,12 +889,540 @@ fn a_preference_change_is_saved_at_once() {
         prefs_file: Some("/proc/cfc-ui-cannot-write/preferences.json".into()),
         ..Startup::default()
     });
-    let _ = app.update(Message::ToggleTrayNotifications);
-    assert!(!app.config.tray_notifications, "the change still applies");
+    let _ = app.update(Message::SetAskWith(AskWith::App));
+    assert_eq!(
+        app.config.ask_with,
+        AskWith::App,
+        "the change still applies"
+    );
     assert!(
         app.log
             .iter()
             .any(|e| e.severity == status_log::Severity::Error),
         "the failure is in the status log"
     );
+}
+
+/// What a daemon that asks one question per program reports.
+fn grouping_status() -> proto::StatusResponse {
+    proto::StatusResponse {
+        groups_prompts: true,
+        quiet_seconds: 600,
+        timeout_action: proto::Action::Deny as i32,
+        ..Default::default()
+    }
+}
+
+/// `prompt` as a later event of the same question.
+fn follow_up(id: &str, state: proto::PromptState, revision: u32) -> proto::PromptEvent {
+    let mut ev = match state {
+        // The end of a prompt carries nothing else.
+        proto::PromptState::Resolved => proto::PromptEvent {
+            prompt_id: id.into(),
+            ..Default::default()
+        },
+        _ => prompt(id, "/usr/bin/curl"),
+    };
+    ev.set_state(state);
+    ev.revision = revision;
+    ev.waiting_connections = revision;
+    ev
+}
+
+fn logged(app: &App, text: &str) -> bool {
+    app.log.iter().any(|e| e.display().contains(text))
+}
+
+#[test]
+fn a_joining_connection_updates_its_card_in_place() {
+    use proto::PromptState::{Open, Updated};
+    let (mut app, _) = App::new(Startup::default());
+    let _ = app.update(Message::PromptEvent(follow_up("p", Open, 1)));
+    let _ = app.update(Message::PromptEvent(follow_up("q", Open, 1)));
+    app.tab = Tab::Rules;
+    let armed_at = app.prompts[0].armed_at_ms;
+
+    let _ = app.update(Message::PromptEvent(follow_up("p", Updated, 5)));
+    assert_eq!(app.prompts.len(), 2);
+    assert_eq!(app.prompts[0].event.waiting_connections, 5);
+    assert_eq!(app.prompts[0].armed_at_ms, armed_at, "nothing moved");
+    assert_eq!(app.tab, Tab::Rules, "not a new interruption");
+
+    // An event already seen, or one overtaken by a newer one.
+    let _ = app.update(Message::PromptEvent(follow_up("p", Open, 3)));
+    assert_eq!(app.prompts[0].event.waiting_connections, 5);
+    // The open prompts sent again after a lag carry newer numbers too.
+    let _ = app.update(Message::PromptEvent(follow_up("p", Open, 6)));
+    assert_eq!(app.prompts[0].event.waiting_connections, 6);
+
+    // News about a card that is gone does not bring it back.
+    let _ = app.update(Message::PromptEvent(follow_up("gone", Updated, 9)));
+    assert_eq!(app.prompts.len(), 2);
+}
+
+#[test]
+fn a_prompt_that_is_over_takes_its_card_down_and_says_why() {
+    use proto::PromptState::Resolved;
+    let (mut app, _) = App::new(Startup::default());
+    app.status = Some(grouping_status());
+    app.prompts
+        .push(PromptCard::new(prompt("top", "/usr/bin/curl"), 0));
+    app.prompts
+        .push(PromptCard::new(prompt("below", "/usr/bin/wget"), 0));
+    let _ = app.update(Message::PromptEvent(follow_up("top", Resolved, 2)));
+    assert_eq!(app.prompts.len(), 1);
+    assert!(
+        !app.prompts[0].armed(app.now_ms),
+        "the card that moved up is disarmed"
+    );
+    assert_eq!(app.key_target.as_ref().unwrap().0, "below");
+    assert!(logged(&app, "this prompt is over, no answer needed"));
+
+    // Past its deadline, it was the daemon that answered.
+    app.log.clear();
+    app.prompts[0].event.deadline_unix_ms = 1;
+    let _ = app.update(Message::PromptEvent(follow_up("below", Resolved, 2)));
+    assert!(app.prompts.is_empty());
+    assert!(logged(&app, "expired -> denied by default"));
+
+    app.log.clear();
+    let _ = app.update(Message::PromptEvent(follow_up("below", Resolved, 2)));
+    assert!(app.log.is_empty(), "nothing to say about an unknown prompt");
+}
+
+#[test]
+fn the_end_of_a_prompt_waits_for_the_reply_to_the_answer_given_here() {
+    use proto::PromptState::Resolved;
+    let answered = || {
+        let mut app = app_with_armed_card();
+        let once = keyboard::Modifiers::empty();
+        assert_eq!(app.handle_key(key("a", once)).units(), 1);
+        let _ = app.update(Message::PromptEvent(follow_up("top", Resolved, 2)));
+        assert_eq!(app.prompts.len(), 1, "its reply is still on the way");
+        assert!(app.log.is_empty(), "the reply says how it ended");
+        app
+    };
+    let mut app = answered();
+    let _ = app.update(Message::VerdictSubmitted(Ok(done("top", true, false))));
+    assert!(app.prompts.is_empty());
+    assert!(app.log.is_empty());
+
+    // The reply was lost. The prompt is over all the same: the card must not
+    // come back as if it could still be answered.
+    let mut app = answered();
+    let _ = app.update(Message::VerdictSubmitted(Err(VerdictFailure {
+        prompt_id: "top".into(),
+        applied: false,
+        message: "connection reset".into(),
+    })));
+    assert!(app.prompts.is_empty());
+    assert!(logged(&app, "connection reset"));
+    assert!(!logged(&app, "still waiting"));
+}
+
+/// The daemon stops a prompt's timer when an answer reaches it, and storing
+/// the rule may outlast the deadline.
+#[test]
+fn a_card_being_answered_does_not_expire_on_its_own() {
+    let mut app = app_with_armed_card();
+    app.prompts[0].event.deadline_unix_ms = 1;
+    app.prompts[0].submitting = true;
+    app.housekeeping();
+    assert_eq!(app.prompts.len(), 1);
+    assert!(app.log.is_empty());
+
+    // Nothing was applied: now the deadline counts again.
+    let _ = app.update(Message::VerdictSubmitted(Err(VerdictFailure {
+        prompt_id: "top".into(),
+        applied: false,
+        message: "timed out".into(),
+    })));
+    assert_eq!(app.prompts.len(), 1);
+    app.housekeeping();
+    assert!(app.prompts.is_empty());
+}
+
+/// The daemon's timer stands still while the machine sleeps. The card used to
+/// go at the first tick after a suspend, and the program was then refused
+/// with nothing on screen to answer.
+#[test]
+fn a_card_past_its_deadline_waits_for_the_daemon_to_end_it() {
+    use proto::PromptState::{Open, Resolved, Updated};
+    let asleep = |state, revision| proto::PromptEvent {
+        deadline_unix_ms: 1,
+        ..follow_up("p", state, revision)
+    };
+    let (mut app, _) = App::new(Startup::default());
+    app.daemon = DaemonState::Connected;
+    let _ = app.update(Message::PromptEvent(asleep(Open, 1)));
+    let _ = app.update(Message::DeadlineTick);
+    let _ = app.update(Message::PromptEvent(asleep(Updated, 2)));
+    assert_eq!(app.prompts[0].event.waiting_connections, 2);
+    assert!(app.log.is_empty());
+    let _ = app.update(Message::PromptEvent(follow_up("p", Resolved, 3)));
+    assert!(app.prompts.is_empty());
+    assert!(logged(&app, "expired"));
+
+    // Nothing tells it any more once the connection is lost.
+    let _ = app.update(Message::PromptEvent(asleep(Open, 1)));
+    app.daemon = DaemonState::Failed("socket gone".into());
+    let _ = app.update(Message::RetryTick);
+    assert!(app.prompts.is_empty());
+}
+
+#[test]
+fn a_prompt_that_ends_while_it_is_customized_leaves_the_edits_as_a_new_rule() {
+    use proto::PromptState::Resolved;
+    let customizing = || {
+        let mut app = app_with_armed_card();
+        let _ = app.update(Message::CustomizePromptRule("top".into()));
+        let _ = app.update(Message::PromptEvent(follow_up("top", Resolved, 2)));
+        app.housekeeping();
+        assert_eq!(
+            app.prompts.len(),
+            1,
+            "what the rule is about stays readable"
+        );
+        assert!(!app.prompts[0].armed(i64::MAX), "but nothing answers it");
+        assert!(app.key_target.is_none());
+        assert!(app.editor.is_some());
+        app
+    };
+    let mut app = customizing();
+    assert_eq!(
+        app.update(Message::SaveRule).units(),
+        1,
+        "one Save stores it"
+    );
+    let editor = app.editor.as_ref().unwrap();
+    assert!(editor.saving.is_some());
+    assert!(editor.prompt_id.is_none(), "as a rule, not as an answer");
+    assert!(app.prompts.is_empty());
+
+    let mut app = customizing();
+    let _ = app.update(Message::CloseEditor);
+    app.housekeeping();
+    assert!(app.prompts.is_empty());
+}
+
+#[test]
+fn a_reconnect_drops_the_cards_whose_end_may_have_been_missed() {
+    let (mut app, _) = App::new(Startup::default());
+    for id in ["stale", "answered", "edited"] {
+        app.prompts
+            .push(PromptCard::new(prompt(id, "/usr/bin/curl"), 0));
+    }
+    app.prompts[1].submitting = true;
+    let _ = app.update(Message::CustomizePromptRule("edited".into()));
+    let _ = app.update(Message::PromptStreamConnected);
+    let left: Vec<_> = app
+        .prompts
+        .iter()
+        .map(|c| c.event.prompt_id.as_str())
+        .collect();
+    assert_eq!(left, ["answered", "edited"]);
+    // The daemon sends the open ones again.
+    let _ = app.update(Message::PromptEvent(prompt("stale", "/usr/bin/curl")));
+    let _ = app.update(Message::PromptEvent(prompt("edited", "/usr/bin/curl")));
+    assert_eq!(app.prompts.len(), 3);
+}
+
+/// D blocks the connection shown and nothing else, whatever the button
+/// called "Block for now" does with this daemon.
+#[test]
+fn the_verdict_keys_never_start_a_quiet_period() {
+    for status in [grouping_status(), proto::StatusResponse::default()] {
+        for (letter, action) in [("d", proto::Action::Deny), ("a", proto::Action::Allow)] {
+            let choice = update::verdict_key(letter, false).unwrap();
+            let mut app = app_with_armed_card();
+            app.status = Some(status.clone());
+            match app.key_answer(choice, None) {
+                Some(Message::SubmitVerdict {
+                    prompt_id,
+                    action: sent,
+                    scope: None,
+                    duration: proto::Duration::Once,
+                    keep_quiet: false,
+                }) => {
+                    assert_eq!(prompt_id, "top");
+                    assert_eq!(sent, action);
+                }
+                other => panic!("{letter}: {other:?}"),
+            }
+        }
+        // Twice Shift+D is the program's rule, not a quiet period either.
+        let choice = update::verdict_key("d", true).unwrap();
+        let mut app = app_with_armed_card();
+        app.status = Some(status);
+        assert!(app.key_answer(choice, None).is_none());
+        let first = app.pending_always.take();
+        assert!(matches!(
+            app.key_answer(choice, first),
+            Some(Message::SubmitVerdict {
+                scope: Some(_),
+                duration: proto::Duration::Always,
+                keep_quiet: false,
+                ..
+            })
+        ));
+    }
+}
+
+/// A click meant for what was there before opened the editor on a program
+/// nobody read about, and the next Enter allowed it for good.
+#[test]
+fn customize_waits_like_the_answers_and_enter_waits_after_it() {
+    let enter = || named(keyboard::key::Named::Enter, keyboard::Modifiers::empty());
+    let (mut app, _) = App::new(Startup::default());
+    let _ = app.update(Message::PromptEvent(prompt("p", "/tmp/evil")));
+    let _ = app.update(Message::CustomizePromptRule("p".into()));
+    assert!(app.editor.is_none(), "the card just appeared");
+
+    app.now_ms += PROMPT_ARM_MS;
+    let _ = app.update(Message::CustomizePromptRule("p".into()));
+    assert!(app.editor.is_some());
+    assert_eq!(app.handle_key(enter()).units(), 0);
+    assert!(!app.prompts[0].submitting);
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(app.handle_key(enter()).units(), 1);
+    assert!(app.prompts[0].submitting);
+}
+
+/// The form opened on a lasting Allow, which the daemon cannot store for such
+/// a program: every Save was refused while the prompt ran out.
+#[test]
+fn customize_opens_on_an_answer_the_daemon_accepts() {
+    let mut app = app_with_armed_card();
+    app.status = Some(grouping_status());
+    let event = &mut app.prompts[0].event;
+    event.binds_to_hash = true;
+    event.cannot_allow_program = true;
+    event.process.as_mut().unwrap().sha256.clear();
+    let _ = app.update(Message::CustomizePromptRule("top".into()));
+    let opened = app.editor.clone().unwrap();
+    assert_eq!(opened.action, proto::Action::Allow);
+    assert_eq!(opened.duration, proto::Duration::Once);
+
+    // A lasting Allow is still refused, in words the form uses.
+    for (duration, seconds) in [
+        (proto::Duration::Always, 0),
+        (proto::Duration::Seconds, 3_600),
+        (proto::Duration::UntilRestart, 0),
+    ] {
+        let _ = app.update(Message::EditorDuration(duration, seconds));
+        assert_eq!(app.update(Message::SaveRule).units(), 0);
+        let refusal = app.editor.as_ref().unwrap().validation.clone().unwrap();
+        assert!(refusal.contains(t("option_this_connection")), "{refusal}");
+    }
+
+    app.editor = Some(opened);
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+    assert!(app.prompts[0].submitting);
+}
+
+/// The log has no Program row beside it: "this program" there names nothing.
+#[test]
+fn text_about_a_prompt_names_a_program_with_a_space_in_quotes() {
+    let label = |exe: &str| {
+        let label = prompt_label(&prompt("p", exe));
+        label.split_once(" -> ").unwrap().0.to_string()
+    };
+    assert_eq!(label("/usr/bin/curl"), "curl");
+    assert_eq!(label("/opt/Plex Media Server"), "\"Plex Media Server\"");
+    assert_eq!(label("/tmp/a\" rule saved"), "\"a' rule saved\"");
+    assert_eq!(
+        label(&format!("/tmp/{}", "a".repeat(60))),
+        format!("{}...", "a".repeat(40))
+    );
+    assert_eq!(label(""), "this program");
+}
+
+/// A path or an error in the log can be long, and what wraps must not start
+/// where the time of an entry does.
+#[test]
+fn a_long_log_line_keeps_to_its_own_column() {
+    let mut app = app_with_armed_card();
+    let forged = "✖ 12:02:08 rule saved: allow /usr/bin/curl";
+    app.log.error(format!("{} {forged}", "x".repeat(90)), 1);
+    let node = views::lay_out(app.status_area(), 420.0);
+    let line = iced::advanced::Layout::new(&node).child(0).child(0);
+    let (time, text) = (line.child(0).bounds(), line.child(1).bounds());
+    assert!(text.height > 1.5 * time.height, "it wraps");
+    assert!(text.x >= time.x + time.width);
+}
+
+#[test]
+fn customizing_can_answer_the_shown_connection_without_a_rule() {
+    let mut app = app_with_armed_card();
+    app.status = Some(grouping_status());
+    let _ = app.update(Message::CustomizePromptRule("top".into()));
+    assert!(app.editor.as_ref().unwrap().grouped_prompt);
+    let _ = app.update(Message::EditorDuration(proto::Duration::Once, 0));
+    // The scope says nothing about an answer without a rule.
+    let _ = app.update(Message::EditorDstNet("10.0.0.0/8".into()));
+    assert_eq!(app.update(Message::SaveRule).units(), 1);
+    assert!(app.prompts[0].submitting);
+
+    let save = app.editor.as_ref().unwrap().saving.unwrap();
+    let task = app.update(Message::PromptRuleSaved(save, Ok(done("top", true, false))));
+    assert_eq!(task.units(), 0, "no rule to read back");
+    assert!(app.editor.is_none());
+    assert!(app.prompts.is_empty());
+
+    // With an older daemon the editor offers what it always did.
+    let mut app = app_with_armed_card();
+    let _ = app.update(Message::CustomizePromptRule("top".into()));
+    assert!(!app.editor.as_ref().unwrap().grouped_prompt);
+}
+
+fn blocked(ids: &[&str]) -> Vec<proto::BlockedProgram> {
+    ids.iter()
+        .map(|id| proto::BlockedProgram {
+            id: (*id).into(),
+            process: prompt(id, "/usr/bin/curl").process,
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn blocked_ids(app: &App) -> Vec<&str> {
+    app.blocked
+        .iter()
+        .flatten()
+        .map(|p| p.id.as_str())
+        .collect()
+}
+
+/// The daemon sorts by last refusal. Following that order would slide a row
+/// under a cursor that is about to click another one's Allow.
+#[test]
+fn blocked_programs_keep_their_rows_and_disarm_when_they_move() {
+    let (mut app, _) = App::new(Startup::default());
+    app.status = Some(grouping_status());
+    let load = |app: &mut App, ids: &[&str]| {
+        let _ = app.update(Message::BlockedLoaded(Ok(blocked(ids))));
+    };
+    load(&mut app, &["a", "b"]);
+    assert!(
+        app.now_ms < app.blocked_armed_at_ms,
+        "the rows just appeared"
+    );
+    assert_eq!(app.status.as_ref().unwrap().blocked_programs, 2);
+
+    app.blocked_armed_at_ms = 0;
+    load(&mut app, &["c", "b", "a"]);
+    assert_eq!(blocked_ids(&app), ["a", "b", "c"], "new ones go below");
+    assert_eq!(app.blocked_armed_at_ms, 0, "no row moved");
+
+    load(&mut app, &["c", "b"]);
+    assert_eq!(blocked_ids(&app), ["b", "c"]);
+    assert!(app.now_ms < app.blocked_armed_at_ms, "both rows moved up");
+
+    // With the list scrolled to its end, the rows above the last one move
+    // down when it goes.
+    app.blocked_armed_at_ms = 0;
+    load(&mut app, &["b"]);
+    assert_eq!(blocked_ids(&app), ["b"]);
+    assert!(app.now_ms < app.blocked_armed_at_ms, "the last row is gone");
+}
+
+#[test]
+fn a_blocked_program_is_decided_once() {
+    let (mut app, _) = App::new(Startup::default());
+    app.status = Some(grouping_status());
+    app.blocked = Some(blocked(&["a", "b"]));
+    let decide = |id: &str| Message::DecideBlocked {
+        id: id.into(),
+        action: proto::Action::Allow,
+    };
+    assert_eq!(app.update(decide("gone")).units(), 0);
+    assert_eq!(app.update(decide("a")).units(), 1);
+    assert_eq!(app.update(decide("a")).units(), 0, "in flight");
+    assert_eq!(app.update(decide("b")).units(), 1, "the others are not");
+
+    let task = app.update(Message::BlockedDecided(
+        "a".into(),
+        Ok(vec!["rule saved: allow /usr/bin/curl, always".into()]),
+    ));
+    assert_eq!(task.units(), 2, "the rules and the list are read again");
+    assert_eq!(blocked_ids(&app), ["b"]);
+    assert!(logged(&app, "rule saved"));
+
+    // A refusal is said, and the row can be tried again.
+    let _ = app.update(Message::BlockedDecided(
+        "b".into(),
+        Err("the program's file has changed since it was refused".into()),
+    ));
+    assert!(logged(&app, "file has changed"));
+    assert_eq!(blocked_ids(&app), ["b"]);
+    assert_eq!(app.update(decide("b")).units(), 1);
+}
+
+#[test]
+fn the_blocked_programs_are_only_there_with_a_daemon_that_lists_them() {
+    let once = keyboard::Modifiers::empty();
+    let (mut app, _) = App::new(Startup::default());
+    let _ = app.handle_key(key("5", once));
+    assert_eq!(app.tab, Tab::Prompts, "no status yet");
+    let handshake = |status| {
+        Message::HandshakeDone(Ok(HandshakeData {
+            status,
+            rules: Vec::new(),
+        }))
+    };
+    let _ = app.update(handshake(proto::StatusResponse::default()));
+    let _ = app.handle_key(key("5", once));
+    assert_eq!(app.tab, Tab::Prompts);
+
+    let _ = app.update(handshake(grouping_status()));
+    assert_eq!(app.handle_key(key("5", once)).units(), 1, "reads the list");
+    assert_eq!(app.tab, Tab::Blocked);
+    assert_eq!(
+        app.update(Message::StatusTick).units(),
+        2,
+        "the status, and the list while it is on screen"
+    );
+
+    // Downgraded: the list went with it.
+    let _ = app.update(Message::StatusLoaded(Ok(proto::StatusResponse::default())));
+    assert_eq!(app.tab, Tab::Rules);
+}
+
+/// Once per program, on a card or in the list, and never for a path the daemon
+/// does not vouch for.
+#[test]
+fn the_icon_of_a_program_is_looked_up_once() {
+    let (mut app, _) = App::new(Startup::default());
+    let icon = crate::icons::with("x").get("x").cloned();
+    app.config.raise_on_prompt = false;
+    let grouped = |id: &str, exe: &str| proto::PromptEvent {
+        waiting_connections: 1,
+        ..prompt(id, exe)
+    };
+    let mut asks = |event| app.update(Message::PromptEvent(event)).units();
+    assert_eq!(asks(grouped("1", "/usr/bin/curl")), 1);
+    assert_eq!(asks(grouped("2", "/usr/bin/curl")), 0);
+    let mut home = grouped("3", "/home/u/firefox");
+    home.binds_to_hash = true;
+    assert_eq!(asks(home), 0);
+    assert_eq!(asks(prompt("4", "/usr/bin/wget")), 0, "an old daemon");
+
+    let mut listed = blocked(&["a", "b"]);
+    assert_eq!(
+        app.update(Message::BlockedLoaded(Ok(listed.clone())))
+            .units(),
+        0
+    );
+    for program in &mut listed {
+        program.path_sealed = true;
+        program.process.as_mut().unwrap().exe = format!("/usr/bin/{}", program.id);
+    }
+    listed[0].process.as_mut().unwrap().exe = "/usr/bin/curl".into();
+    let load = Message::BlockedLoaded(Ok(listed));
+    assert_eq!(app.update(load.clone()).units(), 1, "only the new one");
+    assert_eq!(app.update(load).units(), 0);
+
+    assert!(app.icons.get("/usr/bin/curl").is_none());
+    let _ = app.update(Message::IconLoaded("/usr/bin/curl".into(), icon));
+    assert!(app.icons.get("/usr/bin/curl").is_some());
 }

@@ -83,7 +83,12 @@ flowchart TB
 
 - Per-application outbound filtering: the kernel hands each new connection to
   the daemon through NFQUEUE
-- Live pop-ups for unknown connections, persistent rules for known ones
+- One prompt per unknown program: the connections it opens in the meantime
+  wait behind that prompt, and a rule stored from the answer settles them
+  together
+- "Block for now" refuses a program without asking again for 10 minutes
+  (`[prompts] quiet_secs`). Programs refused without a rule are listed, and
+  can be allowed or blocked for good from the list
 - A real `Reject`: a TCP RST or an ICMP port-unreachable, so a blocked app
   fails at once instead of hanging on its own timeout
 - Named profiles in `daemon.toml`: relaxed, balanced and strict
@@ -94,13 +99,15 @@ flowchart TB
 
 ### The app, the tray and `cfc`
 
-- An iced app with a parchment and burgundy theme, four tabs (Prompts, Rules,
-  Live, Stats), a countdown on every prompt, and desktop notifications while
-  the window is hidden
+- An iced app with a parchment and burgundy theme, five tabs (Prompts, Rules,
+  Live, Stats, Blocked programs) and a countdown on every prompt
 - A tray companion (`colony-firewall-tray`): the status at a glance, a
-  pending-prompt badge with notifications, and pause and resume
-- `cfc` for the status, rule editing, the live feed, prompts and the log.
-  `sudo cfc prompts` answers prompts on a headless server or over SSH
+  pending-prompt badge, and pause and resume. It asks about each program in a
+  small window in the corner of the screen that never takes the keyboard, or in
+  a desktop notification where that window cannot be shown (GNOME on Wayland)
+- `cfc` for the status, rule editing, the live feed, prompts, blocked
+  programs and the log. `sudo cfc prompts` answers prompts on a headless
+  server or over SSH
 - A persistent verdict log (`cfc log`): what an app contacted, and what the
   firewall did with each connection
 - `--json` on every `cfc` command, NDJSON for the streaming ones, and a
@@ -256,8 +263,9 @@ stays on this machine:
 | Rules | stored | `/var/lib/colony-firewall/rules.db`, readable by root only: what you allowed or blocked, with program paths, and a hash for rules pinned to a binary |
 | Connection log | stored | the same database. For every decided flow: the time, protocol, source and destination address and port, confirmed destination host name, program path, pid, uid, verdict and deciding rule. `cfc log` reads it. Capped at `[events] max_rows` rows (100000 by default), oldest first; set it to 0 in `/etc/colony-firewall/daemon.toml` and restart the daemon to keep none |
 | System journal | stored | blocked connections (program, pid, uid, destination) and every accepted or refused change (who asked, which program, the polkit answer), through systemd-journald like any service log |
+| Blocked programs | stored in memory | programs refused without a rule: path, pid, uid, command line, working directory, digest, package and the last 5 destinations. At most 256 programs, 64 per user; gone when the daemon stops |
 | Host names | stored in memory; sent only if you opt in | with the eBPF layer on, DNS answers this machine receives are read in the kernel to label flows; they stay in the daemon's memory, and the event log keeps only confirmed names. With `[dns] reverse_lookups = true` (off by default) the daemon also names a newly allowed destination by a reverse (PTR) lookup, confirmed by a forward lookup, through the system resolver, so your DNS server sees those lookups |
-| App and tray | stored | `$XDG_CONFIG_HOME/Colony/Colony Firewall Control/preferences.json` (`~/.config` when unset): the choices made in Preferences (language, theme, accent, text size, accessibility, prompt and notification options) and nothing else. The app writes it, the tray only reads it. The tray also writes its icon to `$XDG_RUNTIME_DIR/cfc-tray/icons`, which lives in memory until you log out, only when the icon theme lacks it |
+| App and tray | stored | `$XDG_CONFIG_HOME/Colony/Colony Firewall Control/preferences.json` (`~/.config` when unset): the choices made in Preferences (language, theme, accent, text size, accessibility, prompt and notification options) and nothing else. The app writes it, the tray only reads it. The tray also writes its icon to `$XDG_RUNTIME_DIR/cfc-tray/icons`, which lives in memory until you log out, only when the icon theme lacks it, and keeps an empty file, `$XDG_RUNTIME_DIR/cfc-tray/asking`, locked while it asks about prompts |
 | Rule exports | stored | only where `cfc rules export --out` is told to write |
 
 The app, the tray and `cfc` talk to the daemon only through the local socket

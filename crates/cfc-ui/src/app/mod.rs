@@ -6,7 +6,7 @@ mod update;
 #[cfg(test)]
 mod tests;
 
-use cfc_client::{proto, Client};
+use cfc_client::{asking, asking::AskWith, proto, Client, ClientError};
 use colony_ui::preferences::Change;
 use iced::keyboard;
 use iced::widget::{button, column, container, row, stack, Space};
@@ -18,9 +18,10 @@ use tracing::info;
 
 use crate::editor::{saved_rule_line, RuleEditor};
 use crate::i18n::{t, t_fmt};
+use crate::icons::{self, Icons};
 use crate::preferences::{Config, Language};
 use crate::session_stats::SessionStats;
-use crate::status_log::StatusLog;
+use crate::status_log::{LogEntry, StatusLog};
 use crate::theme::{sz, ui_text, ui_text_bold};
 use crate::views::live::VerdictFilter;
 use crate::views::prompts::PromptAction;
@@ -55,7 +56,7 @@ const DEADLINE_TICK_MS: u64 = 400;
 /// the card above expired, Pause replaced Reconnect) must not land on a
 /// control the user never saw, and neither may typing meant for the window
 /// that had focus.
-const PROMPT_ARM_MS: i64 = 1_000;
+pub const PROMPT_ARM_MS: i64 = 1_000;
 
 /// What `main` settles before the window opens.
 #[derive(Debug, Clone, Default)]
@@ -112,6 +113,16 @@ pub struct App {
     pub live_frozen: Option<Vec<proto::ConnectionEvent>>,
     pub live_new: usize,
     pub session: SessionStats,
+    /// The programs the daemon refused without a rule, in the order their
+    /// rows are shown; `None` until the list of the open tab has arrived.
+    pub blocked: Option<Vec<proto::BlockedProgram>>,
+    /// Wall clock before which that list's buttons stay disabled: its rows
+    /// just appeared or moved. See [`App::show_blocked`].
+    pub blocked_armed_at_ms: i64,
+    /// Entries whose Allow or Block is on its way to the daemon.
+    pub blocked_deciding: HashSet<String>,
+    /// The icons of the programs on the cards and in that list.
+    pub icons: Icons,
     /// Consecutive `StatusLoaded(Err)` since the last success.
     pub status_failures: u32,
     pub status_ticks: u32,
@@ -133,6 +144,11 @@ pub struct App {
     /// Shown as a banner until a change goes through, so it does not scroll
     /// out of the status log or live only in the log file.
     pub read_only: Option<String>,
+    /// Whether a running tray asks about prompts. Another answer in tests.
+    pub tray_asks: fn() -> bool,
+    /// The app did not come forward for the first of the prompts that wait,
+    /// because the tray asked. It may stop before they are answered.
+    pub stayed_back: bool,
     /// Cached wall clock, refreshed on every tick so views stay pure.
     pub now_ms: i64,
 }
@@ -143,7 +159,8 @@ pub struct PromptCard {
     /// prompt itself; 0 means it attached no deadline.
     pub event: proto::PromptEvent,
     /// Wall clock before which the verdict buttons stay disabled: a second
-    /// after the card arrives, and again after it moves up.
+    /// after the card arrives, and again whenever it may have moved (see
+    /// [`App::disarm_buttons`]).
     pub armed_at_ms: i64,
     /// A verdict for it is on its way to the daemon. The card stays until
     /// the daemon confirms, so a verdict that never arrived can be given
@@ -154,21 +171,34 @@ pub struct PromptCard {
     /// for itself, or that the user came back to, may be answered by keys
     /// typed for another window, and "AA" or "DD" is ordinary typing.
     pub focus_count: u32,
+    /// The daemon said this prompt is over. The card is kept, inert, only
+    /// while its own answer is on the way or the rule editor is open on it
+    /// (see [`App::retire_resolved`]).
+    pub resolved: bool,
+    /// The list of other connections is unfolded.
+    pub details_open: bool,
 }
 
 impl PromptCard {
-    fn new(event: proto::PromptEvent, now_ms: i64) -> Self {
+    pub fn new(event: proto::PromptEvent, now_ms: i64) -> Self {
         Self {
             event,
             armed_at_ms: now_ms.saturating_add(PROMPT_ARM_MS),
             submitting: false,
             focus_count: 0,
+            resolved: false,
+            details_open: false,
         }
+    }
+
+    /// Whether it still waits for an answer from here.
+    pub fn answerable(&self) -> bool {
+        !self.submitting && !self.resolved
     }
 
     /// Whether its verdict controls accept input.
     pub fn armed(&self, now_ms: i64) -> bool {
-        !self.submitting && now_ms >= self.armed_at_ms
+        self.answerable() && now_ms >= self.armed_at_ms
     }
 }
 
@@ -235,6 +265,9 @@ pub enum Tab {
     Rules,
     Live,
     Stats,
+    /// Programs refused without a rule. Only with a daemon that keeps the
+    /// list (see [`App::groups_prompts`]).
+    Blocked,
 }
 
 #[derive(Debug, Clone)]
@@ -263,8 +296,12 @@ pub enum Message {
     StreamConnected,
     LiveEvent(proto::ConnectionEvent),
     LiveStreamEnded(String),
+    /// The prompt feed came (back) up. The end of a prompt may have been
+    /// missed meanwhile; the daemon sends the ones still open again.
+    PromptStreamConnected,
     PromptEvent(proto::PromptEvent),
     PromptStreamEnded(String),
+    TogglePromptDetails(String),
     /// "Customize this rule before creating it": opens the rule editor
     /// seeded from the prompt while leaving its verdict pending.
     CustomizePromptRule(String),
@@ -273,6 +310,7 @@ pub enum Message {
         action: proto::Action,
         scope: Option<proto::RuleScope>,
         duration: proto::Duration,
+        keep_quiet: bool,
     },
     VerdictSubmitted(Result<VerdictDone, VerdictFailure>),
     OpenEditor,
@@ -304,7 +342,8 @@ pub enum Message {
     PausedSet(Result<(bool, i64), String>),
     EditorName(String),
     EditorAction(proto::Action),
-    EditorDuration(proto::Duration),
+    /// The duration, and its seconds when it is `Seconds`.
+    EditorDuration(proto::Duration, u32),
     EditorExe(String),
     EditorDstHost(String),
     EditorDstNet(String),
@@ -316,6 +355,16 @@ pub enum Message {
     PromptRuleSaved(u64, Result<VerdictDone, VerdictFailure>),
     /// The result of an enable/disable toggle in the rule list.
     RuleToggled(Result<String, String>),
+    BlockedLoaded(Result<Vec<proto::BlockedProgram>, String>),
+    /// Allow or Block on a row of the blocked programs.
+    DecideBlocked {
+        id: String,
+        action: proto::Action,
+    },
+    /// The entry's id, and the lines that say what was stored.
+    BlockedDecided(String, Result<Vec<String>, String>),
+    /// The icon found for the program at this path, if any.
+    IconLoaded(String, Option<iced::widget::image::Handle>),
     /// Sent by the app name in the sidebar and by the page's Close button.
     TogglePreferences,
     PreferencesCategory(usize),
@@ -323,7 +372,7 @@ pub enum Message {
     Preference(Change),
     SetLanguage(Language),
     ToggleRaiseOnPrompt,
-    ToggleTrayNotifications,
+    SetAskWith(AskWith),
     DismissToast,
 }
 
@@ -344,7 +393,7 @@ pub struct HandshakeData {
     pub rules: Vec<proto::RuleInfo>,
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
@@ -385,6 +434,10 @@ impl App {
             live_frozen: None,
             live_new: 0,
             session: SessionStats::default(),
+            blocked: None,
+            blocked_armed_at_ms: 0,
+            blocked_deciding: HashSet::new(),
+            icons: Icons::default(),
             status_failures: 0,
             status_ticks: 0,
             retry_attempts: 0,
@@ -393,6 +446,8 @@ impl App {
             pause_pending: false,
             stream_trouble: false,
             read_only: None,
+            tray_asks: asking::tray_asks,
+            stayed_back: false,
             now_ms: now_ms(),
         };
         let socket = app.socket_path.clone();
@@ -408,6 +463,59 @@ impl App {
 
     fn connected(&self) -> bool {
         matches!(self.daemon, DaemonState::Connected)
+    }
+
+    /// Whether the daemon asks one question per program, and has the answers
+    /// and the list of blocked programs that came with it.
+    fn groups_prompts(&self) -> bool {
+        views::prompts::groups(self.status.as_ref())
+    }
+
+    fn set_status(&mut self, status: proto::StatusResponse) {
+        self.status = Some(status);
+        // The daemon may have been replaced by one that has no such list.
+        if self.tab == Tab::Blocked && !self.groups_prompts() {
+            self.tab = Tab::Rules;
+        }
+    }
+
+    /// Shows the list the daemon sent. It comes sorted by last refusal, which
+    /// changes all the time: a row that moved under the cursor would turn a
+    /// click on Allow into an Allow for another program. So the rows on
+    /// screen keep their place and new ones go below them. When a row is
+    /// gone, the last one included (see [`App::retire_cards`]), the buttons
+    /// are disarmed as they are when the list first appears.
+    fn show_blocked(&mut self, mut programs: Vec<proto::BlockedProgram>) {
+        let shown = self.blocked.take().unwrap_or_default();
+        // A stable sort: the new ones stay in the daemon's order.
+        programs.sort_by_key(|new| {
+            shown
+                .iter()
+                .position(|old| old.id == new.id)
+                .unwrap_or(usize::MAX)
+        });
+        let gone = |old: &proto::BlockedProgram| !programs.iter().any(|new| new.id == old.id);
+        if shown.is_empty() || shown.iter().any(gone) {
+            self.disarm_buttons();
+        }
+        if let Some(status) = &mut self.status {
+            status.blocked_programs = programs.len() as u64;
+        }
+        self.blocked = Some(programs);
+    }
+
+    /// Looks up the icons of the programs that just came on screen.
+    fn load_icons(&mut self) -> Task<Message> {
+        let cards = self.prompts.iter();
+        let cards = cards.filter_map(|card| cfc_client::app_icon::vouched_exe(&card.event));
+        let listed = self.blocked.iter().flatten();
+        let listed = listed.filter_map(views::blocked::vouched_exe);
+        let on_screen = cards.chain(listed).map(str::to_string).collect();
+        Task::batch(self.icons.missing(&on_screen).into_iter().map(|exe| {
+            Task::perform(icons::load(exe.clone(), self.icons.pixels), move |icon| {
+                Message::IconLoaded(exe.clone(), icon)
+            })
+        }))
     }
 
     /// Pause takes the place of Reconnect, at the right end of the header,
@@ -449,7 +557,7 @@ impl App {
 
     /// Per-tick maintenance that does not touch the network: expire log
     /// entries, expire the armed delete, and retire prompts the daemon has
-    /// already answered on its own.
+    /// already answered on its own without saying so.
     fn housekeeping(&mut self) {
         self.log.prune(self.now_ms);
 
@@ -459,36 +567,87 @@ impl App {
             }
         }
 
-        let timeout_action = self
-            .status
-            .as_ref()
-            .map(|s| s.timeout_action)
-            .unwrap_or(proto::Action::Unspecified as i32);
-
         let now = self.now_ms;
+        let connected = self.connected();
         let mut expired: Vec<String> = Vec::new();
         self.retire_cards(|p| {
-            if format::is_expired(p.event.deadline_unix_ms, now) {
+            // A daemon that groups prompts says when one is over. Its timer
+            // stops while the machine sleeps and this clock does not: after a
+            // suspend the prompt is still open, and the program's other
+            // connections still join it.
+            let daemon_tells = connected && p.event.waiting_connections > 0;
+            // An answer that reached the daemon stops its timer, and the
+            // reply says how it ended. A prompt that is over was logged then.
+            if p.answerable() && !daemon_tells && format::is_expired(p.event.deadline_unix_ms, now)
+            {
                 expired.push(prompt_label(&p.event));
                 false
             } else {
                 true
             }
         });
+        self.retire_resolved();
         self.detach_orphaned_editor();
         for label in expired {
-            self.log.warn(
-                t_fmt(
-                    "log_prompt_expired",
-                    &[
-                        ("prompt", &label),
-                        ("verdict", format::fallback_past(timeout_action)),
-                    ],
-                ),
-                now,
-            );
+            self.log_expired(&label);
         }
         self.sync_key_target();
+    }
+
+    /// Says that nobody answered a prompt in time and what the daemon did.
+    fn log_expired(&mut self, prompt: &str) {
+        let timeout_action = self
+            .status
+            .as_ref()
+            .map_or(proto::Action::Unspecified as i32, |s| s.timeout_action);
+        self.log.warn(
+            t_fmt(
+                "log_prompt_expired",
+                &[
+                    ("prompt", prompt),
+                    ("verdict", format::fallback_past(timeout_action)),
+                ],
+            ),
+            self.now_ms,
+        );
+    }
+
+    /// The daemon said a prompt is over: answered here, by the tray or by
+    /// `cfc prompts`, settled by a rule stored in the Blocked programs tab, or
+    /// timed out. It does not say which.
+    fn prompt_resolved(&mut self, prompt_id: &str) {
+        self.now_ms = now_ms();
+        let Some(card) = self
+            .prompts
+            .iter_mut()
+            .find(|card| card.event.prompt_id == prompt_id)
+        else {
+            // Settled already by the reply to the answer given here.
+            return;
+        };
+        card.resolved = true;
+        // The reply to an answer on its way says how that one ended.
+        if !card.submitting {
+            let label = prompt_label(&card.event);
+            if format::is_expired(card.event.deadline_unix_ms, self.now_ms) {
+                self.log_expired(&label);
+            } else {
+                let line = t_fmt("log_prompt_over", &[("prompt", &label)]);
+                self.log.info(line, self.now_ms);
+            }
+        }
+        self.retire_resolved();
+        self.sync_key_target();
+    }
+
+    /// Drops the cards whose prompt is over, except one whose own answer is
+    /// still on its way, and one the rule editor is open on: its details are
+    /// what the user is writing the rule from.
+    fn retire_resolved(&mut self) {
+        let edited = self.editor.as_ref().and_then(|ed| ed.prompt_id.clone());
+        self.retire_cards(|card| {
+            !card.resolved || card.submitting || edited.as_ref() == Some(&card.event.prompt_id)
+        });
     }
 
     /// Points the keyboard at the top card and disarms it for
@@ -505,9 +664,9 @@ impl App {
         }
     }
 
-    /// The top card that is not already being answered.
+    /// The top card that still waits for an answer.
     fn key_target_card(&self) -> Option<&PromptCard> {
-        self.prompts.iter().find(|card| !card.submitting)
+        self.prompts.iter().find(|card| card.answerable())
     }
 
     /// Keeps a customization whose prompt is gone (expired, answered
@@ -531,43 +690,62 @@ impl App {
         }
     }
 
-    /// Drops the cards `keep` rejects and disarms, for [`PROMPT_ARM_MS`],
-    /// every card that moved up to take a dropped card's place.
+    /// Drops the cards `keep` rejects, and disarms the ones left when there
+    /// was any.
     ///
     /// A card's buttons are otherwise armed from its arrival, so the second
     /// click of a double-click on one card, or a click on a card that
-    /// expired under the cursor, landed on the button of the program below
-    /// that just moved into the same spot.
-    fn retire_cards(&mut self, mut keep: impl FnMut(&PromptCard) -> bool) {
-        let rearm_at = self.now_ms.saturating_add(PROMPT_ARM_MS);
-        let mut moved = false;
-        self.prompts.retain_mut(|card| {
-            if !keep(card) {
-                moved = true;
-                return false;
-            }
-            if moved {
-                card.armed_at_ms = card.armed_at_ms.max(rearm_at);
-            }
-            true
-        });
+    /// expired under the cursor, landed on the button of another program that
+    /// just moved into the same spot. The cards below move up, and with the
+    /// list scrolled to its end the cards above move down.
+    fn retire_cards(&mut self, keep: impl FnMut(&PromptCard) -> bool) {
+        let before = self.prompts.len();
+        self.prompts.retain(keep);
+        if self.prompts.len() != before {
+            self.disarm_buttons();
+        }
+    }
+
+    /// Disables, for [`PROMPT_ARM_MS`], every button that answers a prompt or
+    /// decides a blocked program: they moved, or are about to.
+    pub fn disarm_buttons(&mut self) {
+        // From now, not from the last tick, which can be two seconds old.
+        self.now_ms = now_ms();
+        let armed_at = self.now_ms.saturating_add(PROMPT_ARM_MS);
+        for card in &mut self.prompts {
+            card.armed_at_ms = card.armed_at_ms.max(armed_at);
+        }
+        self.blocked_armed_at_ms = self.blocked_armed_at_ms.max(armed_at);
+    }
+
+    /// The text of the banners above the tab's content and of the status log
+    /// below it. A line more or less there moves the content.
+    fn surroundings(&self) -> (Vec<String>, Option<String>, Option<String>) {
+        let failure = match &self.daemon {
+            DaemonState::Failed(detail) => Some(detail.clone()),
+            _ => None,
+        };
+        let log = self.log.iter().map(LogEntry::display).collect();
+        (log, self.read_only.clone(), failure)
     }
 
     /// Settles the card a verdict was sent for: gone once the daemon has
-    /// applied an answer, answerable again when nothing was applied.
-    fn settle_card(&mut self, prompt_id: &str, applied: bool) {
+    /// applied an answer or said the prompt is over, answerable again when
+    /// nothing was applied. Returns whether it waits for an answer again.
+    fn settle_card(&mut self, prompt_id: &str, applied: bool) -> bool {
         // The arming window below counts from now, not from the last tick.
         self.now_ms = now_ms();
-        if applied {
-            self.retire_cards(|card| card.event.prompt_id != prompt_id);
-        } else if let Some(card) = self
+        self.retire_cards(|card| card.event.prompt_id != prompt_id || !(applied || card.resolved));
+        let card = self
             .prompts
             .iter_mut()
-            .find(|card| card.event.prompt_id == prompt_id)
-        {
+            .find(|card| card.event.prompt_id == prompt_id);
+        let waits = card.is_some();
+        if let Some(card) = card {
             card.submitting = false;
         }
         self.sync_key_target();
+        waits
     }
 
     /// Saves the preferences after a change. A failure lands in the status
@@ -587,7 +765,15 @@ impl App {
     pub fn view(&self) -> Element<'_, Message> {
         let paused = self.status.as_ref().map(|s| s.paused).unwrap_or(false);
 
-        let sidebar = views::sidebar::view(self.tab, self.prompts.len(), self.prefs_open);
+        let sidebar = views::sidebar::view(
+            self.tab,
+            self.prompts.iter().filter(|card| !card.resolved).count(),
+            self.status
+                .as_ref()
+                .filter(|s| s.groups_prompts)
+                .map(|s| s.blocked_programs),
+            self.prefs_open,
+        );
         if self.prefs_open {
             let page = views::preferences::view(views::preferences::Args {
                 config: &self.config,
@@ -621,12 +807,18 @@ impl App {
                 &self.prompts,
                 &self.rules,
                 self.status.as_ref(),
+                &self.icons,
                 self.now_ms,
             ),
             Tab::Rules => views::rules::view(views::rules::ListArgs {
                 rules: &self.rules,
                 filter: &self.rules_filter,
                 editor: self.editor.as_ref(),
+                prompt: self.editor.as_ref().and_then(|ed| {
+                    let id = ed.prompt_id.as_ref()?;
+                    self.prompts.iter().find(|c| c.event.prompt_id == *id)
+                }),
+                status: self.status.as_ref(),
                 sort: self.rules_sort,
                 pending_delete: self.pending_delete.as_ref(),
                 now_ms: self.now_ms,
@@ -639,6 +831,12 @@ impl App {
                 new_while_paused: self.live_new,
             }),
             Tab::Stats => views::stats::view(self.status.as_ref(), &self.session, self.now_ms),
+            Tab::Blocked => views::blocked::view(views::blocked::ListArgs {
+                programs: self.blocked.as_deref(),
+                deciding: &self.blocked_deciding,
+                armed: self.now_ms >= self.blocked_armed_at_ms,
+                icons: &self.icons,
+            }),
         };
 
         let body_card = container(body)
@@ -719,13 +917,17 @@ impl App {
             lines.push(
                 row![
                     ui_text(format!(
-                        "{} {} {}",
+                        "{} {}",
                         entry.severity.glyph(),
-                        format::format_clock_ms(entry.at_ms),
-                        entry.display()
+                        format::format_local_clock_ms(entry.at_ms),
                     ))
                     .size(sz(11)),
-                    Space::new().width(Length::Fill),
+                    // In a column of its own: a line may quote a path or an
+                    // error, and what wraps must not read as another entry.
+                    ui_text(entry.display())
+                        .size(sz(11))
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill),
                     button(ui_text("×").size(sz(11)))
                         .padding([0, 6])
                         .on_press(Message::DismissLogEntry(i))
@@ -832,6 +1034,7 @@ impl App {
             Tab::Rules => "tab_rules",
             Tab::Live => "title_live",
             Tab::Stats => "tab_stats",
+            Tab::Blocked => "tab_blocked",
         });
 
         let inner = row![
@@ -875,18 +1078,28 @@ impl App {
                 iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
                 _ => None,
             }),
+            self.prompt_subscription(),
         ];
+        if self.connected() {
+            subs.push(streams::live_subscription(self.socket_path.clone()));
+        }
+        Subscription::batch(subs)
+    }
 
+    /// What the cards need: the prompts, the state of the daemon and the clock.
+    pub fn prompt_subscription(&self) -> Subscription<Message> {
+        let mut subs = Vec::new();
         if self.connected() {
             subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Message::StatusTick));
-            // Countdown cadence, only while there is something to count down.
-            if !self.prompts.is_empty() {
+            // Countdown cadence, only while there is something to count down: a
+            // prompt's deadline, or the second before the buttons of the
+            // blocked programs are armed.
+            if !self.prompts.is_empty() || self.tab == Tab::Blocked {
                 subs.push(
                     iced::time::every(Duration::from_millis(DEADLINE_TICK_MS))
                         .map(|_| Message::DeadlineTick),
                 );
             }
-            subs.push(streams::live_subscription(self.socket_path.clone()));
             subs.push(streams::prompts_subscription(self.socket_path.clone()));
         } else {
             // Drives the backoff retry from both Connecting and Failed.
@@ -897,13 +1110,23 @@ impl App {
     }
 }
 
-/// Short "curl -> example.com:443" used in log lines about a prompt.
-fn prompt_label(ev: &proto::PromptEvent) -> String {
-    let proc = ev
-        .process
-        .as_ref()
-        .map(cfc_client::convert::process_display)
-        .unwrap_or_else(|| t("unknown").into());
+/// Short "curl -> example.com:443" used in text about a prompt.
+///
+/// Nothing else there names the program, so a name with a space in it stays, in
+/// quotes that it cannot close.
+pub fn prompt_label(ev: &proto::PromptEvent) -> String {
+    let proc = match ev.process.as_ref().filter(|p| !p.exe.is_empty()) {
+        Some(p) => {
+            let name = cfc_client::convert::process_display(p);
+            let name = format::ellipsize(&name, views::prompts::NAME_MAX_CHARS);
+            if name.contains(char::is_whitespace) {
+                format!("\"{}\"", name.replace('"', "'"))
+            } else {
+                name
+            }
+        }
+        None => t("prompt_this_program").to_string(),
+    };
     let dest = ev
         .connection
         .as_ref()
@@ -984,30 +1207,70 @@ fn asks_for_admin(rule: &proto::RuleInfo) -> bool {
             .is_none_or(|s| s.exe_path.is_empty() && s.exe_sha256.is_empty())
 }
 
+async fn fetch_blocked(path: PathBuf) -> Result<Vec<proto::BlockedProgram>, String> {
+    let mut client = Client::connect(&path).await.map_err(|e| e.to_string())?;
+    client
+        .list_blocked_programs()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Stores a lasting rule for one blocked program. `saved` is the line that
+/// says so; the daemon may add a note about the rule.
+async fn decide_blocked(
+    path: PathBuf,
+    id: String,
+    action: proto::Action,
+    saved: String,
+) -> Result<Vec<String>, String> {
+    // Not for a password: reading the program's file and writing the rule may
+    // each take the daemon 10 s, longer than an ordinary call waits.
+    let mut client = Client::connect_interactive(&path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let done = client
+        .decide_blocked_program(proto::DecideBlockedProgramRequest {
+            id,
+            action: action as i32,
+            duration: proto::Duration::Always as i32,
+            duration_seconds: 0,
+        })
+        .await
+        .map_err(|e| match e {
+            // The daemon's reason, without the gRPC status around it.
+            ClientError::Rpc(status) if !status.message().is_empty() => {
+                cfc_client::convert::display_safe(status.message())
+            }
+            e => e.to_string(),
+        })?;
+    let mut lines = vec![saved];
+    lines.extend(Some(done.note).filter(|note| !note.is_empty()));
+    Ok(lines)
+}
+
 async fn submit_verdict(
     path: PathBuf,
-    prompt_id: String,
-    action: proto::Action,
-    scope: Option<proto::RuleScope>,
-    duration: proto::Duration,
+    request: proto::VerdictRequest,
     require_confirmed_rule: bool,
 ) -> Result<VerdictDone, VerdictFailure> {
-    let wanted_rule = scope.is_some();
+    let prompt_id = request.prompt_id.clone();
+    let wanted_rule = request.persist_scope.is_some();
     let fail = |applied: bool, message: String| VerdictFailure {
         prompt_id: prompt_id.clone(),
         applied,
         message,
     };
-    // A customized rule may be an Allow for every program, which waits on an
-    // administrator password before it is stored.
-    let connected = if require_confirmed_rule {
+    // The daemon stores the rule before it replies. That may take it 10 s,
+    // or an administrator password for a customized rule that allows every
+    // program.
+    let connected = if wanted_rule {
         Client::connect_interactive(&path).await
     } else {
         Client::connect(&path).await
     };
     let mut client = connected.map_err(|e| fail(false, e.to_string()))?;
     let outcome = client
-        .submit_verdict(&prompt_id, action, duration, scope)
+        .answer_prompt(request)
         .await
         .map_err(|e| fail(false, e.to_string()))?;
     // A verdict that applied but saved no rule is not a success to report

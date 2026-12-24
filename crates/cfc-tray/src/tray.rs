@@ -136,7 +136,7 @@ impl ksni::Tray for TrayApp {
         }
         .into()];
 
-        if let Some(line) = m.prompts_line {
+        for line in [m.prompts_line, m.blocked_line].into_iter().flatten() {
             items.push(
                 StandardItem {
                     label: line,
@@ -252,12 +252,16 @@ mod tests {
                 paused: false,
                 resume_at_unix_ms: 0,
                 prompts_pending: 2,
+                blocked_programs: 1,
+                quiet_seconds: 600,
             },
             DaemonView::Reachable {
                 enforcing: true,
                 paused: true,
                 resume_at_unix_ms: 0,
                 prompts_pending: 1,
+                blocked_programs: 3,
+                quiet_seconds: 600,
             },
         ];
         for view in views {
@@ -280,6 +284,11 @@ mod tests {
                 "{french:?}"
             );
             assert_ne!(english[0], french[0], "the status line follows the locale");
+            assert_eq!(
+                english.iter().any(|l| l.contains("blocked without a rule")),
+                matches!(view, DaemonView::Reachable { .. }),
+                "{english:?}"
+            );
         }
     }
 }

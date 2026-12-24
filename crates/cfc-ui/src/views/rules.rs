@@ -1,13 +1,15 @@
 use cfc_client::{convert, proto};
+use colony_ui::Palette;
 use iced::widget::{button, column, container, pick_list, row, scrollable, text_input, Space};
-use iced::{Element, Length};
+use iced::{Element, Length, Padding};
 use std::cmp::Ordering;
 
-use crate::app::{Message, CONFIRM_MS};
+use crate::app::{prompt_label, Message, PromptCard, CONFIRM_MS};
 use crate::editor::{hidden_scope_is_set, hidden_scope_summary, RuleEditor};
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::theme::{self, sz, ui_text};
+use crate::views::prompts;
 
 /// Which column the list is ordered by, and in which direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +88,9 @@ pub struct ListArgs<'a> {
     pub rules: &'a [proto::RuleInfo],
     pub filter: &'a str,
     pub editor: Option<&'a RuleEditor>,
+    /// The card the editor is open on, when it was opened from one.
+    pub prompt: Option<&'a PromptCard>,
+    pub status: Option<&'a proto::StatusResponse>,
     pub sort: RuleSort,
     /// Rule id whose Delete button is armed, and when it was armed.
     pub pending_delete: Option<&'a (String, i64)>,
@@ -94,7 +99,7 @@ pub struct ListArgs<'a> {
 
 pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
     let body: Element<'_, Message> = match args.editor {
-        Some(ed) => editor_view(ed),
+        Some(ed) => editor_view(ed, args.prompt, args.status, args.now_ms),
         None => list_view(args),
     };
 
@@ -350,7 +355,38 @@ fn rule_row<'a>(
     .into()
 }
 
-fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
+/// How long an answer given from Customize, or a saved rule, may last.
+///
+/// Once is offered only where there is a connection to answer: the daemon
+/// rejects a persisted Once rule.
+fn durations(ed: &RuleEditor, answers_prompt: bool) -> Vec<Choice<Lifetime>> {
+    if ed.grouped_prompt {
+        let mut choices = vec![ALWAYS, ONE_HOUR, UNTIL_RESTART];
+        if answers_prompt {
+            choices.push(THIS_CONNECTION);
+        }
+        choices
+    } else if ed.duration == proto::Duration::Seconds {
+        let kept = (proto::Duration::Seconds, ed.duration_seconds);
+        vec![Choice(kept, "option_timed"), UNTIL_RESTART]
+    } else {
+        vec![UNTIL_RESTART, ALWAYS]
+    }
+}
+
+fn editor_view<'a>(
+    ed: &'a RuleEditor,
+    prompt: Option<&'a PromptCard>,
+    status: Option<&proto::StatusResponse>,
+    now_ms: i64,
+) -> Element<'a, Message> {
+    // The prompt may end while the form is open on it: Save then stores a
+    // plain new rule.
+    let over = prompt.is_some_and(|card| card.resolved && !card.submitting);
+    let answers_prompt = ed.prompt_id.is_some() && !over;
+    let once = answers_prompt && ed.duration == proto::Duration::Once;
+    let waiting = prompt.filter(|_| answers_prompt);
+
     let title = row![
         ui_text(t(if ed.editing_id.is_some() {
             "editor_edit_title"
@@ -360,6 +396,12 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
         .size(sz(18)),
         Space::new().width(Length::Fill),
         ui_text(t("editor_keys")).size(sz(10)),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+    // Under the title: beside it, large text left no room for Save.
+    let buttons = row![
+        Space::new().width(Length::Fill),
         button(ui_text(t("editor_cancel")).size(sz(12)))
             .padding([4, 10])
             .on_press(Message::CloseEditor)
@@ -373,26 +415,36 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
             .size(sz(12))
         )
         .padding([4, 12])
-        .on_press_maybe(ed.saving.is_none().then_some(Message::SaveRule))
+        .on_press_maybe(
+            (ed.saving.is_none() && now_ms >= ed.armed_at_ms).then_some(Message::SaveRule),
+        )
         .style(iced::widget::button::primary),
     ]
-    .spacing(8)
-    .padding(6)
-    .align_y(iced::Alignment::Center);
+    .spacing(8);
+    let title = column![title, buttons].spacing(6).padding(6);
+
+    // What the answer is about and how long the prompt still waits for it, as
+    // on the card this form hides. An empty element without one: were it
+    // left out, the fields below would move up in the widget tree when the
+    // prompt ends, and what is being typed would go on in the next field.
+    let shown: Element<'_, Message> = match waiting {
+        Some(card) => column(prompts::shown_remote(&card.event).map(prompts::detail_row))
+            .push(prompts::countdown_row(card, status, now_ms))
+            .spacing(6)
+            .into(),
+        None => Space::new().into(),
+    };
 
     // A rule stored with a prompt's answer is named by the daemon: the
-    // verdict carries no name, and a typed one would be dropped. Shown, not
+    // verdict carries no name, and a typed one would be dropped. Said, not
     // editable, until the editor stops answering the prompt.
-    let name_field = match &ed.prompt_id {
-        Some(id) => column![
-            ui_text(t("editor_name_from_daemon")).size(sz(11)),
-            text_input(&format!("user prompt {id}"), "")
-                .font(colony_ui::ui_font())
-                .padding(6)
-                .size(sz(13)),
-        ]
-        .spacing(3)
-        .into(),
+    let name_field = match ed.prompt_id.as_ref().filter(|_| answers_prompt) {
+        Some(id) => {
+            let name = format!("user prompt {id}");
+            ui_text(t_fmt("editor_name_from_daemon", &[("name", &name)]))
+                .size(sz(11))
+                .into()
+        }
         None => labeled_input(t("editor_name"), &ed.name, Message::EditorName, "ui-added"),
     };
 
@@ -402,18 +454,14 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
     .placeholder(t("editor_not_listed"))
     .font(colony_ui::ui_font())
     .text_size(sz(13));
-    // Once is intentionally absent: the daemon rejects a persisted Once
-    // rule, so offering it here would only produce an error.
-    let durations = if ed.duration == proto::Duration::Seconds {
-        vec![TIMED, UNTIL_RESTART]
-    } else {
-        vec![UNTIL_RESTART, ALWAYS]
-    };
-    let duration_now = selected(&durations, ed.duration);
-    let duration_pick = pick_list(durations, duration_now, |c| Message::EditorDuration(c.0))
-        .placeholder(t("editor_not_listed"))
-        .font(colony_ui::ui_font())
-        .text_size(sz(13));
+    let durations = durations(ed, answers_prompt);
+    let duration_now = selected(&durations, (ed.duration, ed.duration_seconds));
+    let duration_pick = pick_list(durations, duration_now, |c| {
+        Message::EditorDuration(c.0 .0, c.0 .1)
+    })
+    .placeholder(t("editor_not_listed"))
+    .font(colony_ui::ui_font())
+    .text_size(sz(13));
     let protocol_pick = pick_list(PROTOCOLS, selected(&PROTOCOLS, ed.protocol), |c| {
         Message::EditorProtocol(c.0)
     })
@@ -423,15 +471,40 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
 
     let policy_row = row![
         labeled(action_pick.into(), t("editor_action"), 200.0),
-        labeled(duration_pick.into(), t("editor_duration"), 200.0),
-        labeled(protocol_pick.into(), t("editor_protocol"), 200.0),
+        labeled(duration_pick.into(), t("editor_duration"), 250.0),
     ]
-    .spacing(12);
+    .extend((!once).then(|| labeled(protocol_pick.into(), t("editor_protocol"), 200.0)))
+    .spacing(12)
+    .wrap();
 
-    // Save on a customized prompt also answers the waiting connection; say
-    // so, since the title reads like a plain new rule.
-    let answers_prompt: Element<'_, Message> = if ed.prompt_id.is_some() {
-        ui_text(t("editor_answers_prompt")).size(sz(11)).into()
+    // Why the form does not open on a lasting Allow, and why Save refuses one.
+    // Not for an unknown program: a rule on its address can be saved.
+    let missing: Element<'_, Message> = match prompt
+        .filter(|_| ed.grouped_prompt && ed.action == proto::Action::Allow)
+        .filter(|card| prompts::exe_scope(&card.event).is_some())
+        .and_then(|card| prompts::missing_answer(&card.event, true))
+    {
+        Some(why) => ui_text(why).size(sz(11)).color(Palette::ERROR()).into(),
+        None => Space::new().into(),
+    };
+
+    // Save on a customized prompt also answers what waits behind it; say so,
+    // since the title reads like a plain new rule.
+    let consequence: Element<'_, Message> = if over {
+        ui_text(t("editor_prompt_over")).size(sz(11)).into()
+    } else if once {
+        let shown = prompt.map_or_else(String::new, |card| prompt_label(&card.event));
+        ui_text(t_fmt("editor_answers_once", &[("prompt", &shown)]))
+            .size(sz(11))
+            .into()
+    } else if answers_prompt {
+        ui_text(t(if ed.grouped_prompt {
+            "editor_answers_program"
+        } else {
+            "editor_answers_prompt"
+        }))
+        .size(sz(11))
+        .into()
     } else {
         Space::new().into()
     };
@@ -465,6 +538,21 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
         Message::EditorDstNet,
         "10.0.0.0/8",
     );
+    // Narrows the rule to the address on the card without retyping it.
+    let shown_net = waiting
+        .and_then(|card| card.event.connection.as_ref())
+        .map(|c| format::host_cidr(&c.dst_ip))
+        .filter(|net| !net.is_empty());
+    let net_field = row![net_field]
+        .extend(shown_net.map(|net| {
+            button(ui_text(t("editor_use_shown_address")).size(sz(12)))
+                .padding([6, 10])
+                .on_press_maybe((ed.dst_net != net).then_some(Message::EditorDstNet(net)))
+                .style(iced::widget::button::secondary)
+                .into()
+        }))
+        .spacing(8)
+        .align_y(iced::Alignment::End);
     let port_field = labeled_input(
         t("editor_dst_port"),
         &ed.dst_port,
@@ -480,6 +568,17 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
             .into(),
         None => Space::new().into(),
     };
+
+    let padding = Padding::new(8.0).right(theme::SCROLLBAR_ROOM);
+    // No rule is stored, so nothing below says anything about the answer.
+    if once {
+        return container(scrollable(
+            column![title, shown, consequence, policy_row, missing, validation]
+                .spacing(10)
+                .padding(padding),
+        ))
+        .into();
+    }
 
     // This rule restricts more than the fields above can show. Saving keeps
     // those predicates, but the user should know they are there rather than
@@ -507,9 +606,11 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
     container(scrollable(
         column![
             title,
-            answers_prompt,
+            shown,
+            consequence,
             name_field,
             policy_row,
+            missing,
             scope_intro,
             exe_field,
             host_field,
@@ -519,7 +620,7 @@ fn editor_view(ed: &RuleEditor) -> Element<'_, Message> {
             validation,
         ]
         .spacing(10)
-        .padding(8),
+        .padding(padding),
     ))
     .into()
 }
@@ -575,10 +676,14 @@ const PROTOCOLS: [Choice<Option<proto::Protocol>>; 4] = [
     Choice(Some(proto::Protocol::Udp), "protocol_udp"),
     Choice(Some(proto::Protocol::Icmp), "protocol_icmp"),
 ];
-const TIMED: Choice<proto::Duration> = Choice(proto::Duration::Seconds, "option_timed");
-const UNTIL_RESTART: Choice<proto::Duration> =
-    Choice(proto::Duration::UntilRestart, "option_until_restart");
-const ALWAYS: Choice<proto::Duration> = Choice(proto::Duration::Always, "option_always");
+/// A duration, and its seconds when it is `Seconds`.
+type Lifetime = (proto::Duration, u32);
+const UNTIL_RESTART: Choice<Lifetime> =
+    Choice((proto::Duration::UntilRestart, 0), "option_until_restart");
+const ALWAYS: Choice<Lifetime> = Choice((proto::Duration::Always, 0), "option_always");
+const ONE_HOUR: Choice<Lifetime> = Choice((proto::Duration::Seconds, 3_600), "option_one_hour");
+const THIS_CONNECTION: Choice<Lifetime> =
+    Choice((proto::Duration::Once, 0), "option_this_connection");
 
 /// The entry for `value`, or none: a value the list does not offer (a
 /// stored `other` protocol, an unset action) must not be shown under another
@@ -609,9 +714,167 @@ mod tests {
             Some("Reject".to_string())
         );
         assert_eq!(
-            selected(&[UNTIL_RESTART, ALWAYS], proto::Duration::Seconds),
+            selected(&[UNTIL_RESTART, ALWAYS], (proto::Duration::Seconds, 90)),
             None
         );
+    }
+
+    #[test]
+    fn customize_offers_the_durations_the_daemon_can_answer_with() {
+        let labels = |ed: &RuleEditor, answers| {
+            durations(ed, answers)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        let mut ed = RuleEditor {
+            prompt_id: Some("p1".into()),
+            ..RuleEditor::default()
+        };
+        assert_eq!(labels(&ed, true), ["Until restart", "Always"], "old daemon");
+        ed.grouped_prompt = true;
+        assert_eq!(
+            labels(&ed, true),
+            ["Always", "1 hour", "Until restart", "This connection only"]
+        );
+        // The prompt ended: there is no connection left to answer.
+        assert_eq!(labels(&ed, false), ["Always", "1 hour", "Until restart"]);
+
+        // A stored timed rule keeps its own lifetime.
+        let timed = RuleEditor {
+            editing_id: Some("r1".into()),
+            duration: proto::Duration::Seconds,
+            duration_seconds: 90,
+            ..RuleEditor::default()
+        };
+        let choices = durations(&timed, false);
+        assert_eq!(choices[0].0, (proto::Duration::Seconds, 90));
+        assert_eq!(
+            labels(&timed, false),
+            ["Timed (preserve lifetime)", "Until restart"]
+        );
+    }
+
+    #[test]
+    fn save_takes_no_click_until_the_form_has_been_up_for_a_moment() {
+        let ed = RuleEditor {
+            armed_at_ms: 5_000,
+            ..RuleEditor::default()
+        };
+        let saves = |now_ms| {
+            crate::views::clicks(editor_view(&ed, None, None, now_ms), 760.0)
+                .iter()
+                .any(|m| matches!(m, Message::SaveRule))
+        };
+        assert!(!saves(4_999));
+        assert!(saves(5_000));
+    }
+
+    /// What the form open on a prompt says and does about its connection.
+    #[test]
+    fn customize_shows_the_connection_and_can_narrow_the_rule_to_it() {
+        let event = proto::PromptEvent {
+            waiting_connections: 1,
+            cannot_allow_program: true,
+            ..crate::editor::tests::prompt_event()
+        };
+        let mut ed = RuleEditor {
+            grouped_prompt: true,
+            duration: proto::Duration::Always,
+            ..RuleEditor::from_prompt(&event)
+        };
+        let card = PromptCard::new(event, 0);
+        let offers = |ed: &RuleEditor| {
+            crate::views::clicks(editor_view(ed, Some(&card), None, 0), 760.0)
+                .into_iter()
+                .find_map(|m| match m {
+                    Message::EditorDstNet(net) => Some(net),
+                    _ => None,
+                })
+        };
+        assert_eq!(offers(&ed).as_deref(), Some("93.184.216.34/32"));
+
+        // The reason no lasting Allow can be stored goes with the Allow.
+        let height = |ed: &RuleEditor| {
+            let form = editor_view(ed, Some(&card), None, 0);
+            crate::views::lay_out(form, 760.0).size().height
+        };
+        let allow = height(&ed);
+        ed.action = proto::Action::Deny;
+        assert!(height(&ed) < allow - 10.0);
+
+        ed.dst_net = "93.184.216.34/32".into();
+        assert_eq!(offers(&ed), None, "already there");
+
+        // The prompt ends while an address is being typed: every field keeps
+        // its place, or the rest of it would land in the port.
+        let parts = |card: &PromptCard| {
+            let node = crate::views::lay_out(editor_view(&ed, Some(card), None, 0), 760.0);
+            node.children()[0].children()[0].children().len()
+        };
+        let mut over = card.clone();
+        over.resolved = true;
+        assert_eq!(parts(&card), parts(&over));
+    }
+
+    /// 300 px is about what the largest text size leaves of the 1024 px window,
+    /// brought back to the default size. Save was not drawn there.
+    #[test]
+    fn a_narrow_form_draws_every_control() {
+        let ed = RuleEditor::from_prompt(&crate::editor::tests::prompt_event());
+        for width in [300.0, 760.0] {
+            let sent = crate::views::clicks(editor_view(&ed, None, None, 0), width);
+            assert!(
+                sent.iter().any(|m| matches!(m, Message::CloseEditor)),
+                "{width}"
+            );
+            assert!(
+                sent.iter().any(|m| matches!(m, Message::SaveRule)),
+                "{width}"
+            );
+
+            let node = crate::views::lay_out(editor_view(&ed, None, None, 0), width);
+            let form = iced::advanced::Layout::new(&node).child(0).child(0);
+            let end = width - theme::SCROLLBAR_ROOM;
+            for part in form.children() {
+                assert!(part.bounds().x + part.bounds().width <= end, "{width}");
+            }
+            // Action, duration, protocol.
+            for pick in form.child(4).children() {
+                let bounds = pick.bounds();
+                assert!(bounds.width >= 200.0 * colony_ui::font_scale(), "{width}");
+                assert!(bounds.x + bounds.width <= end, "{width}");
+            }
+        }
+    }
+
+    /// A rule on the address can be stored for a program nobody could name,
+    /// so the form must not say that nothing can.
+    #[test]
+    fn only_a_known_program_is_said_to_have_no_lasting_answer() {
+        let says_why = |exe: &str| {
+            let mut event = proto::PromptEvent {
+                cannot_allow_program: true,
+                cannot_block_program: true,
+                ..crate::editor::tests::prompt_event()
+            };
+            event.process.as_mut().unwrap().exe = exe.into();
+            let mut ed = RuleEditor {
+                grouped_prompt: true,
+                ..RuleEditor::from_prompt(&event)
+            };
+            let card = PromptCard::new(event, 0);
+            let height = |ed: &RuleEditor| {
+                let form = editor_view(ed, Some(&card), None, 0);
+                crate::views::lay_out(form, 760.0).size().height
+            };
+            let allow = height(&ed);
+            ed.action = proto::Action::Deny;
+            height(&ed) < allow
+        };
+        assert!(!says_why(""));
+        assert!(!says_why(cfc_core::UNKNOWN_EXE));
+        assert!(says_why("/opt/\u{fffd}app"));
     }
 
     const fn by(key: SortKey, desc: bool) -> RuleSort {

@@ -35,11 +35,15 @@
 
 use cfc_client::{proto as pb, Client, ClientError};
 use cfc_core::{Action, Connection, Direction, Process, Protocol, Verdict, VerdictSource};
+use cfc_daemon::blocked::{BlockedSink, Refused};
 use cfc_daemon::config::{DefaultPolicy, IpcConfig};
 use cfc_daemon::decision::{Engine, SharedPolicy};
 use cfc_daemon::ipc::{self, IpcOptions};
-use cfc_daemon::nfqueue::{ObservedConnection, PromptRequest, PromptTx, PromptVerdict};
+use cfc_daemon::nfqueue::{
+    ObservedConnection, PromptOutcome, PromptRequest, PromptTx, RouterMessage,
+};
 use cfc_daemon::prompts::PromptRouter;
+use cfc_daemon::question::FlowKey;
 use cfc_daemon::stats::Stats;
 use cfc_daemon::storage::{EventFilter, EventRow, RuleStore};
 use std::net::{IpAddr, Ipv4Addr};
@@ -107,6 +111,7 @@ impl TestDaemonBuilder {
         // receiver in production.
         let (verdict_tx, verdicts) = std::sync::mpsc::channel();
         let router = PromptRouter::new(policy.clone(), stats.clone(), verdict_tx);
+        let blocked = router.spawn_blocked_list();
 
         if let Some(max_rows) = self.event_pipeline {
             ipc::spawn_event_pipeline(store.clone(), &observed_tx, max_rows);
@@ -147,6 +152,7 @@ impl TestDaemonBuilder {
             policy,
             observed_tx,
             prompt_tx,
+            blocked,
             verdicts,
             ipc: handle,
             _dir: dir,
@@ -162,10 +168,19 @@ struct TestDaemon {
     policy: SharedPolicy,
     observed_tx: broadcast::Sender<ObservedConnection>,
     prompt_tx: PromptTx,
-    verdicts: Receiver<PromptVerdict>,
+    blocked: BlockedSink,
+    verdicts: Receiver<RouterMessage>,
     ipc: JoinHandle<()>,
     /// Deleted last, when the fixture drops.
     _dir: TempDir,
+}
+
+/// One outcome the router sent the packet worker, with the verdict in it.
+#[derive(Debug)]
+struct Told {
+    prompt_id: u64,
+    outcome: PromptOutcome,
+    verdict: Verdict,
 }
 
 impl TestDaemon {
@@ -179,6 +194,7 @@ impl TestDaemon {
                 timeout_action: Action::Deny,
                 inbound_action: cfc_core::Action::Deny,
                 prompt_timeout_secs: 3600,
+                quiet_secs: 600,
             },
             require_group: false,
             pause_default_secs: 600,
@@ -207,12 +223,12 @@ impl TestDaemon {
     /// process (i.e. a caller-chosen owner uid).
     async fn push_prompt_for(&self, prompt_id: u64, process: Process) {
         self.prompt_tx
-            .send(PromptRequest {
+            .send(PromptRequest::new(
                 prompt_id,
-                connection: connection(443),
+                connection(443),
                 process,
-                undecided: None,
-            })
+                None,
+            ))
             .await
             .expect("prompt channel closed");
     }
@@ -220,7 +236,7 @@ impl TestDaemon {
     /// Next verdict handed back to the worker thread. Used where an RPC
     /// produced the verdict synchronously, so it is already queued; the
     /// poll is only slack for a loaded machine.
-    async fn next_verdict(&self) -> PromptVerdict {
+    async fn next_verdict(&self) -> Told {
         let deadline = std::time::Instant::now() + SETTLE;
         loop {
             match self.try_verdict() {
@@ -239,7 +255,7 @@ impl TestDaemon {
     /// Like [`next_verdict`](Self::next_verdict), but for a verdict only a
     /// timer can produce: advances the clock in one-second hops (spending
     /// no real time) until it appears or `budget` of simulated time is up.
-    async fn next_verdict_within(&self, budget: Duration) -> PromptVerdict {
+    async fn next_verdict_within(&self, budget: Duration) -> Told {
         let step = Duration::from_secs(1);
         let mut spent = Duration::ZERO;
         loop {
@@ -255,9 +271,22 @@ impl TestDaemon {
         }
     }
 
-    fn try_verdict(&self) -> Option<PromptVerdict> {
+    fn try_verdict(&self) -> Option<Told> {
         match self.verdicts.try_recv() {
-            Ok(v) => Some(v),
+            Ok(RouterMessage::Outcome { prompt_id, outcome }) => Some(Told {
+                prompt_id,
+                outcome,
+                verdict: match outcome {
+                    PromptOutcome::AnswerShown(v)
+                    | PromptOutcome::ReleaseShown(v)
+                    | PromptOutcome::TimedOut(v)
+                    | PromptOutcome::NoUi(v)
+                    | PromptOutcome::RefuseAll { verdict: v, .. }
+                    | PromptOutcome::Rejudge { shown: Some(v) } => v,
+                    PromptOutcome::Rejudge { shown: None } => panic!("no verdict: {outcome:?}"),
+                },
+            }),
+            Ok(other) => panic!("not an outcome: {other:?}"),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => panic!("verdict channel disconnected"),
         }
@@ -508,6 +537,11 @@ async fn prompt_round_trip_answers_the_worker_and_persists_the_rule() {
     assert_eq!(verdict.prompt_id, 42);
     assert_eq!(verdict.verdict.action, Action::Allow);
     assert_eq!(verdict.verdict.source, VerdictSource::UserPrompt);
+    assert!(
+        matches!(verdict.outcome, PromptOutcome::Rejudge { .. }),
+        "a stored rule judges everything that waits: {:?}",
+        verdict.outcome
+    );
     // ...once.
     d.assert_no_verdict();
     assert_eq!(d.stats.prompts_pending(), 0);
@@ -659,6 +693,121 @@ async fn a_placeholder_exe_persist_scope_is_refused_with_the_reason() {
     assert!(client.list_rules().await.expect("listing rules").is_empty());
 }
 
+/// "Block for now" from a client that follows its prompts: the worker is told
+/// to refuse everything that waits and to stay quiet, and the client is told
+/// that the question is over.
+#[tokio::test]
+async fn a_client_with_updates_follows_a_question_to_its_end() {
+    let d = TestDaemon::build().await;
+    let mut client = d.client().await;
+    let status = client.status().await.expect("status");
+    assert!(status.groups_prompts);
+    assert_eq!(status.quiet_seconds, 600);
+    let mut prompts = client
+        .stream_prompts_with(pb::SubscribeRequest {
+            updates: true,
+            unattended: false,
+        })
+        .await
+        .expect("subscribing to prompts");
+    let request = PromptRequest::new(45, connection(443), own_process(), None);
+    let waiting = request.waiting.clone();
+    d.prompt_tx.send(request).await.expect("prompt channel");
+
+    let open = next_message(&mut prompts).await;
+    assert_eq!(open.state(), pb::PromptState::Open);
+    assert_eq!(open.waiting_connections, 1);
+    waiting.join(&connection(8443), &own_process());
+    let update = next_message(&mut prompts).await;
+    assert_eq!(update.state(), pb::PromptState::Updated);
+    assert_eq!(update.waiting_connections, 2);
+    assert_eq!(update.other_targets[0].port, 8443);
+
+    let outcome = client
+        .answer_prompt(pb::VerdictRequest {
+            prompt_id: "45".into(),
+            action: pb::Action::Deny as i32,
+            duration: pb::Duration::Once as i32,
+            keep_quiet: true,
+            ..Default::default()
+        })
+        .await
+        .expect("blocking for now");
+    assert!(outcome.accepted);
+    assert!(matches!(
+        d.next_verdict().await.outcome,
+        PromptOutcome::RefuseAll { quiet: true, .. }
+    ));
+    let end = next_message(&mut prompts).await;
+    assert_eq!(end.state(), pb::PromptState::Resolved);
+    assert_eq!((end.prompt_id.as_str(), end.revision), ("45", 3));
+    assert!(end.process.is_none());
+}
+
+/// A program the worker refused without a rule is listed, and settling it
+/// stores the rule, empties the list and lifts the quiet period.
+#[tokio::test]
+async fn a_blocked_program_is_listed_and_settled_over_the_socket() {
+    let d = TestDaemon::build().await;
+    let mut client = d.client().await;
+    let mut process = own_process();
+    process.exe = PathBuf::from("/home/u/bin/tool");
+    process.sha256 = Some("ab".repeat(32));
+    process.started_at = chrono::DateTime::from_timestamp(1_700_000_000, 0);
+    let conn = connection(443);
+    let program = FlowKey::for_flow(&conn, &process).program;
+    let until = chrono::Utc::now().timestamp_millis() + 60_000;
+    d.blocked.push(Refused::new(
+        program.clone(),
+        process,
+        conn,
+        pb::BlockedReason::ForNow,
+        until,
+    ));
+    let mut listed = Vec::new();
+    for _ in 0..1000 {
+        listed = client.list_blocked_programs().await.expect("listing");
+        if !listed.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].reason(), pb::BlockedReason::ForNow);
+    assert_eq!(listed[0].quiet_until_unix_ms, until);
+    assert_eq!(listed[0].targets[0].ip, "1.1.1.1");
+    assert_eq!(client.status().await.expect("status").blocked_programs, 1);
+
+    let decided = client
+        .decide_blocked_program(pb::DecideBlockedProgramRequest {
+            id: listed[0].id.clone(),
+            action: pb::Action::Allow as i32,
+            duration: pb::Duration::Always as i32,
+            duration_seconds: 0,
+        })
+        .await
+        .expect("allowing the program");
+    let rules = client.list_rules().await.expect("listing rules");
+    assert_eq!(rules[0].id, decided.rule_id);
+    assert_eq!(rules[0].name, "blocked program tool");
+    assert_eq!(
+        rules[0].scope.as_ref().expect("scope").exe_sha256,
+        "ab".repeat(32)
+    );
+    assert!(client.list_blocked_programs().await.unwrap().is_empty());
+    assert_eq!(d.verdicts.try_recv(), Ok(RouterMessage::LiftQuiet(program)));
+    let again = client
+        .decide_blocked_program(pb::DecideBlockedProgramRequest {
+            id: listed[0].id.clone(),
+            action: pb::Action::Deny as i32,
+            duration: pb::Duration::Always as i32,
+            duration_seconds: 0,
+        })
+        .await
+        .expect_err("settled already");
+    assert_eq!(status_of(again).code(), tonic::Code::NotFound);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Prompt timeout
 // ---------------------------------------------------------------------------
@@ -673,6 +822,7 @@ async fn prompt_timeout_falls_back_and_makes_a_late_answer_a_no_op() {
             timeout_action: Action::Deny,
             inbound_action: cfc_core::Action::Deny,
             prompt_timeout_secs: 30,
+            quiet_secs: 600,
         })
         .build()
         .await;
@@ -703,6 +853,11 @@ async fn prompt_timeout_falls_back_and_makes_a_late_answer_a_no_op() {
         .expect("submitting a late verdict")
         .accepted;
     assert!(!accepted, "a resolved prompt cannot be answered again");
+    // It says that somebody is there again, and nothing more.
+    assert!(matches!(
+        d.verdicts.try_recv(),
+        Ok(RouterMessage::AnsweredLate(_))
+    ));
     d.assert_no_verdict();
 }
 
@@ -771,6 +926,7 @@ async fn prompt_for_another_uid_is_not_delivered() {
             timeout_action: Action::Deny,
             inbound_action: cfc_core::Action::Deny,
             prompt_timeout_secs: 30,
+            quiet_secs: 600,
         })
         .build()
         .await;
@@ -823,6 +979,7 @@ async fn unowned_prompt_is_delivered_to_root_only() {
             timeout_action: Action::Deny,
             inbound_action: cfc_core::Action::Deny,
             prompt_timeout_secs: 30,
+            quiet_secs: 600,
         })
         .build()
         .await;
@@ -1389,6 +1546,7 @@ async fn status_reports_rules_policy_and_skipped_rows() {
             timeout_action: Action::Reject,
             inbound_action: cfc_core::Action::Deny,
             prompt_timeout_secs: 42,
+            quiet_secs: 600,
         })
         .build()
         .await;
@@ -1426,6 +1584,7 @@ async fn status_reports_rules_policy_and_skipped_rows() {
         timeout_action: Action::Deny,
         inbound_action: cfc_core::Action::Deny,
         prompt_timeout_secs: 7,
+        quiet_secs: 600,
     };
     let status = client.status().await.expect("status");
     assert_eq!(status.no_ui_action, pb::Action::Deny as i32);

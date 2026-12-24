@@ -4,7 +4,10 @@ mod app;
 mod editor;
 mod format;
 mod i18n;
+mod icons;
+mod layer;
 mod preferences;
+mod prompt_window;
 mod session_stats;
 mod status_log;
 mod streams;
@@ -12,7 +15,9 @@ mod theme;
 mod views;
 
 use app::{App, Startup};
+use cfc_client::asking::PROMPTS_FLAG;
 use preferences::Config;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 /// Where the daemon accepts the app from (see `cfc-daemon`'s `official`).
 const INSTALLED_PATH: &str = "/usr/bin/colony-firewall";
@@ -29,7 +34,16 @@ fn main() -> iced::Result {
     // First, before any thread, display or daemon connection exists: the
     // daemon accepts changes only from a sealed, installed copy of this app.
     let sealed = cfc_client::seal_official_process();
+    let prompts_only = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == PROMPTS_FLAG);
     tracing_subscriber::fmt()
+        .with_writer(if prompts_only {
+            // The tray reads the output of the prompt window.
+            BoxMakeWriter::new(std::io::stderr)
+        } else {
+            BoxMakeWriter::new(std::io::stdout)
+        })
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,cfc_ui=info")),
@@ -53,6 +67,10 @@ fn main() -> iced::Result {
             && std::env::current_exe().is_ok_and(|exe| exe == std::path::Path::new(INSTALLED_PATH)),
     };
 
+    if prompts_only {
+        std::process::exit(prompt_window::run(startup));
+    }
+
     colony_ui::fonts::BYTES
         .into_iter()
         .fold(
@@ -61,6 +79,14 @@ fn main() -> iced::Result {
         )
         .default_font(colony_ui::ui_font())
         .title(App::title)
+        // The name of the .desktop file, by which a desktop finds the icon.
+        .window(iced::window::Settings {
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "colony-firewall".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
         .theme(App::theme)
         .subscription(App::subscription)
         .run()

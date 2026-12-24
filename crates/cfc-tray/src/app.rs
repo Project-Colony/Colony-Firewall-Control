@@ -1,7 +1,8 @@
 //! The main loop: polls the daemon, follows its prompt stream, and carries
-//! out what the menu and the notifications ask for.
+//! out what the menu, the prompt window and the notifications ask for.
 
 use anyhow::Context as _;
+use cfc_client::asking::{self, AskWith};
 use cfc_client::{proto, Client, StreamItem};
 use ksni::TrayMethods as _;
 use std::path::{Path, PathBuf};
@@ -11,14 +12,15 @@ use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt as _};
 use tracing::{debug, info, warn};
 
+use crate::asker::{Asker, Watched};
 use crate::i18n::{t, t_fmt};
-use crate::model::{self, DaemonView, Notifications, NotifyGate, PromptChoice};
+use crate::model::{self, DaemonView, Notifications, NotifyGate, PromptChoice, Reaction};
 use crate::notify::{
     notify_brief, notify_pending, probe_actions_supported, with_note, PromptNotifier,
 };
 use crate::prefs::TrayPreferences;
 use crate::tray::{Cmd, TrayApp};
-use crate::{icon, theme};
+use crate::{icon, theme, window};
 
 /// GetStatus poll cadence, reachable or not. Failures ride the same
 /// ticker, so an absent daemon costs one connect attempt every 3s, never
@@ -57,6 +59,8 @@ async fn poll_once(client: &mut Option<Client>, socket: &Path) -> DaemonView {
             paused: s.paused,
             resume_at_unix_ms: s.resume_at_unix_ms,
             prompts_pending: s.prompts_pending,
+            blocked_programs: s.blocked_programs,
+            quiet_seconds: s.quiet_seconds,
         },
         Err(e) => {
             debug!("GetStatus failed: {e}");
@@ -71,16 +75,16 @@ async fn poll_once(client: &mut Option<Client>, socket: &Path) -> DaemonView {
 /// Poll, notify if warranted, push the new view into the tray. Returns
 /// `false` when the tray service is gone and the loop should end.
 ///
-/// `generic_notify` gates the count notification: it stays on while no
-/// notification server has answered or the one that did cannot do actions,
-/// so users never get both a per-prompt bubble and the generic one for the
-/// same prompt.
+/// `generic_notify` gates the count notification: it stays on while the tray
+/// has no way to ask about a prompt itself, so users never get both the
+/// question and the generic notice for the same prompt.
 async fn refresh(
     handle: &ksni::Handle<TrayApp>,
     client: &mut Option<Client>,
     socket: &Path,
     gate: &mut NotifyGate,
     was_reachable: &mut Option<bool>,
+    notifier: &mut PromptNotifier,
     generic_notify: bool,
 ) -> bool {
     let view = poll_once(client, socket).await;
@@ -95,9 +99,12 @@ async fn refresh(
     }
 
     if let DaemonView::Reachable {
-        prompts_pending, ..
+        prompts_pending,
+        quiet_seconds,
+        ..
     } = view
     {
+        notifier.quiet_seconds = quiet_seconds;
         if generic_notify && gate.on_poll(prompts_pending, now_unix_ms()) {
             notify_pending(prompts_pending);
         }
@@ -171,50 +178,54 @@ fn open_gui() {
     }
 }
 
-/// Sends the verdict for one answered prompt. Late answers (the daemon
-/// already applied its default) surface as a brief follow-up; a created
-/// block rule gets a brief confirmation. Allow/Deny once succeed silently,
-/// except when they stand in for a persisted choice whose answer was
-/// broadcast: that gets a brief explanation.
-///
-/// `addressed` is [`crate::answers::Answer::addressed`]: a broadcast press of
-/// a persisted choice is applied once and saves no rule.
+/// Sends the verdict for one answered prompt on a task of its own, and says
+/// what became of it in a brief notification. The daemon replies once the
+/// rule is stored, which may take it 10 s, and the main loop must keep showing
+/// prompts meanwhile.
+fn spawn_submit(socket: PathBuf, prompt_id: String, choice: PromptChoice, exe: String) {
+    tokio::spawn(async move {
+        if let Some(body) = submit_prompt_verdict(&socket, &prompt_id, choice, &exe).await {
+            notify_brief(body);
+        }
+    });
+}
+
+/// Sends the verdict and returns what to tell the user about it. Late answers
+/// (the daemon already applied its default) and failures are said; a created
+/// rule is confirmed. Allow/Deny once and "Not now" succeed silently.
 async fn submit_prompt_verdict(
-    client: &mut Option<Client>,
     socket: &Path,
     prompt_id: &str,
-    pressed: PromptChoice,
+    choice: PromptChoice,
     exe: &str,
-    addressed: bool,
-) {
+) -> Option<String> {
     // A RuleScope with an empty exe_path matches EVERYTHING. As a deny that
     // is a machine with no network; as an allow it is a firewall that permits
     // every program on the system. Both persisted choices are refused here
     // rather than only the block one - the buttons are not offered for
     // prompts whose exe cannot scope a rule, but a notification server is not
     // something to trust that far.
-    if model::rule_without_scope(pressed, exe) {
+    if model::rule_without_scope(choice, exe) {
         warn!(
             prompt_id,
-            ?pressed,
+            ?choice,
             exe,
             "persisted verdict for an exe that cannot scope a rule ignored"
         );
-        return;
+        return None;
     }
-    let choice = model::answer_choice(pressed, addressed);
-    if client.is_none() {
-        match Client::connect(socket).await {
-            Ok(c) => *client = Some(c),
-            Err(e) => {
-                warn!("cannot submit verdict: {e}");
-                return;
-            }
-        }
-    }
-    let c = client.as_mut().expect("connected above");
-    let (action, duration, scope) = model::verdict_for(choice, exe);
-    match c.submit_verdict(prompt_id, action, duration, scope).await {
+    let request = model::verdict_request(prompt_id, choice, exe);
+    let answered = async {
+        // The ordinary 5 s are over before a slow disk has stored the rule,
+        // and a rule that exists would be reported as a failure.
+        let mut client = if request.persist_scope.is_some() {
+            Client::connect_interactive(socket).await?
+        } else {
+            Client::connect(socket).await?
+        };
+        client.answer_prompt(request).await
+    };
+    match answered.await {
         Ok(o) if o.accepted => {
             debug!(prompt_id, ?choice, "verdict accepted");
             // Both persisted choices confirm. Allow now grants standing
@@ -228,21 +239,15 @@ async fn submit_prompt_verdict(
             // that does not exist is worse than announcing nothing - the user
             // stops watching for the prompt that will come back.
             match (choice, o.rule_persisted) {
-                (PromptChoice::DenyOnce | PromptChoice::AllowOnce, _) if choice != pressed => {
-                    info!(
-                        prompt_id,
-                        ?pressed,
-                        "broadcast answer applied once; no rule saved"
-                    );
-                    notify_brief(model::answered_once(pressed, exe));
+                (PromptChoice::DenyOnce | PromptChoice::AllowOnce | PromptChoice::NotNow, _) => {
+                    None
                 }
-                (PromptChoice::DenyOnce | PromptChoice::AllowOnce, _) => {}
                 // `None` here is a daemon that did not say - an older build,
                 // most likely one not yet restarted after an upgrade.
                 // Reporting a loss on silence would cry wolf on every single
                 // answer.
                 (PromptChoice::BlockAlways, Some(true) | None) => {
-                    notify_brief(with_note(model::block_confirmation(exe), &o.persist_note))
+                    Some(with_note(model::block_confirmation(exe), &o.persist_note))
                 }
                 (PromptChoice::AllowAlways, Some(true) | None) => {
                     // The note is the daemon telling the user something true
@@ -250,24 +255,21 @@ async fn submit_prompt_verdict(
                     // user-writable binary was hash-bound and a swapped file
                     // will prompt again. Dropping it would leave "Allowed
                     // always" quietly meaning less than it reads.
-                    notify_brief(with_note(model::allow_confirmation(exe), &o.persist_note))
+                    Some(with_note(model::allow_confirmation(exe), &o.persist_note))
                 }
                 (_, Some(false)) => {
                     warn!(prompt_id, ?choice, "verdict applied but no rule was saved");
-                    notify_brief(model::rule_not_saved(exe, o.persist_error.as_deref()));
+                    Some(model::rule_not_saved(exe, o.persist_error.as_deref()))
                 }
             }
         }
         Ok(_) => {
             info!(prompt_id, "verdict too late - prompt already resolved");
-            notify_brief(t("verdict_too_late").into());
+            Some(t("verdict_too_late").into())
         }
         Err(e) => {
             warn!("submitting verdict: {e}");
-            if let Some(body) = model::verdict_refused_body(&e) {
-                notify_brief(body);
-            }
-            *client = None;
+            Some(model::verdict_failed_body(&e))
         }
     }
 }
@@ -291,7 +293,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     // Notification wait tasks route their results over the same channel
-    // as menu clicks; the main loop is the only place the client lives.
+    // as menu clicks.
     let handle_tx = tx.clone();
     let pause_tx = tx.clone();
     let probe_tx = tx.clone();
@@ -328,38 +330,40 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
         .await
         .context("connecting to the session bus for notifications")?;
 
-    // The first server to answer decides the notification strategy for the
-    // rest of the run: per-prompt actionable bubbles when it advertises
-    // "actions", else the generic NotifyGate-driven count notification.
-    // Until one answers, the poll ticker asks again, without starting one:
-    // at login the tray can start before the desktop's notification server,
-    // which is often not D-Bus activatable. With prompt notifications off
-    // in Preferences, neither and no probe: the tray only shows its icon
-    // and menu.
-    let notify_prompts = prefs.prompt_notifications;
+    // The first server to answer decides what notifications can do for the
+    // rest of the run: a bubble per prompt with buttons when it advertises
+    // "actions", else only the count of the waiting ones. Until one answers,
+    // the poll ticker asks again, without starting one: at login the tray can
+    // start before the desktop's notification server, which is often not
+    // D-Bus activatable. Asked for even when the prompt window comes first,
+    // because notifications take over from it. When prompts are only shown in
+    // the app, there is no probe: the tray only shows its icon and menu.
+    let asks = prefs.ask_with != AskWith::App;
     let mut notifications = Notifications::Unknown;
-    if notify_prompts {
+    if asks {
         let probe = probe_actions_supported(&bus, true).await;
         if let Err(e) = &probe {
-            warn!(
-                "querying notification capabilities: {e} - using the generic fallback and asking again"
-            );
+            warn!("querying notification capabilities: {e} - asking again later");
         }
         notifications.learn(probe.ok());
     }
-    info!(
-        notify_prompts,
-        ?notifications,
-        "notification strategy chosen"
-    );
+    info!(ask_with = ?prefs.ask_with, ?notifications, "how prompts are asked");
     let mut probe_in_flight = false;
 
-    // Subscribed to only in actionable mode (see `prompt_stream`).
-    let mut prompts = (notifications == Notifications::Actionable).then(|| prompt_stream(&socket));
+    let prompt_window = if prefs.ask_with == AskWith::Window {
+        window::app_beside_tray()
+            .inspect_err(|e| warn!("finding the app's binary: {e}; using notifications"))
+            .ok()
+    } else {
+        None
+    };
+    let mut asker = Asker::new(prompt_window, PromptNotifier::new(handle_tx, bus.clone()));
+
+    // Subscribed to only while the tray can ask (see `Feed`).
+    let mut feed: Option<Feed> = None;
 
     let mut client: Option<Client> = None;
     let mut gate = NotifyGate::default();
-    let mut notifier = PromptNotifier::new(handle_tx, bus.clone());
     let mut was_reachable: Option<bool> = None;
     // Set once the tray has said its binary was replaced under it.
     let mut told_replaced = false;
@@ -367,10 +371,20 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        let bubbles_work = notifications == Notifications::Actionable;
+        asker.set_bubbles_work(bubbles_work);
+        let can_ask = asker.window_usable() || bubbles_work;
+        if can_ask && feed.is_none() {
+            feed = Some(Feed::subscribe(&socket));
+        } else if !can_ask && feed.take().is_some() {
+            warn!("no way left to ask about prompts; only counting them");
+            asker.on_disconnect();
+        }
+        let generic = asks && !can_ask;
         tokio::select! {
             _ = ticker.tick() => {
-                notifier.reclaim_expired(now_unix_ms());
-                if notify_prompts && notifications == Notifications::Unknown && !probe_in_flight {
+                asker.notifier.reclaim_expired(now_unix_ms());
+                if asks && notifications == Notifications::Unknown && !probe_in_flight {
                     probe_in_flight = true;
                     let (bus, tx) = (bus.clone(), probe_tx.clone());
                     tokio::spawn(async move {
@@ -381,7 +395,6 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                         let _ = tx.send(Cmd::Probed(probe.ok()));
                     });
                 }
-                let generic = notify_prompts && notifications != Notifications::Actionable;
                 // After an upgrade the daemon refuses this process: say so
                 // instead of failing every answer and pause quietly.
                 if !told_replaced
@@ -390,24 +403,29 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                     told_replaced = true;
                     notify_brief(model::replaced_body());
                 }
-                if !refresh(&handle, &mut client, &socket, &mut gate, &mut was_reachable, generic).await {
+                if !refresh(&handle, &mut client, &socket, &mut gate, &mut was_reachable, &mut asker.notifier, generic).await {
                     break;
                 }
             }
-            item = next_prompt(&mut prompts) => match item {
+            item = next_prompt(&mut feed) => match item {
                 Some(StreamItem::Connected) => info!("prompt stream subscribed"),
-                Some(StreamItem::Event(ev)) => notifier.on_prompt(&ev),
+                Some(StreamItem::Event(ev)) => asker.on_prompt(&ev),
                 Some(StreamItem::Disconnected(e)) => {
                     debug!("prompt stream lost: {e} (reconnecting)");
-                    notifier.on_disconnect();
+                    asker.on_disconnect();
                 }
                 // The resilient stream only ends when dropped; treat a
-                // spurious end like a disconnect and stop listening.
+                // spurious end like a disconnect and subscribe again.
                 None => {
                     warn!("prompt stream ended");
-                    notifier.on_disconnect();
-                    prompts = None;
+                    asker.on_disconnect();
+                    feed = None;
                 }
+            },
+            watched = asker.watch() => match watched {
+                Watched::OpenApp => open_gui(),
+                // Whether the tray can still ask is looked at above.
+                Watched::WindowEnded => {}
             },
             cmd = rx.recv() => match cmd {
                 None => break,
@@ -435,31 +453,27 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                     }
                     // Refresh immediately so the menu flips to "Resume
                     // now" without waiting out the poll interval.
-                    let generic = notify_prompts && notifications != Notifications::Actionable;
-                    if !refresh(&handle, &mut client, &socket, &mut gate, &mut was_reachable, generic).await {
+                    if !refresh(&handle, &mut client, &socket, &mut gate, &mut was_reachable, &mut asker.notifier, generic).await {
                         break;
                     }
                 }
                 Some(Cmd::PromptResult { prompt_id, serial, exe, answer }) => {
                     // Slot freed regardless of outcome, unless it is gone
                     // already or held by a newer bubble of this prompt.
-                    let current = model::take_slot(&mut notifier.active, &prompt_id, serial);
-                    if answer.key == model::KEY_DEFAULT {
-                        open_gui();
-                    } else if current {
-                        if let Some(choice) = model::choice_from_key(&answer.key) {
-                            submit_prompt_verdict(&mut client, &socket, &prompt_id, choice, &exe, answer.addressed).await;
+                    let held = asker.notifier.on_prompt_result(&prompt_id, serial);
+                    match model::reaction(&answer.key, answer.addressed, held) {
+                        Reaction::Ignore => {}
+                        Reaction::OpenApp => open_gui(),
+                        Reaction::Submit(choice) => {
+                            spawn_submit(socket.clone(), prompt_id, choice, exe);
                         }
                     }
-                    // KEY_CLOSED / anything else: dismissed or expired -
-                    // the daemon's timeout_action covers it.
                 }
-                Some(Cmd::PromptShown { prompt_id, serial, id }) => notifier.on_prompt_shown(&prompt_id, serial, id),
+                Some(Cmd::PromptShown { prompt_id, serial, id }) => asker.notifier.on_prompt_shown(&prompt_id, serial, id),
                 Some(Cmd::Probed(probe)) => {
                     probe_in_flight = false;
                     if notifications.learn(probe) {
-                        info!("notification server with actions appeared; answering prompts from bubbles");
-                        prompts = Some(prompt_stream(&socket));
+                        info!("notification server with actions appeared; bubbles can answer prompts");
                     } else if notifications == Notifications::Generic {
                         info!("notification server has no actions; keeping the generic notification");
                     }
@@ -479,22 +493,68 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
 
 /// The prompt feed. Subscribing makes the daemon hold this uid's prompts
 /// for the full prompt_timeout_secs instead of applying the no-subscriber
-/// fast path - worth it exactly when the tray can answer them, harmful when
+/// fast path - worth it exactly when the tray can ask about them, harmful when
 /// it cannot.
-fn prompt_stream(socket: &Path) -> PromptStream {
-    Box::pin(cfc_client::stream_resilient::<proto::PromptEvent>(
-        socket.to_path_buf(),
-    ))
+struct Feed {
+    prompts: Pin<Box<dyn Stream<Item = StreamItem<proto::PromptEvent>> + Send>>,
+    /// Tells an open app that it need not come forward by itself.
+    _asks: Option<std::fs::File>,
 }
 
-type PromptStream = Pin<Box<dyn Stream<Item = StreamItem<proto::PromptEvent>> + Send>>;
+impl Feed {
+    fn subscribe(socket: &Path) -> Self {
+        // With updates, the tray follows each prompt to its end. An older
+        // daemon ignores the option and sends each prompt once.
+        let options = proto::SubscribeRequest {
+            updates: true,
+            ..Default::default()
+        };
+        Self {
+            prompts: Box::pin(cfc_client::stream_resilient_with(
+                socket.to_path_buf(),
+                options,
+            )),
+            _asks: asking::say_tray_asks(),
+        }
+    }
+}
 
 /// `next()` on the optional prompt stream; pends forever when there is
 /// none (generic fallback mode), so the select loop needs no special
 /// casing.
-async fn next_prompt(prompts: &mut Option<PromptStream>) -> Option<StreamItem<proto::PromptEvent>> {
-    match prompts {
-        Some(s) => s.next().await,
+async fn next_prompt(feed: &mut Option<Feed>) -> Option<StreamItem<proto::PromptEvent>> {
+    match feed {
+        Some(feed) => feed.prompts.next().await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The daemon may take 10 s to store a rule. The tray gave up after 5 s,
+    /// only logged it, and the rule was there without a word.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_with_a_rule_outwaits_the_daemon_and_a_failure_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("cfc.sock");
+        // A daemon that takes the call and never answers.
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        for (choice, waits) in [
+            (PromptChoice::AllowAlways, cfc_client::INTERACTIVE_TIMEOUT),
+            (PromptChoice::BlockAlways, cfc_client::INTERACTIVE_TIMEOUT),
+            (PromptChoice::NotNow, cfc_client::REQUEST_TIMEOUT),
+        ] {
+            let asked = tokio::time::Instant::now();
+            let said = submit_prompt_verdict(&socket, "1", choice, "/usr/bin/curl").await;
+            let waited = asked.elapsed();
+            assert!(
+                waited >= waits && waited < waits + Duration::from_secs(1),
+                "{choice:?}: {waited:?}"
+            );
+            let said = said.expect("a lost answer is said");
+            assert!(said.contains("may not have been applied"), "{said}");
+        }
     }
 }

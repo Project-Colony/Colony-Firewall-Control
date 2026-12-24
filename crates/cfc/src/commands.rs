@@ -3,7 +3,7 @@
 
 use crate::error::{self, CliResult};
 use crate::output::{self, OutputFormat};
-use crate::{confinement, events, humantime, live, prompts, rules, status};
+use crate::{blocked, confinement, events, humantime, live, prompts, rules, status};
 use anyhow::Context;
 use cfc_client::Client;
 use clap::{CommandFactory, Parser, Subcommand};
@@ -17,16 +17,18 @@ Exit codes:
   0  success
   1  runtime or RPC error (including an ambiguous rule reference)
   2  usage error (bad flags or arguments)
-  3  not found (no rule matches the given id, id prefix or name)
+  3  not found (no rule or blocked program matches the given id, id prefix or
+     name)
   4  daemon unreachable (not running, stale socket, or no socket permission)
 
 Anywhere a rule id is accepted you may also pass a unique id prefix or the
 rule's name.
 
 Changing the firewall (adding, editing, removing or importing rules, pause and
-resume, answering prompts) needs root: run cfc with sudo, or use the Colony
-Firewall app or tray. As a regular user cfc is read-only and the daemon
-answers a change with the reason it refused it (exit 1).";
+resume, answering prompts, settling a blocked program) needs root: run cfc
+with sudo, or use the Colony Firewall app or tray. As a regular user cfc is
+read-only and the daemon answers a change with the reason it refused it
+(exit 1).";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -86,17 +88,48 @@ enum Command {
     /// the daemon, for example during a restart, is reported and the
     /// session goes on.
     ///
-    /// Keys: a=allow, d=deny, r=reject, s=skip (let it time out), q=quit.
-    /// Then a duration (1=once, 2=until restart, 3=always) and, for the
-    /// last two, a scope (1=this app + port, 2=this app, 3=this
-    /// destination). "Once" answers the prompt without writing a rule.
+    /// One prompt stands for one program: connections it opens while the
+    /// prompt waits are held behind it, and the prompt says how many.
     ///
-    /// On a terminal each key takes effect immediately. When stdin is a
-    /// pipe there is no raw mode, so answers are read a line at a time and
-    /// must be confirmed with Enter. With --json no questions are asked:
-    /// prompts are printed as NDJSON and only --auto-allow / --auto-deny
-    /// answer them.
+    /// Keys: a=allow, d=deny, r=reject, b=block for now, s=skip (let it time
+    /// out), q=quit. After a, d or r comes a duration (1=once, 2=until
+    /// restart, 3=always) and, for the last two, a scope (1=this app + port,
+    /// 2=this app, 3=this destination). "Once" writes no rule and covers the
+    /// connection shown; what no rule decides among the others is asked
+    /// about next. "Block for now" refuses everything that waits and raises
+    /// no prompt about the program for the daemon's quiet period
+    /// (`cfc status` shows it); `cfc blocked` lists such programs. When the
+    /// daemon cannot tell which program asks, both the prompt and "block for
+    /// now" are about one destination, and `cfc blocked` does not list it.
+    ///
+    /// On a terminal each key takes effect immediately, except in the first
+    /// second of a prompt that follows a "b" or a prompt that ended by
+    /// itself: keys are ignored then, because they may have been meant for
+    /// the one before. When stdin is a pipe there is no raw mode, so answers
+    /// are read a line at a time and must be confirmed with Enter.
+    ///
+    /// With --json no questions are asked: prompts are printed as NDJSON and
+    /// only --auto-allow / --auto-deny answer them. Without those, a line
+    /// with "event":"updated" repeats a prompt that more connections joined,
+    /// and one with "event":"resolved" says a prompt is over.
     Prompts(prompts::PromptArgs),
+    /// List the programs refused without a rule, and settle one.
+    ///
+    /// A program lands here when you chose "block for now", when its prompt
+    /// was not answered in time, or when nobody was there to ask. Without a
+    /// subcommand the list is printed, last refused first: a regular user
+    /// sees its own programs, root sees all. The list lives in the daemon's
+    /// memory and is empty after a restart; a program leaves it once a rule
+    /// decides it.
+    ///
+    /// `allow` and `block` store a rule about the whole program, and end its
+    /// quiet period and its open prompt. A program marked "block only" cannot
+    /// be allowed here: its file could not be identified, so allow its
+    /// connections one at a time when it asks.
+    Blocked {
+        #[command(subcommand)]
+        cmd: Option<blocked::BlockedCmd>,
+    },
     /// Stream live connections to the terminal.
     Live {
         /// Reconnect automatically when the daemon restarts. Without it,
@@ -334,6 +367,13 @@ async fn run(cli: Cli) -> CliResult {
             follow: true,
             filters,
         } => live::run_follow(&socket, filters, format).await,
+        // The daemon may take 10 s to read the program's file and 10 s more
+        // to write the rule: past the ordinary 5 s deadline, a rule it did
+        // store would be reported as a failure.
+        cmd @ (Command::Blocked { cmd: Some(_) } | Command::Prompts(_)) => {
+            let mut client = Client::connect_interactive(&socket).await?;
+            dispatch(cmd, &mut client, &socket, format).await
+        }
         cmd => {
             let mut client = Client::connect(&socket).await?;
             dispatch(cmd, &mut client, &socket, format).await
@@ -381,6 +421,8 @@ async fn dispatch(
             }
         },
         Command::Prompts(args) => prompts::run(socket, client, args, format).await,
+        Command::Blocked { cmd: None } => blocked::list(client, format).await,
+        Command::Blocked { cmd: Some(cmd) } => blocked::decide(client, cmd, format).await,
         Command::Live { filters, .. } => live::run_once(client, filters, format).await,
         Command::Log(args) => events::run(client, args, format).await,
         Command::Pause { duration } => status::cmd_pause(client, duration, format).await,
@@ -493,6 +535,50 @@ mod tests {
             );
         }
         assert!(Cli::try_parse_from(["cfc", "pause", "--for", "1s"]).is_ok());
+    }
+
+    #[test]
+    fn blocked_lists_without_a_subcommand_and_takes_one_lifetime() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["cfc", "blocked"].iter().chain(args)).map(|cli| cli.cmd)
+        };
+        assert!(matches!(parse(&[]), Ok(Command::Blocked { cmd: None })));
+        for good in [
+            &["allow", "1f0a"][..],
+            &["block", "1f0a", "--for", "2h"],
+            &["allow", "1f0a", "--duration", "until-restart"],
+        ] {
+            assert!(parse(good).is_ok(), "{good:?}");
+        }
+        for bad in [
+            &["allow"][..],
+            &["allow", "1f0a", "--for", "0"],
+            &["allow", "1f0a", "--for", "31d"],
+            &["allow", "1f0a", "--duration", "once"],
+            &["block", "1f0a", "--duration", "always", "--for", "1h"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    // Packaging generates both from the clap definition.
+    #[test]
+    fn man_page_and_completions_know_the_blocked_command() {
+        let mut man = Vec::new();
+        clap_mangen::Man::new(Cli::command())
+            .render(&mut man)
+            .unwrap();
+        assert!(String::from_utf8(man).unwrap().contains("cfc\\-blocked(1)"));
+        let mut script = Vec::new();
+        clap_complete::generate(
+            clap_complete::Shell::Bash,
+            &mut Cli::command(),
+            "cfc",
+            &mut script,
+        );
+        assert!(String::from_utf8(script)
+            .unwrap()
+            .contains("cfc__subcmd__blocked__subcmd__allow"));
     }
 
     #[test]

@@ -39,10 +39,11 @@ const SERVER: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 
 /// One bubble, as `Notify` takes it. [`Answers::show`] adds the tray's app
-/// name, icon and image.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// name and icon, and the image.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bubble {
-    /// The server id of the bubble this one replaces, 0 for a new one.
+    /// The server id of the bubble this one replaces, 0 for a new one. A
+    /// replacement asks the server not to play its sound again.
     pub replaces_id: u32,
     pub summary: String,
     pub body: String,
@@ -79,6 +80,9 @@ pub struct Answers {
     stream: MessageStream,
     /// Signals read while a call waited for its reply, for [`Self::next_for`].
     early: VecDeque<Message>,
+    /// The icon of the program the bubble is about, a `file:` URI. Shown in
+    /// place of the shield image; the shield stays the bubble's app icon.
+    pub program_icon: Option<String>,
 }
 
 impl Answers {
@@ -101,6 +105,7 @@ impl Answers {
             owner,
             stream,
             early: VecDeque::new(),
+            program_icon: None,
         })
     }
 
@@ -113,7 +118,15 @@ impl Answers {
             .iter()
             .flat_map(|&(key, label)| [key, label])
             .collect();
-        let hints = HashMap::from([("image-data", image_data())]);
+        // One or the other: servers prefer `image-data` when both are there.
+        let mut hints = HashMap::from([match &self.program_icon {
+            Some(uri) => ("image-path", Variant::from(uri.clone())),
+            None => ("image-data", image_data()),
+        }]);
+        if bubble.replaces_id != 0 {
+            // Servers without sounds ignore it.
+            hints.insert("suppress-sound", Variant::from(true));
+        }
         let (conn, owner) = (self.conn.clone(), self.owner.clone());
         let call = async move {
             conn.call_method(
@@ -506,6 +519,24 @@ mod tests {
         ) = image.try_into().unwrap();
         assert_eq!((rowstride, alpha, bits, channels), (width * 4, true, 8, 4));
         assert_eq!(data.len(), (width * height * 4) as usize);
+    }
+
+    #[tokio::test]
+    async fn a_program_icon_takes_the_place_of_the_image_and_not_of_the_shield() {
+        let Some(bus) = private_bus() else {
+            eprintln!("skipped: dbus-daemon is not available");
+            return;
+        };
+        let (_server, mut calls) = fake_server(&bus, None).await;
+        let mut answers = Answers::subscribe(&connect(&bus).await).await.unwrap();
+        let uri = "file:///usr/share/icons/hicolor/64x64/apps/firefox.png";
+        answers.program_icon = Some(uri.into());
+        answers.show(&prompt_bubble()).await.unwrap();
+        let args: NotifyArgs = calls.recv().await.unwrap().body().deserialize().unwrap();
+        let (icon, hints) = (args.2, args.6);
+        assert_eq!(icon, crate::notify::NOTIFY_ICON);
+        assert_eq!(<&str>::try_from(&hints["image-path"]), Ok(uri));
+        assert!(!hints.contains_key("image-data"), "servers would prefer it");
     }
 
     #[tokio::test]

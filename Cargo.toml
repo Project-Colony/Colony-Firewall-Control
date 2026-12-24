@@ -136,3 +136,12 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# The interface tests shape the text of hundreds of cards in these crates. With
+# no system font that took 150 s unoptimised, and 13 s so.
+[profile.dev.package.cosmic-text]
+opt-level = 3
+[profile.dev.package.harfrust]
+opt-level = 3
+[profile.dev.package.read-fonts]
+opt-level = 3

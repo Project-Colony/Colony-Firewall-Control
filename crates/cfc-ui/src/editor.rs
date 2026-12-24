@@ -12,6 +12,9 @@ pub struct RuleEditor {
     pub editing_id: Option<String>,
     pub prompt_id: Option<String>,
     pub prompt_hash_required: bool,
+    /// Opened from a prompt of a daemon that groups them: it can also answer
+    /// with a timed rule, or for the shown connection only.
+    pub grouped_prompt: bool,
     pub duration_seconds: u32,
     pub name: String,
     pub action: proto::Action,
@@ -27,6 +30,10 @@ pub struct RuleEditor {
     /// `App::saving_editor`). Save stays disabled meanwhile: a new rule
     /// has no id yet, so a second click stored a second copy.
     pub saving: Option<u64>,
+    /// Wall clock before which Save and Enter do nothing. Set when a click
+    /// on a prompt opened the editor: its second click, or an Enter typed for
+    /// another window, would store the Allow the form starts with.
+    pub armed_at_ms: i64,
     /// Metadata of the rule being edited, carried through untouched.
     ///
     /// `UpsertRule` overwrites the stored row wholesale, so emitting zeroes
@@ -111,6 +118,7 @@ impl Default for RuleEditor {
             editing_id: None,
             prompt_id: None,
             prompt_hash_required: false,
+            grouped_prompt: false,
             duration_seconds: 0,
             name: String::new(),
             action: proto::Action::Allow,
@@ -122,6 +130,7 @@ impl Default for RuleEditor {
             protocol: None,
             validation: None,
             saving: None,
+            armed_at_ms: 0,
             created_at_unix_ms: 0,
             hit_count: 0,
             enabled: true,
@@ -160,6 +169,7 @@ impl RuleEditor {
             editing_id: Some(rule.id.clone()),
             prompt_id: None,
             prompt_hash_required: false,
+            grouped_prompt: false,
             duration_seconds: rule.duration_seconds,
             name: rule.name.clone(),
             action: proto::Action::try_from(rule.action).unwrap_or(proto::Action::Allow),
@@ -174,6 +184,7 @@ impl RuleEditor {
             protocol,
             validation: None,
             saving: None,
+            armed_at_ms: 0,
             created_at_unix_ms: rule.created_at_unix_ms,
             hit_count: rule.hit_count,
             enabled: rule.enabled,
@@ -218,6 +229,12 @@ impl RuleEditor {
                 .as_ref()
                 .map(|p| p.sha256.clone())
                 .unwrap_or_default();
+        }
+        if ev.cannot_allow_program && !editor.exe.is_empty() {
+            // The form opens on Allow, and the daemon stores no lasting one
+            // for this path. Without a path the rule is on the address, which
+            // it does store.
+            editor.duration = proto::Duration::Once;
         }
         editor
     }
@@ -350,11 +367,19 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
         ed.duration,
         proto::Duration::Once | proto::Duration::Unspecified
     ) {
-        return Err(t("error_saved_duration").into());
+        // "This connection only", and the prompt ended before Save.
+        return Err(t(if ed.grouped_prompt {
+            "error_once_without_prompt"
+        } else {
+            "error_saved_duration"
+        })
+        .into());
     }
 
+    // The rule editor on its own only keeps a lifetime; Customize sets one.
+    let keeps_lifetime = ed.editing_id.is_some() && ed.prompt_id.is_none();
     if ed.duration == proto::Duration::Seconds
-        && (ed.duration_seconds == 0 || ed.editing_id.is_none() || ed.prompt_id.is_some())
+        && (ed.duration_seconds == 0 || !(ed.grouped_prompt || keeps_lifetime))
     {
         return Err(t("error_timed").into());
     }
@@ -408,7 +433,13 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
         && ed.pins_prompted_image(&exe)
         && ed.carried_scope.exe_sha256.is_empty()
     {
-        return Err(t("error_hash_required").into());
+        // "This connection only" is offered while the prompt waits.
+        return Err(t(if ed.grouped_prompt && ed.prompt_id.is_some() {
+            "error_hash_required"
+        } else {
+            "prompt_cannot_allow"
+        })
+        .into());
     }
 
     // Every field this form shows is rebuilt from it; everything else is
@@ -439,6 +470,23 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
         created_at_unix_ms: ed.created_at_unix_ms,
         hit_count: ed.hit_count,
     })
+}
+
+/// The answer Save gives the prompt `prompt_id`: with the scope of the rule to
+/// store, or without one for "this connection only".
+pub fn prompt_answer(
+    ed: &RuleEditor,
+    prompt_id: String,
+    scope: Option<proto::RuleScope>,
+) -> proto::VerdictRequest {
+    proto::VerdictRequest {
+        prompt_id,
+        action: ed.action as i32,
+        duration: ed.duration as i32,
+        duration_seconds: ed.duration_seconds,
+        persist_scope: scope,
+        keep_quiet: false,
+    }
 }
 
 /// Whether a rule with `scope` certainly matches the flow `ev` holds open.
@@ -533,6 +581,37 @@ pub(crate) mod tests {
         editor.duration_seconds = 90;
         editor.prompt_id = Some("pending".into());
         assert!(build_rule_from_editor(&editor).is_err());
+    }
+
+    #[test]
+    fn customizing_a_grouped_prompt_can_set_a_lifetime() {
+        let mut editor = RuleEditor::from_prompt(&prompt_event());
+        editor.duration = proto::Duration::Seconds;
+        editor.duration_seconds = 3_600;
+        assert!(
+            build_rule_from_editor(&editor).is_err(),
+            "a daemon without grouping would refuse the answer"
+        );
+        editor.grouped_prompt = true;
+        let rule = build_rule_from_editor(&editor).unwrap();
+        assert_eq!(rule.duration, proto::Duration::Seconds as i32);
+        assert_eq!(rule.duration_seconds, 3_600);
+        let answer = prompt_answer(&editor, "p1".into(), rule.scope.clone());
+        assert_eq!(answer.duration(), proto::Duration::Seconds);
+        assert_eq!(answer.duration_seconds, 3_600);
+        assert_eq!(answer.persist_scope, rule.scope);
+        assert!(!answer.keep_quiet);
+        // The prompt ended meanwhile: the same rule is stored on its own.
+        editor.prompt_id = None;
+        assert_eq!(
+            build_rule_from_editor(&editor).unwrap().duration_seconds,
+            3_600
+        );
+        // "This connection only" has nothing left to answer then.
+        editor.duration = proto::Duration::Once;
+        editor.duration_seconds = 0;
+        let err = build_rule_from_editor(&editor).unwrap_err();
+        assert!(err.contains("connection is gone"), "{err}");
     }
 
     #[test]
@@ -834,7 +913,30 @@ pub(crate) mod tests {
             deadline_unix_ms: 1_700_000_015_000,
             binds_to_hash: false,
             undecided_rule_id: String::new(),
+            ..Default::default()
         }
+    }
+
+    /// Customize is the only way to a lasting answer for a program nobody
+    /// could name, and it opened with the prepared rule hidden.
+    #[test]
+    fn customizing_an_unknown_program_opens_on_a_rule_for_the_address() {
+        let mut event = prompt_event();
+        event.cannot_allow_program = true;
+        event.cannot_block_program = true;
+        for exe in ["", cfc_core::UNKNOWN_EXE] {
+            event.process.as_mut().unwrap().exe = exe.into();
+            let editor = RuleEditor::from_prompt(&event);
+            assert_eq!(editor.duration, proto::Duration::Always);
+            let scope = build_rule_from_editor(&editor).unwrap().scope.unwrap();
+            assert_eq!(scope.dst_net, "93.184.216.34/32");
+            assert_eq!((scope.exe_path.as_str(), scope.dst_port), ("", 443));
+            assert!(scope_covers_prompt(&scope, &event));
+        }
+        // A path that is not UTF-8 arrives altered: a rule on it never fires.
+        event.process.as_mut().unwrap().exe = "/opt/\u{fffd}app".into();
+        let editor = RuleEditor::from_prompt(&event);
+        assert_eq!(editor.duration, proto::Duration::Once);
     }
 
     #[test]

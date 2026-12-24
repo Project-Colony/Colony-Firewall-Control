@@ -108,7 +108,7 @@ impl ActionArg {
     }
 }
 
-/// Durations `rules add` can actually store. `once` is deliberately absent:
+/// Durations `rules add` and `blocked allow|block` can actually store. `once` is deliberately absent:
 /// it answers a single prompt and the daemon refuses to persist it on every
 /// upsert, so offering it here advertised a flag value whose only possible
 /// outcome was a wire error naming no flag. The prompt flow still uses
@@ -118,6 +118,15 @@ impl ActionArg {
 pub enum DurationArg {
     UntilRestart,
     Always,
+}
+
+impl DurationArg {
+    pub fn to_proto(self) -> proto::Duration {
+        match self {
+            DurationArg::UntilRestart => proto::Duration::UntilRestart,
+            DurationArg::Always => proto::Duration::Always,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -200,11 +209,6 @@ pub async fn add(client: &mut Client, args: AddArgs, format: OutputFormat) -> Cl
         }
     }
 
-    let duration = match args.duration {
-        DurationArg::UntilRestart => proto::Duration::UntilRestart,
-        DurationArg::Always => proto::Duration::Always,
-    };
-
     // Require the mapped target explicitly; silently snapshotting an alias
     // would lose the operator's intent when that alias is retargeted.
     let exe = match args.exe.as_deref() {
@@ -273,7 +277,7 @@ pub async fn add(client: &mut Client, args: AddArgs, format: OutputFormat) -> Cl
         name: name.clone(),
         enabled: true,
         action: args.action.to_proto() as i32,
-        duration: duration as i32,
+        duration: args.duration.to_proto() as i32,
         scope: Some(scope),
         created_at_unix_ms: 0,
         hit_count: 0,

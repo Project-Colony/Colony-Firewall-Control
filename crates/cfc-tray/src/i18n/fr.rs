@@ -24,6 +24,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("status_prompt_waiting", "{count} demande en attente"),
     ("status_prompts_waiting", "{count} demandes en attente"),
     (
+        "status_program_blocked",
+        "{count} programme bloqué sans règle",
+    ),
+    (
+        "status_programs_blocked",
+        "{count} programmes bloqués sans règle",
+    ),
+    (
         "hint_socket_missing",
         "démon arrêté ? (systemctl status colony-firewalld)",
     ),
@@ -49,6 +57,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("action_allow_always", "Toujours autoriser"),
     ("action_deny", "Refuser"),
     ("action_block", "Toujours bloquer"),
+    ("action_allow_program", "Autoriser"),
+    ("action_block_program", "Bloquer"),
+    ("action_not_now", "Pas maintenant"),
     ("action_details", "Détails"),
     ("notify_unknown_process", "Un processus inconnu"),
     ("notify_wants_to_connect", "{name} veut se connecter"),
@@ -62,37 +73,62 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          règle.",
     ),
     (
+        "notify_rule_covers_all",
+        "« Autoriser » et « Bloquer » couvrent toutes les destinations jusqu'à la suppression de \
+         la règle.",
+    ),
+    (
+        "notify_block_covers_all",
+        "« Bloquer » couvre toutes les destinations jusqu'à la suppression de la règle.",
+    ),
+    ("notify_waiting", "Connexions en attente : {count}"),
+    (
+        "notify_waiting_processes",
+        "Connexions en attente : {count} ({processes} processus)",
+    ),
+    (
+        "notify_not_now",
+        "« Pas maintenant » le bloque pendant {time} sans redemander.",
+    ),
+    (
+        "notify_not_now_destination",
+        "« Pas maintenant » bloque cette destination pendant {time} sans redemander.",
+    ),
+    (
         "notify_pin_to_binary",
         "Autoriser sera lié à ce binaire (chemin modifiable par un utilisateur)",
     ),
     (
         "notify_no_hash",
-        "Empreinte du binaire indisponible ; aucune autorisation permanente ne peut être \
-         enregistrée",
+        "Contenu du fichier non identifié ; aucune autorisation durable ne peut être enregistrée",
     ),
     (
         "notify_undecided",
         "Une règle peut s'appliquer, mais le programme n'a pas pu être entièrement identifié ; \
          votre réponse s'applique à cette connexion.",
     ),
+    (
+        "notify_undecided_program",
+        "Une règle peut s'appliquer, mais le programme n'a pas pu être entièrement identifié.",
+    ),
     ("notify_verdict_needed", "Colony Firewall : verdict requis"),
     (
         "notify_pending_one",
-        "{count} connexion attend un verdict : ouvrez Colony Firewall",
+        "{count} demande attend un verdict : ouvrez Colony Firewall",
     ),
     (
         "notify_pending_many",
-        "{count} connexions attendent un verdict : ouvrez Colony Firewall",
+        "{count} demandes attendent un verdict : ouvrez Colony Firewall",
     ),
-    ("overflow_title", "Plusieurs connexions sont en attente"),
+    ("overflow_title", "Plusieurs demandes sont en attente"),
     (
         "overflow_one",
-        "{count} autre connexion en attente. Ouvrez Colony Firewall pour y répondre ; sinon, \
+        "{count} autre demande en attente. Ouvrez Colony Firewall pour y répondre ; sinon, \
          le choix par défaut s'applique à son expiration.",
     ),
     (
         "overflow_many",
-        "{count} autres connexions en attente. Ouvrez Colony Firewall pour y répondre ; \
+        "{count} autres demandes en attente. Ouvrez Colony Firewall pour y répondre ; \
          sinon, le choix par défaut s'applique à leur expiration.",
     ),
     // Follow-ups
@@ -114,20 +150,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          ({reason})",
     ),
     (
-        "answered_once_allow",
-        "Autorisé une fois, pas toujours : ce serveur de notifications envoie les clics sur les \
-         boutons à toutes les applications, une règle venant de lui pourrait donc être \
-         falsifiée. Pour toujours autoriser {name}, ajoutez la règle dans Colony Firewall.",
-    ),
-    (
-        "answered_once_block",
-        "Refusé une fois, pas toujours : ce serveur de notifications envoie les clics sur les \
-         boutons à toutes les applications, une règle venant de lui pourrait donc être \
-         falsifiée. Pour toujours bloquer {name}, ajoutez la règle dans Colony Firewall.",
-    ),
-    (
         "verdict_refused",
         "Votre réponse n'a pas été acceptée : {reason}",
+    ),
+    (
+        "verdict_failed",
+        "Le pare-feu n'a pas confirmé votre réponse, qui n'a peut-être pas été appliquée ({error})",
     ),
     (
         "verdict_too_late",

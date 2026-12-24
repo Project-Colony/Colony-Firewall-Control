@@ -1356,10 +1356,17 @@ fn sha256_open_file(mut f: fs::File, max_len: u64) -> Option<String> {
     Some(out)
 }
 
-/// Test fixture helper using the same opened-file hashing as the resolver.
-#[cfg(test)]
+/// The digest of the file now at `path`, by the same hashing as the
+/// resolver's. `None` when it cannot be read or is longer than `max_len`.
+/// Opened without blocking: whoever owns the path may have put a FIFO there.
 pub(crate) fn sha256_file(path: &Path, max_len: u64) -> Option<String> {
-    sha256_open_file(fs::File::open(path).ok()?, max_len)
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    sha256_open_file(file, max_len)
 }
 
 /// Bounded TTL map. `now` is injected so expiry is unit-testable without
@@ -1609,6 +1616,11 @@ mod tests {
         let budget = Instant::now() + Duration::from_secs(2);
         let owner = pid_owning_inode(inode, Some(std::process::id()), budget).unwrap();
         let generation = (owner.pid, owner.starttime);
+        // The memo counts from the start of a read. The first one in a process
+        // fills the caches under it, and on a busy machine that alone can take
+        // longer than the memo lasts.
+        owner.resolve();
+        IDENTITY_MEMO.lock().remove(&generation);
         let first = owner.resolve();
         assert!(first.exe_is_known());
         let (key, _) = IDENTITY_MEMO

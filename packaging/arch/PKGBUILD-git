@@ -18,7 +18,7 @@ pkgdesc="Application-aware outbound firewall for Linux, written in Rust (git ver
 arch=('x86_64')
 url="https://github.com/Project-Colony/Colony-Firewall-Control"
 license=('GPL-3.0-or-later')
-depends=('gcc-libs' 'glibc' 'nftables' 'libxkbcommon' 'wayland' 'hicolor-icon-theme')
+depends=('glibc' 'libgcc' 'nftables' 'libxkbcommon' 'wayland' 'hicolor-icon-theme')
 makedepends=('cargo' 'protobuf' 'pkgconf' 'git')
 # See the note in PKGBUILD: makepkg's global LTO turns the bundled sqlite3.c
 # into GCC bitcode that ld.lld cannot read, and every sqlite3_* symbol comes back

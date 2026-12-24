@@ -6,20 +6,66 @@ Open the GUI:
 colony-firewall
 ```
 
-In the app, `1` to `4` switch tabs. On the Prompts tab, `a` allows the top
-card's connection once and `d` blocks it once. `Shift+A` and `Shift+D` store
-an always-allow or always-block rule; they must be pressed twice within 3
-seconds on the same card (releasing Shift in between is fine), and they work
-only on a prompt that arrived while the window already had focus. For the
-prompt that raised the window, or one you switched back to, use the card's
-button. Held keys do not repeat an answer, and the verdict keys stay
-disarmed for a second after the window takes focus and after any other key
-press, so text typed for another window does not answer a prompt.
+A prompt stands for one program. Connections the program opens while its
+prompt waits are held behind it, up to 64, and the card counts them. The
+buttons on the card:
 
-A rule saved from a prompt's editor is named `user prompt <id>` by the
-daemon, so the name field is read-only there; rename the rule from the Rules
-tab afterwards. The Rules tab shows at most 200 rows (busiest first by
-default) and says how many matched; the search box reaches the rest, and
+| Button | What it does |
+|---|---|
+| Allow this program, Block this program | stores a lasting rule for the program, which also settles the connections that wait |
+| Block for now | refuses everything that waits, then refuses the program without asking for 10 minutes (`[prompts] quiet_secs`) |
+| Customize | opens the rule editor: a destination, a duration (always, 1 hour, until restart), or this connection only |
+
+With the tray running you do not need the app open to answer: each prompt
+appears in a small window in the corner of the screen, with Allow, Block and
+"Not now", which is Block for now. "Details" opens the app. [The prompt
+window](preferences.md#the-prompt-window) has the rest, and how to be asked in
+another way.
+
+The icon beside the program's name, on a card and in the Blocked programs tab,
+comes from the installed application whose menu entry starts that program. A
+program in a home directory, an interpreter such as Python and a program with no
+menu entry all show the same plain symbol instead (see
+[hardening](hardening.md#rule-design-principles)).
+
+"Allow this connection only" takes the place of "Allow this program" when the
+daemon could not identify the content of the program's file, because no
+lasting Allow can be stored then; Customize opens on "This connection only" for
+the same reason. An answer for one connection covers that process and that
+destination; the program's other connections are asked about next. When the
+daemon cannot tell which program asks, the prompt and "Block for now" are about
+one destination, and Customize opens on a rule for its address and port.
+
+A prompt nobody answers in time ends in a refusal under every profile, and the
+program is then refused without a new prompt for a minute, or for the whole 10
+minutes when its next prompt goes unanswered too. The Blocked programs tab
+lists the programs refused without a rule, and its Allow and Block buttons
+store one; see [A program is refused without a
+prompt](troubleshooting.md#a-program-is-refused-without-a-prompt).
+
+`1` to `4` switch tabs, and `5` opens Blocked programs. On the Prompts tab,
+`a` allows the connection shown on the top card once and `d` blocks it once.
+`Shift+A` and `Shift+D` store an always-allow or always-block rule for the
+program; they must be pressed twice within 3 seconds on the same card
+(releasing Shift in between is fine), and they work only on a prompt that
+arrived while the window already had focus. For the prompt that raised the
+window, or one you switched back to, use the card's button. Held keys do not
+repeat an answer, and the verdict keys stay disarmed for a second after the
+window takes focus and after any other key press, so text typed for another
+window does not answer a prompt. The buttons of a card that has just appeared
+wait a second as well. So do all the buttons of the cards and of the Blocked
+programs tab when they may have moved: a card or a listed program went away, or
+a line of the status log or a banner came or went. The form that Customize
+opens ignores Save and Enter for its first second.
+
+The Customize form shows the connection of the card and the time left to
+answer. It starts with a rule for the program on that port, whatever the
+address; "Use the address shown" limits the rule to the address of that
+connection. The daemon names a rule saved there `user prompt <id>`, so the form
+has no name field; rename the rule from the Rules tab afterwards.
+
+The Rules tab shows at most 200 rows (busiest first by default) and says how
+many matched; the search box reaches the rest, and
 `cfc rules list` lists them all. The editor will not change the program of a
 rule pinned to a sha256: add a new rule (`cfc rules add --exe ... --pin-hash`,
 or the app) and delete the old one. A stored protocol or action the editor
@@ -34,8 +80,14 @@ Or drive everything from the CLI:
 cfc status
 
 # Answer prompts from this terminal - no GUI needed.
-# a=allow d=deny r=reject s=skip q=quit, then duration and scope.
+# a=allow d=deny r=reject b=block for now s=skip q=quit. After a, d or r:
+# a duration, then a scope.
 sudo cfc prompts
+
+# Programs refused without a rule, and a rule for one of them
+cfc blocked
+sudo cfc blocked allow 1f0a5c7e
+sudo cfc blocked block 9b31 --for 2h
 
 # Add a rule from the command line (changes need sudo; reading does not)
 sudo cfc rules add --action allow --exe /usr/bin/curl --dst-port 443 --name curl-https
@@ -73,7 +125,7 @@ or a daemon connection, so it also works over SSH or in a script.
 
 ## Who can change what
 
-| who | read status, rules, logs, live view, prompts | answer prompts, add/edit/delete rules | pause, resume, import rules, Allow rules that name no program |
+| who | read status, rules, logs, live view, prompts, blocked programs | answer prompts, settle blocked programs, add/edit/delete rules | pause, resume, import rules, Allow rules that name no program |
 |---|---|---|---|
 | root (`sudo cfc`) | yes | yes | yes |
 | the installed Colony Firewall app and tray, run by a `colony-firewall` group member | yes | yes | after an administrator password (polkit; asked for every pause, resume and Allow that names no program); neither imports rules (use `sudo cfc rules import`) |
@@ -114,7 +166,7 @@ parsing stderr:
 | 0    | success                                                  |
 | 1    | runtime or RPC error                                     |
 | 2    | usage error (bad flags or arguments)                     |
-| 3    | not found (no rule matches that id, prefix or name)      |
+| 3    | not found (no rule or blocked program matches)           |
 | 4    | daemon unreachable (not running, stale socket, no access)|
 
 Shell completions and man pages are generated by the binary itself, so

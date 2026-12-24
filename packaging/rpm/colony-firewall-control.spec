@@ -30,6 +30,8 @@ BuildRequires:  pkgconf
 BuildRequires:  gcc
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  selinux-policy-devel
+# %check runs the event loop of the prompt window, which dlopen's it.
+BuildRequires:  libwayland-client
 
 # nft(8) is required by colony-firewall-nft.service and by the uninstall
 # cleanup. Everything else the daemon needs it speaks itself: the nfq crate
@@ -44,7 +46,7 @@ Requires(postun): systemd
 # The GUI dlopen's these; the daemon, CLI and tray do not need them, which is
 # why they are weak. A headless server installs none of them.
 Recommends:     libxkbcommon
-Recommends:     wayland
+Recommends:     libwayland-client
 Suggests:       libnotify
 # The app and tray ask for an administrator password through polkit before
 # they pause, resume or import rules; without it only sudo cfc can.

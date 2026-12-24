@@ -1,4 +1,5 @@
 use super::*;
+use crate::question::{PromptOutcome, RouterMessage};
 use crate::stats::TablePresence;
 
 #[tokio::test]
@@ -119,19 +120,35 @@ fn service(require_group: bool) -> FirewallService {
 }
 
 fn service_with(require_group: bool, polkit: PolkitCheck) -> FirewallService {
+    let (svc, verdicts) = service_parts(require_group, polkit);
+    // Outcomes are not asserted here; keep the receiver alive.
+    std::mem::forget(verdicts);
+    svc
+}
+
+/// A service and the packet worker's end of its channel.
+fn service_and_worker(
+    polkit: PolkitCheck,
+) -> (FirewallService, std::sync::mpsc::Receiver<RouterMessage>) {
+    service_parts(true, polkit)
+}
+
+fn service_parts(
+    require_group: bool,
+    polkit: PolkitCheck,
+) -> (FirewallService, std::sync::mpsc::Receiver<RouterMessage>) {
     let store = RuleStore::open_in_memory().unwrap();
     let policy: SharedPolicy = Arc::new(parking_lot::RwLock::new(crate::config::DefaultPolicy {
         no_ui_action: cfc_core::Action::Deny,
         timeout_action: cfc_core::Action::Deny,
         inbound_action: cfc_core::Action::Deny,
         prompt_timeout_secs: 3600,
+        quiet_secs: 600,
     }));
     let engine = Engine::new(store.snapshot().unwrap(), policy.clone());
     let stats = Stats::new();
     let (verdict_tx, verdicts) = std::sync::mpsc::channel();
-    // Verdicts are not asserted here; keep the receiver alive.
-    std::mem::forget(verdicts);
-    FirewallService {
+    let svc = FirewallService {
         router: PromptRouter::new(policy.clone(), stats.clone(), verdict_tx),
         engine,
         store,
@@ -160,7 +177,8 @@ fn service_with(require_group: bool, polkit: PolkitCheck) -> FirewallService {
         resume_at_ms: Arc::new(AtomicI64::new(0)),
         pause_default_secs: 600,
         dry_run: true,
-    }
+    };
+    (svc, verdicts)
 }
 
 // -- resource caps -------------------------------------------------------
@@ -582,10 +600,13 @@ async fn queued_prompt(svc: &FirewallService) -> crate::prompts::PromptSubscript
 /// Like [`pending_prompt`], about a program at an unconfirmed path, so a
 /// persisted Allow for it must be bound to the image's digest.
 async fn hash_bound_prompt(svc: &FirewallService) -> crate::prompts::PromptSubscription {
-    let mut req = prompt_request(5, Some(1000));
-    req.process.exe = "/home/u/.local/bin/tool".into();
-    req.process.sha256 = Some("ab".repeat(32));
-    let ui = queue(svc, req).await;
+    let process = cfc_core::Process {
+        uid: Some(1000),
+        exe: "/home/u/.local/bin/tool".into(),
+        sha256: Some("ab".repeat(32)),
+        ..cfc_core::Process::unknown(4321)
+    };
+    let ui = queue(svc, prompt_about(5, process)).await;
     svc.audience.record(5, 1000);
     ui
 }
@@ -602,22 +623,22 @@ async fn queue(svc: &FirewallService, req: PromptRequest) -> crate::prompts::Pro
 }
 
 fn prompt_request(prompt_id: u64, uid: Option<u32>) -> PromptRequest {
-    use std::net::{IpAddr, Ipv4Addr};
     let mut process = cfc_core::Process::unknown(4321);
     process.uid = uid;
-    PromptRequest {
-        prompt_id,
-        connection: cfc_core::Connection::new(
-            cfc_core::Protocol::Tcp,
-            cfc_core::Direction::Outbound,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            40000,
-            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-            443,
-        ),
-        process,
-        undecided: None,
-    }
+    prompt_about(prompt_id, process)
+}
+
+fn prompt_about(prompt_id: u64, process: cfc_core::Process) -> PromptRequest {
+    use std::net::{IpAddr, Ipv4Addr};
+    let connection = cfc_core::Connection::new(
+        cfc_core::Protocol::Tcp,
+        cfc_core::Direction::Outbound,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        40000,
+        IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+        443,
+    );
+    PromptRequest::new(prompt_id, connection, process, None)
 }
 
 #[tokio::test]
@@ -625,7 +646,7 @@ async fn a_late_answering_subscriber_is_shown_pending_prompts_and_may_answer() {
     // The tray holds prompt 5; the GUI it opens subscribes afterwards.
     let svc = service(true);
     let mut tray = queued_prompt(&svc).await;
-    let original = tray.recv().await.unwrap();
+    let original = tray.recv().await.unwrap().event;
     let official = peer(1000, GROUP_GID, OFFICIAL_PID);
     let mut gui = svc
         .stream_prompts(request(SubscribeRequest::default(), official))
@@ -761,6 +782,8 @@ fn answer(peer: PeerId) -> Request<VerdictRequest> {
             action: cfc_proto::v1::Action::Allow as i32,
             duration: cfc_proto::v1::Duration::Once as i32,
             persist_scope: None,
+            duration_seconds: 0,
+            keep_quiet: false,
         },
         peer,
     )
@@ -1034,7 +1057,6 @@ async fn an_applied_answer_is_logged_even_when_its_rule_is_refused() {
 
 #[tokio::test]
 async fn an_upgraded_client_stops_counting_as_a_ui_at_its_next_prompt() {
-    use std::net::{IpAddr, Ipv4Addr};
     let svc = service(true);
     let mut stream = svc
         .stream_prompts(request(
@@ -1048,23 +1070,7 @@ async fn an_upgraded_client_stops_counting_as_a_ui_at_its_next_prompt() {
 
     let (tx, rx) = mpsc::channel(1);
     tokio::spawn(crate::prompts::run_router_task(rx, svc.router.clone()));
-    let mut process = cfc_core::Process::unknown(4321);
-    process.uid = Some(1000);
-    tx.send(PromptRequest {
-        prompt_id: 9,
-        connection: cfc_core::Connection::new(
-            cfc_core::Protocol::Tcp,
-            cfc_core::Direction::Outbound,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            40000,
-            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-            443,
-        ),
-        process,
-        undecided: None,
-    })
-    .await
-    .unwrap();
+    tx.send(prompt_request(9, Some(1000))).await.unwrap();
 
     let status = stream.next().await.unwrap().unwrap_err();
     assert_eq!(status.code(), tonic::Code::PermissionDenied);
@@ -1766,4 +1772,812 @@ fn recording_the_same_peer_twice_does_not_grow_the_queue() {
     let g = a.inner.lock();
     assert_eq!(g.order.len(), 1);
     assert_eq!(g.by_prompt.len(), 1);
+}
+
+// -- one question per program -------------------------------------------
+
+const OFFICIAL: PeerId = PeerId {
+    uid: 1000,
+    gid: GROUP_GID,
+    pid: Some(OFFICIAL_PID),
+    starttime: None,
+    sock_ino: None,
+};
+const ROOT: PeerId = PeerId {
+    uid: 0,
+    gid: 0,
+    pid: Some(1),
+    ..OFFICIAL
+};
+
+fn user(action: cfc_core::Action) -> cfc_core::Verdict {
+    cfc_core::Verdict {
+        action,
+        source: cfc_core::VerdictSource::UserPrompt,
+    }
+}
+
+/// The next outcome the packet worker is sent, waiting for it.
+async fn next_outcome(worker: &std::sync::mpsc::Receiver<RouterMessage>) -> PromptOutcome {
+    for _ in 0..5000 {
+        match worker.try_recv() {
+            Ok(RouterMessage::Outcome { outcome, .. }) => return outcome,
+            Ok(other) => panic!("not an outcome: {other:?}"),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the worker was told nothing");
+}
+
+/// Keeps every rule write waiting until the returned sender is dropped, as a
+/// stuck disk would.
+fn stall_rule_writes(svc: &FirewallService) -> std::sync::mpsc::Sender<()> {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (tell, locked) = std::sync::mpsc::channel();
+    let engine = svc.engine.clone();
+    std::thread::spawn(move || {
+        let _lock = engine.lock_mutations();
+        tell.send(()).unwrap();
+        let _ = released.recv();
+    });
+    locked.recv().unwrap();
+    release
+}
+
+/// "Block" or "Allow" from prompt 5, with a rule for port 443 and curl.
+fn with_rule(action: cfc_proto::v1::Action, who: PeerId) -> Request<VerdictRequest> {
+    let mut req = persist(who, allow_pb(Some(&"ab".repeat(32)), true).scope.unwrap());
+    req.get_mut().action = action as i32;
+    req
+}
+
+async fn open_stream(
+    svc: &FirewallService,
+    who: PeerId,
+    updates: bool,
+) -> tokio_stream::wrappers::ReceiverStream<Result<PromptEvent, Status>> {
+    let options = SubscribeRequest {
+        updates,
+        unattended: false,
+    };
+    svc.stream_prompts(request(options, who))
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+/// The next event of a stream, or `None` once it has been silent for a while.
+async fn next_event(
+    stream: &mut tokio_stream::wrappers::ReceiverStream<Result<PromptEvent, Status>>,
+) -> Option<PromptEvent> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+        .await
+        .ok()?
+        .map(|event| event.unwrap())
+}
+
+#[tokio::test]
+async fn a_stored_rule_judges_everything_and_a_failed_one_does_not() {
+    use cfc_proto::v1::Action::{Allow, Deny};
+    // The rule is written before the packets are released.
+    for (action, core) in [
+        (Allow, cfc_core::Action::Allow),
+        (Deny, cfc_core::Action::Deny),
+    ] {
+        let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+        let _ui = pending_prompt(&svc).await;
+        let engine = svc.engine.clone();
+        let reply = svc.submit_verdict(with_rule(action, OFFICIAL)).await;
+        let reply = reply.unwrap().into_inner();
+        assert!(reply.accepted && !reply.persisted_rule_id.is_empty());
+        assert_eq!(engine.rule_count(), 1);
+        assert_eq!(
+            next_outcome(&worker).await,
+            PromptOutcome::Rejudge {
+                shown: Some(user(core))
+            }
+        );
+        assert!(worker.try_recv().is_err(), "one outcome");
+    }
+
+    // A scope no rule may have. An Allow then covers the shown connection
+    // only; a refusal covers everything that waits.
+    let unscoped = |action: cfc_proto::v1::Action| {
+        let mut req = persist(OFFICIAL, cfc_proto::v1::RuleScope::default());
+        req.get_mut().action = action as i32;
+        req
+    };
+    for (action, expected) in [
+        (
+            Allow,
+            PromptOutcome::ReleaseShown(user(cfc_core::Action::Allow)),
+        ),
+        (
+            Deny,
+            PromptOutcome::RefuseAll {
+                verdict: user(cfc_core::Action::Deny),
+                quiet: false,
+            },
+        ),
+    ] {
+        let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+        let _ui = pending_prompt(&svc).await;
+        let reply = svc.submit_verdict(unscoped(action)).await.unwrap();
+        assert!(!reply.into_inner().persist_error.is_empty());
+        assert_eq!(next_outcome(&worker).await, expected);
+        assert_eq!(svc.engine.rule_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn block_for_now_refuses_all_and_never_goes_with_an_allow() {
+    let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+    let _ui = pending_prompt(&svc).await;
+    let mut req = answer(OFFICIAL);
+    req.get_mut().keep_quiet = true;
+    let status = svc.submit_verdict(req).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(svc.stats.prompts_pending(), 1, "still open");
+    assert!(worker.try_recv().is_err());
+
+    let mut req = answer(OFFICIAL);
+    req.get_mut().keep_quiet = true;
+    req.get_mut().action = cfc_proto::v1::Action::Reject as i32;
+    assert!(svc.submit_verdict(req).await.unwrap().into_inner().accepted);
+    assert_eq!(
+        next_outcome(&worker).await,
+        PromptOutcome::RefuseAll {
+            verdict: user(cfc_core::Action::Reject),
+            quiet: true
+        }
+    );
+}
+
+/// A rule for one port says nothing about the others, and the user asked for
+/// all of them to be quiet.
+#[tokio::test]
+async fn block_for_now_holds_when_the_answer_stores_a_rule_too() {
+    let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+    let _ui = pending_prompt(&svc).await;
+    let mut req = with_rule(cfc_proto::v1::Action::Deny, OFFICIAL);
+    req.get_mut().keep_quiet = true;
+    let reply = svc.submit_verdict(req).await.unwrap().into_inner();
+    assert!(!reply.persisted_rule_id.is_empty());
+    assert_eq!(svc.engine.rule_count(), 1);
+    assert_eq!(
+        next_outcome(&worker).await,
+        PromptOutcome::RefuseAll {
+            verdict: user(cfc_core::Action::Deny),
+            quiet: true
+        }
+    );
+}
+
+#[tokio::test]
+async fn an_answer_may_ask_for_an_exact_lifetime() {
+    use cfc_proto::v1::Duration::{Always, Seconds};
+    let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+    let _ui = pending_prompt(&svc).await;
+    let timed = |duration: cfc_proto::v1::Duration, seconds| {
+        let mut req = with_rule(cfc_proto::v1::Action::Allow, OFFICIAL);
+        req.get_mut().duration = duration as i32;
+        req.get_mut().duration_seconds = seconds;
+        req
+    };
+    for (duration, seconds) in [(Seconds, 0), (Seconds, 86_400 * 30 + 1), (Always, 60)] {
+        let status = svc
+            .submit_verdict(timed(duration, seconds))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{seconds}");
+    }
+    assert!(worker.try_recv().is_err(), "nothing was answered");
+    let reply = svc.submit_verdict(timed(Seconds, 3600)).await.unwrap();
+    assert!(reply.into_inner().persist_error.is_empty());
+    assert_eq!(
+        svc.engine.snapshot().rules[0].duration,
+        cfc_core::Duration::Seconds(3600)
+    );
+}
+
+#[tokio::test]
+async fn a_client_that_hangs_up_during_the_write_changes_nothing() {
+    use std::future::Future as _;
+    let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+    let _ui = pending_prompt(&svc).await;
+    let stalled = stall_rule_writes(&svc);
+    let mut call = Box::pin(svc.submit_verdict(with_rule(cfc_proto::v1::Action::Allow, OFFICIAL)));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    while svc.router.open_events().len() == 1 {
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        tokio::task::yield_now().await;
+    }
+    drop(call); // the client hung up
+    assert!(
+        worker.try_recv().is_err(),
+        "nothing released before the rule"
+    );
+    assert!(svc.router.is_pending(5), "and the question is not over");
+    drop(stalled);
+    assert_eq!(
+        next_outcome(&worker).await,
+        PromptOutcome::Rejudge {
+            shown: Some(user(cfc_core::Action::Allow))
+        }
+    );
+    assert_eq!(svc.engine.rule_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_rule_write_is_given_up_and_never_lands_later() {
+    let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+    let _ui = pending_prompt(&svc).await;
+    let stalled = stall_rule_writes(&svc);
+    let call = tokio::spawn({
+        let svc = svc.clone();
+        async move {
+            svc.submit_verdict(with_rule(cfc_proto::v1::Action::Deny, OFFICIAL))
+                .await
+        }
+    });
+    // Claimed, then stuck in the write: the caller's check runs on another
+    // thread, so wait for it in real time.
+    while !svc.router.open_events().is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!call.is_finished());
+    // Nobody else can answer meanwhile.
+    let second = svc.submit_verdict(answer(ROOT)).await.unwrap();
+    assert!(!second.into_inner().accepted);
+
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    let reply = call.await.unwrap().unwrap().into_inner();
+    assert!(reply.accepted);
+    assert!(
+        reply.persist_error.contains("within 10 seconds"),
+        "{}",
+        reply.persist_error
+    );
+    assert_eq!(
+        next_outcome(&worker).await,
+        PromptOutcome::RefuseAll {
+            verdict: user(cfc_core::Action::Deny),
+            quiet: false
+        }
+    );
+    drop(stalled);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(
+        svc.engine.rule_count(),
+        0,
+        "the user was told there is none"
+    );
+    assert_eq!(svc.store.snapshot().unwrap().rules.len(), 0);
+}
+
+fn polkit_takes_a_minute(
+    _: PeerId,
+    _: &'static str,
+) -> futures::future::BoxFuture<'static, Result<(), String>> {
+    Box::pin(async {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        Ok(())
+    })
+}
+
+/// An Allow for every program waits on a password. The connection on screen
+/// does not, and the others are not left waiting longer than a prompt lasts.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_needs_a_password_releases_the_shown_connection_first() {
+    let allow = user(cfc_core::Action::Allow);
+    let rejudged = PromptOutcome::Rejudge { shown: None };
+    let refused = PromptOutcome::RefuseAll {
+        verdict: cfc_core::Verdict::from_policy(cfc_core::Action::Deny),
+        quiet: false,
+    };
+    for (polkit, timeout_secs, stored, then) in [
+        (polkit_allows as PolkitCheck, 3600, 1, vec![rejudged]),
+        (polkit_denies, 3600, 0, vec![rejudged]),
+        (polkit_takes_a_minute, 3600, 1, vec![rejudged]),
+        // The second is ignored by the worker, which is done with the prompt.
+        (polkit_takes_a_minute, 30, 1, vec![refused, rejudged]),
+    ] {
+        let (svc, worker) = service_and_worker(polkit);
+        svc.policy.write().prompt_timeout_secs = timeout_secs;
+        let _ui = pending_prompt(&svc).await;
+        let every_program = allow_pb(None, true).scope.unwrap();
+        svc.submit_verdict(persist(OFFICIAL, every_program))
+            .await
+            .unwrap();
+        assert_eq!(svc.engine.rule_count(), stored);
+        assert_eq!(
+            next_outcome(&worker).await,
+            PromptOutcome::AnswerShown(allow)
+        );
+        for outcome in then {
+            assert_eq!(next_outcome(&worker).await, outcome);
+        }
+        assert!(worker.try_recv().is_err());
+        assert_eq!(svc.stats.prompts_pending(), 0);
+    }
+}
+
+#[tokio::test]
+async fn an_answer_task_that_dies_refuses_what_waits() {
+    // This stub panics when it is asked.
+    let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+    let _ui = pending_prompt(&svc).await;
+    let every_program = allow_pb(None, true).scope.unwrap();
+    let status = svc
+        .submit_verdict(persist(OFFICIAL, every_program))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert!(matches!(
+        next_outcome(&worker).await,
+        PromptOutcome::AnswerShown(_)
+    ));
+    assert!(matches!(
+        next_outcome(&worker).await,
+        PromptOutcome::RefuseAll { verdict, .. } if verdict.action == cfc_core::Action::Deny
+    ));
+    assert_eq!(svc.engine.rule_count(), 0);
+    assert_eq!(svc.stats.prompts_pending(), 0);
+}
+
+// -- what a subscriber sees ---------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn only_a_client_that_asks_for_updates_gets_them() {
+    let svc = service(true);
+    let mut old = open_stream(&svc, OFFICIAL, false).await;
+    let mut new = open_stream(&svc, OFFICIAL, true).await;
+    let mut root = open_stream(&svc, ROOT, true).await;
+    let mut stranger = open_stream(
+        &svc,
+        PeerId {
+            uid: 1001,
+            ..OFFICIAL
+        },
+        true,
+    )
+    .await;
+    let mut watcher = open_stream(&svc, peer(1000, GROUP_GID, 5), true).await;
+
+    let req = prompt_request(5, Some(1000));
+    let (waiting, conn, process) = (
+        req.waiting.clone(),
+        req.connection.clone(),
+        req.process.clone(),
+    );
+    let _ui = queue(&svc, req).await;
+    waiting.join(&conn, &process);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(
+        svc.submit_verdict(answer(OFFICIAL))
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted
+    );
+
+    for stream in [&mut new, &mut root, &mut watcher] {
+        let open = next_event(stream).await.unwrap();
+        assert_eq!((open.state(), open.revision), (PromptState::Open, 1));
+        let update = next_event(stream).await.unwrap();
+        assert_eq!((update.state(), update.revision), (PromptState::Updated, 2));
+        assert_eq!(update.waiting_connections, 2);
+        assert_eq!(next_event(stream).await.unwrap(), resolved_event(5, 3));
+        assert!(next_event(stream).await.is_none());
+    }
+    assert_eq!(next_event(&mut old).await.unwrap().prompt_id, "5");
+    assert!(next_event(&mut old).await.is_none(), "one event a prompt");
+    assert!(next_event(&mut stranger).await.is_none(), "not theirs");
+}
+
+/// Opens these prompts about uid 1000's process, which needs a subscriber.
+async fn ask(svc: &FirewallService, ids: std::ops::RangeInclusive<u64>) {
+    let (tx, rx) = mpsc::channel(16);
+    tokio::spawn(crate::prompts::run_router_task(rx, svc.router.clone()));
+    let last = *ids.end();
+    for id in ids {
+        tx.send(prompt_request(id, Some(1000))).await.unwrap();
+    }
+    while !svc.router.is_pending(last) {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The end of a prompt can be lost to a lag like anything else. A client that
+/// catches up ends with exactly the open prompts on screen.
+#[tokio::test]
+async fn a_lagging_stream_catches_up_without_a_stale_card() {
+    let svc = service(true);
+    let mut stream = open_stream(&svc, OFFICIAL, true).await;
+    let mut on_screen = HashMap::new();
+    ask(&svc, 1..=20).await;
+    for _ in 0..20 {
+        let event = next_event(&mut stream).await.unwrap();
+        on_screen.insert(event.prompt_id, event.revision);
+    }
+    // Nobody reads any more. These fill the client's queue, so the stream
+    // task stands still; ten prompts on screen end; and enough new ones push
+    // those ten events out of the broadcast.
+    ask(&svc, 21..=120).await;
+    for id in 1..=10 {
+        let deny = user(cfc_core::Action::Deny);
+        assert!(svc.router.submit(&id.to_string(), deny).is_some());
+    }
+    ask(&svc, 121..=800).await;
+
+    let mut over = HashSet::new();
+    while on_screen.len() != 790 {
+        let event = next_event(&mut stream).await.expect("it catches up");
+        let id = event.prompt_id.clone();
+        assert!(!over.contains(&id), "{id} came back");
+        match event.state() {
+            PromptState::Resolved => {
+                assert!(on_screen.remove(&id).is_some(), "{id} was never shown");
+                over.insert(id);
+            }
+            _ => {
+                let before = on_screen.insert(id.clone(), event.revision);
+                assert!(before.is_none_or(|r| r < event.revision), "{id} twice");
+            }
+        }
+    }
+    let open = svc.router.open_events().into_iter();
+    let open: HashSet<_> = open.map(|e| e.event.prompt_id).collect();
+    assert_eq!(on_screen.into_keys().collect::<HashSet<_>>(), open);
+}
+
+/// A long session reaches [`SHOWN_PRUNE_AT`] while the ends of prompts on
+/// screen are queued behind the prompt that sets off the clean-up.
+#[tokio::test]
+async fn forgetting_old_prompts_keeps_those_whose_end_is_still_queued() {
+    let svc = service(true);
+    let mut stream = open_stream(&svc, OFFICIAL, true).await;
+    let answer = |id: u64| {
+        let deny = user(cfc_core::Action::Deny);
+        assert!(svc.router.submit(&id.to_string(), deny).is_some());
+    };
+    let past = SHOWN_PRUNE_AT as u64 - 150;
+    for id in 1..=past {
+        ask(&svc, id..=id).await;
+        answer(id);
+        for state in [PromptState::Open, PromptState::Resolved] {
+            assert_eq!(next_event(&mut stream).await.unwrap().state(), state);
+        }
+    }
+    let on_screen = past + 1..=past + 50;
+    ask(&svc, on_screen.clone()).await;
+    for _ in on_screen.clone() {
+        next_event(&mut stream).await.unwrap();
+    }
+    // The client stops reading, so these wait in the feed, and the ends of
+    // the fifty after them.
+    ask(&svc, past + 51..=past + 250).await;
+    on_screen.clone().for_each(answer);
+
+    let mut ended = Vec::new();
+    for _ in 0..250 {
+        let event = next_event(&mut stream).await.expect("200 opens, 50 ends");
+        if event.state() == PromptState::Resolved {
+            ended.push(event.prompt_id.parse::<u64>().unwrap());
+        }
+    }
+    assert_eq!(ended, on_screen.collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_after_the_timeout_asks_again_and_authorizes_nothing() {
+    let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+    svc.policy.write().prompt_timeout_secs = 1;
+    let _ui = pending_prompt(&svc).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(matches!(
+        next_outcome(&worker).await,
+        PromptOutcome::TimedOut(_)
+    ));
+    // Another user cannot even say that much.
+    let stranger = PeerId {
+        uid: 1001,
+        ..OFFICIAL
+    };
+    let status = svc.submit_verdict(answer(stranger)).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    assert!(worker.try_recv().is_err());
+    let reply = svc
+        .submit_verdict(with_rule(cfc_proto::v1::Action::Allow, OFFICIAL))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!reply.accepted);
+    assert_eq!(svc.engine.rule_count(), 0);
+    assert!(matches!(
+        worker.try_recv(),
+        Ok(RouterMessage::AnsweredLate(_))
+    ));
+}
+
+// -- blocked programs ---------------------------------------------------
+
+/// Files one refusal of `process`, bound the way `binding` says.
+fn block(svc: &FirewallService, process: cfc_core::Process, sealed_then: bool) -> String {
+    let uid = process.uid;
+    let conn = crate::blocked::tests::connection(1, 1);
+    let mut refused = crate::blocked::tests::refused(process.clone(), conn.clone());
+    if sealed_then {
+        // As `FlowKey::for_flow` keyed it while the path was root-sealed.
+        let program = crate::question::ProgramKey {
+            uid,
+            origin: crate::question::Origin::Image {
+                path: process.exe.clone(),
+                sha256: process.sha256.clone(),
+            },
+        };
+        refused = crate::blocked::Refused::new(
+            program,
+            process.clone(),
+            conn,
+            cfc_proto::v1::BlockedReason::ForNow,
+            i64::MAX,
+        );
+    }
+    let binding = crate::prompts::PromptBinding {
+        exe: Some(process.exe.clone()),
+        hash_expected: !sealed_then,
+        sha256: process.sha256.clone().filter(|_| !sealed_then),
+    };
+    svc.router.blocked().file_with(refused, binding);
+    let listed = svc
+        .router
+        .blocked()
+        .list(Viewer::Uid(uid.unwrap()), &svc.engine);
+    listed
+        .into_iter()
+        .find(|e| e.process.as_ref().unwrap().exe == process.exe.to_str().unwrap())
+        .expect("listed")
+        .id
+}
+
+async fn decide(
+    svc: &FirewallService,
+    who: PeerId,
+    id: &str,
+    action: cfc_proto::v1::Action,
+) -> Result<DecideBlockedProgramResponse, Status> {
+    let req = DecideBlockedProgramRequest {
+        id: id.into(),
+        action: action as i32,
+        duration: cfc_proto::v1::Duration::Always as i32,
+        duration_seconds: 0,
+    };
+    svc.decide_blocked_program(request(req, who))
+        .await
+        .map(Response::into_inner)
+}
+
+/// A file of the test's own, which anyone but root may change.
+fn own_program(dir: &tempfile::TempDir, digest: Option<&str>) -> cfc_core::Process {
+    let exe = dir.path().join("tool");
+    std::fs::write(&exe, b"image").unwrap();
+    cfc_core::Process {
+        uid: Some(1000),
+        sha256: match digest {
+            Some("its own") => {
+                crate::process_resolve::sha256_file(&exe, cfc_core::rule::SHA256_MAX_LEN)
+            }
+            other => other.map(str::to_string),
+        },
+        exe,
+        exe_confirmed: true,
+        started_at: chrono::DateTime::from_timestamp(1_700_000_000, 0),
+        ..cfc_core::Process::unknown(77)
+    }
+}
+
+#[tokio::test]
+async fn blocked_programs_are_listed_counted_and_settled_by_their_owner_only() {
+    use crate::blocked::tests::tool;
+    use cfc_proto::v1::Action::{Allow, Deny};
+    let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+    let mine = block(&svc, tool(1000, 1), false);
+    let theirs = block(&svc, tool(1001, 2), false);
+    let blocked = |who: PeerId| {
+        let svc = svc.clone();
+        async move {
+            let list = svc
+                .list_blocked_programs(request(ListBlockedProgramsRequest {}, who))
+                .await
+                .unwrap()
+                .into_inner()
+                .programs;
+            let status = svc.get_status(request(StatusRequest {}, who)).await;
+            let status = status.unwrap().into_inner();
+            assert_eq!(status.blocked_programs, list.len() as u64);
+            assert!(status.groups_prompts);
+            assert_eq!(status.quiet_seconds, 600);
+            list.into_iter().map(|e| e.id).collect::<HashSet<_>>()
+        }
+    };
+    assert_eq!(blocked(OFFICIAL).await, HashSet::from([mine.clone()]));
+    assert_eq!(
+        blocked(ROOT).await,
+        HashSet::from([mine.clone(), theirs.clone()])
+    );
+
+    // Another user's id reads exactly like one that never existed.
+    let foreign = decide(&svc, OFFICIAL, &theirs, Allow).await.unwrap_err();
+    let unknown = uuid::Uuid::new_v4().to_string();
+    for id in [unknown.as_str(), "", "not an id"] {
+        let status = decide(&svc, OFFICIAL, id, Allow).await.unwrap_err();
+        assert_eq!(status.code(), foreign.code());
+        assert_eq!(status.message(), foreign.message());
+    }
+    // Reading is open; settling needs the app, the tray or root.
+    let read_only = peer(1000, GROUP_GID, 5);
+    let status = decide(&svc, read_only, &mine, Deny).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    assert_eq!(blocked(read_only).await.len(), 1);
+    assert_eq!(svc.engine.rule_count(), 0);
+    assert!(worker.try_recv().is_err());
+
+    let reply = decide(&svc, OFFICIAL, &mine, Allow).await.unwrap();
+    let rules = svc.engine.snapshot().rules;
+    assert_eq!(rules.len(), 1);
+    assert_eq!(reply.rule_id, rules[0].id.to_string());
+    assert!(reply.note.contains("sha256"), "{}", reply.note);
+    assert_eq!(rules[0].scope.exe_path, Some("/home/u/bin/1".into()));
+    assert_eq!(rules[0].scope.exe_sha256, Some("ab".repeat(32)));
+    assert!(matches!(worker.try_recv(), Ok(RouterMessage::LiftQuiet(_))));
+    assert!(blocked(OFFICIAL).await.is_empty(), "settled");
+    decide(&svc, OFFICIAL, &mine, Allow).await.unwrap_err();
+
+    // Root settles anyone's.
+    decide(&svc, ROOT, &theirs, Deny).await.unwrap();
+    assert_eq!(svc.engine.rule_count(), 2);
+}
+
+/// A click on a row that a rule has settled since it was drawn. An Allow is
+/// pinned to a digest, so it would win over the newer Deny for the path.
+#[tokio::test]
+async fn a_program_a_rule_has_decided_is_no_longer_there_to_decide() {
+    use cfc_proto::v1::Action::Allow;
+    let deny = || {
+        let mut scope = cfc_core::RuleScope::any();
+        scope.exe_path = Some("/home/u/bin/1".into());
+        cfc_core::Rule::new("block it", cfc_core::Action::Deny, scope)
+    };
+    let gone = |status: Status| {
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+    };
+    let svc = service(true);
+    let id = block(&svc, crate::blocked::tests::tool(1000, 1), false);
+    svc.engine.upsert_rule(deny());
+    gone(decide(&svc, OFFICIAL, &id, Allow).await.unwrap_err());
+    assert_eq!(svc.engine.rule_count(), 1);
+
+    // The Deny arrives while the Allow is being judged and written.
+    let svc = service(true);
+    let id = block(&svc, crate::blocked::tests::tool(1000, 1), false);
+    let stalled = stall_rule_writes(&svc);
+    let call = tokio::spawn({
+        let svc = svc.clone();
+        async move { decide(&svc, OFFICIAL, &id, Allow).await }
+    });
+    while svc.router.blocked().count(Viewer::All, &svc.engine) > 0 {
+        tokio::task::yield_now().await;
+    }
+    svc.engine.upsert_rule(deny());
+    drop(stalled);
+    gone(call.await.unwrap().unwrap_err());
+    assert_eq!(svc.engine.rule_count(), 1);
+    assert_eq!(svc.store.snapshot().unwrap().rules.len(), 0);
+}
+
+/// The program asked again before its row was clicked. The rule settles the
+/// question too, instead of leaving its connections to the timeout.
+#[tokio::test]
+async fn deciding_a_blocked_program_ends_its_open_question() {
+    let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+    let program = crate::blocked::tests::tool(1000, 1);
+    let id = block(&svc, program.clone(), false);
+    let mut stream = open_stream(&svc, OFFICIAL, true).await;
+    let _ui = queue(&svc, prompt_about(5, program)).await;
+    decide(&svc, OFFICIAL, &id, cfc_proto::v1::Action::Allow)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_outcome(&worker).await,
+        PromptOutcome::Rejudge { shown: None }
+    );
+    assert!(matches!(worker.try_recv(), Ok(RouterMessage::LiftQuiet(_))));
+    assert_eq!(svc.stats.prompts_pending(), 0);
+    for state in [PromptState::Open, PromptState::Resolved] {
+        assert_eq!(next_event(&mut stream).await.unwrap().state(), state);
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_program_is_judged_again_when_it_is_allowed() {
+    use cfc_proto::v1::Action::{Allow, Deny};
+    let dir = tempfile::tempdir().unwrap();
+    if cfc_core::exe_path::is_root_sealed_image(dir.path()).unwrap_or(false) {
+        return;
+    }
+    let refused = |status: Status, words: &str| {
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains(words), "{}", status.message());
+    };
+
+    // Root-sealed when it was refused, not any more: the digest is required.
+    let svc = service(true);
+    let id = block(&svc, own_program(&dir, None), true);
+    let status = decide(&svc, OFFICIAL, &id, Allow).await.unwrap_err();
+    refused(status, "content could not be identified");
+    // The entry is still there under the same id, and a block needs no digest.
+    decide(&svc, OFFICIAL, &id, Deny).await.unwrap();
+
+    let svc = service(true);
+    let known = own_program(&dir, Some("its own"));
+    let id = block(&svc, known.clone(), true);
+    decide(&svc, OFFICIAL, &id, Allow).await.unwrap();
+    assert_eq!(
+        svc.engine.snapshot().rules[0].scope.exe_sha256,
+        known.sha256,
+        "pinned, although a path was enough when it was refused"
+    );
+
+    // The file is not the one that was refused.
+    let svc = service(true);
+    let id = block(&svc, own_program(&dir, Some(&"cd".repeat(32))), false);
+    let status = decide(&svc, OFFICIAL, &id, Allow).await.unwrap_err();
+    refused(status, "has changed");
+
+    // One process without a digest: nothing to pin an Allow to.
+    let svc = service(true);
+    let id = block(&svc, own_program(&dir, None), false);
+    let entry = &svc.router.blocked().list(Viewer::All, &svc.engine)[0];
+    assert!(entry.cannot_allow_program);
+    let status = decide(&svc, OFFICIAL, &id, Allow).await.unwrap_err();
+    refused(status, "could not be identified");
+    assert_eq!(svc.engine.rule_count(), 0);
+}
+
+#[tokio::test]
+async fn a_decision_on_a_blocked_program_must_be_a_rule() {
+    use cfc_proto::v1::{Action, Duration};
+    let svc = service(true);
+    let id = block(&svc, crate::blocked::tests::tool(1000, 1), false);
+    let ask = |action: Action, duration: Duration, seconds| {
+        let req = DecideBlockedProgramRequest {
+            id: id.clone(),
+            action: action as i32,
+            duration: duration as i32,
+            duration_seconds: seconds,
+        };
+        svc.decide_blocked_program(request(req, OFFICIAL))
+    };
+    for (action, duration, seconds) in [
+        (Action::Unspecified, Duration::Always, 0),
+        (Action::Deny, Duration::Once, 0),
+        (Action::Deny, Duration::Unspecified, 0),
+        (Action::Deny, Duration::Seconds, 0),
+        (Action::Deny, Duration::Seconds, u32::MAX),
+        (Action::Deny, Duration::Always, 5),
+    ] {
+        let status = ask(action, duration, seconds).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    }
+    ask(Action::Deny, Duration::Seconds, 3600).await.unwrap();
+    assert_eq!(
+        svc.engine.snapshot().rules[0].duration,
+        cfc_core::Duration::Seconds(3600)
+    );
 }

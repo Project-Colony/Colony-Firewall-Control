@@ -6,7 +6,7 @@
 //! sizes from [`colony_ui::sz`] (both text-size preferences), so a theme or
 //! scale change redraws everything with no restart.
 
-use colony_ui::{contrast_on, Palette};
+use colony_ui::{contrast_on, contrast_ratio, Palette};
 use iced::widget::{button, container, progress_bar, text, Text};
 use iced::{Background, Border, Color, Length, Shadow, Theme, Vector};
 
@@ -21,7 +21,17 @@ pub fn ui_text<'a>(content: impl text::IntoFragment<'a>) -> Text<'a> {
 
 /// [`ui_text`] in the bold weight.
 pub fn ui_text_bold<'a>(content: impl text::IntoFragment<'a>) -> Text<'a> {
-    text(content).font(colony_ui::ui_font_bold())
+    text(content).font(bold_font())
+}
+
+/// The bold weight of the interface font, or its only one. OpenDyslexic has no
+/// bold, and asked for it the text engine takes another font of the machine.
+pub fn bold_font() -> iced::Font {
+    if colony_ui::is_dyslexia_font() {
+        colony_ui::ui_font()
+    } else {
+        colony_ui::ui_font_bold()
+    }
 }
 
 /// The scaled size for a base size: shorthand for [`colony_ui::sz`].
@@ -34,6 +44,11 @@ pub fn sz(base: u16) -> f32 {
 pub fn scaled(base: f32) -> Length {
     Length::Fixed(base * colony_ui::font_scale())
 }
+
+/// Right padding of a list that scrolls. The scrollbar is 10 px wide and floats
+/// over the content; the room is there with or without it, so that no button
+/// moves when the list outgrows the window.
+pub const SCROLLBAR_ROOM: f32 = 14.0;
 
 /// The iced theme for the active palette, so the widgets this app does not
 /// style itself (text inputs, pick lists, scrollbars) follow it too.
@@ -49,6 +64,30 @@ pub fn iced_theme() -> Theme {
             danger: Palette::ERROR(),
         },
     )
+}
+
+/// The quietest text colour of the theme that can be read on `page` at a small
+/// size: 4.5 to 1, the WCAG minimum. A few themes have none.
+pub fn hint_on(page: Color) -> Color {
+    [
+        Palette::TEXT_MUTED(),
+        Palette::TEXT_SECONDARY(),
+        Palette::TEXT_PRIMARY(),
+    ]
+    .into_iter()
+    .find(|ink| contrast_ratio(*ink, page) >= 4.5)
+    .unwrap_or_else(|| contrast_on(page))
+}
+
+/// `from` with a `share` of `to` in it.
+pub fn blend(from: Color, to: Color, share: f32) -> Color {
+    let part = |from: f32, to: f32| from + (to - from) * share;
+    Color {
+        r: part(from.r, to.r),
+        g: part(from.g, to.g),
+        b: part(from.b, to.b),
+        a: 1.0,
+    }
 }
 
 /// A colour at `alpha`, for tints laid over the page.
@@ -213,6 +252,31 @@ pub fn countdown_bar_urgent(_theme: &Theme) -> progress_bar::Style {
     }
 }
 
+/// The surface of the prompt window. Its corners are cut and its edge drawn on
+/// top of what it holds (see `views::prompt_window`).
+pub fn prompt_window(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Palette::BG_CARD())),
+        text_color: Some(Palette::TEXT_PRIMARY()),
+        ..Default::default()
+    }
+}
+
+/// What the box of a destination in the prompt window is filled with. Half of
+/// the themes give a field the colour of a card, where no box would show.
+pub fn destination_fill() -> Color {
+    blend(Palette::BG_CARD(), Palette::TEXT_PRIMARY(), 0.09)
+}
+
+/// The box of a destination in the prompt window.
+pub fn destination(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(destination_fill())),
+        border: iced::border::rounded(9),
+        ..Default::default()
+    }
+}
+
 // --- Button styles -----------------------------------------------------------
 
 /// A borderless button: no background until hovered, `ink` text.
@@ -250,6 +314,43 @@ pub fn link_button(_theme: &Theme, status: button::Status) -> button::Style {
     flat(status, Palette::ACCENT())
 }
 
+/// One of the two answers of the prompt window: `fill`, with whichever ink
+/// reads on it. Pale until it may be clicked.
+pub fn answer(fill: Color, status: button::Status) -> button::Style {
+    let ink = contrast_on(fill);
+    let (background, text_color) = match status {
+        button::Status::Active => (fill, ink),
+        button::Status::Hovered => (blend(fill, ink, 0.10), ink),
+        button::Status::Pressed => (blend(fill, ink, 0.20), ink),
+        button::Status::Disabled => (tint(fill, 0.45), tint(ink, 0.7)),
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color,
+        border: iced::border::rounded(9),
+        shadow: Shadow::default(),
+        snap: false,
+    }
+}
+
+/// "Not now" as one of the two answers of the prompt window: neither the
+/// green of Allow nor the red of Block.
+pub fn not_now_fill() -> Color {
+    blend(Palette::BG_CARD(), Palette::TEXT_PRIMARY(), 0.22)
+}
+
+/// The quieter answers of the prompt window: plain text until hovered.
+pub fn quiet_answer(_theme: &Theme, status: button::Status) -> button::Style {
+    let ink = Palette::TEXT_SECONDARY();
+    flat(
+        status,
+        match status {
+            button::Status::Disabled => tint(ink, 0.6),
+            _ => ink,
+        },
+    )
+}
+
 /// Subordinate action row ("Allow once"). Outlined rather than filled, so it
 /// never competes with the three decisions above it.
 pub fn action_secondary(_theme: &Theme, status: button::Status) -> button::Style {
@@ -274,11 +375,12 @@ pub fn action_secondary(_theme: &Theme, status: button::Status) -> button::Style
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// The active theme is process-wide, and tests run in parallel.
-    fn theme_lock() -> std::sync::MutexGuard<'static, ()> {
+    /// The active theme is process-wide, and tests run in parallel. For those
+    /// that change it and those that compare colours.
+    pub(crate) fn theme_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -339,6 +441,19 @@ mod tests {
         for (i, (a, b)) in parchment.2.iter().zip(&gruvbox.2).enumerate() {
             assert_ne!(a, b, "progress style #{i} ignores the theme");
         }
+    }
+
+    #[test]
+    fn the_sidebar_hints_can_be_read_in_every_theme() {
+        let _lock = theme_lock();
+        for family in colony_ui::THEME_FAMILIES {
+            for variant in family.variants {
+                colony_ui::set_active_theme(family.key, variant.key);
+                let ratio = contrast_ratio(hint_on(Palette::BG_SIDEBAR()), Palette::BG_SIDEBAR());
+                assert!(ratio >= 4.5, "{}/{}: {ratio}", family.key, variant.key);
+            }
+        }
+        colony_ui::set_active_theme("parchment", "light");
     }
 
     /// Badge text is picked for its fill, not fixed to white: white on a

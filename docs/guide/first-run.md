@@ -92,9 +92,9 @@ Then enable the daemon and enforcement as described in [First run](#first-run).
 
 ## First run
 
-A fresh install has **zero rules**: once enforcement is on, every new
-remote outbound connection prompts (or falls back to the profile default). Do
-these three things, in order:
+A fresh install has **zero rules**: once enforcement is on, every program
+that opens a remote outbound connection raises a prompt (or falls back to the
+profile default). Do these three things, in order:
 
 **1. Enable enforcement persistently.** A companion unit loads the
 nftables ruleset at boot and removes it on stop:
@@ -160,9 +160,12 @@ one, nothing changes (``bundle `NAME` refused; no rules were changed``).
 field, when a delete fails, and exits non-zero (1 for a refused delete, 3 if
 the rule is already gone, 4 if the daemon cannot be reached).
 
-**3. Give prompts somewhere to go.** On a desktop, launch the GUI:
+**3. Give prompts somewhere to go.** On a desktop, start the tray, which asks in
+a small window, and the GUI, which lists every prompt. Either one is enough. Both
+start at login once their autostart entries are installed.
 
 ```sh
+colony-firewall-tray &
 colony-firewall
 ```
 
@@ -177,8 +180,12 @@ remote flows without asking anyone. **That is a denial under every
 profile.** "Nobody is connected" is a permanent condition on a headless
 box, not a passing one, and answering it with an allow would mean those
 hosts had no outbound firewall whatsoever. Stored rules are what such a
-machine runs on; `sudo cfc prompts` is how you add more without a GUI. A
-`cfc prompts` without sudo still shows the answer keys, but the daemon
+machine runs on; `sudo cfc prompts` is how you add more without a GUI, and
+`sudo cfc blocked` lists the programs refused since the daemon started
+because nobody could be asked, so you can allow one from there
+(`sudo cfc blocked allow <id>`).
+
+A `cfc prompts` without sudo still shows the answer keys, but the daemon
 refuses its first answer (`read-only access: ...`), and it only watches from
 then on. The daemon never counts it as a UI, so `no_ui_action` keeps
 applying.
@@ -249,8 +256,9 @@ by default, so a `--network=host` container has it; drop it with
 Executables over 64 MiB (Chromium, Electron apps, VS Code) are never hashed.
 A hash-pinned rule naming one cannot be decided, so its flows are prompted
 (or take `no_ui_action` with no UI connected), and outside a root-sealed
-path the daemon has confirmed to name the running image, an "Allow always"
-for one cannot be saved, so it prompts for every new flow. See
+path the daemon has confirmed to name the running image, a lasting Allow
+for one cannot be saved. Each of its processes then gets a prompt of its own,
+and an Allow there covers one destination of that process. See
 [hardening](hardening.md#rule-design-principles).
 The complete list of non-goals is in
 [hardening](hardening.md#what-this-firewall-does-not-protect-against).

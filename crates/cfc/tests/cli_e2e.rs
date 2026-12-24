@@ -19,6 +19,7 @@ struct Verdict {
     action: i32,
     duration: i32,
     scope: Option<pb::RuleScope>,
+    keep_quiet: bool,
 }
 
 impl From<pb::VerdictRequest> for Verdict {
@@ -28,6 +29,7 @@ impl From<pb::VerdictRequest> for Verdict {
             action: req.action,
             duration: req.duration,
             scope: req.persist_scope,
+            keep_quiet: req.keep_quiet,
         }
     }
 }
@@ -63,14 +65,30 @@ struct FakeDaemon {
     /// Send prompt 42 as the daemon replays one raised before the client
     /// subscribed: its deadline is 10 s short of a full prompt timeout.
     first_prompt_replayed: bool,
+    /// Take this long to answer SubmitVerdict, as with a slow disk.
+    verdict_delay: Duration,
     /// Mark every prompt as binding a persisted Allow to the image's digest.
     binds_to_hash: bool,
+    /// Mark every prompt as raised by a program the daemon cannot name.
+    cannot_block_program: bool,
     /// Rule names whose upsert should fail, so a mid-file import failure can be
     /// tested. Without this the fake daemon has no failure mode at all and the
     /// central atomicity claim goes unexercised.
     upsert_fails_for: Arc<Mutex<Vec<String>>>,
     /// Rule ids whose delete should fail.
     delete_fails_for: Vec<String>,
+    /// Sent right after the first prompt: updates about it, or its end.
+    after_first_prompt: Vec<pb::PromptEvent>,
+    /// The options of every prompt subscription.
+    subscriptions: Arc<Mutex<Vec<pb::SubscribeRequest>>>,
+    /// Report one prompt per program and a 10 min quiet period. False: a
+    /// daemon from before them, which has no blocked list either.
+    groups_prompts: bool,
+    /// Served by `ListBlockedPrograms`.
+    blocked: Vec<pb::BlockedProgram>,
+    decisions: Arc<Mutex<Vec<pb::DecideBlockedProgramRequest>>>,
+    /// Refuse `DecideBlockedProgram` with this code and message.
+    decision_error: Option<(tonic::Code, &'static str)>,
     /// Set when a prompt subscriber goes away.
     unsubscribed: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -89,13 +107,16 @@ impl Firewall for FakeDaemon {
 
     async fn stream_prompts(
         &self,
-        _req: Request<pb::SubscribeRequest>,
+        req: Request<pb::SubscribeRequest>,
     ) -> Result<Response<Self::StreamPromptsStream>, Status> {
+        self.subscriptions.lock().unwrap().push(req.into_inner());
+        let mut after_first = self.after_first_prompt.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let unsubscribed = self.unsubscribed.clone();
         let prompts = self.prompts.max(1);
         let first_prompt_replayed = self.first_prompt_replayed;
         let binds_to_hash = self.binds_to_hash;
+        let cannot_block_program = self.cannot_block_program;
         tokio::spawn(async move {
             for id in 42..42 + prompts {
                 let now = chrono::Utc::now().timestamp_millis();
@@ -134,9 +155,14 @@ impl Firewall for FakeDaemon {
                         now + 60_000
                     },
                     binds_to_hash,
+                    cannot_block_program,
                     undecided_rule_id: String::new(),
+                    ..Default::default()
                 };
                 let _ = tx.send(Ok(ev)).await;
+                for ev in after_first.drain(..) {
+                    let _ = tx.send(Ok(ev)).await;
+                }
             }
             // Hold the stream open; the CLI is expected to leave on its own
             // once --count is satisfied.
@@ -161,6 +187,7 @@ impl Firewall for FakeDaemon {
             }
         }
         self.verdicts.lock().unwrap().push(Verdict::from(req));
+        tokio::time::sleep(self.verdict_delay).await;
         // A real daemon reports the rule separately from the verdict, and can
         // apply one without saving the other.
         let persisted = wanted_rule && !self.rule_persist_fails;
@@ -200,6 +227,9 @@ impl Firewall for FakeDaemon {
             skipped_rules: 2,
             enforcing: false,
             enforcement: "pinned".to_string(),
+            quiet_seconds: if self.groups_prompts { 600 } else { 0 },
+            blocked_programs: self.blocked.len() as u64,
+            groups_prompts: self.groups_prompts,
         }))
     }
 
@@ -353,6 +383,32 @@ impl Firewall for FakeDaemon {
             rule_id: "r-7".into(),
         }];
         Ok(Response::new(pb::ListEventsResponse { events }))
+    }
+
+    async fn list_blocked_programs(
+        &self,
+        _req: Request<pb::ListBlockedProgramsRequest>,
+    ) -> Result<Response<pb::ListBlockedProgramsResponse>, Status> {
+        if !self.groups_prompts {
+            return Err(Status::unimplemented(""));
+        }
+        Ok(Response::new(pb::ListBlockedProgramsResponse {
+            programs: self.blocked.clone(),
+        }))
+    }
+
+    async fn decide_blocked_program(
+        &self,
+        req: Request<pb::DecideBlockedProgramRequest>,
+    ) -> Result<Response<pb::DecideBlockedProgramResponse>, Status> {
+        self.decisions.lock().unwrap().push(req.into_inner());
+        if let Some((code, message)) = self.decision_error {
+            return Err(Status::new(code, message));
+        }
+        Ok(Response::new(pb::DecideBlockedProgramResponse {
+            rule_id: "11111111-1111-4111-8111-111111111111".into(),
+            note: "bound to the binary's sha256".into(),
+        }))
     }
 }
 
@@ -663,6 +719,333 @@ async fn auto_modes_leave_prompts_raised_before_they_started_alone() {
     );
 }
 
+// A program's connections all join its open prompt. Leaving that prompt alone
+// because it is older than the command would leave the connections the
+// command is there for unanswered as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_modes_answer_an_older_prompt_once_a_new_connection_joins_it() {
+    let now = chrono::Utc::now().timestamp_millis();
+    let fake = FakeDaemon {
+        first_prompt_replayed: true,
+        after_first_prompt: vec![pb::PromptEvent {
+            prompt_id: "42".into(),
+            state: pb::PromptState::Updated as i32,
+            revision: 2,
+            // Raised before the command, joined after it started.
+            deadline_unix_ms: now + 5_000,
+            waiting_connections: 2,
+            last_joined_unix_ms: now + 60_000,
+            ..Default::default()
+        }],
+        groups_prompts: true,
+        ..Default::default()
+    };
+    let subscriptions = fake.subscriptions.clone();
+    let (got, out) = run_prompts("joined", fake, &["--auto-allow", "--count", "1"], None).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("left alone: prompt 42"), "{stdout}");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].prompt_id, "42");
+    assert_eq!(got[0].action, pb::Action::Allow as i32);
+    // Quiet periods must not hold back what an unattended run is there for.
+    assert_eq!(
+        subscriptions.lock().unwrap()[0],
+        pb::SubscribeRequest {
+            updates: true,
+            unattended: true,
+        }
+    );
+}
+
+// The daemon may take 10 s to store a rule, and stores it whether or not the
+// client still waits. `cfc prompts` gave up after 5 s and reported a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_that_takes_the_daemon_six_seconds_is_not_reported_as_a_failure() {
+    let fake = FakeDaemon {
+        verdict_delay: Duration::from_secs(6),
+        ..Default::default()
+    };
+    let (got, out) = run_prompts("slow", fake, &["--count", "1"], Some("a\n3\n2\n")).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].scope.is_some(), "{got:?}");
+    assert!(stdout.contains("allow -> 42"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("answer failed"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_ends_the_session_while_the_daemon_stores_a_rule() {
+    let path = socket_path("interrupt");
+    let fake = FakeDaemon {
+        verdict_delay: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let verdicts = fake.verdicts.clone();
+    let server = serve(path.clone(), fake).await;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cfc"))
+        .args(["--socket", path.to_str().unwrap(), "prompts", "--auto-deny"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawning cfc");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while verdicts.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no answer was sent");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pid = i32::try_from(child.id().unwrap()).unwrap();
+    // SAFETY: a signal to our own child, which has not been waited for.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    server.abort();
+    let _ = std::fs::remove_file(&path);
+    assert!(status.expect("still waiting").unwrap().success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_for_now_is_one_key_and_writes_no_rule() {
+    let grouped = |groups_prompts| FakeDaemon {
+        groups_prompts,
+        ..Default::default()
+    };
+    let fake = grouped(true);
+    let subscriptions = fake.subscriptions.clone();
+    let (got, out) = run_prompts("for-now", fake, &["--count", "1"], Some("b\n")).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("[b]lock for now (10m)"), "{stdout}");
+    assert!(
+        stdout.contains("no new prompt about it for 10m"),
+        "{stdout}"
+    );
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].keep_quiet);
+    assert_eq!(got[0].action, pb::Action::Deny as i32);
+    assert_eq!(got[0].duration, pb::Duration::Once as i32);
+    assert!(got[0].scope.is_none(), "{got:?}");
+    // A person answers here.
+    assert!(!subscriptions.lock().unwrap()[0].unattended);
+
+    // The daemon keeps quiet about this destination only, and lists nothing.
+    let fake = FakeDaemon {
+        cannot_block_program: true,
+        ..grouped(true)
+    };
+    let (_, out) = run_prompts("for-now-unknown", fake, &["--count", "1"], Some("b\n")).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("no new prompt about this destination for 10m"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("cfc blocked"), "{stdout}");
+
+    // An older daemon would take it for a deny of one connection.
+    let (got, out) = run_prompts(
+        "for-now-old",
+        grouped(false),
+        &["--count", "1"],
+        Some("b\ns\n"),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(got.is_empty(), "{got:?}");
+    assert!(!stdout.contains("block for now"), "{stdout}");
+    assert!(stdout.contains("skipped"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_marks_updates_and_ends_so_they_are_not_taken_for_prompts() {
+    let about_the_first = |state, waiting_connections| pb::PromptEvent {
+        prompt_id: "42".into(),
+        state: state as i32,
+        waiting_connections,
+        ..Default::default()
+    };
+    let fake = FakeDaemon {
+        prompts: 2,
+        after_first_prompt: vec![
+            about_the_first(pb::PromptState::Updated, 9),
+            about_the_first(pb::PromptState::Resolved, 0),
+        ],
+        groups_prompts: true,
+        ..Default::default()
+    };
+    let (_, out) = run_prompts("changes", fake, &["--json", "--count", "2"], None).await;
+    assert!(out.status.success());
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("NDJSON"))
+        .collect();
+    let seen: Vec<_> = lines
+        .iter()
+        .map(|v| (v["event"].as_str(), v["prompt_id"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (None, "42"),
+            (Some("updated"), "42"),
+            (Some("resolved"), "42"),
+            (None, "43"),
+        ]
+    );
+    assert_eq!(lines[1]["waiting_connections"], 9);
+}
+
+fn blocked_program(id: &str, exe: &str) -> pb::BlockedProgram {
+    pb::BlockedProgram {
+        id: id.into(),
+        process: Some(pb::ProcessInfo {
+            pid: 4242,
+            uid: Some(1000),
+            exe: exe.into(),
+            ..Default::default()
+        }),
+        direction: pb::Direction::Outbound as i32,
+        refused: 12,
+        first_unix_ms: 1_700_000_000_000,
+        last_unix_ms: 1_700_000_060_000,
+        targets: vec![pb::PromptTarget {
+            ip: "93.184.216.34".into(),
+            port: 443,
+            protocol: pb::Protocol::Tcp as i32,
+            ..Default::default()
+        }],
+        reason: pb::BlockedReason::Unanswered as i32,
+        ..Default::default()
+    }
+}
+
+fn with_blocked() -> FakeDaemon {
+    FakeDaemon {
+        groups_prompts: true,
+        blocked: vec![
+            blocked_program("1f0a5c7e-1111-4000-8000-000000000001", "/usr/bin/curl"),
+            blocked_program("1f0a9999-2222-4000-8000-000000000002", "/opt/tool\nx"),
+        ],
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_lists_programs_in_both_modes() {
+    let (out, _) = run_against("blocked-json", with_blocked(), &["blocked", "--json"]).await;
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    assert_eq!(v[0]["exe"], "/usr/bin/curl");
+    assert_eq!(v[0]["reason"], "unanswered");
+    assert_eq!(v[0]["refused"], 12);
+    assert_eq!(v[0]["targets"][0]["ip"], "93.184.216.34");
+
+    let (out, _) = run_against("blocked", with_blocked(), &["blocked"]).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("1f0a5c7e"), "{stdout}");
+    assert!(stdout.contains("not answered"), "{stdout}");
+    assert!(stdout.contains("tcp 93.184.216.34:443"), "{stdout}");
+    // A path is chosen by whoever named the file.
+    assert!(stdout.contains("/opt/tool\\nx"), "{stdout}");
+
+    let empty = FakeDaemon {
+        groups_prompts: true,
+        ..Default::default()
+    };
+    let (out, _) = run_against("blocked-none", empty, &["blocked"]).await;
+    assert!(String::from_utf8_lossy(&out.stdout).contains("(no blocked programs)"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deciding_a_blocked_program_sends_the_whole_id_and_the_lifetime() {
+    let fake = with_blocked();
+    let decisions = fake.decisions.clone();
+    let (out, _) = run_against(
+        "blocked-allow",
+        fake,
+        &["blocked", "allow", "1f0a5", "--for", "1h"],
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("allowed /usr/bin/curl (rule 1111"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("note: bound to the binary's sha256"),
+        "{stdout}"
+    );
+    assert_eq!(
+        *decisions.lock().unwrap(),
+        [pb::DecideBlockedProgramRequest {
+            id: "1f0a5c7e-1111-4000-8000-000000000001".into(),
+            action: pb::Action::Allow as i32,
+            duration: pb::Duration::Seconds as i32,
+            duration_seconds: 3600,
+        }]
+    );
+
+    let fake = with_blocked();
+    let decisions = fake.decisions.clone();
+    let (out, _) = run_against(
+        "blocked-block",
+        fake,
+        &["blocked", "block", "1f0a9", "--json"],
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["action"], "deny");
+    assert_eq!(v["rule_id"], "11111111-1111-4111-8111-111111111111");
+    let sent = decisions.lock().unwrap()[0].clone();
+    assert_eq!(sent.action, pb::Action::Deny as i32);
+    assert_eq!(sent.duration, pb::Duration::Always as i32);
+    assert_eq!(sent.duration_seconds, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_program_that_cannot_be_decided_says_why() {
+    // An id that names two programs decides neither.
+    let fake = with_blocked();
+    let decisions = fake.decisions.clone();
+    let (out, _) = run_against("blocked-two", fake, &["blocked", "allow", "1f0a"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(decisions.lock().unwrap().is_empty());
+
+    let (out, _) = run_against("blocked-404", with_blocked(), &["blocked", "block", "ff"]).await;
+    assert_eq!(out.status.code(), Some(3));
+
+    const CHANGED: &str = "the program's file has changed since it was refused";
+    let fake = FakeDaemon {
+        decision_error: Some((tonic::Code::FailedPrecondition, CHANGED)),
+        ..with_blocked()
+    };
+    let (out, _) = run_against("blocked-changed", fake, &["blocked", "allow", "1f0a5"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.trim(), format!("cfc: {CHANGED}"));
+
+    // A daemon that still runs from before the upgrade.
+    let (out, _) = run_against("blocked-old", FakeDaemon::default(), &["blocked"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("systemctl restart colony-firewalld"),
+        "{stderr}"
+    );
+}
+
 // An answer lost to a daemon restart used to count toward --count, so
 // `--auto-deny --count 1` exited 0 with nothing answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -816,6 +1199,8 @@ async fn status_json_round_trips_over_a_real_socket() {
     assert_eq!(v["enforcing"], false);
     assert_eq!(v["skipped_rules"], 2);
     assert_eq!(v["timeout_action"], "deny");
+    assert_eq!(v["quiet_seconds"], 0);
+    assert_eq!(v["groups_prompts"], false);
     // The removed Fast Allow field must not come back under its old name.
     assert!(v.get("fast_allow").is_none(), "{v}");
     // Both warnings must be machine-readable too, not just printed.

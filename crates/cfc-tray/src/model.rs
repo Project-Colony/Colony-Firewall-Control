@@ -4,7 +4,9 @@
 
 use cfc_client::{proto, ClientError};
 use std::collections::HashMap;
+use tokio::sync::watch;
 
+use crate::answers::Bubble;
 use crate::i18n::{t, t_fmt};
 
 /// At most one desktop notification per this many milliseconds, however
@@ -15,6 +17,11 @@ pub const NOTIFY_MIN_INTERVAL_MS: i64 = 30_000;
 /// At most this many actionable prompt notifications on screen at once;
 /// prompts beyond the cap fold into one collapsed overflow notification.
 pub const MAX_ACTIONABLE_NOTIFICATIONS: usize = 3;
+
+/// At most this many prompts wait for one of those places. The daemon holds
+/// no more open prompts than this for one user, so only a tray run by root,
+/// which sees everybody's, can meet it.
+pub const MAX_WAITING_PROMPTS: usize = 128;
 
 /// How long after a prompt's deadline its bubble keeps its actionable slot,
 /// so a click made just before the deadline still reaches the daemon.
@@ -32,6 +39,7 @@ pub const KEY_ALLOW_ONCE: &str = "allow-once";
 pub const KEY_ALLOW: &str = "allow";
 pub const KEY_DENY: &str = "deny";
 pub const KEY_BLOCK: &str = "block";
+pub const KEY_NOT_NOW: &str = "not-now";
 /// Not a server key: [`crate::answers`] reports a closed bubble, or a wait
 /// that ended with no answer, as this key.
 pub const KEY_CLOSED: &str = "__closed";
@@ -59,6 +67,10 @@ pub enum DaemonView {
         paused: bool,
         resume_at_unix_ms: i64,
         prompts_pending: u64,
+        /// Programs refused without a rule; 0 from a daemon without the list.
+        blocked_programs: u64,
+        /// How long "Not now" keeps a program quiet; 0 when it does not.
+        quiet_seconds: u32,
     },
 }
 
@@ -80,6 +92,9 @@ pub struct MenuModel {
     /// "N prompt(s) waiting" entry; clicking opens the GUI. `None` when
     /// nothing is pending or the daemon is unreachable.
     pub prompts_line: Option<String>,
+    /// "N program(s) blocked without a rule"; clicking opens the GUI, which
+    /// lists them. `None` when there is none.
+    pub blocked_line: Option<String>,
     /// Pause / resume controls. `None` while the daemon is unreachable
     /// (there is nothing to pause).
     pub pause: Option<PauseControl>,
@@ -113,13 +128,14 @@ pub fn pause_failed_body(paused: bool, err: &ClientError) -> String {
     }
 }
 
-/// Notification body for a prompt answer the daemon refused, `None` when the
-/// failure was not a refusal (those are only logged). The daemon's reason
-/// already says what to do, e.g. restart the tray after an upgrade.
-pub fn verdict_refused_body(err: &ClientError) -> Option<String> {
+/// Notification body for a prompt answer that failed. A refusal is the
+/// daemon's own reason, which already says what to do, e.g. restart the tray
+/// after an upgrade. After any other failure the tray cannot tell whether the
+/// answer was applied.
+pub fn verdict_failed_body(err: &ClientError) -> String {
     match err {
-        ClientError::Denied(reason) => Some(t_fmt("verdict_refused", &[("reason", reason)])),
-        _ => None,
+        ClientError::Denied(reason) => t_fmt("verdict_refused", &[("reason", reason)]),
+        other => t_fmt("verdict_failed", &[("error", &other.to_string())]),
     }
 }
 
@@ -197,6 +213,24 @@ pub fn prompts_line(view: &DaemonView) -> Option<String> {
     }
 }
 
+/// The "N program(s) blocked without a rule" line, when there is any.
+pub fn blocked_line(view: &DaemonView) -> Option<String> {
+    match view {
+        DaemonView::Reachable {
+            blocked_programs: n @ 1..,
+            ..
+        } => {
+            let key = if *n == 1 {
+                "status_program_blocked"
+            } else {
+                "status_programs_blocked"
+            };
+            Some(t_fmt(key, &[("count", &n.to_string())]))
+        }
+        _ => None,
+    }
+}
+
 /// Tooltip body: the status line, plus the pending-prompt count when
 /// anything is waiting.
 pub fn tooltip_description(view: &DaemonView, now_unix_ms: i64) -> String {
@@ -217,6 +251,7 @@ pub fn menu_model(view: &DaemonView, now_unix_ms: i64) -> MenuModel {
     MenuModel {
         status_line: status_line(view, now_unix_ms),
         prompts_line: prompts_line(view),
+        blocked_line: blocked_line(view),
         pause,
     }
 }
@@ -301,17 +336,79 @@ pub struct PromptNotification {
     /// spec's `expire_timeout`. When it expires unanswered the daemon
     /// applies its timeout_action; the tray does nothing.
     pub timeout_ms: i32,
-    /// Whether the persistent choices are offered. False when the prompt's
-    /// executable cannot scope a rule - see
-    /// [`cfc_client::convert::exe_is_rule_scopable`]. The case that bit: an
-    /// unidentified process is shown as a name, so the bubble happily offered
-    /// "always allow", and the resulting rule matched every flow that could
-    /// not be attributed rather than one program.
-    pub offer_block: bool,
+    /// `(key, label)` pairs, in button order. See [`prompt_actions`].
+    pub actions: Vec<(&'static str, &'static str)>,
 }
 
-/// Maps one PromptEvent onto the notification shown for it.
-pub fn prompt_notification(ev: &proto::PromptEvent, now_unix_ms: i64) -> PromptNotification {
+/// What a prompt asks about, and so what can be answered.
+struct Answerable {
+    /// The daemon asks one question per program. Before 0.11 it asked per
+    /// destination and sent none of the grouping fields.
+    grouped: bool,
+    /// A standing Allow for the program can be stored.
+    allow: bool,
+    /// A standing Deny for the program can be stored.
+    block: bool,
+}
+
+impl Answerable {
+    /// The daemon says what it can store. The executable is judged here too
+    /// (see [`cfc_client::convert::exe_is_rule_scopable`]), for a daemon that
+    /// does not say. The case that bit: an unidentified process is shown as a
+    /// name, so the bubble happily offered "always allow", and the resulting
+    /// rule matched every flow that could not be attributed rather than one
+    /// program.
+    fn of(ev: &proto::PromptEvent) -> Self {
+        let exe = ev.process.as_ref().map_or("", |p| p.exe.as_str());
+        let block = cfc_client::convert::exe_is_rule_scopable(exe) && !ev.cannot_block_program;
+        Self {
+            grouped: ev.waiting_connections > 0,
+            allow: block && !ev.cannot_allow_program,
+            block,
+        }
+    }
+}
+
+/// The buttons of a prompt bubble.
+///
+/// Verdicts first and short: these are what the user came for, and long
+/// labels wrap the button row onto a second line. "Details" is the
+/// freedesktop `default` action, so clicking the bubble body opens the GUI
+/// too.
+fn prompt_actions(can: &Answerable) -> Vec<(&'static str, &'static str)> {
+    let mut actions = Vec::new();
+    if can.grouped {
+        actions.push(if can.allow {
+            (KEY_ALLOW, t("action_allow_program"))
+        } else {
+            (KEY_ALLOW_ONCE, t("action_allow_once"))
+        });
+        if can.block {
+            actions.push((KEY_BLOCK, t("action_block_program")));
+        }
+        actions.push((KEY_NOT_NOW, t("action_not_now")));
+    } else {
+        actions.push((KEY_ALLOW_ONCE, t("action_allow_once")));
+        if can.allow {
+            actions.push((KEY_ALLOW, t("action_allow_always")));
+        }
+        actions.push((KEY_DENY, t("action_deny")));
+        if can.block {
+            actions.push((KEY_BLOCK, t("action_block")));
+        }
+    }
+    actions.push((KEY_DEFAULT, t("action_details")));
+    actions
+}
+
+/// Maps one PromptEvent onto the notification shown for it. `quiet_seconds`
+/// is what the daemon's status says "Not now" lasts.
+pub fn prompt_notification(
+    ev: &proto::PromptEvent,
+    now_unix_ms: i64,
+    quiet_seconds: u32,
+) -> PromptNotification {
+    let can = Answerable::of(ev);
     let exe = ev.process.as_ref().map_or("", |p| p.exe.as_str());
     let name = match ev.process.as_ref() {
         Some(p) => cfc_client::convert::process_display(p),
@@ -351,9 +448,28 @@ pub fn prompt_notification(ev: &proto::PromptEvent, now_unix_ms: i64) -> PromptN
         body.push('\n');
         body.push_str(&cfc_client::convert::display_safe(exe));
     }
-    if cfc_client::convert::exe_is_rule_scopable(exe) {
+    // There from the first connection on, so that an update changes a number
+    // and does not move the buttons down under the pointer.
+    if can.grouped {
+        let count = ev.waiting_connections.to_string();
         body.push('\n');
-        body.push_str(t("notify_allow_covers_all"));
+        body.push_str(&match ev.process_count {
+            0 | 1 => t_fmt("notify_waiting", &[("count", &count)]),
+            n => t_fmt(
+                "notify_waiting_processes",
+                &[("count", &count), ("processes", &n.to_string())],
+            ),
+        });
+    }
+    let covers = match (can.grouped, can.allow, can.block) {
+        (false, true, _) => Some("notify_allow_covers_all"),
+        (true, true, _) => Some("notify_rule_covers_all"),
+        (true, false, true) => Some("notify_block_covers_all"),
+        _ => None,
+    };
+    if let Some(key) = covers {
+        body.push('\n');
+        body.push_str(t(key));
     }
     // Said before the buttons, because it changes what Allow means: the
     // daemon judged this path rewritable by a non-root user, so an Allow
@@ -372,7 +488,22 @@ pub fn prompt_notification(ev: &proto::PromptEvent, now_unix_ms: i64) -> PromptN
     // Why a flow a rule may cover is asked about at all.
     if !ev.undecided_rule_id.is_empty() {
         body.push('\n');
-        body.push_str(t("notify_undecided"));
+        body.push_str(t(if can.grouped {
+            "notify_undecided_program"
+        } else {
+            "notify_undecided"
+        }));
+    }
+    // The program goes silent for this long, so it is said before the click.
+    if can.grouped && quiet_seconds > 0 {
+        // An unidentified program is quiet towards this destination only.
+        let key = if ev.cannot_block_program {
+            "notify_not_now_destination"
+        } else {
+            "notify_not_now"
+        };
+        body.push('\n');
+        body.push_str(&t_fmt(key, &[("time", &format_quiet(quiet_seconds))]));
     }
     let remaining = ev.deadline_unix_ms.saturating_sub(now_unix_ms);
     let timeout_ms = remaining.clamp(i64::from(MIN_PROMPT_TIMEOUT_MS), i64::from(i32::MAX)) as i32;
@@ -380,7 +511,16 @@ pub fn prompt_notification(ev: &proto::PromptEvent, now_unix_ms: i64) -> PromptN
         summary,
         body: body_markup(&body),
         timeout_ms,
-        offer_block: cfc_client::convert::exe_is_rule_scopable(exe),
+        actions: prompt_actions(&can),
+    }
+}
+
+/// "10 min", or [`format_countdown`]'s form when it is not whole minutes.
+fn format_quiet(secs: u32) -> String {
+    if secs.is_multiple_of(60) {
+        format!("{} min", secs / 60)
+    } else {
+        format_countdown(secs.into())
     }
 }
 
@@ -398,6 +538,10 @@ pub enum PromptChoice {
     DenyOnce,
     /// "Block app": deny and persist a rule for this exe.
     BlockAlways,
+    /// "Not now": refuse everything the prompt holds, then the program for
+    /// the daemon's quiet period, without a rule. Only offered by a daemon
+    /// that knows it.
+    NotNow,
 }
 
 /// Maps a notification action key to a verdict choice. [`KEY_DEFAULT`]
@@ -409,7 +553,52 @@ pub fn choice_from_key(key: &str) -> Option<PromptChoice> {
         KEY_ALLOW_ONCE => Some(PromptChoice::AllowOnce),
         KEY_DENY => Some(PromptChoice::DenyOnce),
         KEY_BLOCK => Some(PromptChoice::BlockAlways),
+        KEY_NOT_NOW => Some(PromptChoice::NotNow),
         _ => None,
+    }
+}
+
+/// What the tray does about the end of a prompt bubble.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reaction {
+    /// Dismissed, expired, or answered too late to matter: the daemon's
+    /// timeout_action covers the prompt.
+    Ignore,
+    /// Open the app, where the prompt still waits.
+    OpenApp,
+    Submit(PromptChoice),
+}
+
+/// Decides what `key` on a prompt bubble does. `held` is [`take_slot`]'s
+/// answer.
+///
+/// Only a click the server sent to the tray alone (`addressed`) may allow
+/// anything or save a rule. A broadcast one may come from another program's
+/// relabelled copy of the bubble, so it opens the app, where the buttons are
+/// the firewall's own. A plain refusal opens nothing, so it is answered
+/// either way.
+pub fn reaction(key: &str, addressed: bool, held: bool) -> Reaction {
+    if key == KEY_DEFAULT {
+        return Reaction::OpenApp;
+    }
+    match choice_from_key(key).filter(|_| held) {
+        None => Reaction::Ignore,
+        Some(choice @ (PromptChoice::DenyOnce | PromptChoice::NotNow)) => Reaction::Submit(choice),
+        Some(choice) if addressed => Reaction::Submit(choice),
+        Some(_) => Reaction::OpenApp,
+    }
+}
+
+/// The whole SubmitVerdict request for a choice.
+pub fn verdict_request(prompt_id: &str, choice: PromptChoice, exe: &str) -> proto::VerdictRequest {
+    let (action, duration, persist_scope) = verdict_for(choice, exe);
+    proto::VerdictRequest {
+        prompt_id: prompt_id.to_string(),
+        action: action as i32,
+        duration: duration as i32,
+        persist_scope,
+        keep_quiet: choice == PromptChoice::NotNow,
+        ..Default::default()
     }
 }
 
@@ -444,30 +633,11 @@ pub fn verdict_for(
     match choice {
         PromptChoice::AllowAlways => for_this_exe(proto::Action::Allow),
         PromptChoice::BlockAlways => for_this_exe(proto::Action::Deny),
-        PromptChoice::DenyOnce => (proto::Action::Deny, proto::Duration::Once, None),
+        PromptChoice::DenyOnce | PromptChoice::NotNow => {
+            (proto::Action::Deny, proto::Duration::Once, None)
+        }
         PromptChoice::AllowOnce => (proto::Action::Allow, proto::Duration::Once, None),
     }
-}
-
-/// The choice submitted for a button press. Only an answer the server sent
-/// to the tray alone may save a rule. A broadcast one may come from another
-/// program's relabelled copy of the bubble, so its persisted choices are
-/// applied once.
-pub fn answer_choice(pressed: PromptChoice, addressed: bool) -> PromptChoice {
-    match pressed {
-        PromptChoice::AllowAlways if !addressed => PromptChoice::AllowOnce,
-        PromptChoice::BlockAlways if !addressed => PromptChoice::DenyOnce,
-        other => other,
-    }
-}
-
-/// Said when a persisted choice was applied once (see [`answer_choice`]).
-pub fn answered_once(pressed: PromptChoice, exe: &str) -> String {
-    let key = match pressed {
-        PromptChoice::AllowAlways | PromptChoice::AllowOnce => "answered_once_allow",
-        PromptChoice::BlockAlways | PromptChoice::DenyOnce => "answered_once_block",
-    };
-    t_fmt(key, &[("name", &exe_display_name(exe))])
 }
 
 /// Whether `choice` asks for a standing rule that `exe` cannot scope (see
@@ -558,9 +728,9 @@ fn summary_safe(name: &str) -> String {
 
 /// One actionable prompt bubble the tray counts against
 /// [`MAX_ACTIONABLE_NOTIFICATIONS`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Slot {
-    /// The prompt's deadline; 0 when the daemon attached none.
+    /// The prompt's [`local_deadline`].
     pub deadline_unix_ms: i64,
     /// The notification server's id for the bubble, once it is shown.
     pub server_id: Option<u32>,
@@ -568,6 +738,30 @@ pub struct Slot {
     /// again after a reconnect, and the old bubble's late answer must not
     /// free the slot of the new one.
     pub serial: u64,
+    /// The prompt is over and its bubble is being closed. The place is free;
+    /// the entry stays until the bubble reports its end, because a click that
+    /// crossed the close is still sent: too late to allow anything, it tells
+    /// the daemon that somebody is there, which ends the quiet period of an
+    /// unanswered prompt.
+    pub over: bool,
+    /// What the bubble shows, for its task to put on screen.
+    pub shown: watch::Sender<Bubble>,
+}
+
+/// Whether one more actionable bubble fits.
+pub fn slot_free(active: &HashMap<String, Slot>) -> bool {
+    active.values().filter(|slot| !slot.over).count() < MAX_ACTIONABLE_NOTIFICATIONS
+}
+
+/// Whether a prompt that waited for a slot may still take one.
+///
+/// Its deadline must leave time to show it. A daemon that does not group
+/// never says that a prompt was answered in the app, where the overflow
+/// bubble sends the user, so its prompts would come up again after that.
+pub fn may_take_slot(ev: &proto::PromptEvent, now_unix_ms: i64) -> bool {
+    let remaining = ev.deadline_unix_ms.saturating_sub(now_unix_ms);
+    ev.waiting_connections > 0
+        && (ev.deadline_unix_ms <= 0 || remaining >= i64::from(MIN_PROMPT_TIMEOUT_MS))
 }
 
 /// Frees `prompt_id`'s slot when bubble `serial` holds it. False when the
@@ -581,6 +775,19 @@ pub fn take_slot(active: &mut HashMap<String, Slot>, prompt_id: &str, serial: u6
         active.remove(prompt_id);
     }
     held
+}
+
+/// The deadline after which the tray gives a prompt up by itself; 0 is never.
+///
+/// A daemon that groups prompts says when one is over. Its timer stops while
+/// the machine sleeps and the wall clock does not: after a suspend the prompt
+/// is still open, and the program's other connections still join it.
+pub fn local_deadline(ev: &proto::PromptEvent) -> i64 {
+    if ev.waiting_connections > 0 {
+        0
+    } else {
+        ev.deadline_unix_ms
+    }
 }
 
 /// Whether a prompt with this deadline is over, [`SLOT_GRACE_MS`] included.
@@ -607,29 +814,6 @@ pub fn reclaim_expired(active: &mut HashMap<String, Slot>, now_unix_ms: i64) -> 
         !expired
     });
     close
-}
-
-/// How a newly arrived prompt is surfaced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PromptPresentation {
-    /// Its own actionable notification (a free slot exists).
-    Actionable,
-    /// Folded into the single collapsed notification, which now covers
-    /// `count` prompts.
-    Overflow { count: u64 },
-}
-
-/// Decides actionable-vs-collapsed for one new prompt, given how many
-/// actionable notifications are on screen and how many prompts the
-/// current overflow bubble already covers.
-pub fn present_prompt(active_actionable: usize, overflowed: u64) -> PromptPresentation {
-    if active_actionable < MAX_ACTIONABLE_NOTIFICATIONS {
-        PromptPresentation::Actionable
-    } else {
-        PromptPresentation::Overflow {
-            count: overflowed.saturating_add(1),
-        }
-    }
 }
 
 /// Body of the collapsed overflow notification.
@@ -680,6 +864,27 @@ mod tests {
             paused,
             resume_at_unix_ms,
             prompts_pending,
+            blocked_programs: 0,
+            quiet_seconds: 0,
+        }
+    }
+
+    /// The bubble of a daemon whose status has not been read yet.
+    fn prompt_notification(ev: &proto::PromptEvent, now_unix_ms: i64) -> PromptNotification {
+        super::prompt_notification(ev, now_unix_ms, 0)
+    }
+
+    fn keys(n: &PromptNotification) -> Vec<&'static str> {
+        n.actions.iter().map(|(key, _)| *key).collect()
+    }
+
+    fn slot(deadline_unix_ms: i64, server_id: Option<u32>, serial: u64) -> Slot {
+        Slot {
+            deadline_unix_ms,
+            server_id,
+            serial,
+            over: false,
+            shown: watch::channel(Bubble::default()).0,
         }
     }
 
@@ -824,14 +1029,14 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_answer_says_why_and_other_failures_stay_quiet() {
-        let body = verdict_refused_body(&ClientError::Denied(
+    fn a_refused_answer_says_why_and_any_other_failure_is_said() {
+        let body = verdict_failed_body(&ClientError::Denied(
             "read-only access: restart it after an upgrade".into(),
-        ))
-        .unwrap();
+        ));
         assert!(body.contains("not accepted"), "{body}");
         assert!(body.contains("restart it after an upgrade"), "{body}");
-        assert_eq!(verdict_refused_body(&ClientError::StreamClosed), None);
+        let body = verdict_failed_body(&ClientError::StreamClosed);
+        assert!(body.contains("may not have been applied"), "{body}");
     }
 
     #[test]
@@ -887,6 +1092,28 @@ mod tests {
             prompts_line(&reachable(true, false, 0, 3)),
             Some("3 prompts waiting".into())
         );
+    }
+
+    #[test]
+    fn blocked_programs_get_a_menu_line_when_there_are_any() {
+        let line = |blocked_programs| {
+            menu_model(
+                &DaemonView::Reachable {
+                    enforcing: true,
+                    paused: false,
+                    resume_at_unix_ms: 0,
+                    prompts_pending: 0,
+                    blocked_programs,
+                    quiet_seconds: 600,
+                },
+                0,
+            )
+            .blocked_line
+        };
+        assert_eq!(line(0), None, "none, or a daemon without the list");
+        assert_eq!(line(1), Some("1 program blocked without a rule".into()));
+        assert_eq!(line(4), Some("4 programs blocked without a rule".into()));
+        assert_eq!(menu_model(&DaemonView::Connecting, 0).blocked_line, None);
     }
 
     #[test]
@@ -1007,6 +1234,14 @@ mod tests {
             n.body
         );
         assert!(n.body.contains("this connection"));
+        // A question about the program is not answered for one connection.
+        let ev = proto::PromptEvent {
+            waiting_connections: 2,
+            ..ev
+        };
+        let n = prompt_notification(&ev, 0);
+        assert!(n.body.contains("A rule may apply"), "{}", n.body);
+        assert!(!n.body.contains("this connection"), "{}", n.body);
     }
 
     #[test]
@@ -1021,29 +1256,123 @@ mod tests {
         assert_eq!(n.body, "example.com (unknown; unverified hostname):443 (tcp)\n/usr/bin/curl\nAlways allow app covers all destinations until the rule is removed.");
     }
 
+    /// A daemon that asks per destination keeps the bubble it always had.
+    #[test]
+    fn a_prompt_per_destination_keeps_its_four_choices() {
+        let ev = prompt_event("/usr/bin/curl", "example.com", "1.2.3.4", 0);
+        let n = super::prompt_notification(&ev, 0, 600);
+        assert_eq!(
+            n.actions,
+            [
+                (KEY_ALLOW_ONCE, "Allow once"),
+                (KEY_ALLOW, "Always allow app"),
+                (KEY_DENY, "Deny"),
+                (KEY_BLOCK, "Block app"),
+                (KEY_DEFAULT, "Details"),
+            ]
+        );
+        assert!(!n.body.contains("Connections waiting"), "{}", n.body);
+        assert!(!n.body.contains("Not now"), "{}", n.body);
+    }
+
+    fn program_prompt(connections: u32, processes: u32) -> proto::PromptEvent {
+        proto::PromptEvent {
+            waiting_connections: connections,
+            process_count: processes,
+            ..prompt_event("/usr/bin/curl", "example.com", "1.2.3.4", 0)
+        }
+    }
+
+    #[test]
+    fn a_prompt_per_program_offers_what_the_daemon_can_store() {
+        let mut ev = program_prompt(1, 1);
+        let n = prompt_notification(&ev, 0);
+        assert_eq!(
+            n.actions,
+            [
+                (KEY_ALLOW, "Allow"),
+                (KEY_BLOCK, "Block"),
+                (KEY_NOT_NOW, "Not now"),
+                (KEY_DEFAULT, "Details"),
+            ]
+        );
+        assert!(n.body.contains("Allow and Block cover"), "{}", n.body);
+
+        ev.cannot_allow_program = true;
+        let n = prompt_notification(&ev, 0);
+        assert_eq!(
+            keys(&n),
+            [KEY_ALLOW_ONCE, KEY_BLOCK, KEY_NOT_NOW, KEY_DEFAULT]
+        );
+        assert!(n.body.contains("\nBlock covers"), "{}", n.body);
+
+        ev.cannot_block_program = true;
+        let n = prompt_notification(&ev, 0);
+        assert_eq!(keys(&n), [KEY_ALLOW_ONCE, KEY_NOT_NOW, KEY_DEFAULT]);
+        assert!(!n.body.contains("until the rule"), "{}", n.body);
+
+        // The path is judged here as well: a rule for `<unknown>` would match
+        // every program the daemon cannot name.
+        for exe in ["", cfc_client::convert::UNKNOWN_EXE] {
+            let mut ev = program_prompt(1, 1);
+            ev.process.as_mut().unwrap().exe = exe.into();
+            let n = prompt_notification(&ev, 0);
+            assert_eq!(keys(&n), [KEY_ALLOW_ONCE, KEY_NOT_NOW, KEY_DEFAULT]);
+        }
+    }
+
+    /// An update changes a number and nothing else, so the buttons stay where
+    /// the pointer is.
+    #[test]
+    fn a_prompt_per_program_counts_what_waits_on_a_line_of_its_own() {
+        let one = prompt_notification(&program_prompt(1, 1), 0);
+        let fifty = prompt_notification(&program_prompt(50, 1), 0);
+        let several = prompt_notification(&program_prompt(50, 3), 0);
+        assert!(one.body.contains("\nConnections waiting: 1\n"));
+        assert!(fifty.body.contains("\nConnections waiting: 50\n"));
+        assert!(several
+            .body
+            .contains("\nConnections waiting: 50 (3 processes)\n"));
+        for later in [&fifty, &several] {
+            assert_eq!(one.body.lines().count(), later.body.lines().count());
+            assert_eq!(
+                (&one.summary, &one.actions),
+                (&later.summary, &later.actions)
+            );
+        }
+    }
+
+    #[test]
+    fn not_now_says_how_long_it_lasts() {
+        let body = |quiet| super::prompt_notification(&program_prompt(1, 1), 0, quiet).body;
+        assert!(body(600).ends_with("Not now blocks it for 10 min without asking again."));
+        assert!(body(90).ends_with("Not now blocks it for 1m 30s without asking again."));
+        // Switched off in the daemon, or not known yet.
+        assert!(!body(0).contains("Not now"));
+        // The daemon could not tell which program asks.
+        let mut unidentified = program_prompt(1, 1);
+        unidentified.cannot_block_program = true;
+        let body = super::prompt_notification(&unidentified, 0, 600).body;
+        assert!(
+            body.ends_with("Not now blocks this destination for 10 min without asking again."),
+            "{body}"
+        );
+    }
+
     #[test]
     fn expired_slots_are_freed_and_their_bubbles_closed() {
-        let slot = |deadline_unix_ms, server_id| Slot {
-            deadline_unix_ms,
-            server_id,
-            serial: 0,
-        };
         let mut active = HashMap::from([
-            ("expired".to_string(), slot(1_000, Some(7))),
-            ("expired-unshown".to_string(), slot(1_000, None)),
-            ("in-grace".to_string(), slot(5_000, Some(8))),
-            ("no-deadline".to_string(), slot(0, Some(9))),
+            ("expired".to_string(), slot(1_000, Some(7), 0)),
+            ("expired-unshown".to_string(), slot(1_000, None, 0)),
+            ("in-grace".to_string(), slot(5_000, Some(8), 0)),
+            ("no-deadline".to_string(), slot(0, Some(9), 0)),
         ]);
         let close = reclaim_expired(&mut active, 5_000 + SLOT_GRACE_MS);
         assert_eq!(close, vec![7]);
         let mut left: Vec<_> = active.keys().map(String::as_str).collect();
         left.sort_unstable();
         assert_eq!(left, ["in-grace", "no-deadline"]);
-        assert_eq!(
-            present_prompt(active.len(), 0),
-            PromptPresentation::Actionable,
-            "a freed slot takes the next prompt"
-        );
+        assert!(slot_free(&active), "a freed slot takes the next prompt");
     }
 
     #[test]
@@ -1055,13 +1384,8 @@ mod tests {
 
     #[test]
     fn a_late_answer_frees_only_its_own_bubble_slot() {
-        let slot = |serial| Slot {
-            deadline_unix_ms: 0,
-            server_id: Some(1),
-            serial,
-        };
         // The prompt came back after a reconnect and has a new bubble (2).
-        let mut active = HashMap::from([("p".to_string(), slot(2))]);
+        let mut active = HashMap::from([("p".to_string(), slot(0, Some(1), 2))]);
         assert!(!take_slot(&mut active, "p", 1), "the old bubble's answer");
         assert!(active.contains_key("p"), "the new bubble keeps its slot");
         assert!(!take_slot(&mut active, "gone", 2));
@@ -1120,11 +1444,11 @@ mod tests {
         // No exe path: "Block app always" would need RuleScope { exe_path },
         // and an empty exe_path is a match-everything rule, not an app block.
         let n = prompt_notification(&prompt_event("", "example.com", "", 0), 0);
-        assert!(!n.offer_block);
+        assert_eq!(keys(&n), [KEY_ALLOW_ONCE, KEY_DENY, KEY_DEFAULT]);
         assert!(!n.body.contains('\n'), "{}", n.body);
         assert_eq!(n.summary, "pid:1234 wants to connect"); // no-exe form
         let with_exe = prompt_notification(&prompt_event("/usr/bin/curl", "e.com", "", 0), 0);
-        assert!(with_exe.offer_block);
+        assert!(keys(&with_exe).contains(&KEY_BLOCK));
     }
 
     #[test]
@@ -1133,7 +1457,7 @@ mod tests {
         ev.process = None;
         let n = prompt_notification(&ev, 0);
         assert_eq!(n.summary, "An unknown process wants to connect");
-        assert!(!n.offer_block);
+        assert!(!keys(&n).contains(&KEY_BLOCK));
     }
 
     #[test]
@@ -1167,6 +1491,36 @@ mod tests {
         let (a, d, s) = verdict_for(PromptChoice::DenyOnce, "/usr/bin/curl");
         assert_eq!((a, d), (proto::Action::Deny, proto::Duration::Once));
         assert_eq!(s, None);
+    }
+
+    #[test]
+    fn only_not_now_asks_for_a_quiet_period() {
+        let exe = "/usr/bin/curl";
+        let request = verdict_request("7", PromptChoice::NotNow, exe);
+        assert_eq!(
+            request,
+            proto::VerdictRequest {
+                prompt_id: "7".into(),
+                action: proto::Action::Deny as i32,
+                duration: proto::Duration::Once as i32,
+                keep_quiet: true,
+                ..Default::default()
+            }
+        );
+        for choice in [
+            PromptChoice::AllowOnce,
+            PromptChoice::AllowAlways,
+            PromptChoice::DenyOnce,
+            PromptChoice::BlockAlways,
+        ] {
+            let request = verdict_request("7", choice, exe);
+            assert!(!request.keep_quiet, "{choice:?}");
+            let (action, duration, scope) = verdict_for(choice, exe);
+            assert_eq!(
+                (request.action, request.duration, request.persist_scope),
+                (action as i32, duration as i32, scope)
+            );
+        }
     }
 
     /// The answer to "may this program use the network?" is about the
@@ -1230,6 +1584,7 @@ mod tests {
         assert_eq!(choice_from_key(KEY_ALLOW), Some(PromptChoice::AllowAlways));
         assert_eq!(choice_from_key(KEY_DENY), Some(PromptChoice::DenyOnce));
         assert_eq!(choice_from_key(KEY_BLOCK), Some(PromptChoice::BlockAlways));
+        assert_eq!(choice_from_key(KEY_NOT_NOW), Some(PromptChoice::NotNow));
         assert_eq!(choice_from_key(KEY_DEFAULT), None);
         assert_eq!(choice_from_key(KEY_CLOSED), None);
         assert_eq!(choice_from_key("bogus"), None);
@@ -1246,33 +1601,37 @@ mod tests {
     // --- collapse beyond the cap --------------------------------------------
 
     #[test]
-    fn prompts_below_the_cap_get_their_own_notification() {
-        for active in 0..MAX_ACTIONABLE_NOTIFICATIONS {
-            assert_eq!(present_prompt(active, 0), PromptPresentation::Actionable);
-        }
+    fn a_prompt_that_is_over_leaves_its_place_but_keeps_its_late_click() {
+        let mut active: HashMap<String, Slot> = (0..MAX_ACTIONABLE_NOTIFICATIONS as u64)
+            .map(|n| (n.to_string(), slot(0, Some(1), n)))
+            .collect();
+        assert!(!slot_free(&active));
+        active.get_mut("1").unwrap().over = true;
+        assert!(slot_free(&active));
+        assert!(take_slot(&mut active, "1", 1), "the click is still sent");
     }
 
     #[test]
-    fn prompts_at_or_beyond_the_cap_collapse_and_count_up() {
-        assert_eq!(
-            present_prompt(MAX_ACTIONABLE_NOTIFICATIONS, 0),
-            PromptPresentation::Overflow { count: 1 }
-        );
-        assert_eq!(
-            present_prompt(MAX_ACTIONABLE_NOTIFICATIONS, 4),
-            PromptPresentation::Overflow { count: 5 }
-        );
-        // Even a weird over-cap active count collapses.
-        assert_eq!(
-            present_prompt(MAX_ACTIONABLE_NOTIFICATIONS + 2, 0),
-            PromptPresentation::Overflow { count: 1 }
-        );
+    fn a_waiting_prompt_takes_a_slot_while_its_deadline_allows() {
+        let now = 1_000_000;
+        let ev = |deadline_unix_ms, waiting_connections| proto::PromptEvent {
+            waiting_connections,
+            ..prompt_event("/usr/bin/curl", "", "1.1.1.1", deadline_unix_ms)
+        };
+        assert!(may_take_slot(&ev(now + 20_000, 1), now));
+        assert!(may_take_slot(&ev(now + 1_000, 1), now));
+        assert!(!may_take_slot(&ev(now + 999, 1), now), "no time to answer");
+        assert!(!may_take_slot(&ev(now - 1, 1), now));
+        assert!(may_take_slot(&ev(0, 1), now), "no deadline attached");
+        // A daemon that asks per destination does not say when one was
+        // answered in the app.
+        assert!(!may_take_slot(&ev(now + 20_000, 0), now));
     }
 
     #[test]
     fn overflow_body_counts_and_pluralizes() {
-        assert!(overflow_body(1).starts_with("1 more connection waiting."));
-        assert!(overflow_body(4).starts_with("4 more connections waiting."));
+        assert!(overflow_body(1).starts_with("1 more prompt waiting."));
+        assert!(overflow_body(4).starts_with("4 more prompts waiting."));
         // The button opens the app, which now gets the pending prompts.
         assert!(overflow_body(2).contains("Open Colony Firewall to answer them"));
     }
@@ -1331,7 +1690,7 @@ mod tests {
         #[test]
         fn an_unidentified_process_gets_no_persistent_choice() {
             let n = prompt_notification(&ev_with_exe(cfc_client::convert::UNKNOWN_EXE), 0);
-            assert!(!n.offer_block);
+            assert_eq!(keys(&n), [KEY_ALLOW_ONCE, KEY_DENY, KEY_DEFAULT]);
 
             for choice in [PromptChoice::AllowAlways, PromptChoice::BlockAlways] {
                 let (_, duration, scope) = verdict_for(choice, cfc_client::convert::UNKNOWN_EXE);
@@ -1346,7 +1705,8 @@ mod tests {
 
         #[test]
         fn a_real_program_still_gets_its_persistent_rule() {
-            assert!(prompt_notification(&ev_with_exe("/usr/bin/curl"), 0).offer_block);
+            let n = prompt_notification(&ev_with_exe("/usr/bin/curl"), 0);
+            assert!(keys(&n).contains(&KEY_ALLOW) && keys(&n).contains(&KEY_BLOCK));
             let (action, duration, scope) = verdict_for(PromptChoice::AllowAlways, "/usr/bin/curl");
             assert_eq!(action, proto::Action::Allow);
             assert_eq!(duration, proto::Duration::Always);
@@ -1354,42 +1714,41 @@ mod tests {
         }
 
         /// The relabelling route: another program re-posts the tray's bubble
-        /// under the same id with "allow" behind the "Deny" label, and a
+        /// under the same id with "allow" behind the "Not now" label, and a
         /// server that broadcasts clicks hands the tray "allow". Such a click
-        /// must not become a standing rule.
+        /// must allow nothing and save no rule: it opens the app.
         #[test]
-        fn only_an_addressed_answer_saves_a_rule() {
-            for pressed in [
-                PromptChoice::AllowOnce,
-                PromptChoice::AllowAlways,
-                PromptChoice::DenyOnce,
-                PromptChoice::BlockAlways,
+        fn a_broadcast_click_opens_the_app_unless_it_refuses() {
+            for (key, choice) in [
+                (KEY_ALLOW, PromptChoice::AllowAlways),
+                (KEY_ALLOW_ONCE, PromptChoice::AllowOnce),
+                (KEY_BLOCK, PromptChoice::BlockAlways),
             ] {
-                assert_eq!(answer_choice(pressed, true), pressed);
+                assert_eq!(reaction(key, true, true), Reaction::Submit(choice));
+                assert_eq!(reaction(key, false, true), Reaction::OpenApp, "{key}");
             }
-            assert_eq!(
-                answer_choice(PromptChoice::AllowAlways, false),
-                PromptChoice::AllowOnce
-            );
-            assert_eq!(
-                answer_choice(PromptChoice::BlockAlways, false),
-                PromptChoice::DenyOnce
-            );
-            assert_eq!(
-                answer_choice(PromptChoice::AllowOnce, false),
-                PromptChoice::AllowOnce
-            );
-            assert_eq!(
-                answer_choice(PromptChoice::DenyOnce, false),
-                PromptChoice::DenyOnce
-            );
+            for (key, choice) in [
+                (KEY_NOT_NOW, PromptChoice::NotNow),
+                (KEY_DENY, PromptChoice::DenyOnce),
+            ] {
+                for addressed in [true, false] {
+                    assert_eq!(reaction(key, addressed, true), Reaction::Submit(choice));
+                }
+            }
+        }
 
-            let m = answered_once(PromptChoice::AllowAlways, "/usr/bin/curl");
-            assert!(m.starts_with("Allowed once"), "{m}");
-            assert!(m.contains("allow curl always"), "{m}");
-            assert!(!m.to_lowercase().contains("rule created"), "{m}");
-            let m = answered_once(PromptChoice::BlockAlways, "/usr/bin/curl");
-            assert!(m.starts_with("Denied once"), "{m}");
+        #[test]
+        fn a_bubble_without_its_slot_answers_nothing() {
+            for key in [KEY_ALLOW, KEY_ALLOW_ONCE, KEY_BLOCK, KEY_DENY, KEY_NOT_NOW] {
+                for addressed in [true, false] {
+                    assert_eq!(reaction(key, addressed, false), Reaction::Ignore, "{key}");
+                }
+            }
+            for held in [true, false] {
+                assert_eq!(reaction(KEY_CLOSED, true, held), Reaction::Ignore);
+                assert_eq!(reaction("bogus", true, held), Reaction::Ignore);
+                assert_eq!(reaction(KEY_DEFAULT, true, held), Reaction::OpenApp);
+            }
         }
 
         /// A persisted choice for an exe that cannot scope a rule is not
@@ -1401,7 +1760,11 @@ mod tests {
                 for choice in [PromptChoice::AllowAlways, PromptChoice::BlockAlways] {
                     assert!(rule_without_scope(choice, exe), "{choice:?} {exe:?}");
                 }
-                for choice in [PromptChoice::AllowOnce, PromptChoice::DenyOnce] {
+                for choice in [
+                    PromptChoice::AllowOnce,
+                    PromptChoice::DenyOnce,
+                    PromptChoice::NotNow,
+                ] {
                     assert!(!rule_without_scope(choice, exe), "{choice:?} {exe:?}");
                 }
             }

@@ -45,7 +45,7 @@ mod tests {
         let subscribe = [0x0a, 4, b't', b'r', b'a', b'y'];
         assert_eq!(
             v1::SubscribeRequest::decode(&subscribe[..]).unwrap(),
-            v1::SubscribeRequest {}
+            v1::SubscribeRequest::default()
         );
         // `accepted` = true, then field 2 (`error`), string "x".
         let verdict = [0x08, 1, 0x12, 1, b'x'];
@@ -59,5 +59,16 @@ mod tests {
             .unwrap()
             .events
             .is_empty());
+    }
+
+    /// A daemon that predates prompt states sends none of the grouping
+    /// fields, and its events must read as plain questions.
+    #[test]
+    fn a_prompt_from_a_daemon_without_states_reads_as_open_and_ungrouped() {
+        // Field 1 (`prompt_id`), string "7".
+        let event = v1::PromptEvent::decode(&[0x0a, 1, b'7'][..]).unwrap();
+        assert_eq!(event.state(), v1::PromptState::Open);
+        assert_eq!(event.waiting_connections, 0);
+        assert!(!event.cannot_allow_program);
     }
 }

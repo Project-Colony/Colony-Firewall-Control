@@ -61,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         timeout_action: Action::Deny,
         inbound_action: cfc_core::Action::Deny,
         prompt_timeout_secs: 45,
+        quiet_secs: 600,
     }));
     let engine = Engine::new(store.snapshot()?, policy.clone());
     let (observed_tx, _) = broadcast::channel(256);
@@ -91,13 +92,8 @@ async fn main() -> anyhow::Result<()> {
     // Stand-in for the NFQUEUE worker: print every verdict that would have
     // been applied to the parked packet.
     std::thread::spawn(move || {
-        while let Ok(pv) = verdict_rx.recv() {
-            tracing::info!(
-                prompt_id = pv.prompt_id,
-                action = ?pv.verdict.action,
-                source = ?pv.verdict.source,
-                "verdict arrived at the (pretend) worker"
-            );
+        while let Ok(message) = verdict_rx.recv() {
+            tracing::info!(?message, "outcome arrived at the (pretend) worker");
         }
     });
 
@@ -128,12 +124,7 @@ async fn main() -> anyhow::Result<()> {
 
         tracing::info!(prompt_id, exe, host, "emitting demo prompt");
         if prompt_tx
-            .send(PromptRequest {
-                prompt_id,
-                connection,
-                process,
-                undecided: None,
-            })
+            .send(PromptRequest::new(prompt_id, connection, process, None))
             .await
             .is_err()
         {

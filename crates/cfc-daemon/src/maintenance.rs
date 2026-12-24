@@ -217,8 +217,8 @@ pub fn spawn_watchdog(last_activity: Arc<AtomicI64>, dry_run: bool) {
 /// - On read/parse errors the running policy is kept: a bad edit must
 ///   never take down or degrade a live firewall. A missing file is such an
 ///   error here, not "use the built-in defaults".
-/// - `profile`, every `[default_policy]` field and `[provenance] enabled`
-///   hot-reload. `[nfqueue]` (queue_num, queue_max_len), `[storage]` and the
+/// - `profile`, every `[default_policy]` field, `[prompts] quiet_secs` and
+///   `[provenance] enabled` hot-reload. `[nfqueue]` (queue_num, queue_max_len), `[storage]` and the
 ///   IPC socket path are bound at startup and require a restart to change.
 pub fn reload_policy(path: &std::path::Path, policy: &decision::SharedPolicy) {
     match config::Config::load(path) {
@@ -301,6 +301,24 @@ mod tests {
             "a rule added later was not scheduled"
         );
         task.abort();
+    }
+
+    #[test]
+    fn a_reload_changes_the_quiet_period_and_a_broken_file_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("daemon.toml");
+        let policy: decision::SharedPolicy = Arc::new(parking_lot::RwLock::new(
+            config::Config::default().default_policy,
+        ));
+        for (text, expected) in [
+            ("[prompts]\nquiet_secs = 90\n", 90),
+            ("[prompts]\nquiet_secs = \"soon\"\n", 90),
+            ("[prompts]\nquiet_secs = 0\n", 0),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            reload_policy(&file, &policy);
+            assert_eq!(policy.read().quiet_secs, expected, "{text}");
+        }
     }
 
     #[test]

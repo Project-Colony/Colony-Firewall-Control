@@ -413,6 +413,11 @@ impl Engine {
         self.inner.default_policy.read().inbound_action
     }
 
+    /// `[prompts] quiet_secs` as last loaded; 0 means no quiet periods.
+    pub fn quiet_secs(&self) -> u32 {
+        self.inner.default_policy.read().quiet_secs
+    }
+
     /// The verdict applied when no rule matches and prompting is
     /// impossible (no UI connected, prompt router gone, unparseable
     /// packet): the configured `no_ui_action`.
@@ -571,6 +576,7 @@ mod tests {
             timeout_action: Action::Allow,
             inbound_action: Action::Deny,
             prompt_timeout_secs: 15,
+            quiet_secs: 600,
         }
     }
 
@@ -580,6 +586,7 @@ mod tests {
             timeout_action: Action::Deny,
             inbound_action: Action::Deny,
             prompt_timeout_secs: 10,
+            quiet_secs: 600,
         }
     }
 
@@ -1202,6 +1209,7 @@ mod tests {
             timeout_action: Action::Reject,
             inbound_action: Action::Deny,
             prompt_timeout_secs: 15,
+            quiet_secs: 600,
         };
         let engine = Engine::new(RuleSet::default(), shared(policy));
 

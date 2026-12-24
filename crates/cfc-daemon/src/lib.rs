@@ -11,6 +11,7 @@
 //! test harness can build the same graph `main` does; nothing outside this
 //! crate (and its tests) should depend on it.
 
+pub mod blocked;
 pub mod config;
 pub mod confinement;
 pub mod convert;
@@ -26,6 +27,8 @@ pub mod polkit;
 pub mod process_resolve;
 pub mod prompts;
 pub mod provenance;
+pub mod question;
+pub mod quiet;
 pub mod reject;
 pub mod sd_notify;
 pub mod sock_diag;

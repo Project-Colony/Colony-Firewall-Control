@@ -4,13 +4,16 @@
 //! short-circuits every prompt to its `no_ui_action`. With it, ssh is a
 //! first-class front-end for the firewall.
 
+use crate::blocked::{targets_json, TargetJson};
 use crate::error::{CliError, CliResult};
+use crate::humantime;
 use crate::output::{self, opt, OutputFormat};
 use crate::tty::{self, Key, RawMode};
 use anyhow::Context;
 use cfc_client::{convert, proto, Client, ClientError, StreamItem};
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use owo_colors::{OwoColorize, Stream::Stdout};
+use std::collections::{HashSet, VecDeque};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -29,8 +32,8 @@ pub struct PromptArgs {
 
     /// Exit after this many prompts. A prompt whose answer could not reach
     /// the daemon does not count, nor does one that --auto-* leaves alone
-    /// because it was raised before the command started. 0 means run until
-    /// interrupted.
+    /// because it was raised before the command started and no connection
+    /// has joined it since. 0 means run until interrupted.
     #[arg(long, default_value_t = 0)]
     pub count: u32,
 }
@@ -101,6 +104,9 @@ pub fn build_scope(
 
 #[derive(Debug, serde::Serialize)]
 struct PromptJson<'a> {
+    /// "updated" when the line repeats a prompt that more connections joined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event: Option<&'a str>,
     prompt_id: &'a str,
     deadline_unix_ms: i64,
     protocol: Option<&'a str>,
@@ -122,6 +128,16 @@ struct PromptJson<'a> {
     /// A rule that may apply but could not be decided because the program
     /// is only partly identified; null when no rule is about the flow.
     undecided_rule_id: Option<&'a str>,
+    /// Distinct connections that asked, the one above included; 0 when the
+    /// daemon asks per destination.
+    waiting_connections: u32,
+    /// Where the others were going, newest first, at most 5.
+    other_targets: Vec<TargetJson<'a>>,
+    process_count: u32,
+    command_lines: &'a [String],
+    last_joined_unix_ms: i64,
+    cannot_allow_program: bool,
+    cannot_block_program: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     verdict: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,6 +152,7 @@ fn to_json<'a>(
     let proc = ev.process.as_ref();
     let conn = ev.connection.as_ref();
     PromptJson {
+        event: None,
         prompt_id: &ev.prompt_id,
         deadline_unix_ms: ev.deadline_unix_ms,
         protocol: conn.map(|c| convert::protocol_label(c.protocol)),
@@ -155,21 +172,51 @@ fn to_json<'a>(
         dst_host: conn.and_then(|c| opt(&c.dst_host)),
         binds_to_hash: ev.binds_to_hash,
         undecided_rule_id: opt(&ev.undecided_rule_id),
+        waiting_connections: ev.waiting_connections,
+        other_targets: targets_json(&ev.other_targets),
+        process_count: ev.process_count,
+        command_lines: &ev.command_lines,
+        last_joined_unix_ms: ev.last_joined_unix_ms,
+        cannot_allow_program: ev.cannot_allow_program,
+        cannot_block_program: ev.cannot_block_program,
         verdict,
         accepted,
     }
 }
 
 /// The human line for a prompt about a flow a rule may cover but could not
-/// decide, because the program is only partly identified.
+/// decide, because the program is only partly identified. A grouped prompt can
+/// be answered for the whole program.
 fn undecided_line(ev: &proto::PromptEvent) -> Option<String> {
+    let covers = if ev.waiting_connections > 0 {
+        ""
+    } else {
+        "; the answer applies to this connection"
+    };
     opt(&ev.undecided_rule_id).map(|id| {
         format!(
-            "  rule     {} may apply, but the program could not be fully identified; \
-             the answer applies to this connection",
+            "  rule     {} may apply, but the program could not be fully identified{covers}",
             output::terminal_safe(id)
         )
     })
+}
+
+/// The human line for what waits behind the connection shown. `None` when
+/// nothing else does, and for a daemon that asks per destination.
+fn waiting_line(ev: &proto::PromptEvent) -> Option<String> {
+    let others = ev.waiting_connections.saturating_sub(1);
+    if others == 0 {
+        return None;
+    }
+    let plural = if others == 1 { "" } else { "s" };
+    let processes = if ev.process_count > 1 {
+        format!(", {} processes", ev.process_count)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "  waiting  +{others} other connection{plural}{processes}"
+    ))
 }
 
 /// The destination line: hostname when known, otherwise the IP, always
@@ -242,11 +289,110 @@ fn raised_before(ev: &proto::PromptEvent, started_unix_ms: i64, timeout_ms: i64)
     ev.deadline_unix_ms - timeout_ms < started_unix_ms
 }
 
+/// Whether an unattended run leaves `ev` to whoever was there before it. A
+/// program's connections all join its open prompt, so once one opened after
+/// the start has joined, leaving the prompt alone would leave that one
+/// unanswered too.
+fn left_alone(ev: &proto::PromptEvent, started_unix_ms: i64, timeout_ms: i64) -> bool {
+    raised_before(ev, started_unix_ms, timeout_ms) && ev.last_joined_unix_ms < started_unix_ms
+}
+
 fn secs_left(deadline_unix_ms: i64, now_unix_ms: i64) -> i64 {
     if deadline_unix_ms <= 0 {
         return i64::MAX;
     }
     (deadline_unix_ms - now_unix_ms).div_euclid(1000).max(0)
+}
+
+// ---------------------------------------------------------------------------
+// The feed
+// ---------------------------------------------------------------------------
+
+/// The prompts the daemon sent that still wait for their turn here.
+struct Prompts<S> {
+    feed: S,
+    /// Oldest first, without the one being dealt with.
+    open: VecDeque<proto::PromptEvent>,
+    /// Prompts --auto-* left alone and prompts whose answer did not reach the
+    /// daemon. The next update about one puts it back in `open`.
+    unanswered: HashSet<String>,
+    connected_once: bool,
+    format: OutputFormat,
+    /// `--json` without --auto-*: print each update and each end as a line.
+    print_changes: bool,
+}
+
+/// What an item of the feed did to the prompt being dealt with.
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    None,
+    Updated,
+    /// Answered elsewhere, or timed out.
+    Over,
+    /// The subscription was replaced, and its end may have been missed. If it
+    /// is still open the daemon sends it again.
+    Lost,
+}
+
+impl<S: Stream<Item = StreamItem<proto::PromptEvent>> + Unpin> Prompts<S> {
+    fn file(
+        &mut self,
+        item: StreamItem<proto::PromptEvent>,
+        current: Option<&mut proto::PromptEvent>,
+    ) -> CliResult<Change> {
+        let ev = match item {
+            StreamItem::Connected => {
+                if !std::mem::replace(&mut self.connected_once, true) {
+                    return Ok(Change::None);
+                }
+                if !self.format.is_json() {
+                    println!("-- reconnected --");
+                }
+                self.open.clear();
+                self.unanswered.clear();
+                return Ok(Change::Lost);
+            }
+            StreamItem::Disconnected(err) => {
+                if self.format.is_json() {
+                    output::print_ndjson(
+                        &serde_json::json!({"event": "disconnected", "error": err.to_string()}),
+                    )?;
+                } else {
+                    eprintln!("-- disconnected: {err} (retrying) --");
+                }
+                return Ok(Change::None);
+            }
+            StreamItem::Event(ev) => ev,
+        };
+        let over = ev.state() == proto::PromptState::Resolved;
+        if let Some(current) = current.filter(|c| c.prompt_id == ev.prompt_id) {
+            if over {
+                return Ok(Change::Over);
+            }
+            *current = ev;
+            return Ok(Change::Updated);
+        }
+        let waiting = self.open.iter().position(|p| p.prompt_id == ev.prompt_id);
+        let unanswered = self.unanswered.remove(&ev.prompt_id);
+        match waiting {
+            Some(at) if over => {
+                self.open.remove(at);
+            }
+            Some(at) => self.open[at] = ev,
+            None if unanswered && !over || ev.state() == proto::PromptState::Open => {
+                self.open.push_back(ev)
+            }
+            None if !self.print_changes => {}
+            None if over => output::print_ndjson(
+                &serde_json::json!({"event": "resolved", "prompt_id": ev.prompt_id}),
+            )?,
+            None => output::print_ndjson(&PromptJson {
+                event: Some("updated"),
+                ..to_json(&ev, None, None)
+            })?,
+        }
+        Ok(Change::None)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -261,13 +407,33 @@ struct Term {
     /// True when stdout is a terminal and an in-place countdown is useful.
     countdown: bool,
     raw: Option<RawMode>,
+    /// The next prompt starts deaf: a key meant for the last one may still be
+    /// on its way.
+    deafen_next: bool,
+    /// Keys are ignored until then (see [`Term::discard_typeahead`]).
+    deaf_until: Option<tokio::time::Instant>,
 }
+
+/// How long keys are ignored on a prompt that follows one that ended by itself
+/// or on `b`: `b` alone blocks a program, and one pressed too late, or twice,
+/// would block the next. As long as the app holds its buttons.
+const DEAF_FOR: std::time::Duration = std::time::Duration::from_secs(1);
 
 enum Input {
     Key(char),
     TimedOut,
     Interrupted,
     Closed,
+    /// The prompt ended before it was answered here.
+    Over,
+    Lost,
+}
+
+/// How one step of an answer ends.
+enum Step {
+    Key(char),
+    /// Without an answer: what became of the prompt.
+    End(Handled),
 }
 
 /// The signals that must end the session cleanly.
@@ -306,15 +472,21 @@ impl Term {
             // An in-place countdown (`\r`) needs a terminal.
             countdown: std::io::stdout().is_terminal(),
             raw,
+            deafen_next: false,
+            deaf_until: None,
         })
     }
 
     /// Drops keys typed while no prompt was on screen, and what is left of
     /// an escape sequence, so they cannot answer a prompt nobody has read
-    /// yet. Line mode keeps them: piped input answers prompts in order.
+    /// yet. After a prompt that sets `deafen_next`, those of the next second
+    /// go too. Line mode keeps them: piped input answers prompts in order.
     fn discard_typeahead(&mut self) {
         if self.line_mode {
             return;
+        }
+        if std::mem::take(&mut self.deafen_next) {
+            self.deaf_until = Some(tokio::time::Instant::now() + DEAF_FOR);
         }
         if let Some(raw) = &self.raw {
             raw.discard_input();
@@ -322,22 +494,63 @@ impl Term {
         while self.keys.try_recv().is_ok() {}
     }
 
-    /// Waits for one of `valid` keys, redrawing a countdown until the
-    /// prompt's deadline passes.
-    async fn choose(
+    /// Asks one question about `ev` and says what ended it without an answer.
+    async fn ask<S: Stream<Item = StreamItem<proto::PromptEvent>> + Unpin>(
         &mut self,
         signals: &mut Signals,
+        prompts: &mut Prompts<S>,
+        ev: &mut proto::PromptEvent,
         label: &str,
         valid: &[char],
-        deadline_unix_ms: i64,
-    ) -> Input {
+        timeout_action: &str,
+    ) -> CliResult<Step> {
+        self.announce(label);
+        let input = self.choose(signals, prompts, ev, label, valid).await?;
+        self.deafen_next = matches!(
+            input,
+            Input::TimedOut | Input::Over | Input::Lost | Input::Key('b')
+        );
+        let handled = match input {
+            // Escape, which an arrow key also starts, reads as s.
+            Input::Key('s') => {
+                println!("  skipped (the daemon will apply {timeout_action} at the deadline)");
+                Handled::Done
+            }
+            Input::Key('q') | Input::Interrupted | Input::Closed => Handled::Quit,
+            Input::Key(key) => return Ok(Step::Key(key)),
+            Input::TimedOut => {
+                println!("  expired (daemon applied {timeout_action})");
+                Handled::Done
+            }
+            Input::Over => {
+                println!("  closed: answered elsewhere or expired");
+                Handled::Done
+            }
+            Input::Lost => Handled::StillOpen,
+        };
+        Ok(Step::End(handled))
+    }
+
+    /// Waits for one of `valid` keys, redrawing a countdown until the
+    /// prompt's deadline passes, and follows the prompt meanwhile.
+    async fn choose<S: Stream<Item = StreamItem<proto::PromptEvent>> + Unpin>(
+        &mut self,
+        signals: &mut Signals,
+        prompts: &mut Prompts<S>,
+        ev: &mut proto::PromptEvent,
+        label: &str,
+        valid: &[char],
+    ) -> CliResult<Input> {
         let mut pending: Option<char> = None;
         loop {
             let now = chrono::Utc::now().timestamp_millis();
-            let left = secs_left(deadline_unix_ms, now);
-            if left == 0 {
+            let left = secs_left(ev.deadline_unix_ms, now);
+            // A daemon that groups prompts says when one is over. Its timer
+            // stops while the machine sleeps and this clock does not: after a
+            // suspend the prompt is still open.
+            if left == 0 && ev.waiting_connections == 0 {
                 self.clear_line();
-                return Input::TimedOut;
+                return Ok(Input::TimedOut);
             }
             self.draw(label, left);
 
@@ -345,14 +558,31 @@ impl Term {
             tokio::select! {
                 _ = signals.wait() => {
                     self.clear_line();
-                    return Input::Interrupted;
+                    return Ok(Input::Interrupted);
                 }
                 _ = tick => continue,
+                Some(item) = prompts.feed.next() => {
+                    self.clear_line();
+                    match prompts.file(item, Some(ev))? {
+                        Change::None => {}
+                        Change::Updated => {
+                            if let Some(line) = waiting_line(ev) {
+                                println!("{line}");
+                            }
+                        }
+                        Change::Over if left == 0 => return Ok(Input::TimedOut),
+                        Change::Over => return Ok(Input::Over),
+                        Change::Lost => return Ok(Input::Lost),
+                    }
+                }
                 byte = self.keys.recv() => {
                     let Some(byte) = byte else {
                         self.clear_line();
-                        return Input::Closed;
+                        return Ok(Input::Closed);
                     };
+                    if self.deaf_until.is_some_and(|t| tokio::time::Instant::now() < t) {
+                        continue;
+                    }
                     match tty::classify(byte) {
                         Key::Char(c) if self.line_mode => {
                             // Remember the first character of the line and
@@ -364,18 +594,18 @@ impl Term {
                         Key::Char(c) => {
                             if valid.contains(&c) {
                                 self.clear_line();
-                                return Input::Key(c);
+                                return Ok(Input::Key(c));
                             }
                         }
                         Key::Enter if self.line_mode => {
                             if let Some(c) = pending.take() {
                                 self.clear_line();
-                                return Input::Key(c);
+                                return Ok(Input::Key(c));
                             }
                         }
                         Key::Escape => {
                             self.clear_line();
-                            return Input::Key('s');
+                            return Ok(Input::Key('s'));
                         }
                         _ => {}
                     }
@@ -427,7 +657,6 @@ pub async fn run(
     // The daemon's own defaults, used to explain what happened when a
     // prompt expires under the user's fingers.
     let status = client.status().await?;
-    let timeout_action = convert::action_label(status.timeout_action).to_string();
     let prompt_timeout_ms = i64::from(status.prompt_timeout_secs) * 1000;
 
     let auto = args.auto();
@@ -447,68 +676,74 @@ pub async fn run(
                 convert::action_label(a as i32)
             ),
             None if interactive => println!(
-                "waiting for prompts; a=allow d=deny r=reject s=skip q=quit (Ctrl-C to stop)"
+                "waiting for prompts; a=allow d=deny r=reject {}s=skip q=quit (Ctrl-C to stop)",
+                if status.groups_prompts {
+                    "b=block for now "
+                } else {
+                    ""
+                }
             ),
             None => println!("watching prompts (no --auto-* given: prompts will time out)"),
         }
     }
 
-    let mut stream = cfc_client::stream_resilient::<proto::PromptEvent>(socket);
+    let mut prompts = Prompts {
+        feed: cfc_client::stream_resilient_with::<proto::PromptEvent>(
+            socket,
+            proto::SubscribeRequest {
+                updates: true,
+                unattended: auto.is_some(),
+            },
+        ),
+        open: VecDeque::new(),
+        unanswered: HashSet::new(),
+        connected_once: false,
+        format,
+        print_changes: format.is_json() && auto.is_none(),
+    };
     let mut seen = 0u32;
-    let mut connected_once = false;
 
     loop {
-        let item = tokio::select! {
-            _ = signals.wait() => break,
-            item = stream.next() => item,
+        let Some(mut ev) = prompts.open.pop_front() else {
+            let item = tokio::select! {
+                _ = signals.wait() => break,
+                item = prompts.feed.next() => item,
+            };
+            let Some(item) = item else { break };
+            prompts.file(item, None)?;
+            continue;
         };
-        let Some(item) = item else { break };
-
-        match item {
-            StreamItem::Connected => {
-                if connected_once && !format.is_json() {
-                    println!("-- reconnected --");
-                }
-                connected_once = true;
+        // A subscriber is also sent the prompts still pending, which a user
+        // may be reading in the app right now. An unattended answer is for
+        // the connections opened while it runs.
+        if auto.is_some() && left_alone(&ev, started_unix_ms, prompt_timeout_ms) {
+            if !format.is_json() && ev.state() == proto::PromptState::Open {
+                println!(
+                    "  left alone: prompt {} was raised before this command started",
+                    ev.prompt_id
+                );
             }
-            StreamItem::Disconnected(err) => {
-                if format.is_json() {
-                    output::print_ndjson(
-                        &serde_json::json!({"event": "disconnected", "error": err.to_string()}),
-                    )?;
-                } else {
-                    eprintln!("-- disconnected: {err} (retrying) --");
-                }
+            prompts.unanswered.insert(ev.prompt_id);
+            continue;
+        }
+        match handle_prompt(
+            client,
+            &mut ev,
+            auto,
+            &mut term,
+            &mut signals,
+            &mut prompts,
+            &status,
+        )
+        .await?
+        {
+            Handled::Quit => break,
+            Handled::StillOpen => {
+                prompts.unanswered.insert(ev.prompt_id);
             }
-            StreamItem::Event(ev) => {
-                // A subscriber is also sent the prompts still pending, which
-                // a user may be reading in the app right now. An unattended
-                // answer is for the prompts raised while it runs.
-                if auto.is_some() && raised_before(&ev, started_unix_ms, prompt_timeout_ms) {
-                    if !format.is_json() {
-                        println!(
-                            "  left alone: prompt {} was raised before this command started",
-                            ev.prompt_id
-                        );
-                    }
-                    continue;
-                }
-                let handled = handle_prompt(
-                    client,
-                    &ev,
-                    auto,
-                    &mut term,
-                    &mut signals,
-                    format,
-                    &timeout_action,
-                )
-                .await?;
-                // The daemon never got the answer, so the prompt is not done.
-                if handled == Handled::NotDelivered {
-                    continue;
-                }
+            Handled::Done => {
                 seen += 1;
-                if handled == Handled::Quit || (args.count > 0 && seen >= args.count) {
+                if args.count > 0 && seen >= args.count {
                     break;
                 }
             }
@@ -528,27 +763,32 @@ enum Handled {
     Done,
     /// The user asked to quit.
     Quit,
-    /// The answer could not reach the daemon; it does not count toward
-    /// `--count`.
-    NotDelivered,
+    /// The answer could not reach the daemon, or the subscription was
+    /// replaced before one was given. Does not count toward `--count`.
+    StillOpen,
 }
 
 /// Handles one prompt.
-#[allow(clippy::too_many_arguments)]
-async fn handle_prompt(
+async fn handle_prompt<S: Stream<Item = StreamItem<proto::PromptEvent>> + Unpin>(
     client: &mut Client,
-    ev: &proto::PromptEvent,
+    ev: &mut proto::PromptEvent,
     auto: Option<proto::Action>,
     terminal: &mut Option<Term>,
     signals: &mut Signals,
-    format: OutputFormat,
-    timeout_action: &str,
+    prompts: &mut Prompts<S>,
+    status: &proto::StatusResponse,
 ) -> Result<Handled, CliError> {
+    let format = prompts.format;
+    let mut answer = proto::VerdictRequest {
+        prompt_id: ev.prompt_id.clone(),
+        duration: proto::Duration::Once as i32,
+        ..Default::default()
+    };
     // Automated modes answer immediately and never persist a rule: an
     // unattended process should not be writing firewall policy.
     if let Some(action) = auto {
-        let answer = submit(client, &ev.prompt_id, action, proto::Duration::Once, None).await;
-        return settle(answer, ev, action, format, terminal);
+        answer.action = action as i32;
+        return deliver(client, signals, answer, ev, status, format, terminal).await;
     }
 
     if format.is_json() {
@@ -565,104 +805,119 @@ async fn handle_prompt(
     term.discard_typeahead();
     print_prompt(ev);
 
-    let label = "answer: [a]llow [d]eny [r]eject [s]kip [q]uit";
-    term.announce(label);
-    let action = match term
-        .choose(
-            signals,
-            label,
-            &['a', 'd', 'r', 's', 'q'],
-            ev.deadline_unix_ms,
+    // What an expired or skipped prompt gets from the daemon.
+    let timeout_action = convert::action_label(status.timeout_action);
+    // An older daemon takes keep_quiet for a plain deny of one connection.
+    let (label, keys): (_, &[char]) = if status.groups_prompts {
+        (
+            answer_label(status.quiet_seconds),
+            &['a', 'd', 'r', 'b', 's', 'q'],
         )
-        .await
-    {
-        Input::Key('a') => proto::Action::Allow,
-        Input::Key('d') => proto::Action::Deny,
-        Input::Key('r') => proto::Action::Reject,
-        Input::Key('q') | Input::Interrupted | Input::Closed => return Ok(Handled::Quit),
-        Input::Key(_) => {
-            skipped(timeout_action);
-            return Ok(Handled::Done);
-        }
-        Input::TimedOut => {
-            expired(timeout_action);
-            return Ok(Handled::Done);
-        }
+    } else {
+        (
+            "answer: [a]llow [d]eny [r]eject [s]kip [q]uit".to_string(),
+            &['a', 'd', 'r', 's', 'q'],
+        )
     };
+    let action = match term
+        .ask(signals, prompts, ev, &label, keys, timeout_action)
+        .await?
+    {
+        Step::Key('a') => proto::Action::Allow,
+        Step::Key('r') => proto::Action::Reject,
+        Step::Key('b') => {
+            answer.keep_quiet = true;
+            proto::Action::Deny
+        }
+        Step::Key(_) => proto::Action::Deny,
+        Step::End(handled) => return Ok(handled),
+    };
+    answer.action = action as i32;
+    if answer.keep_quiet {
+        return deliver(client, signals, answer, ev, status, format, terminal).await;
+    }
 
     // Duration. "Once" answers this prompt only and persists nothing: the
     // daemon rejects DURATION_ONCE for a persisted rule, so a scope
     // necessarily implies until-restart or always.
-    let dur_label = "duration: [1] once (no rule) [2] until restart [3] always [s]kip";
-    term.announce(dur_label);
     let duration = match term
-        .choose(
+        .ask(
             signals,
-            dur_label,
+            prompts,
+            ev,
+            "duration: [1] once (no rule) [2] until restart [3] always [s]kip",
             &['1', '2', '3', 's', 'q'],
-            ev.deadline_unix_ms,
+            timeout_action,
         )
-        .await
+        .await?
     {
-        Input::Key('1') => None,
-        Input::Key('2') => Some(proto::Duration::UntilRestart),
-        Input::Key('3') => Some(proto::Duration::Always),
-        Input::Key('q') | Input::Interrupted | Input::Closed => return Ok(Handled::Quit),
-        Input::Key(_) => {
-            skipped(timeout_action);
-            return Ok(Handled::Done);
-        }
-        Input::TimedOut => {
-            expired(timeout_action);
-            return Ok(Handled::Done);
-        }
+        Step::Key('2') => Some(proto::Duration::UntilRestart),
+        Step::Key('3') => Some(proto::Duration::Always),
+        Step::Key(_) => None,
+        Step::End(handled) => return Ok(handled),
     };
 
-    let (duration, scope) = match duration {
-        None => (proto::Duration::Once, None),
-        Some(duration) => {
-            let scope_label =
-                "scope: [1] this app + port [2] this app [3] this endpoint IP (/32 or /128)";
-            term.announce(scope_label);
-            let picked = match term
-                .choose(
-                    signals,
-                    scope_label,
-                    &['1', '2', '3', 'q'],
-                    ev.deadline_unix_ms,
-                )
-                .await
-            {
-                Input::Key('1') => Scope::ExeAndPort,
-                Input::Key('2') => Scope::Exe,
-                Input::Key('3') => Scope::Destination,
-                // Escape, which an arrow key also starts.
-                Input::Key('s') => {
-                    skipped(timeout_action);
-                    return Ok(Handled::Done);
-                }
-                Input::Key(_) | Input::Interrupted | Input::Closed => return Ok(Handled::Quit),
-                Input::TimedOut => {
-                    expired(timeout_action);
-                    return Ok(Handled::Done);
-                }
-            };
-            match build_scope(picked, ev.process.as_ref(), ev.connection.as_ref()) {
-                Some(s) => (duration, Some(s)),
-                None => {
-                    // Nothing to pin the rule to; answer this prompt only
-                    // rather than writing a rule that matches everything.
-                    println!(
-                        "  (not enough process/destination detail for a rule; answering once)"
-                    );
-                    (proto::Duration::Once, None)
-                }
-            }
+    if let Some(duration) = duration {
+        let picked = match term
+            .ask(
+                signals,
+                prompts,
+                ev,
+                "scope: [1] this app + port [2] this app [3] this endpoint IP (/32 or /128)",
+                &['1', '2', '3', 'q'],
+                timeout_action,
+            )
+            .await?
+        {
+            Step::Key('1') => Scope::ExeAndPort,
+            Step::Key('2') => Scope::Exe,
+            Step::Key(_) => Scope::Destination,
+            Step::End(handled) => return Ok(handled),
+        };
+        answer.persist_scope = build_scope(picked, ev.process.as_ref(), ev.connection.as_ref());
+        if answer.persist_scope.is_some() {
+            answer.duration = duration as i32;
+        } else {
+            // Nothing to pin the rule to; answer this prompt only rather
+            // than writing a rule that matches everything.
+            println!("  (not enough process/destination detail for a rule; answering once)");
+        }
+    }
+
+    deliver(client, signals, answer, ev, status, format, terminal).await
+}
+
+/// Sends an answer and reports what became of it. The daemon may take 10 s to
+/// store its rule, so Ctrl-C still ends the session meanwhile.
+async fn deliver(
+    client: &mut Client,
+    signals: &mut Signals,
+    answer: proto::VerdictRequest,
+    ev: &proto::PromptEvent,
+    status: &proto::StatusResponse,
+    format: OutputFormat,
+    terminal: &mut Option<Term>,
+) -> Result<Handled, CliError> {
+    let action = answer.action;
+    let answered = tokio::select! {
+        answered = submit(client, answer, ev, status) => answered,
+        _ = signals.wait() => {
+            eprintln!("  interrupted before the daemon confirmed the answer");
+            return Ok(Handled::Quit);
         }
     };
+    settle(answered, ev, action, format, terminal)
+}
 
-    let answer = submit(client, &ev.prompt_id, action, duration, scope).await;
-    settle(answer, ev, action, format, terminal)
+/// The first question, with how long "block for now" lasts. With quiet
+/// periods off it still refuses everything that waits.
+fn answer_label(quiet_seconds: u32) -> String {
+    let period = if quiet_seconds == 0 {
+        String::new()
+    } else {
+        format!(" ({})", humantime::format_secs(quiet_seconds.into()))
+    };
+    format!("answer: [a]llow [d]eny [r]eject [b]lock for now{period} [s]kip [q]uit")
 }
 
 /// Reports what became of a submitted answer.
@@ -675,7 +930,7 @@ async fn handle_prompt(
 fn settle(
     answer: Result<bool, ClientError>,
     ev: &proto::PromptEvent,
-    action: proto::Action,
+    action: i32,
     format: OutputFormat,
     terminal: &mut Option<Term>,
 ) -> Result<Handled, CliError> {
@@ -703,7 +958,7 @@ fn settle(
                     "error": error.to_string(),
                 }))?;
             }
-            return Ok(Handled::NotDelivered);
+            return Ok(Handled::StillOpen);
         }
         Err(error) if terminal.is_some() => {
             eprintln!(
@@ -718,15 +973,13 @@ fn settle(
 
 async fn submit(
     client: &mut Client,
-    prompt_id: &str,
-    action: proto::Action,
-    duration: proto::Duration,
-    scope: Option<proto::RuleScope>,
+    answer: proto::VerdictRequest,
+    ev: &proto::PromptEvent,
+    status: &proto::StatusResponse,
 ) -> Result<bool, ClientError> {
-    let wanted_rule = scope.is_some();
-    let outcome = client
-        .submit_verdict(prompt_id, action, duration, scope)
-        .await?;
+    let wanted_rule = answer.persist_scope.is_some();
+    let keep_quiet = answer.keep_quiet;
+    let outcome = client.answer_prompt(answer).await?;
     // Said out loud rather than folded into the boolean: `accepted` is about
     // the connection, not about the rule, and an operator answering prompts
     // needs to know a standing answer did not stick.
@@ -744,16 +997,24 @@ async fn submit(
     if let Some(note) = outcome.persist_note.as_deref() {
         println!("  note: {note}");
     }
+    if outcome.accepted && keep_quiet && status.quiet_seconds > 0 {
+        let period = humantime::format_secs(status.quiet_seconds.into());
+        // The daemon keeps an unidentified program quiet towards this
+        // destination only, and has no name to list it under.
+        if ev.cannot_block_program {
+            println!("  blocked for now: no new prompt about this destination for {period}");
+        } else {
+            println!(
+                "  blocked for now: no new prompt about it for {period} \
+                 (cfc blocked lists such programs)"
+            );
+        }
+    }
     Ok(outcome.accepted)
 }
 
-fn report(
-    ev: &proto::PromptEvent,
-    action: proto::Action,
-    accepted: bool,
-    format: OutputFormat,
-) -> CliResult {
-    let label = convert::action_label(action as i32);
+fn report(ev: &proto::PromptEvent, action: i32, accepted: bool, format: OutputFormat) -> CliResult {
+    let label = convert::action_label(action);
     if format.is_json() {
         return output::print_ndjson(&to_json(ev, Some(label), Some(accepted)));
     }
@@ -768,14 +1029,6 @@ fn report(
         );
     }
     Ok(())
-}
-
-fn skipped(timeout_action: &str) {
-    println!("  skipped (the daemon will apply {timeout_action} at the deadline)");
-}
-
-fn expired(timeout_action: &str) {
-    println!("  expired (daemon applied {timeout_action})");
 }
 
 fn print_prompt(ev: &proto::PromptEvent) {
@@ -825,11 +1078,25 @@ fn print_prompt(ev: &proto::PromptEvent) {
     if let Some(line) = undecided_line(ev) {
         println!("{line}");
     }
+    if let Some(line) = waiting_line(ev) {
+        println!("{line}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn term(keys: UnboundedReceiver<u8>, line_mode: bool) -> Term {
+        Term {
+            keys,
+            line_mode,
+            countdown: false,
+            raw: None,
+            deafen_next: false,
+            deaf_until: None,
+        }
+    }
 
     // Keys typed while no prompt was shown, such as "a32" after one expired or
     // the "[A" an Up arrow leaves, must not answer the next prompt.
@@ -840,12 +1107,7 @@ mod tests {
             for byte in *b"a32[A" {
                 tx.send(byte).unwrap();
             }
-            let mut term = Term {
-                keys,
-                line_mode,
-                countdown: false,
-                raw: None,
-            };
+            let mut term = term(keys, line_mode);
             term.discard_typeahead();
             assert_eq!(term.keys.try_recv().is_ok(), line_mode);
         }
@@ -879,6 +1141,230 @@ mod tests {
             dst_host: "example.com".into(),
             dst_host_verified: false,
         }
+    }
+
+    type NoFeed = futures::stream::Empty<StreamItem<proto::PromptEvent>>;
+
+    fn prompts<S>(feed: S) -> Prompts<S> {
+        Prompts {
+            feed,
+            open: VecDeque::new(),
+            unanswered: HashSet::new(),
+            connected_once: true,
+            format: OutputFormat::Human,
+            print_changes: false,
+        }
+    }
+
+    fn event(id: &str, state: proto::PromptState, connections: u32) -> proto::PromptEvent {
+        proto::PromptEvent {
+            prompt_id: id.into(),
+            state: state as i32,
+            waiting_connections: connections,
+            ..Default::default()
+        }
+    }
+
+    fn open_ids<S>(prompts: &Prompts<S>) -> Vec<(&str, u32)> {
+        prompts
+            .open
+            .iter()
+            .map(|p| (p.prompt_id.as_str(), p.waiting_connections))
+            .collect()
+    }
+
+    #[test]
+    fn a_prompt_waiting_its_turn_is_updated_in_place_and_removed_when_over() {
+        use proto::PromptState::{Open, Resolved, Updated};
+        let mut p: Prompts<NoFeed> = prompts(futures::stream::empty());
+        let mut file = |ev| p.file(StreamItem::Event(ev), None).unwrap();
+        for ev in [
+            event("1", Open, 1),
+            event("2", Open, 1),
+            event("1", Updated, 7),
+            // Skipped here earlier: its updates must not ask about it again.
+            event("9", Updated, 3),
+            event("9", Resolved, 0),
+        ] {
+            assert_eq!(file(ev), Change::None);
+        }
+        assert_eq!(open_ids(&p), [("1", 7), ("2", 1)]);
+        p.file(StreamItem::Event(event("1", Resolved, 0)), None)
+            .unwrap();
+        assert_eq!(open_ids(&p), [("2", 1)]);
+    }
+
+    #[test]
+    fn an_unanswered_prompt_comes_back_with_its_next_update_only() {
+        use proto::PromptState::{Resolved, Updated};
+        let mut p: Prompts<NoFeed> = prompts(futures::stream::empty());
+        p.unanswered.extend(["1".to_string(), "2".to_string()]);
+        p.file(StreamItem::Event(event("1", Updated, 2)), None)
+            .unwrap();
+        p.file(StreamItem::Event(event("2", Resolved, 0)), None)
+            .unwrap();
+        assert_eq!(open_ids(&p), [("1", 2)]);
+        assert!(p.unanswered.is_empty());
+    }
+
+    // The end of a prompt can be lost with the connection, so what was known
+    // is dropped; the daemon sends again what is still open.
+    #[test]
+    fn a_reconnect_drops_the_prompts_known_so_far() {
+        let mut p: Prompts<NoFeed> = prompts(futures::stream::empty());
+        p.open.push_back(event("1", proto::PromptState::Open, 1));
+        let mut current = event("2", proto::PromptState::Open, 1);
+        let change = p.file(StreamItem::Connected, Some(&mut current)).unwrap();
+        assert_eq!(change, Change::Lost);
+        assert!(p.open.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_prompt_on_screen_follows_its_updates_and_closes_when_answered_elsewhere() {
+        use proto::PromptState::{Open, Resolved, Updated};
+        let mut p = prompts(futures::stream::iter(
+            [
+                event("1", Updated, 6),
+                event("2", Open, 1),
+                event("1", Resolved, 0),
+            ]
+            .map(StreamItem::Event),
+        ));
+        // Held open: a closed keyboard would end the session instead.
+        let (_keyboard, keys) = tokio::sync::mpsc::unbounded_channel();
+        let mut term = term(keys, false);
+        let mut signals = Signals::install().unwrap();
+        let mut ev = event("1", Open, 1);
+        let input = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            term.choose(&mut signals, &mut p, &mut ev, "", &['a']),
+        )
+        .await
+        .expect("the prompt is over, so nothing is left to wait for")
+        .unwrap();
+        assert!(matches!(input, Input::Over));
+        assert_eq!(ev.waiting_connections, 6);
+        assert_eq!(open_ids(&p), [("2", 1)]);
+    }
+
+    // `b` pressed for one program as its prompt ended blocked the program
+    // whose prompt came up in its place.
+    #[tokio::test]
+    async fn a_key_meant_for_a_prompt_that_just_ended_does_not_answer_the_next() {
+        // How the first prompt ends, and whether the second then waits.
+        for (line_mode, first, ignored) in [
+            (false, "resolved", true),
+            (false, "b", true),
+            (false, "a", false),
+            (true, "resolved", false),
+        ] {
+            let resolved = event("1", proto::PromptState::Resolved, 0);
+            let feed = (first == "resolved").then_some(StreamItem::Event(resolved));
+            let mut p = prompts(futures::stream::iter(feed));
+            let (keyboard, keys) = tokio::sync::mpsc::unbounded_channel();
+            let mut term = term(keys, line_mode);
+            let mut signals = Signals::install().unwrap();
+            let mut ev = event("1", proto::PromptState::Open, 1);
+            if first != "resolved" {
+                keyboard.send(first.as_bytes()[0]).unwrap();
+            }
+            let step = term
+                .ask(&mut signals, &mut p, &mut ev, "", &['a', 'b'], "deny")
+                .await
+                .unwrap();
+            let answered = matches!(step, Step::Key(_));
+            assert_eq!(answered, first != "resolved");
+
+            let mut p: Prompts<NoFeed> = prompts(futures::stream::empty());
+            let mut ev = event("2", proto::PromptState::Open, 1);
+            term.discard_typeahead();
+            for byte in *b"b\n" {
+                keyboard.send(byte).unwrap();
+            }
+            let answer = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                term.choose(&mut signals, &mut p, &mut ev, "", &['b']),
+            )
+            .await;
+            assert_eq!(answer.is_err(), ignored, "{line_mode} {first}");
+            if !ignored {
+                continue;
+            }
+            // The prompt can be answered once the user has had time to see it.
+            tokio::time::sleep_until(term.deaf_until.unwrap()).await;
+            keyboard.send(b'b').unwrap();
+            let answer = term.choose(&mut signals, &mut p, &mut ev, "", &['b']);
+            assert!(matches!(answer.await.unwrap(), Input::Key('b')));
+        }
+    }
+
+    // The daemon's timer stands still while the machine sleeps. The prompt was
+    // called expired on waking up, and its updates were then ignored.
+    #[tokio::test]
+    async fn a_grouped_prompt_past_its_deadline_waits_for_the_daemon_to_end_it() {
+        use proto::PromptState::{Open, Resolved, Updated};
+        let past = |state, connections| proto::PromptEvent {
+            deadline_unix_ms: 1,
+            ..event("1", state, connections)
+        };
+        let feed = [past(Updated, 6), event("1", Resolved, 0)].map(StreamItem::Event);
+        let mut p = prompts(futures::stream::iter(feed));
+        let (_keyboard, keys) = tokio::sync::mpsc::unbounded_channel();
+        let mut term = term(keys, false);
+        let mut signals = Signals::install().unwrap();
+        let mut ev = past(Open, 1);
+        let input = term.choose(&mut signals, &mut p, &mut ev, "", &['a']);
+        assert!(matches!(input.await.unwrap(), Input::TimedOut));
+        assert_eq!(ev.waiting_connections, 6, "it was followed to its end");
+
+        // An older daemon never says that a prompt is over.
+        let mut p: Prompts<NoFeed> = prompts(futures::stream::empty());
+        let mut ev = past(Open, 0);
+        let input = term.choose(&mut signals, &mut p, &mut ev, "", &['a']);
+        assert!(matches!(input.await.unwrap(), Input::TimedOut));
+    }
+
+    #[test]
+    fn the_waiting_line_counts_the_others() {
+        let line = |waiting_connections, process_count| {
+            waiting_line(&proto::PromptEvent {
+                waiting_connections,
+                process_count,
+                ..Default::default()
+            })
+        };
+        // 0: a daemon that asks per destination.
+        assert_eq!(line(0, 0), None);
+        assert_eq!(line(1, 1), None);
+        assert_eq!(line(2, 1).unwrap(), "  waiting  +1 other connection");
+        assert_eq!(
+            line(50, 3).unwrap(),
+            "  waiting  +49 other connections, 3 processes"
+        );
+    }
+
+    #[test]
+    fn an_old_prompt_is_left_alone_until_a_new_connection_joins_it() {
+        let start = 1_700_000_000_000;
+        let ev = |raised: i64, joined: i64| proto::PromptEvent {
+            deadline_unix_ms: raised + 30_000,
+            last_joined_unix_ms: joined,
+            ..Default::default()
+        };
+        let left = |raised, joined| left_alone(&ev(raised, joined), start, 30_000);
+        assert!(left(start - 5_000, start - 5_000));
+        assert!(left(start - 5_000, start - 1));
+        assert!(!left(start - 5_000, start));
+        assert!(!left(start, start));
+        // A daemon that predates grouping sends no join time.
+        assert!(left(start - 5_000, 0));
+        assert!(!left(start + 1, 0));
+    }
+
+    #[test]
+    fn block_for_now_says_how_long_it_lasts() {
+        assert!(answer_label(600).contains("[b]lock for now (10m) "));
+        assert!(answer_label(0).contains("[b]lock for now [s]kip"));
     }
 
     #[test]
@@ -1050,6 +1536,18 @@ mod tests {
             deadline_unix_ms: 1_700_000_030_000,
             binds_to_hash: false,
             undecided_rule_id: String::new(),
+            waiting_connections: 3,
+            other_targets: vec![proto::PromptTarget {
+                ip: "192.0.2.7".into(),
+                port: 53,
+                protocol: proto::Protocol::Udp as i32,
+                ..Default::default()
+            }],
+            process_count: 2,
+            command_lines: vec!["curl".into(), "curl -v".into()],
+            last_joined_unix_ms: 1_700_000_001_000,
+            cannot_allow_program: true,
+            ..Default::default()
         };
         let v = serde_json::to_value(to_json(&ev, None, None)).unwrap();
         assert_eq!(v["undecided_rule_id"], serde_json::Value::Null);
@@ -1062,7 +1560,13 @@ mod tests {
         assert_eq!(u["undecided_rule_id"], "r1");
         let line = undecided_line(&undecided).unwrap();
         assert!(line.contains("r1 may apply"), "{line}");
-        assert!(line.contains("could not be fully identified"), "{line}");
+        assert!(line.ends_with("could not be fully identified"), "{line}");
+        let one_connection = proto::PromptEvent {
+            waiting_connections: 0,
+            ..undecided
+        };
+        let line = undecided_line(&one_connection).unwrap();
+        assert!(line.ends_with("applies to this connection"), "{line}");
         assert_eq!(v["prompt_id"], "17");
         assert_eq!(v["exe"], "/usr/bin/curl");
         assert_eq!(v["uid"], 1000);
@@ -1070,6 +1574,23 @@ mod tests {
         assert_eq!(v["cmdline"], "curl https://example.com");
         assert_eq!(v["package"], "curl 8.21.0-1");
         assert_eq!(v["provenance"], "verified");
+        assert_eq!(v["waiting_connections"], 3);
+        assert_eq!(v["process_count"], 2);
+        assert_eq!(v["command_lines"], serde_json::json!(["curl", "curl -v"]));
+        assert_eq!(v["last_joined_unix_ms"], 1_700_000_001_000i64);
+        assert_eq!(v["cannot_allow_program"], true);
+        assert_eq!(v["cannot_block_program"], false);
+        assert_eq!(
+            v["other_targets"],
+            serde_json::json!([{
+                "ip": "192.0.2.7",
+                "port": 53,
+                "protocol": "udp",
+                "host": null,
+                "host_verified": false,
+            }])
+        );
+        assert!(v.get("event").is_none(), "only a repeated prompt has one");
         assert!(
             v.get("verdict").is_none(),
             "verdict omitted when unanswered"
