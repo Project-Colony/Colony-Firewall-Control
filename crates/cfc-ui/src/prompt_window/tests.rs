@@ -351,6 +351,24 @@ fn a_click_without_a_move_is_refused_where_the_card_came_under_the_pointer() {
     assert!(!sight.refuses_press(after(100)), "a hand moved it here");
 }
 
+/// sway's `hide_cursor`: the pointer leaves the card when it has not moved for
+/// a while, and is back, in the same place, just before a press.
+#[test]
+fn a_pointer_brought_back_for_the_click_does_click() {
+    let start = Instant::now();
+    let here = Point::new(100.0, -62.0);
+    let mut sight = Sight::default();
+    sight.drawn(start);
+    sight.shown(start);
+    for click in 1..=20 {
+        let now = start + Duration::from_millis(1_500 * click);
+        sight.entered(here, now);
+        sight.moved(here);
+        let pressed = now + Duration::from_millis(1);
+        assert!(!sight.refuses_press(pressed), "click {click}");
+    }
+}
+
 /// The clock goes on while the machine sleeps, and nothing is on screen.
 #[test]
 fn a_card_from_before_a_sleep_waits_its_second_again() {

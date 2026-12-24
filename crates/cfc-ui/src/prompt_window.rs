@@ -327,6 +327,11 @@ pub struct Sight {
     rests: Option<(Instant, Point)>,
 }
 
+/// A press this soon after the pointer came is why it came: sway takes a
+/// pointer it has hidden (`hide_cursor`) off the card, and brings it back for
+/// the click. Nobody clicks this fast on a screen that was just unlocked.
+const WITH_THE_CLICK: Duration = Duration::from_millis(30);
+
 impl Sight {
     /// A frame is drawn. Returns whether to ask when it is shown: one answer
     /// is awaited at a time.
@@ -361,7 +366,8 @@ impl Sight {
     /// since, less than a second ago. Unlocking the screen does that, and a
     /// compositor may go on calling a card behind a lock screen shown.
     pub fn refuses_press(&mut self, now: Instant) -> bool {
-        let rests = self.rests.take().is_some_and(|(at, _)| now - at < HOLD);
+        let rested = self.rests.take().map(|(at, _)| now - at);
+        let rests = rested.is_some_and(|rested| (WITH_THE_CLICK..HOLD).contains(&rested));
         rests || self.is_hidden(now)
     }
 }
