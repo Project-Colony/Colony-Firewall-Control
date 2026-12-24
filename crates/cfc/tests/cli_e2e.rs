@@ -65,6 +65,8 @@ struct FakeDaemon {
     /// Send prompt 42 as the daemon replays one raised before the client
     /// subscribed: its deadline is 10 s short of a full prompt timeout.
     first_prompt_replayed: bool,
+    /// Take this long to answer SubmitVerdict, as with a slow disk.
+    verdict_delay: Duration,
     /// Mark every prompt as binding a persisted Allow to the image's digest.
     binds_to_hash: bool,
     /// Rule names whose upsert should fail, so a mid-file import failure can be
@@ -181,6 +183,7 @@ impl Firewall for FakeDaemon {
             }
         }
         self.verdicts.lock().unwrap().push(Verdict::from(req));
+        tokio::time::sleep(self.verdict_delay).await;
         // A real daemon reports the rule separately from the verdict, and can
         // apply one without saving the other.
         let persisted = wanted_rule && !self.rule_persist_fails;
@@ -753,6 +756,55 @@ async fn auto_modes_answer_an_older_prompt_once_a_new_connection_joins_it() {
             unattended: true,
         }
     );
+}
+
+// The daemon may take 10 s to store a rule, and stores it whether or not the
+// client still waits. `cfc prompts` gave up after 5 s and reported a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_that_takes_the_daemon_six_seconds_is_not_reported_as_a_failure() {
+    let fake = FakeDaemon {
+        verdict_delay: Duration::from_secs(6),
+        ..Default::default()
+    };
+    let (got, out) = run_prompts("slow", fake, &["--count", "1"], Some("a\n3\n2\n")).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].scope.is_some(), "{got:?}");
+    assert!(stdout.contains("allow -> 42"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("answer failed"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_ends_the_session_while_the_daemon_stores_a_rule() {
+    let path = socket_path("interrupt");
+    let fake = FakeDaemon {
+        verdict_delay: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let verdicts = fake.verdicts.clone();
+    let server = serve(path.clone(), fake).await;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cfc"))
+        .args(["--socket", path.to_str().unwrap(), "prompts", "--auto-deny"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawning cfc");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while verdicts.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no answer was sent");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pid = i32::try_from(child.id().unwrap()).unwrap();
+    // SAFETY: a signal to our own child, which has not been waited for.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    server.abort();
+    let _ = std::fs::remove_file(&path);
+    assert!(status.expect("still waiting").unwrap().success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

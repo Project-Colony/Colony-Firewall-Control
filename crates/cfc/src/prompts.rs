@@ -755,8 +755,7 @@ async fn handle_prompt<S: Stream<Item = StreamItem<proto::PromptEvent>> + Unpin>
     // unattended process should not be writing firewall policy.
     if let Some(action) = auto {
         answer.action = action as i32;
-        let answered = submit(client, answer, status).await;
-        return settle(answered, ev, action, format, terminal);
+        return deliver(client, signals, answer, ev, status, format, terminal).await;
     }
 
     if format.is_json() {
@@ -802,8 +801,7 @@ async fn handle_prompt<S: Stream<Item = StreamItem<proto::PromptEvent>> + Unpin>
     };
     answer.action = action as i32;
     if answer.keep_quiet {
-        let answered = submit(client, answer, status).await;
-        return settle(answered, ev, action, format, terminal);
+        return deliver(client, signals, answer, ev, status, format, terminal).await;
     }
 
     // Duration. "Once" answers this prompt only and persists nothing: the
@@ -853,7 +851,28 @@ async fn handle_prompt<S: Stream<Item = StreamItem<proto::PromptEvent>> + Unpin>
         }
     }
 
-    let answered = submit(client, answer, status).await;
+    deliver(client, signals, answer, ev, status, format, terminal).await
+}
+
+/// Sends an answer and reports what became of it. The daemon may take 10 s to
+/// store its rule, so Ctrl-C still ends the session meanwhile.
+async fn deliver(
+    client: &mut Client,
+    signals: &mut Signals,
+    answer: proto::VerdictRequest,
+    ev: &proto::PromptEvent,
+    status: &proto::StatusResponse,
+    format: OutputFormat,
+    terminal: &mut Option<Term>,
+) -> Result<Handled, CliError> {
+    let action = answer.action;
+    let answered = tokio::select! {
+        answered = submit(client, answer, status) => answered,
+        _ = signals.wait() => {
+            eprintln!("  interrupted before the daemon confirmed the answer");
+            return Ok(Handled::Quit);
+        }
+    };
     settle(answered, ev, action, format, terminal)
 }
 
@@ -878,7 +897,7 @@ fn answer_label(quiet_seconds: u32) -> String {
 fn settle(
     answer: Result<bool, ClientError>,
     ev: &proto::PromptEvent,
-    action: proto::Action,
+    action: i32,
     format: OutputFormat,
     terminal: &mut Option<Term>,
 ) -> Result<Handled, CliError> {
@@ -953,13 +972,8 @@ async fn submit(
     Ok(outcome.accepted)
 }
 
-fn report(
-    ev: &proto::PromptEvent,
-    action: proto::Action,
-    accepted: bool,
-    format: OutputFormat,
-) -> CliResult {
-    let label = convert::action_label(action as i32);
+fn report(ev: &proto::PromptEvent, action: i32, accepted: bool, format: OutputFormat) -> CliResult {
+    let label = convert::action_label(action);
     if format.is_json() {
         return output::print_ndjson(&to_json(ev, Some(label), Some(accepted)));
     }

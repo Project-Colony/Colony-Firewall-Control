@@ -364,7 +364,7 @@ async fn run(cli: Cli) -> CliResult {
         // The daemon may take 10 s to read the program's file and 10 s more
         // to write the rule: past the ordinary 5 s deadline, a rule it did
         // store would be reported as a failure.
-        cmd @ Command::Blocked { cmd: Some(_) } => {
+        cmd @ (Command::Blocked { cmd: Some(_) } | Command::Prompts(_)) => {
             let mut client = Client::connect_interactive(&socket).await?;
             dispatch(cmd, &mut client, &socket, format).await
         }
