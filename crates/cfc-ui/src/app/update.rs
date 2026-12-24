@@ -160,7 +160,9 @@ impl App {
                 if self.stayed_back
                     && self.editor.is_none()
                     && self.prompts.iter().any(PromptCard::answerable)
-                    && !self.tray_window_asks()
+                    && self.config.raise_on_prompt
+                    // Whatever `ask_with` says now: the tray read it at its start.
+                    && !(self.tray_asks)()
                 {
                     // It crashed, was quit, or its window kept failing.
                     self.stayed_back = false;

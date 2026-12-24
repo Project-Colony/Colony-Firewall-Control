@@ -844,6 +844,27 @@ fn the_app_comes_forward_when_the_tray_stops_asking() {
     app.prompts.clear();
     let _ = app.update(Message::StatusTick);
     assert_eq!(app.tab, Tab::Rules, "nothing waits");
+
+    // The user is in the preferences: a tray that runs goes on as it started,
+    // and who wants the app to stay back means it.
+    let another_way: [fn(&mut App); 3] = [
+        |app| {
+            app.tray_asks = || true;
+            app.config.ask_with = AskWith::Notification;
+        },
+        |app| {
+            app.tray_asks = || true;
+            app.config.ask_with = AskWith::App;
+        },
+        |app| app.config.raise_on_prompt = false,
+    ];
+    for (case, choose) in another_way.into_iter().enumerate() {
+        let mut app = start();
+        app.prefs_open = true;
+        choose(&mut app);
+        let _ = app.update(Message::StatusTick);
+        assert!(app.prefs_open && app.tab == Tab::Rules, "case {case}");
+    }
 }
 
 #[test]
