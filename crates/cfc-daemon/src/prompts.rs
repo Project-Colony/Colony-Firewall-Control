@@ -281,6 +281,7 @@ impl PromptRouter {
             // the hash, not the path" changes what clicking Allow means.
             binds_to_hash: binding.hash_expected,
             undecided_rule_id: req.undecided.map(|id| id.to_string()).unwrap_or_default(),
+            ..Default::default()
         };
 
         self.inner.pending.lock().insert(

@@ -761,6 +761,7 @@ fn answer(peer: PeerId) -> Request<VerdictRequest> {
             action: cfc_proto::v1::Action::Allow as i32,
             duration: cfc_proto::v1::Duration::Once as i32,
             persist_scope: None,
+            ..Default::default()
         },
         peer,
     )

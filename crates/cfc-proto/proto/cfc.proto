@@ -6,10 +6,11 @@ package cfc.v1;
 // Spoken between the root daemon (server) and UI/CLI clients over a Unix
 // domain socket.
 //
-// Authorization: reading (ListRules, GetStatus, ListEvents, the two streams)
-// is open to any peer that can connect. Changes (SubmitVerdict, UpsertRule,
-// DeleteRule, ApplyRules, SetPaused) are accepted from root and from the
-// installed Colony Firewall app and tray only; every other peer gets
+// Authorization: reading (ListRules, GetStatus, ListEvents,
+// ListBlockedPrograms, the two streams) is open to any peer that can connect.
+// Changes (SubmitVerdict, UpsertRule, DeleteRule, ApplyRules, SetPaused,
+// DecideBlockedProgram) are accepted from root and from the installed Colony
+// Firewall app and tray only; every other peer gets
 // PERMISSION_DENIED with the reason. From the app or tray, ApplyRules,
 // SetPaused, and an enabled Allow rule that names no program (written by
 // UpsertRule or by a SubmitVerdict persist_scope) also need a polkit
@@ -33,6 +34,13 @@ service Firewall {
   // A peer sees prompts about its own uid's processes; root sees all. An
   // answering subscriber first receives every prompt still pending, with its
   // original deadline, and again any it missed after falling behind.
+  //
+  // One prompt stands for one program: every connection the program opens
+  // while the prompt waits joins it. A subscriber that sets
+  // SubscribeRequest.updates is told about those (PROMPT_STATE_UPDATED, at
+  // most one a second per prompt) and about the end of each prompt it was
+  // shown (PROMPT_STATE_RESOLVED). Any other subscriber gets one event per
+  // prompt, as before.
   rpc StreamPrompts(SubscribeRequest) returns (stream PromptEvent);
 
   // The UI returns a verdict for a specific prompt id.
@@ -69,12 +77,50 @@ service Firewall {
   // no dst_host, no rule_id), and its exe_contains filter only searches its
   // own rows.
   rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
+
+  // Programs whose outbound connections were refused although no rule decided
+  // them: blocked for now, not answered in time, or nobody to ask. Kept in
+  // the daemon's memory only. A non-root peer sees its own uid's programs,
+  // root sees all. An entry goes once a rule decides the program.
+  rpc ListBlockedPrograms(ListBlockedProgramsRequest) returns (ListBlockedProgramsResponse);
+
+  // Stores the rule that settles one entry of ListBlockedPrograms. NOT_FOUND
+  // for an id that is unknown, already decided, or another user's.
+  rpc DecideBlockedProgram(DecideBlockedProgramRequest) returns (DecideBlockedProgramResponse);
 }
 
 message SubscribeRequest {
   // Field 1 was `client_id`, which the daemon never read.
   reserved 1;
   reserved "client_id";
+  // StreamPrompts only: also send PROMPT_STATE_UPDATED and
+  // PROMPT_STATE_RESOLVED events.
+  bool updates = 2;
+  // StreamPrompts only: a program answers these prompts, not a person
+  // (`cfc prompts --auto-allow`). While such a subscriber may answer for a
+  // user, that user's programs are asked about even during a quiet period.
+  bool unattended = 3;
+}
+
+enum PromptState {
+  // A question to show. Also what a daemon without states sends.
+  PROMPT_STATE_OPEN = 0;
+  // More connections joined a question already shown: same prompt_id, higher
+  // revision, every field filled in again.
+  PROMPT_STATE_UPDATED = 1;
+  // The question is over (answered here or elsewhere, or timed out): take it
+  // down. Carries prompt_id, state and revision only.
+  PROMPT_STATE_RESOLVED = 2;
+}
+
+// A destination a program tried to reach.
+message PromptTarget {
+  string ip = 1;
+  uint32 port = 2;
+  Protocol protocol = 3;
+  // Diagnostic only, like ConnectionInfo.dst_host.
+  string host = 4;
+  bool host_verified = 5;
 }
 
 message PromptEvent {
@@ -95,13 +141,42 @@ message PromptEvent {
   // identity as unknown and names this rule. The answer applies to this
   // connection. Empty when no rule is about the flow.
   string undecided_rule_id = 6;
+  PromptState state = 7;
+  // Grows with every event about this prompt_id.
+  uint32 revision = 8;
+  // Distinct connections that asked, the shown one included. 0: the daemon
+  // predates grouping.
+  uint32 waiting_connections = 9;
+  // Other destinations of the program, newest first, at most 5. The shown
+  // one is in `connection`.
+  repeated PromptTarget other_targets = 10;
+  // Distinct processes behind the prompt; the count stops at 256.
+  uint32 process_count = 11;
+  // Their distinct command lines, the shown process's first, at most 5, each
+  // cut at 512 characters.
+  repeated string command_lines = 12;
+  // When the last connection joined.
+  int64 last_joined_unix_ms = 13;
+  // No usable identity: a standing Allow for the program cannot be stored.
+  bool cannot_allow_program = 14;
+  // No known path either: nor can a standing Deny.
+  bool cannot_block_program = 15;
 }
 
 message VerdictRequest {
   string prompt_id = 1;
   Action action = 2;
+  // Lifetime of the rule persist_scope asks for. Without a persist_scope the
+  // answer covers the shown connection only: same process, same destination.
   Duration duration = 3;
   RuleScope persist_scope = 4;
+  // Exact lifetime when duration is DURATION_SECONDS, at most 30 days. Must
+  // be 0 with any other duration.
+  uint32 duration_seconds = 5;
+  // "Block for now": refuse everything the prompt holds, then refuse the
+  // program without asking for StatusResponse.quiet_seconds. Only with a
+  // refusal; INVALID_ARGUMENT with ACTION_ALLOW.
+  bool keep_quiet = 6;
 }
 
 message VerdictResponse {
@@ -306,6 +381,14 @@ message StatusResponse {
   // Never reuse the number or the name.
   reserved 16;
   reserved "fast_allow";
+
+  // How long "block for now" keeps a program quiet ([prompts] quiet_secs).
+  // 0: this daemon does not support it, or it is switched off.
+  uint32 quiet_seconds = 17;
+  // Entries ListBlockedPrograms would return to this peer.
+  uint64 blocked_programs = 18;
+  // One prompt per program. False: a daemon that asks per destination.
+  bool groups_prompts = 19;
 }
 
 message SetPausedRequest {
@@ -360,6 +443,57 @@ message ListEventsResponse {
   // Field 2 was `total_returned`, always the length of `events`.
   reserved 2;
   reserved "total_returned";
+}
+
+enum BlockedReason {
+  BLOCKED_REASON_UNSPECIFIED = 0;
+  // The user chose "block for now".
+  BLOCKED_REASON_FOR_NOW = 1;
+  // The prompt was not answered in time.
+  BLOCKED_REASON_UNANSWERED = 2;
+  // Nobody was listening for prompts.
+  BLOCKED_REASON_NO_UI = 3;
+}
+
+// A program refused without a rule. See ListBlockedPrograms.
+message BlockedProgram {
+  // Random, never reused.
+  string id = 1;
+  ProcessInfo process = 2;
+  Direction direction = 3;
+  // Connections refused since first_unix_ms.
+  uint64 refused = 4;
+  int64 first_unix_ms = 5;
+  int64 last_unix_ms = 6;
+  // Newest first, at most 5.
+  repeated PromptTarget targets = 7;
+  // Of the last refusal.
+  BlockedReason reason = 8;
+  // Until when the program is refused without a question; 0 when it will be
+  // asked about at its next connection.
+  int64 quiet_until_unix_ms = 9;
+  // No usable identity: only a Deny can be stored.
+  bool cannot_allow_program = 10;
+}
+
+message ListBlockedProgramsRequest {}
+message ListBlockedProgramsResponse {
+  // Last refused first.
+  repeated BlockedProgram programs = 1;
+}
+
+message DecideBlockedProgramRequest {
+  string id = 1;
+  Action action = 2;
+  // As in RuleInfo; DURATION_ONCE is refused, since a rule is stored.
+  Duration duration = 3;
+  // Exact lifetime when duration is DURATION_SECONDS, at most 30 days.
+  uint32 duration_seconds = 4;
+}
+message DecideBlockedProgramResponse {
+  string rule_id = 1;
+  // Something true about the rule, as VerdictResponse.persist_note.
+  string note = 2;
 }
 
 enum Action {

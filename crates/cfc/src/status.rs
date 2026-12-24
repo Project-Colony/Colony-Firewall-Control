@@ -212,6 +212,7 @@ mod tests {
             skipped_rules: 0,
             enforcing: true,
             enforcement: "pinned".to_string(),
+            ..Default::default()
         }
     }
 

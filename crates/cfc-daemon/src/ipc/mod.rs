@@ -1464,6 +1464,20 @@ impl Firewall for FirewallService {
         )))
     }
 
+    async fn list_blocked_programs(
+        &self,
+        _: Request<cfc_proto::v1::ListBlockedProgramsRequest>,
+    ) -> Result<Response<cfc_proto::v1::ListBlockedProgramsResponse>, Status> {
+        Err(Status::unimplemented("ListBlockedPrograms"))
+    }
+
+    async fn decide_blocked_program(
+        &self,
+        _: Request<cfc_proto::v1::DecideBlockedProgramRequest>,
+    ) -> Result<Response<cfc_proto::v1::DecideBlockedProgramResponse>, Status> {
+        Err(Status::unimplemented("DecideBlockedProgram"))
+    }
+
     async fn get_status(
         &self,
         req: Request<StatusRequest>,
@@ -1501,6 +1515,10 @@ impl Firewall for FirewallService {
             enforcement: crate::ebpf::enforcement_level()
                 .map_or("starting", |l| l.as_str())
                 .to_string(),
+            // Grouping is not built yet.
+            quiet_seconds: 0,
+            blocked_programs: 0,
+            groups_prompts: false,
         }))
     }
 

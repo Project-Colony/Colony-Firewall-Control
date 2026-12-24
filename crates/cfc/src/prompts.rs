@@ -1050,6 +1050,7 @@ mod tests {
             deadline_unix_ms: 1_700_000_030_000,
             binds_to_hash: false,
             undecided_rule_id: String::new(),
+            ..Default::default()
         };
         let v = serde_json::to_value(to_json(&ev, None, None)).unwrap();
         assert_eq!(v["undecided_rule_id"], serde_json::Value::Null);

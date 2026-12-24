@@ -135,6 +135,7 @@ impl Firewall for FakeDaemon {
                     },
                     binds_to_hash,
                     undecided_rule_id: String::new(),
+                    ..Default::default()
                 };
                 let _ = tx.send(Ok(ev)).await;
             }
@@ -200,6 +201,7 @@ impl Firewall for FakeDaemon {
             skipped_rules: 2,
             enforcing: false,
             enforcement: "pinned".to_string(),
+            ..Default::default()
         }))
     }
 
@@ -353,6 +355,20 @@ impl Firewall for FakeDaemon {
             rule_id: "r-7".into(),
         }];
         Ok(Response::new(pb::ListEventsResponse { events }))
+    }
+
+    async fn list_blocked_programs(
+        &self,
+        _req: Request<pb::ListBlockedProgramsRequest>,
+    ) -> Result<Response<pb::ListBlockedProgramsResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    async fn decide_blocked_program(
+        &self,
+        _req: Request<pb::DecideBlockedProgramRequest>,
+    ) -> Result<Response<pb::DecideBlockedProgramResponse>, Status> {
+        Err(Status::unimplemented("not used by this test"))
     }
 }
 
