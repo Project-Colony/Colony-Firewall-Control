@@ -2,8 +2,9 @@
 //! bubble, the generic count fallback and brief follow-ups.
 
 use anyhow::Context as _;
-use cfc_client::proto;
+use cfc_client::{app_icon, proto};
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
@@ -19,7 +20,8 @@ use crate::{answers, icon, theme};
 pub(crate) const APP_NAME: &str = "Colony Firewall";
 
 /// Themed icon name, used as the app icon. The embedded raster goes in the
-/// `image-data` hint as well ([`answers`] for prompt and overflow bubbles,
+/// `image-data` hint as well ([`answers`] for the overflow bubble and for
+/// prompts about a program with no icon of its own,
 /// [`notification_image`] for the notify-rust ones): the theme name only
 /// resolves once the package has installed the SVG and the desktop's
 /// icon cache has picked it up, and a firewall prompt showing a generic
@@ -313,6 +315,7 @@ impl PromptNotifier {
             .as_ref()
             .map(|p| p.exe.clone())
             .unwrap_or_default();
+        let vouched = app_icon::vouched_exe(ev).map(PathBuf::from);
         let tx = self.tx.clone();
         let bus = self.bus.clone();
         // Waited for past the prompt's deadline: by then the slot is
@@ -322,7 +325,14 @@ impl PromptNotifier {
             u64::try_from(ev.deadline_unix_ms.saturating_sub(now_unix_ms())).unwrap_or(0),
         ) + ANSWER_GRACE;
         tokio::spawn(async move {
-            let answer = match await_answer(&bus, bubble, &prompt_id, serial, &tx, wait).await {
+            let icon = match vouched {
+                Some(exe) => tokio::task::spawn_blocking(move || icon_uri(&exe))
+                    .await
+                    .ok(),
+                None => None,
+            };
+            let shown = await_answer(&bus, bubble, icon.flatten(), &prompt_id, serial, &tx, wait);
+            let answer = match shown.await {
                 Ok(answer) => answer,
                 Err(e) => {
                     // The daemon's timeout_action covers the prompt itself.
@@ -399,6 +409,16 @@ impl PromptNotifier {
 /// How long past a prompt's deadline its bubble's answer is waited for.
 const ANSWER_GRACE: Duration = Duration::from_secs(10);
 
+/// The icon file of the installed application that starts `exe`, for the
+/// notification server to read. `None` for a path that a URI cannot hold as
+/// it is.
+fn icon_uri(exe: &Path) -> Option<String> {
+    let path = app_icon::find(exe)?.path;
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._-+@".contains(&b);
+    let path = path.to_str().filter(|path| path.bytes().all(plain))?;
+    Some(format!("file://{path}"))
+}
+
 /// Shows `bubble`, changes it in place when it is sent a new text, and
 /// returns the action the user picked, as told by the notification server
 /// only (see [`answers`]); [`model::KEY_CLOSED`] when it closed or `wait` ran
@@ -406,12 +426,14 @@ const ANSWER_GRACE: Duration = Duration::from_secs(10);
 async fn await_answer(
     bus: &zbus::Connection,
     mut bubble: watch::Receiver<answers::Bubble>,
+    program_icon: Option<String>,
     prompt_id: &str,
     serial: u64,
     tx: &mpsc::UnboundedSender<Cmd>,
     wait: Duration,
 ) -> anyhow::Result<answers::Answer> {
     let mut answers = answers::Answers::subscribe(bus).await?;
+    answers.program_icon = program_icon;
     // Copied out first: a watch borrow held across an await blocks the sender.
     let first = bubble.borrow_and_update().clone();
     let id = answers
