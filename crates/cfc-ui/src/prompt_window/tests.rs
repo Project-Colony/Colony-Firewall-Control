@@ -262,6 +262,38 @@ fn a_card_that_is_slow_to_draw_waits_its_second_once_it_is_drawn() {
     assert!(!window.app.prompts[0].armed(window.app.now_ms));
 }
 
+/// That name was shaped again for each frame, and twice after each change of
+/// `turn`. On a slower machine every frame then took more than a second, which
+/// held the buttons and changed `turn`: no click ever answered.
+#[test]
+fn a_name_is_shaped_for_the_first_frame_of_its_card_only() {
+    use iced::advanced::graphics::text::{paragraph::Weak, Paragraph};
+    use iced::advanced::widget::{text, tree::Tag};
+    type Text = text::State<Paragraph>;
+    fn shaped(tree: &Tree) -> Vec<Weak> {
+        let mut found: Vec<Weak> = tree.children.iter().flat_map(shaped).collect();
+        if tree.tag == Tag::of::<Text>() {
+            let text = tree.state.downcast_ref::<Text>();
+            if text.content().contains("curl") {
+                found.push(text.raw().downgrade());
+            }
+        }
+        found
+    }
+    let _lock = crate::theme::tests::theme_lock();
+    let mut painter = painter();
+    let (mut window, _) = window(&["1"]);
+    painter.size(&window);
+    let first = shaped(&painter.sizes);
+    assert_eq!(first.len(), 2, "the name and the path");
+    for _ in 0..3 {
+        window.moved();
+        tell(&mut window, ForApp::DeadlineTick);
+        painter.size(&window);
+        assert!(first.iter().all(|text| text.upgrade().is_some()));
+    }
+}
+
 /// On X11 iced draws the window, right after `Screen::update`.
 #[test]
 fn on_x11_a_card_waits_its_second_from_the_update_that_shows_it() {

@@ -129,14 +129,12 @@ pub fn view(args: Args<'_>) -> Element<'_, Message> {
         destination(ev),
         behind(ev),
         note(&args),
-        answers(&args),
-        below(&args),
+        // Not the texts above: at each change of `turn` they would be shaped
+        // again, and while that takes a second the buttons are held again.
+        forget_presses(column![answers(&args), below(&args)].into(), turn),
     ]
     .padding(Padding::new(px(EDGE)).top(px(15.0)).bottom(px(11.0)));
-    panel(
-        column![bar, forget_presses(body.into(), turn)].into(),
-        frame,
-    )
+    panel(column![bar, body].into(), frame)
 }
 
 /// What became of an answer that did not do what its button says, about a

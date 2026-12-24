@@ -132,6 +132,9 @@ fn serve<S>(
                 Err(e) if !would_block(&e) => return Err(e.into()),
                 _ => {}
             }
+            // tokio looks at the socket only while this waits, which it would
+            // never do with a message after every frame: no click would come.
+            tokio::task::yield_now().await;
             // `None`: more was read meanwhile.
             let Some(reading) = queue.prepare_read() else {
                 continue;
@@ -177,7 +180,7 @@ fn would_block(error: &WaylandError) -> bool {
 impl Shell {
     fn new(globals: &GlobalList, qh: &QueueHandle<Self>) -> Result<Self, Error> {
         let shm = Shm::bind(globals, qh)?;
-        let painter = Painter::new().ok_or("no software renderer")?;
+        let mut painter = Painter::new().ok_or("no software renderer")?;
         Ok(Self {
             registry: RegistryState::new(globals),
             seats: SeatState::new(globals, qh),
@@ -689,6 +692,17 @@ mod tests {
         }
     }
 
+    /// Answers the `wl_display.sync` that comes first.
+    fn answer_sync(theirs: &mut UnixStream) {
+        let mut request = [0; 12];
+        theirs.read_exact(&mut request).unwrap();
+        let id = u32::from_ne_bytes(request[8..].try_into().unwrap());
+        // wl_callback.done: the object, the size and number, the data.
+        for word in [id, 12 << 16, 0] {
+            theirs.write_all(&word.to_ne_bytes()).unwrap();
+        }
+    }
+
     /// The far end of the socket answers one `wl_display.sync` and then says
     /// nothing more. The loop took a whole processor core from there on, and
     /// its end was a panic.
@@ -699,13 +713,7 @@ mod tests {
         let queue = conn.new_event_queue::<Heard>();
         conn.display().sync(&queue.handle(), ());
         let far_end = std::thread::spawn(move || {
-            let mut request = [0; 12];
-            theirs.read_exact(&mut request).unwrap();
-            let id = u32::from_ne_bytes(request[8..].try_into().unwrap());
-            // wl_callback.done: the object, the size and number, the data.
-            for word in [id, 12 << 16, 0] {
-                theirs.write_all(&word.to_ne_bytes()).unwrap();
-            }
+            answer_sync(&mut theirs);
             theirs
         });
         let out = Box::new(std::io::sink());
@@ -722,6 +730,35 @@ mod tests {
         assert_eq!(heard.0, 1);
         assert!(turns < 20, "{turns} turns in 0.6 s");
         drop(far_end.join());
+    }
+
+    /// The app's clock ticks every 400 ms. With frames as slow as that, no click
+    /// was read for as long as the card was up.
+    #[test]
+    fn the_socket_is_read_though_a_message_waits_after_every_frame() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(ours).unwrap();
+        let queue = conn.new_event_queue::<Heard>();
+        conn.display().sync(&queue.handle(), ());
+        conn.flush().unwrap();
+        answer_sync(&mut theirs);
+        let out = Box::new(std::io::sink());
+        let (window, _) = PromptWindow::new(Startup::default(), out);
+        let (mut heard, mut frames) = (Heard::default(), 0);
+        let nothing = iced::Task::none();
+        let done = serve(&conn, queue, window, nothing, |queue, _, engine, _| {
+            frames += 1;
+            queue.dispatch_pending(&mut heard)?;
+            engine.spawn(iced::Task::done(if heard.0 > 0 || frames == 200 {
+                Message::TrayGone
+            } else {
+                Message::Tick
+            }));
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        });
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(heard.0, 1, "after {frames} frames");
     }
 
     /// The daemon holds up to 128 prompts for a user. With a frame for each,

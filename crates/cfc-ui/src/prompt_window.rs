@@ -15,6 +15,7 @@
 use cfc_client::asking::{Said, EXIT_CANNOT_SHOW, HELD_EVERY};
 use futures::{channel::mpsc, StreamExt as _};
 use iced::advanced::renderer::{Headless as _, Style};
+use iced::advanced::{layout::Limits, widget::Tree};
 use iced::mouse::{self, Cursor, Interaction};
 use iced::{touch, window, Color, Element, Event, Length, Point, Size, Subscription, Task, Vector};
 use iced_runtime::futures::{subscription::into_recipes, Runtime};
@@ -42,6 +43,7 @@ pub const MARGIN: f32 = 16.0;
 /// With no message for longer than this while a card is up, the process did not
 /// run: the machine slept, or somebody stopped it. The app's clock ticks every
 /// 400 ms then. No longer than [`HOLD`], or that second could pass unseen.
+/// A frame that took longer counts too; only the first of a card can.
 const STOPPED_MS: i64 = app::PROMPT_ARM_MS;
 
 /// Why the window ended without being told to.
@@ -394,6 +396,9 @@ pub fn gone() -> [(Event, Cursor); 2] {
 pub struct Painter {
     renderer: iced::Renderer,
     cache: Cache,
+    /// What was measured last. Its texts are not shaped again, which for a name
+    /// in letters that no font has takes 0.3 s where 951 fonts are installed.
+    sizes: Tree,
     /// Where the pointer was at the last event, from the bottom left corner of
     /// the card. The buttons stay there when a card of another height comes,
     /// and a pointer that does not move is told nothing.
@@ -407,6 +412,7 @@ impl Painter {
         Some(Self {
             renderer: futures::executor::block_on(renderer)?,
             cache: Cache::new(),
+            sizes: Tree::empty(),
             cursor: Cursor::Unavailable,
         })
     }
@@ -417,17 +423,16 @@ impl Painter {
     }
 
     /// The height of the tallest card there can be.
-    pub fn tallest(&self) -> f32 {
+    pub fn tallest(&mut self) -> f32 {
         card::tallest(|card| self.measure(card).height)
     }
 
-    fn measure(&self, mut view: Element<'_, Message>) -> Size {
-        use iced::advanced::{layout::Limits, widget::Tree};
-        let mut tree = Tree::new(view.as_widget());
+    fn measure(&mut self, mut view: Element<'_, Message>) -> Size {
+        self.sizes.diff(view.as_widget());
         let limits = Limits::new(Size::ZERO, Size::new(card::width(), f32::INFINITY));
         let layout = view
             .as_widget_mut()
-            .layout(&mut tree, &self.renderer, &limits);
+            .layout(&mut self.sizes, &self.renderer, &limits);
         Size::new(card::width(), layout.size().height.ceil())
     }
 
