@@ -86,6 +86,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Not now blocks it for {time} without asking again.",
     ),
     (
+        "notify_not_now_destination",
+        "Not now blocks this destination for {time} without asking again.",
+    ),
+    (
         "notify_pin_to_binary",
         "Allow will pin to this binary (user-writable path)",
     ),

@@ -496,11 +496,14 @@ pub fn prompt_notification(
     }
     // The program goes silent for this long, so it is said before the click.
     if can.grouped && quiet_seconds > 0 {
+        // An unidentified program is quiet towards this destination only.
+        let key = if ev.cannot_block_program {
+            "notify_not_now_destination"
+        } else {
+            "notify_not_now"
+        };
         body.push('\n');
-        body.push_str(&t_fmt(
-            "notify_not_now",
-            &[("time", &format_quiet(quiet_seconds))],
-        ));
+        body.push_str(&t_fmt(key, &[("time", &format_quiet(quiet_seconds))]));
     }
     let remaining = ev.deadline_unix_ms.saturating_sub(now_unix_ms);
     let timeout_ms = remaining.clamp(i64::from(MIN_PROMPT_TIMEOUT_MS), i64::from(i32::MAX)) as i32;
@@ -1346,6 +1349,14 @@ mod tests {
         assert!(body(90).ends_with("Not now blocks it for 1m 30s without asking again."));
         // Switched off in the daemon, or not known yet.
         assert!(!body(0).contains("Not now"));
+        // The daemon could not tell which program asks.
+        let mut unidentified = program_prompt(1, 1);
+        unidentified.cannot_block_program = true;
+        let body = super::prompt_notification(&unidentified, 0, 600).body;
+        assert!(
+            body.ends_with("Not now blocks this destination for 10 min without asking again."),
+            "{body}"
+        );
     }
 
     #[test]

@@ -91,6 +91,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "« Pas maintenant » le bloque pendant {time} sans redemander.",
     ),
     (
+        "notify_not_now_destination",
+        "« Pas maintenant » bloque cette destination pendant {time} sans redemander.",
+    ),
+    (
         "notify_pin_to_binary",
         "Autoriser sera lié à ce binaire (chemin modifiable par un utilisateur)",
     ),
