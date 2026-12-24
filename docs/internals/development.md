@@ -82,8 +82,11 @@ otherwise need one:
 - The prompt window is laid out, drawn and clicked in memory, and one test runs
   it against a fake daemon on a socket (`crates/cfc-ui/src/prompt_window/tests.rs`).
   The tray's side runs against a shell script that hangs, crashes or leaves
-  (`crates/cfc-tray/tests/fake-window.sh`). Nothing tests `layer.rs` or the X11
-  window: after a change there, try them on a desktop.
+  (`crates/cfc-tray/tests/fake-window.sh`). `layer.rs` has tests for its loop
+  and for the choice of a seat, against a socket that answers as a compositor
+  would, and the X11 window has one for the second its buttons are held. The
+  surface, the pointer and touch events and what X11 shows have none: after a
+  change there, try them on a desktop.
 
 `scripts/vm-bench/run.sh` with `PLAN=smoke` runs an armed regression check in
 a throwaway VM, on a developer machine with KVM; see
