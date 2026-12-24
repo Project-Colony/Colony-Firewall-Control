@@ -2168,25 +2168,36 @@ async fn a_lagging_stream_catches_up_without_a_stale_card() {
     let mut stream = open_stream(&svc, OFFICIAL, true).await;
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(crate::prompts::run_router_task(rx, svc.router.clone()));
-    // Read a few first, so that some shown prompts end during the lag.
-    let (total, answered) = (600, 300);
-    let mut on_screen = HashMap::new();
-    for id in 1..=total {
-        tx.send(prompt_request(id, Some(1000))).await.unwrap();
-        if id <= 20 {
-            let event = next_event(&mut stream).await.unwrap();
-            on_screen.insert(event.prompt_id.clone(), event.revision);
+    let ask = |ids: std::ops::RangeInclusive<u64>| {
+        let (svc, tx) = (svc.clone(), tx.clone());
+        async move {
+            let last = *ids.end();
+            for id in ids {
+                tx.send(prompt_request(id, Some(1000))).await.unwrap();
+            }
+            while !svc.router.is_pending(last) {
+                tokio::task::yield_now().await;
+            }
         }
+    };
+    let mut on_screen = HashMap::new();
+    ask(1..=20).await;
+    for _ in 0..20 {
+        let event = next_event(&mut stream).await.unwrap();
+        on_screen.insert(event.prompt_id, event.revision);
     }
-    while svc.stats.prompts_pending() < total {
-        tokio::task::yield_now().await;
-    }
-    for id in 1..=answered {
+    // Nobody reads any more. These fill the client's queue, so the stream
+    // task stands still; ten prompts on screen end; and enough new ones push
+    // those ten events out of the broadcast.
+    ask(21..=120).await;
+    for id in 1..=10 {
         let deny = user(cfc_core::Action::Deny);
         assert!(svc.router.submit(&id.to_string(), deny).is_some());
     }
+    ask(121..=800).await;
+
     let mut over = HashSet::new();
-    while on_screen.len() as u64 != total - answered || over.len() < 20 {
+    while on_screen.len() != 790 {
         let event = next_event(&mut stream).await.expect("it catches up");
         let id = event.prompt_id.clone();
         assert!(!over.contains(&id), "{id} came back");
