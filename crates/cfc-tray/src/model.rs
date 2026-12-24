@@ -726,7 +726,7 @@ fn summary_safe(name: &str) -> String {
 /// [`MAX_ACTIONABLE_NOTIFICATIONS`].
 #[derive(Debug)]
 pub struct Slot {
-    /// The prompt's deadline; 0 when the daemon attached none.
+    /// The prompt's [`local_deadline`].
     pub deadline_unix_ms: i64,
     /// The notification server's id for the bubble, once it is shown.
     pub server_id: Option<u32>,
@@ -771,6 +771,19 @@ pub fn take_slot(active: &mut HashMap<String, Slot>, prompt_id: &str, serial: u6
         active.remove(prompt_id);
     }
     held
+}
+
+/// The deadline after which the tray gives a prompt up by itself; 0 is never.
+///
+/// A daemon that groups prompts says when one is over. Its timer stops while
+/// the machine sleeps and the wall clock does not: after a suspend the prompt
+/// is still open, and the program's other connections still join it.
+pub fn local_deadline(ev: &proto::PromptEvent) -> i64 {
+    if ev.waiting_connections > 0 {
+        0
+    } else {
+        ev.deadline_unix_ms
+    }
 }
 
 /// Whether a prompt with this deadline is over, [`SLOT_GRACE_MS`] included.

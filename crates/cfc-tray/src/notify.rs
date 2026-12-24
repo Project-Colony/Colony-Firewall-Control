@@ -215,9 +215,13 @@ impl PromptNotifier {
     /// has no entry any more, and an update does not bring it back.
     fn on_updated(&mut self, ev: &proto::PromptEvent) {
         if let Some(slot) = self.active.get(&ev.prompt_id) {
-            let bubble = self.bubble(ev);
+            let mut bubble = self.bubble(ev);
             // The remaining time alone is no reason to disturb the server.
             slot.shown.send_if_modified(|shown| {
+                // Counted from its deadline, nothing is left after a suspend
+                // (see `model::local_deadline`). The daemon says when to close
+                // the bubble, so it may as well be given the time it had.
+                bubble.timeout_ms = shown.timeout_ms;
                 let changed = shown.body != bubble.body;
                 if changed {
                     *shown = bubble;
@@ -297,7 +301,7 @@ impl PromptNotifier {
         self.active.insert(
             prompt_id.clone(),
             model::Slot {
-                deadline_unix_ms: ev.deadline_unix_ms,
+                deadline_unix_ms: model::local_deadline(ev),
                 server_id: None,
                 serial,
                 over: false,
@@ -377,7 +381,7 @@ impl PromptNotifier {
             &self.bus,
             model::reclaim_expired(&mut self.active, now_unix_ms),
         );
-        self.drop_waiting(|w| model::past_deadline(w.deadline_unix_ms, now_unix_ms));
+        self.drop_waiting(|w| model::past_deadline(model::local_deadline(w), now_unix_ms));
         self.fill_slots();
     }
 
@@ -1050,6 +1054,44 @@ mod tests {
         assert_eq!(notifier.waiting.len(), 1);
         notifier.on_disconnect();
         assert!(notifier.active.is_empty() && notifier.waiting.is_empty());
+    }
+
+    /// The daemon's timer stands still while the machine sleeps. The tray used
+    /// to close the bubble on waking up and to ignore what joined the prompt
+    /// after that.
+    #[tokio::test]
+    async fn a_prompt_past_its_deadline_keeps_its_bubble_until_the_daemon_ends_it() {
+        let Some(bus) = private_bus() else {
+            eprintln!("skipped: dbus-daemon is not available");
+            return;
+        };
+        let (_server, mut calls) = fake_server(&bus, None).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut notifier = PromptNotifier::new(tx, connect(&bus).await);
+        for n in 1..=4 {
+            notifier.on_prompt(&question(&n.to_string(), 1));
+        }
+        let ids = shown(&mut notifier, &mut rx, 3).await;
+        for _ in 0..3 {
+            next_prompt_notify(&mut calls).await;
+        }
+
+        notifier.reclaim_expired(now_unix_ms() + 3_600_000);
+        assert_eq!((notifier.active.len(), notifier.waiting.len()), (3, 1));
+        let mut joined = updated("1", 9);
+        joined.deadline_unix_ms = now_unix_ms() - 3_600_000;
+        notifier.on_prompt(&joined);
+        let bubble = next_prompt_notify(&mut calls).await;
+        assert_eq!(bubble.1, ids["1"]);
+        assert!(bubble.4.contains("Connections waiting: 9"), "{}", bubble.4);
+        assert!(
+            bubble.7 > 50_000,
+            "it would close again at once: {}",
+            bubble.7
+        );
+
+        notifier.on_prompt(&resolved("1"));
+        assert_eq!(next_closed(&mut calls).await, ids["1"]);
     }
 
     /// Without the end of each prompt the tray cannot tell which of the
