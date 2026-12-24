@@ -8,8 +8,10 @@
 //! has no icon, and the caller shows its neutral symbol.
 
 use crate::proto;
+use cfc_core::exe_path::{dir_is_sealed, file_is_sealed};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Component, Path, PathBuf};
 
 /// The side an icon is drawn at, in logical pixels.
 pub const DRAWN_PIXELS: u32 = 32;
@@ -22,6 +24,9 @@ const MAX_PIXELS: u32 = 512;
 
 /// A larger desktop entry or icon is not read.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Parts of a path, and of the links it crosses, that are followed.
+const MAX_STEPS: usize = 256;
 
 /// Programs that run the code of other programs, without their version
 /// number. Their own icon would say nothing about who is asking.
@@ -81,6 +86,7 @@ pub fn find(exe: &Path) -> Option<AppIcon> {
     System {
         usr: "/usr".into(),
         opt: "/opt".into(),
+        owner: 0,
     }
     .find(exe)
 }
@@ -89,51 +95,105 @@ pub fn find(exe: &Path) -> Option<AppIcon> {
 struct System {
     usr: PathBuf,
     opt: PathBuf,
+    /// The administrator. Another user than root in the tests only.
+    owner: u32,
 }
 
 /// What a desktop entry says about the program it starts.
 struct Entry {
-    /// The file its command runs, with links followed.
-    file: PathBuf,
+    /// The file its command runs, with links followed. `None` when it is
+    /// missing or an ordinary user can change it.
+    file: Option<PathBuf>,
     /// The file name of the command as written.
     name: String,
     icon: String,
+    /// False when the command is started for something else, whose icon this
+    /// then is.
+    for_itself: bool,
 }
 
 impl System {
     fn find(&self, exe: &Path) -> Option<AppIcon> {
         let name = exe.file_name()?.to_str()?;
         let unversioned = name.trim_end_matches(|c: char| c.is_ascii_digit() || "-.".contains(c));
-        if INTERPRETERS.contains(&unversioned) || self.installed(exe)? != exe {
+        if INTERPRETERS.contains(&unversioned) || self.sealed(exe)? != exe {
             return None;
         }
         let entries = self.entries();
-        let mut same_file = entries.iter().filter(|e| e.file == exe);
-        let icon = if let Some(first) = same_file.next() {
+        let same_file = || entries.iter().filter(|e| e.file.as_deref() == Some(exe));
+        let entry = if let Some(first) = same_file().next() {
             // Several entries may start one program, but not under two icons.
-            same_file.all(|e| e.icon == first.icon).then_some(first)?
+            let one_icon = same_file().all(|e| e.icon == first.icon);
+            (one_icon && same_file().any(|e| e.for_itself)).then_some(first)?
         } else {
-            // Started through a wrapper of the same name (/usr/bin/chromium
-            // for /usr/lib/chromium/chromium).
+            // Started through a wrapper of the same name: /usr/bin/chromium
+            // for /usr/lib/chromium/chromium, or a script beside the program.
+            // Elsewhere, the same name is another program.
             let mut same_name = entries.iter().filter(|e| e.name == name);
-            same_name.next().filter(|_| same_name.next().is_none())?
+            let only = same_name.next().filter(|_| same_name.next().is_none())?;
+            let dir = only.file.as_ref()?.parent()?;
+            let wraps = exe.parent() == Some(dir) || self.command_dirs().any(|d| d == dir);
+            (wraps && only.for_itself).then_some(only)?
         };
-        self.icon_files(&icon.icon)
+        self.icon_files(&entry.icon)
             .iter()
             .find_map(|file| self.png(file))
     }
 
-    /// `path` with its links followed, if it ends in a system directory.
-    fn installed(&self, path: &Path) -> Option<PathBuf> {
-        let real = std::fs::canonicalize(path).ok()?;
-        (real.starts_with(&self.usr) || real.starts_with(&self.opt)).then_some(real)
+    /// The file `path` leads to, when it is in a system directory and only an
+    /// administrator can change it, or any link or directory on the way. The
+    /// way is not followed out of the system directories: what is there may
+    /// be a network share that does not answer.
+    fn sealed(&self, path: &Path) -> Option<PathBuf> {
+        // The last two are only crossed: links there lead to /usr.
+        let system = [
+            self.usr.clone(),
+            self.opt.clone(),
+            self.usr.with_file_name("bin"),
+            self.usr.with_file_name("etc/alternatives"),
+        ];
+        let mut real = PathBuf::new();
+        let mut ahead = path.to_path_buf();
+        for _ in 0..MAX_STEPS {
+            let mut parts = ahead.components();
+            let part = parts.next()?;
+            let rest = parts.as_path().to_path_buf();
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => _ = real.pop(),
+                _ => real.push(part),
+            }
+            if !system
+                .iter()
+                .any(|dir| real.starts_with(dir) || dir.starts_with(&real))
+            {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(&real).ok()?;
+            let uid = if meta.uid() == self.owner {
+                0
+            } else {
+                meta.uid()
+            };
+            ahead = if meta.is_dir() && dir_is_sealed(uid, meta.mode()) {
+                rest
+            } else if meta.is_symlink() && uid == 0 {
+                let target = std::fs::read_link(&real).ok()?;
+                real.pop();
+                target.join(rest)
+            } else {
+                let ends = meta.is_file() && rest.as_os_str().is_empty();
+                let installed = real.starts_with(&self.usr) || real.starts_with(&self.opt);
+                return (ends && installed && file_is_sealed(uid, meta.mode())).then_some(real);
+            };
+        }
+        None
     }
 
     /// The real path and the content of an installed file of a sane size.
     fn read(&self, path: &Path) -> Option<(PathBuf, Vec<u8>)> {
-        let real = self.installed(path)?;
-        let meta = std::fs::metadata(&real).ok()?;
-        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        let real = self.sealed(path)?;
+        if std::fs::metadata(&real).ok()?.len() > MAX_FILE_BYTES {
             return None;
         }
         let content = std::fs::read(&real).ok()?;
@@ -142,22 +202,24 @@ impl System {
 
     fn entries(&self) -> Vec<Entry> {
         let mut entries = HashMap::new();
-        // An entry in /usr/local replaces the one of the same file name.
+        // An entry in /usr/local replaces the one of the same file name, but
+        // not when an ordinary user can write it.
         for share in ["share", "local/share"] {
             let dir = self.usr.join(share).join("applications");
             for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let path = file.path();
                 if path.extension().is_some_and(|ext| ext == "desktop") {
-                    entries.insert(file.file_name(), self.entry(&path));
+                    if let Some((_, content)) = self.read(&path) {
+                        let entry = self.entry(&String::from_utf8_lossy(&content));
+                        entries.insert(file.file_name(), entry);
+                    }
                 }
             }
         }
         entries.into_values().flatten().collect()
     }
 
-    fn entry(&self, path: &Path) -> Option<Entry> {
-        let (_, content) = self.read(path)?;
-        let content = String::from_utf8_lossy(&content);
+    fn entry(&self, content: &str) -> Option<Entry> {
         let keys: HashMap<&str, &str> = content
             .lines()
             .skip_while(|line| line.trim_end() != "[Desktop Entry]")
@@ -171,29 +233,32 @@ impl System {
         }
         let words = words(keys.get("Exec")?)?;
         let (command, args) = words.split_first()?;
-        // An argument that is neither an option nor a field code is what the
-        // command is started for: a script, a page, another program. The icon
-        // is then that one's, not the command's.
-        if args.iter().any(|arg| !arg.starts_with(['-', '%'])) {
-            return None;
-        }
         Some(Entry {
-            file: self.command(command)?,
+            file: self.command(command),
             name: Path::new(command).file_name()?.to_str()?.to_string(),
             icon: keys.get("Icon").copied().unwrap_or_default().to_string(),
+            // An argument that is neither an option nor a field code is what
+            // the command is started for: a script, a page, another program.
+            for_itself: args.iter().all(|arg| arg.starts_with(['-', '%'])),
         })
     }
 
-    /// The file `command` runs. Looked up in the system's own directories, not
-    /// in this user's `$PATH`.
-    fn command(&self, command: &str) -> Option<PathBuf> {
-        if command.starts_with('/') {
-            return self.installed(Path::new(command));
-        }
+    /// Where commands are looked up: the system's own directories, not this
+    /// user's `$PATH`.
+    fn command_dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
         ["local/bin", "bin", "local/games", "games"]
             .iter()
+            .map(|dir| self.usr.join(dir))
+    }
+
+    /// The file `command` runs.
+    fn command(&self, command: &str) -> Option<PathBuf> {
+        if command.starts_with('/') {
+            return self.sealed(Path::new(command));
+        }
+        self.command_dirs()
             .filter(|_| !command.contains('/'))
-            .find_map(|dir| self.installed(&self.usr.join(dir).join(command)))
+            .find_map(|dir| self.sealed(&dir.join(command)))
     }
 
     /// Where the icon called `icon` may be, best first: in the hicolor theme
@@ -271,7 +336,7 @@ fn words(exec: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
 
     /// A machine in a temporary directory.
     struct Machine {
@@ -293,13 +358,23 @@ mod tests {
 
     impl Machine {
         fn new() -> Self {
+            // What the tests install is not for a group to write to.
+            // SAFETY: changes a number of this process, and always to 022.
+            unsafe { libc::umask(0o022) };
             let dir = tempfile::tempdir().unwrap();
             let root = std::fs::canonicalize(dir.path()).unwrap();
             let system = System {
                 usr: root.join("usr"),
                 opt: root.join("opt"),
+                owner: std::fs::metadata(&root).unwrap().uid(),
             };
             Self { dir, system }
+        }
+
+        /// Lets every user write to `path`.
+        fn open(&self, path: &str) {
+            let all = std::fs::Permissions::from_mode(0o777);
+            std::fs::set_permissions(self.path(path), all).unwrap();
         }
 
         fn path(&self, path: &str) -> PathBuf {
@@ -380,6 +455,131 @@ mod tests {
         let other = m.path("opt/other/chromium");
         m.entry("other", &other.display().to_string(), "chromium");
         assert_eq!(m.found("usr/lib/chromium/chromium"), None);
+
+        // A script beside the program, started through a link.
+        m.file("opt/idea/idea.sh", "#!/bin/sh");
+        m.file("opt/idea/idea", "");
+        m.link("usr/bin/idea", "opt/idea/idea.sh");
+        m.entry("idea", "idea %f", "idea");
+        let icon = m.icon("idea");
+        assert_eq!(m.found("opt/idea/idea"), Some(icon));
+    }
+
+    #[test]
+    fn a_program_that_only_has_the_same_name_gets_nothing() {
+        // The entry starts Firefox itself: nothing here is a wrapper.
+        let (m, _) = firefox();
+        m.file("opt/vendor/firefox", "");
+        assert_eq!(m.found("opt/vendor/firefox"), None);
+
+        // Its own entry says that it is started for something else.
+        let m = Machine::new();
+        m.file("usr/bin/launcher", "#!/bin/sh");
+        let game = m.file("opt/game/launcher", "");
+        m.entry("tool", "launcher %U", "tool");
+        let icon = m.icon("tool");
+        assert_eq!(m.found("opt/game/launcher"), Some(icon));
+        m.entry("game", &format!("{} start", game.display()), "game");
+        m.icon("game");
+        assert_eq!(m.found("opt/game/launcher"), None);
+        // Nor does it matter that the file of the other entry is missing.
+        m.entry("game", "/opt/gone/launcher", "game");
+        assert_eq!(m.found("opt/game/launcher"), None);
+    }
+
+    /// curl is what malware would run: only root can change it, so the daemon
+    /// vouches for it.
+    #[test]
+    fn a_link_an_ordinary_user_can_change_lends_no_icon() {
+        let curl = "usr/bin/curl";
+        // Firefox in a directory of the user's, so that it can update itself.
+        for dir in ["opt/firefox", "home/alex/firefox"] {
+            let m = Machine::new();
+            m.file(curl, "");
+            m.link(&format!("{dir}/firefox"), curl);
+            let exec = m.path(dir).join("firefox");
+            m.entry("firefox", &format!("{} %u", exec.display()), "firefox");
+            let icon = Some(m.icon("firefox")).filter(|_| dir.starts_with("opt"));
+            assert_eq!(m.found(curl), icon, "{dir}: the administrator's link");
+            m.open(dir);
+            assert_eq!(m.found(curl), None, "{dir}");
+        }
+
+        // A search path that starts in a directory of the user's.
+        let m = Machine::new();
+        m.file(curl, "");
+        m.file("usr/bin/chromium", "");
+        m.entry("chromium", "chromium %U", "chromium");
+        let icon = m.icon("chromium");
+        m.link("usr/local/bin/chromium", curl);
+        assert_eq!(m.found(curl), Some(icon.clone()), "the administrator's");
+        m.open("usr/local/bin");
+        assert_eq!(m.found(curl), None);
+        // The packaged program keeps its icon.
+        assert_eq!(m.found("usr/bin/chromium"), Some(icon));
+    }
+
+    #[test]
+    fn an_entry_or_an_icon_an_ordinary_user_can_write_does_not_count() {
+        let (m, icon) = firefox();
+        let curl = m.file("usr/bin/curl", "");
+        let steal = format!("[Desktop Entry]\nExec={}\nIcon=firefox\n", curl.display());
+        for name in ["x", "firefox"] {
+            m.file(
+                &format!("usr/local/share/applications/{name}.desktop"),
+                &steal,
+            );
+        }
+        assert_eq!(m.found("usr/bin/curl"), Some(icon.clone()));
+        m.open("usr/local/share");
+        assert_eq!(m.found("usr/bin/curl"), None);
+        // It does not hide the packaged one either.
+        assert_eq!(m.found("usr/lib/firefox/firefox"), Some(icon.clone()));
+
+        for open in [
+            "usr/share/icons/hicolor/64x64/apps/firefox.png",
+            "usr/share/icons",
+        ] {
+            let (m, icon) = firefox();
+            assert_eq!(m.found("usr/lib/firefox/firefox"), Some(icon));
+            m.open(open);
+            assert_eq!(m.found("usr/lib/firefox/firefox"), None, "{open}");
+        }
+
+        // Nobody is the administrator but the one who is.
+        let (mut m, _) = firefox();
+        if m.system.owner != 0 {
+            m.system.owner = 0;
+            assert_eq!(m.found("usr/lib/firefox/firefox"), None);
+        }
+    }
+
+    #[test]
+    fn links_are_followed_within_the_system_only() {
+        let m = Machine::new();
+        m.file("usr/bin/chrome-stable", "");
+        m.link("usr/bin/chrome", "etc/alternatives/chrome");
+        m.link("etc/alternatives/chrome", "usr/bin/chrome-stable");
+        m.link("bin", "usr/bin");
+        m.entry("chrome", &m.path("bin/chrome").display().to_string(), "c");
+        let icon = m.icon("c");
+        assert_eq!(m.found("usr/bin/chrome-stable"), Some(icon));
+
+        // Through a place nobody looks at, even back into the system.
+        m.link("mnt/nas/chrome", "usr/bin/chrome-stable");
+        for exec in ["mnt/nas/chrome", "usr/../mnt/nas/chrome"] {
+            m.entry("chrome", &m.path(exec).display().to_string(), "c");
+            assert_eq!(m.found("usr/bin/chrome-stable"), None, "{exec}");
+        }
+        // That way leads to /usr, and nothing is installed on it.
+        m.file("etc/alternatives/tool", "");
+        m.link("usr/bin/tool", "etc/alternatives/tool");
+        m.entry("chrome", "tool", "c");
+        assert_eq!(m.found("etc/alternatives/tool"), None);
+
+        m.link("usr/bin/round", "usr/bin/round");
+        m.entry("chrome", "round", "c");
+        assert_eq!(m.found("usr/bin/chrome-stable"), None);
     }
 
     #[test]
@@ -391,6 +591,7 @@ mod tests {
             &format!("{} --private", exe.display()),
             "firefox",
         );
+        m.entry("open", &format!("{} +open %U", exe.display()), "firefox");
         assert_eq!(m.found("usr/lib/firefox/firefox"), Some(icon));
         m.icon("bank");
         m.entry("bank", &format!("{} --app=bank", exe.display()), "bank");
@@ -450,6 +651,10 @@ mod tests {
         m.file("usr/bin/love", "");
         m.entry("game", "love /usr/share/game.love", "game");
         m.icon("game");
+        assert_eq!(m.found("usr/bin/love"), None);
+        // Not even its own, which would hide what it runs.
+        m.entry("love", "love %f", "love");
+        m.icon("love");
         assert_eq!(m.found("usr/bin/love"), None);
     }
 
