@@ -228,6 +228,107 @@ fn the_second_counts_from_the_first_frame() {
     assert!(window.app.prompts[0].armed(window.app.now_ms));
 }
 
+/// A name of 62 letters that no font has, a space after each, takes a second to
+/// draw where 951 fonts are installed. The last card was on screen until then,
+/// and a click on it answered for the next program.
+#[test]
+fn a_card_that_is_slow_to_draw_waits_its_second_once_it_is_drawn() {
+    let mut painter = painter();
+    let (mut window, _) = window(&["1", "2"]);
+    pass(&mut window, 5);
+    over(&mut window, "1");
+    // The second that started with the news of it is over.
+    window.app.prompts[0].armed_at_ms = 0;
+    redraw(&mut painter, &window);
+    window.drawn();
+    tell(&mut window, ForApp::DeadlineTick);
+    assert!(click(&mut painter, &window, Side::Allow).is_empty());
+    // Its next frames do not start it again.
+    window.app.prompts[0].armed_at_ms = 0;
+    window.follow_target();
+    window.drawn();
+    let allowed = answer(click(&mut painter, &window, Side::Allow));
+    assert_eq!(allowed, Some(("2".into(), proto::Action::Allow)));
+    // And for one that comes up after what became of an answer.
+    window.outcomes.push_back(Outcome {
+        about: "x".into(),
+        text: "x".into(),
+    });
+    over(&mut window, "2");
+    window.drawn();
+    tell(&mut window, ForApp::PromptEvent(prompt("2")));
+    window.app.prompts[0].armed_at_ms = 0;
+    window.drawn();
+    assert!(!window.app.prompts[0].armed(window.app.now_ms));
+}
+
+/// That name was shaped again for each frame, and twice after each change of
+/// `turn`. On a slower machine every frame then took more than a second, which
+/// held the buttons and changed `turn`: no click ever answered.
+#[test]
+fn a_name_is_shaped_for_the_first_frame_of_its_card_only() {
+    use iced::advanced::graphics::text::{paragraph::Weak, Paragraph};
+    use iced::advanced::widget::{text, tree::Tag};
+    type Text = text::State<Paragraph>;
+    fn shaped(tree: &Tree) -> Vec<Weak> {
+        let mut found: Vec<Weak> = tree.children.iter().flat_map(shaped).collect();
+        if tree.tag == Tag::of::<Text>() {
+            let text = tree.state.downcast_ref::<Text>();
+            if text.content().contains("curl") {
+                found.push(text.raw().downgrade());
+            }
+        }
+        found
+    }
+    let _lock = crate::theme::tests::theme_lock();
+    let mut painter = painter();
+    let (mut window, _) = window(&["1"]);
+    painter.size(&window);
+    let first = shaped(&painter.sizes);
+    assert_eq!(first.len(), 2, "the name and the path");
+    for _ in 0..3 {
+        window.moved();
+        tell(&mut window, ForApp::DeadlineTick);
+        painter.size(&window);
+        assert!(first.iter().all(|text| text.upgrade().is_some()));
+    }
+}
+
+/// On X11 iced draws the window, right after `Screen::update`.
+#[test]
+fn on_x11_a_card_waits_its_second_from_the_update_that_shows_it() {
+    let (window, _) = window(&[]);
+    let mut screen = x11::Screen {
+        window,
+        painter: painter(),
+        open: None,
+    };
+    let mut tell = |message: Message| {
+        let _ = screen.update(message);
+        (screen.window.visible, screen.window.shown.clone())
+    };
+    let news = |prompt| Message::App(ForApp::PromptEvent(prompt));
+    let over = |id| {
+        news(proto::PromptEvent {
+            state: proto::PromptState::Resolved as i32,
+            ..prompt(id)
+        })
+    };
+    assert_eq!(tell(news(prompt("1"))), (false, None), "not opened yet");
+    let one = Some("1".to_string());
+    assert_eq!(tell(Message::Opened), (true, one.clone()));
+    assert_eq!(tell(news(prompt("2"))), (true, one));
+    let two = Some("2".to_string());
+    assert_eq!(tell(over("1")), (true, two.clone()), "in the same window");
+    let taller = proto::PromptEvent {
+        binds_to_hash: true,
+        ..prompt("3")
+    };
+    assert_eq!(tell(news(taller)), (true, two.clone()));
+    assert_eq!(tell(over("2")), (false, two), "in a window to come");
+    assert_eq!(tell(Message::Opened), (true, Some("3".into())));
+}
+
 /// A lock screen, or a screen that is off, over a card that keeps being drawn.
 #[test]
 fn a_click_on_a_card_that_was_hidden_until_now_is_refused() {
@@ -278,8 +379,32 @@ fn a_click_without_a_move_is_refused_where_the_card_came_under_the_pointer() {
         "it was there to see"
     );
     let mut sight = entered();
-    sight.moved(Point::new(101.0, -62.0));
+    for x in 101..110 {
+        sight.moved(Point::new(x as f32, -62.0));
+    }
+    assert!(sight.refuses_press(after(100)), "a hand brushed the mouse");
+    let mut sight = entered();
+    sight.moved(Point::new(107.0, -55.0));
+    sight.moved(Point::new(108.0, -54.0));
     assert!(!sight.refuses_press(after(100)), "a hand moved it here");
+}
+
+/// sway's `hide_cursor`: the pointer leaves the card when it has not moved for
+/// a while, and is back, in the same place, just before a press.
+#[test]
+fn a_pointer_brought_back_for_the_click_does_click() {
+    let start = Instant::now();
+    let here = Point::new(100.0, -62.0);
+    let mut sight = Sight::default();
+    sight.drawn(start);
+    sight.shown(start);
+    for click in 1..=20 {
+        let now = start + Duration::from_millis(1_500 * click);
+        sight.entered(here, now);
+        sight.moved(here);
+        let pressed = now + Duration::from_millis(1);
+        assert!(!sight.refuses_press(pressed), "click {click}");
+    }
 }
 
 /// The clock goes on while the machine sleeps, and nothing is on screen.
@@ -288,7 +413,7 @@ fn a_card_from_before_a_sleep_waits_its_second_again() {
     let mut painter = painter();
     let (mut window, _) = window(&["1"]);
     pass(&mut window, 2);
-    let slept = |window: &mut PromptWindow| window.awake_ms -= 3_000;
+    let slept = |window: &mut PromptWindow| window.awake_ms -= 1_100;
     // The first news after it is the click, then a tick.
     let sent = click(&mut painter, &window, Side::Allow);
     slept(&mut window);
@@ -303,6 +428,7 @@ fn a_card_from_before_a_sleep_waits_its_second_again() {
     assert!(click(&mut painter, &window, Side::Allow).is_empty());
     // Without a sleep the same click answers.
     pass(&mut window, 2);
+    window.awake_ms = app::now_ms();
     for message in sent {
         let _ = window.update(message);
     }
@@ -399,6 +525,7 @@ fn a_finger_or_a_pointer_that_is_gone_leaves_no_button_pressed() {
 /// Marks stacked on letters, and letters of scripts taller than ours.
 #[test]
 fn what_a_program_is_called_is_drawn_in_its_own_lines_only() {
+    let _lock = crate::theme::tests::theme_lock();
     let mut painter = painter();
     let mut draw = |name: &str| {
         let mut ev = prompt("1");

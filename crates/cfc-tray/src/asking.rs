@@ -25,8 +25,11 @@ const IDLE: Duration = Duration::from_secs(40);
 pub const TICK: Duration = Duration::from_millis(500);
 
 /// Windows in a row that ended with a prompt open and never showed it, after
-/// which no other is started.
+/// which none is started for [`REST`].
 const FAILURES: u32 = 3;
+
+/// A screen that is off or unplugged can make every window fail, and comes back.
+const REST: Duration = Duration::from_secs(60);
 
 /// How the window's process ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +60,11 @@ struct Open {
 }
 
 pub struct Asking {
-    /// Whether a window is worth starting.
-    usable: bool,
+    /// This desktop may be able to show a window.
+    possible: bool,
     failures: u32,
+    /// Too many failed: none is started before this.
+    rests_until: Option<Instant>,
     /// Its process is alive.
     window: bool,
     killed: bool,
@@ -78,10 +83,11 @@ pub struct Asking {
 }
 
 impl Asking {
-    pub fn new(usable: bool) -> Self {
+    pub fn new(possible: bool) -> Self {
         Self {
-            usable,
+            possible,
             failures: 0,
+            rests_until: None,
             window: false,
             killed: false,
             closing: false,
@@ -93,8 +99,9 @@ impl Asking {
         }
     }
 
-    pub fn usable(&self) -> bool {
-        self.usable
+    /// Whether a window is worth starting.
+    pub fn usable(&self, now: Instant) -> bool {
+        self.possible && self.rests_until.is_none_or(|until| now >= until)
     }
 
     /// Whether [`Self::tick`] has something to look at.
@@ -120,7 +127,7 @@ impl Asking {
         if self.bubbles || self.window {
             self.bubble(event).into_iter().collect()
         } else {
-            self.ask()
+            self.ask(now)
         }
     }
 
@@ -160,7 +167,7 @@ impl Asking {
 
     /// The window's process is gone. The only place where the notifications
     /// take over, so they never ask beside a window.
-    pub fn ended(&mut self, end: End) -> Vec<Do> {
+    pub fn ended(&mut self, end: End, now: Instant) -> Vec<Do> {
         self.window = false;
         self.closing = false;
         self.idle = None;
@@ -168,14 +175,18 @@ impl Asking {
         if failed || !self.open.is_empty() {
             self.failures += 1;
         }
-        self.usable &= end != End::Cannot && self.failures < FAILURES;
+        if self.failures >= FAILURES {
+            self.failures = 0;
+            self.rests_until = Some(now + REST);
+        }
+        self.possible &= end != End::Cannot;
         if self.open.is_empty() {
             Vec::new()
         } else if failed && self.bubbles_work {
             self.bubble_all()
         } else {
             // It left just as a prompt arrived, or nothing else can ask.
-            self.ask()
+            self.ask(now)
         }
     }
 
@@ -188,9 +199,13 @@ impl Asking {
         self.window.then_some(Do::Close).into_iter().collect()
     }
 
-    fn ask(&mut self) -> Vec<Do> {
-        if self.usable {
+    fn ask(&mut self, now: Instant) -> Vec<Do> {
+        if self.usable(now) {
             self.window = true;
+            for open in &mut self.open {
+                // Each window has all of [`TAKE`], whatever the last one took.
+                open.asked = now;
+            }
             vec![Do::Start]
         } else {
             self.bubble_all()
@@ -235,22 +250,27 @@ mod tests {
     }
 
     #[test]
-    fn a_window_that_cannot_or_fails_three_times_is_not_tried_again() {
+    fn a_window_that_fails_three_times_rests_and_one_that_cannot_is_the_last() {
         let now = Instant::now();
         let mut asking = Asking::new(true);
         assert_eq!(asking.opened(&prompt("1"), now), [Do::Start]);
-        assert_eq!(asking.ended(End::Cannot), [bubble("1")]);
+        assert_eq!(asking.ended(End::Cannot, now), [bubble("1")]);
         asking.over("1");
-        assert!(!asking.usable());
+        assert!(!asking.usable(now + 1_000 * REST));
         assert_eq!(asking.opened(&prompt("2"), now), [bubble("2")]);
 
         let mut asking = Asking::new(true);
-        for id in ["1", "2", "3"] {
-            assert_eq!(asking.opened(&prompt(id), now), [Do::Start]);
-            assert_eq!(asking.ended(End::Failed), [bubble(id)]);
-            asking.over(id);
+        let screen_is_back = now + REST;
+        for now in [now, screen_is_back] {
+            for id in ["1", "2", "3"] {
+                assert_eq!(asking.opened(&prompt(id), now), [Do::Start]);
+                assert_eq!(asking.ended(End::Failed, now), [bubble(id)]);
+                asking.over(id);
+            }
+            let resting = now + REST - TICK;
+            assert_eq!(asking.opened(&prompt("4"), resting), [bubble("4")]);
+            asking.over("4");
         }
-        assert_eq!(asking.opened(&prompt("4"), now), [bubble("4")]);
 
         // One that works in between starts the count again.
         let mut asking = Asking::new(true);
@@ -259,10 +279,10 @@ mod tests {
             if id == "2" {
                 asking.held(&[id.into()], now);
             }
-            asking.ended(End::Failed);
+            asking.ended(End::Failed, now);
             asking.over(id);
         }
-        assert!(!asking.usable(), "2, 3 and 4 failed");
+        assert!(!asking.usable(now), "2, 3 and 4 failed");
     }
 
     /// No notification server runs, or it draws no buttons.
@@ -274,13 +294,33 @@ mod tests {
         assert_eq!(asking.opened(&prompt("1"), now), [Do::Start]);
         // One that worked until the screen it was on was unplugged.
         asking.held(&["1".into()], now);
-        assert_eq!(asking.ended(End::Failed), [Do::Start]);
-        assert_eq!(asking.ended(End::Failed), [Do::Start]);
-        assert!(asking.usable());
+        assert_eq!(asking.ended(End::Failed, now), [Do::Start]);
+        assert_eq!(asking.ended(End::Failed, now), [Do::Start]);
+        assert!(asking.usable(now));
         assert_eq!(asking.opened(&prompt("2"), now), []);
         // The third in a row: the main loop stops asking (see `app::run`).
-        asking.ended(End::Failed);
-        assert!(!asking.usable());
+        asking.ended(End::Failed, now);
+        assert!(!asking.usable(now));
+    }
+
+    /// The time the first one took was counted against the second, which was
+    /// killed half a second after it started, and so was the next.
+    #[test]
+    fn a_window_in_place_of_one_that_hung_has_as_long_to_appear() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut asking = Asking::new(true);
+        asking.bubbles_work = false;
+        asking.opened(&prompt("1"), start);
+        let mut ticks = (0..).step_by(500);
+        let killed = ticks.find(|ms| asking.tick(after(*ms)) == [Do::Kill]);
+        assert_eq!(killed, Some(3_500));
+        assert_eq!(asking.ended(End::Failed, after(3_600)), [Do::Start]);
+        for ms in (4_000..=6_500).step_by(500) {
+            assert_eq!(asking.tick(after(ms)), [], "{ms}");
+        }
+        asking.held(&["1".into()], after(6_600));
+        assert_eq!(asking.tick(after(7_000)), []);
     }
 
     /// Its last prompt was answered in the app, or the daemon restarted.
@@ -305,7 +345,7 @@ mod tests {
         let mut asking = up();
         assert_eq!(asking.disconnected(), [Do::Close]);
         assert_eq!(killed(&mut asking, 0), Some(4_000));
-        assert_eq!(asking.ended(End::Failed), []);
+        assert_eq!(asking.ended(End::Failed, after(4_000)), []);
 
         let mut asking = up();
         asking.over("1");
@@ -319,7 +359,8 @@ mod tests {
         let mut asking = up();
         asking.over("1");
         asking.tick(after(0));
-        assert_eq!(asking.ended(End::Left), [], "it left by itself");
+        let left = asking.ended(End::Left, after(0));
+        assert_eq!(left, [], "it left by itself");
         assert_eq!(killed(&mut asking, 500), None);
     }
 
@@ -328,12 +369,13 @@ mod tests {
     #[test]
     fn a_window_that_keeps_leaving_is_given_up() {
         let mut asking = Asking::new(true);
-        let mut todo = asking.opened(&prompt("1"), Instant::now());
+        let now = Instant::now();
+        let mut todo = asking.opened(&prompt("1"), now);
         let mut starts = 0;
         while todo == [Do::Start] {
             starts += 1;
             assert!(starts < 10);
-            todo = asking.ended(End::Left);
+            todo = asking.ended(End::Left, now);
         }
         assert_eq!((starts, todo), (3, vec![bubble("1")]));
     }
@@ -354,7 +396,7 @@ mod tests {
             ..crowded.clone()
         };
         assert_eq!(
-            asking.ended(End::Failed),
+            asking.ended(End::Failed, now),
             [Do::Bubble(Box::new(taken_over))]
         );
         // From then on the bubble follows the daemon.
@@ -398,6 +440,7 @@ mod tests {
     /// A window that starts slowly, hangs, crashes, misses prompts or leaves
     /// at any moment.
     struct Window {
+        started: u64,
         up_at: u64,
         hung: bool,
         blind: bool,
@@ -413,6 +456,7 @@ mod tests {
         faulty: u64,
         /// Notifications can be answered here.
         server: bool,
+        start: Instant,
         asking: Asking,
         window: Option<Window>,
         /// The open prompts, and when each was last asked by a window.
@@ -423,6 +467,18 @@ mod tests {
     }
 
     impl World {
+        fn at(&self, ms: u64) -> Instant {
+            self.start + Duration::from_millis(ms)
+        }
+
+        /// The connection to the daemon drops.
+        fn disconnect(&mut self, ms: u64) {
+            self.open.clear();
+            self.bubbles.clear();
+            let todo = self.asking.disconnected();
+            self.carry_out(todo, ms);
+        }
+
         /// Carried out at once, as the main loop does.
         fn carry_out(&mut self, todo: Vec<Do>, ms: u64) {
             for act in todo {
@@ -435,6 +491,7 @@ mod tests {
                         let up_in = self.rng.below(if slow { 5_000 } else { 100 });
                         let cannot = self.faulty == 2 && self.rng.below(6) == 0;
                         self.window = Some(Window {
+                            started: ms,
                             up_at: ms + up_in,
                             hung: false,
                             blind: false,
@@ -448,10 +505,17 @@ mod tests {
                             window.closing = true;
                         }
                     }
-                    Do::Kill => self.window.as_mut().unwrap().end = Some(End::Failed),
+                    Do::Kill => {
+                        let window = self.window.as_mut().unwrap();
+                        // It says what it holds every second.
+                        let sound = window.up_at < window.started + 2_000
+                            && !(window.hung || window.blind || window.closing);
+                        assert!(!sound, "nothing was wrong with it");
+                        window.end = Some(End::Failed);
+                    }
                     Do::Bubble(event) => {
                         assert!(self.window.is_none(), "a bubble beside the window");
-                        let last_resort = !self.asking.usable();
+                        let last_resort = !self.asking.usable(self.at(ms));
                         assert!(self.server || last_resort, "nobody can answer it");
                         assert!(self.open.contains_key(&event.prompt_id), "it is over");
                         assert!(self.bubbles.insert(event.prompt_id), "asked twice");
@@ -461,7 +525,8 @@ mod tests {
             }
         }
 
-        fn run_window(&mut self, ms: u64, now: Instant) {
+        fn run_window(&mut self, ms: u64) {
+            let now = self.at(ms);
             let Some(window) = &mut self.window else {
                 return;
             };
@@ -506,6 +571,7 @@ mod tests {
                 faulty: rng.below(3),
                 server,
                 rng,
+                start: Instant::now(),
                 asking,
                 window: None,
                 open: HashMap::new(),
@@ -513,11 +579,15 @@ mod tests {
                 starts: 0,
                 bubbled: 0,
             };
-            let start = Instant::now();
             let mut next = 0;
-            for ms in (0..120_000u64).step_by(50) {
-                let now = start + Duration::from_millis(ms);
-                if world.rng.below(60) == 0 && world.open.len() < 6 {
+            for ms in (0..180_000u64).step_by(50) {
+                let now = world.at(ms);
+                let asks = server || world.asking.usable(now);
+                if !asks {
+                    // The main loop leaves the prompts to the app meanwhile.
+                    world.disconnect(ms);
+                }
+                if asks && world.rng.below(60) == 0 && world.open.len() < 6 {
                     next += 1;
                     let id = next.to_string();
                     world.open.insert(id.clone(), ms);
@@ -532,12 +602,9 @@ mod tests {
                     }
                 }
                 if world.rng.below(1_500) == 0 {
-                    world.open.clear();
-                    world.bubbles.clear();
-                    let todo = world.asking.disconnected();
-                    world.carry_out(todo, ms);
+                    world.disconnect(ms);
                 }
-                world.run_window(ms, now);
+                world.run_window(ms);
                 if ms.is_multiple_of(500) && world.asking.watches() {
                     let todo = world.asking.tick(now);
                     world.carry_out(todo, ms);
@@ -546,12 +613,8 @@ mod tests {
                 let end = world.window.as_ref().and_then(|w| w.end);
                 if let Some(end) = end.filter(|_| world.rng.below(3) == 0) {
                     world.window = None;
-                    let todo = world.asking.ended(end);
+                    let todo = world.asking.ended(end, now);
                     world.carry_out(todo, ms);
-                }
-                if !server && !world.asking.usable() {
-                    // The tray says that it no longer asks.
-                    break;
                 }
                 // Without notifications, until the third window that fails.
                 let limit = if server { 6_000 } else { 18_000 };

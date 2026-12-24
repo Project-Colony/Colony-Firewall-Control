@@ -40,7 +40,7 @@ or takes the place of another. That second starts over when the machine has
 slept and, on Wayland, when the compositor reports that the card was hidden
 until then, as behind a lock screen or on a screen that is off. A click is
 refused, once, when the card came under the pointer less than a second before
-and the pointer has not moved since.
+and the pointer is still within 10 px of where it was then.
 
 When an answer fails, the card says why and can be answered again; if the prompt
 is over by then, the window says so for 5 seconds. It uses the theme, the
@@ -56,15 +56,16 @@ Where the window can be shown:
 | GNOME on Wayland | not at all: a window of ours would take the keyboard there |
 
 Where it cannot be shown, the tray uses notifications until it is started again.
-It does the same after three windows in a row that failed. A prompt the window
-does not show within 3 seconds, or stops showing, goes to a notification; the
-tray ends the window first, so no prompt is asked twice. Where no notification
-can be answered, because no server runs or it draws no buttons, the tray starts
-the window again instead. After the third failure it no longer asks, and an open
-app comes forward by itself.
+After three windows in a row that failed it uses them for a minute, then tries
+the window again. A prompt the window does not show within 3 seconds, or stops
+showing, goes to a notification; the tray ends the window first, so no prompt is
+asked twice. Where no notification can be answered, because no server runs or it
+draws no buttons, the tray starts the window again instead. After the third
+failure it does not ask for a minute.
 
 While the tray asks in this window, the app does not come forward for a prompt.
-It does when no tray is running.
+It does when no tray is running, and within 2 seconds when the tray stops asking
+with a prompt open.
 
 ## Notifications
 

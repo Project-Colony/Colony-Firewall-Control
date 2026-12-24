@@ -44,7 +44,7 @@ impl Asker {
     }
 
     pub fn window_usable(&self) -> bool {
-        self.asking.usable()
+        self.asking.usable(Instant::now())
     }
 
     /// Whether notifications could take over from the window, as far as known.
@@ -110,7 +110,7 @@ impl Asker {
             }
             End::Failed => warn!("the prompt window failed"),
         }
-        let todo = self.asking.ended(end);
+        let todo = self.asking.ended(end, Instant::now());
         self.carry_out(todo);
     }
 

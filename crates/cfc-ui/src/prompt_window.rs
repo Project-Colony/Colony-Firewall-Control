@@ -15,6 +15,7 @@
 use cfc_client::asking::{Said, EXIT_CANNOT_SHOW, HELD_EVERY};
 use futures::{channel::mpsc, StreamExt as _};
 use iced::advanced::renderer::{Headless as _, Style};
+use iced::advanced::{layout::Limits, widget::Tree};
 use iced::mouse::{self, Cursor, Interaction};
 use iced::{touch, window, Color, Element, Event, Length, Point, Size, Subscription, Task, Vector};
 use iced_runtime::futures::{subscription::into_recipes, Runtime};
@@ -39,9 +40,11 @@ const OUTCOME: Duration = Duration::from_secs(5);
 /// Between the card and the edges of the screen. On Wayland its shadow is there.
 pub const MARGIN: f32 = 16.0;
 
-/// With no message for longer than this the process did not run: the machine
-/// slept, or somebody stopped it. [`Message::Tick`] comes every second.
-const STOPPED_MS: i64 = 2_000;
+/// With no message for longer than this while a card is up, the process did not
+/// run: the machine slept, or somebody stopped it. The app's clock ticks every
+/// 400 ms then. No longer than [`HOLD`], or that second could pass unseen.
+/// A frame that took longer counts too; only the first of a card can.
+const STOPPED_MS: i64 = app::PROMPT_ARM_MS;
 
 /// Why the window ended without being told to.
 #[derive(Debug)]
@@ -80,6 +83,8 @@ pub struct PromptWindow {
     said: Vec<String>,
     /// A frame with a card on it was drawn since the window opened.
     visible: bool,
+    /// The prompt on the last frame.
+    shown: Option<String>,
     /// Why the answer to this prompt, which still waits, did not go through.
     failure: Option<(String, String)>,
     /// To say once no card is left, oldest first.
@@ -113,6 +118,7 @@ impl PromptWindow {
             out,
             said: Vec::new(),
             visible: false,
+            shown: None,
             failure: None,
             outcomes: VecDeque::new(),
             busy_at: Instant::now(),
@@ -277,9 +283,14 @@ impl PromptWindow {
 
     /// A frame is on its way to the screen.
     pub fn drawn(&mut self) {
-        if !std::mem::replace(&mut self.visible, true) {
-            // Starting up may have taken longer than the second the buttons
-            // are held for.
+        let first = self.app.prompts.first();
+        let id = first.map(|card| card.event.prompt_id.clone());
+        let same = std::mem::replace(&mut self.visible, true) && id == self.shown;
+        self.shown = id;
+        if !same {
+            // Drawing it, or starting up, may have taken longer than the second
+            // the buttons are held for: a program can choose a name that takes
+            // that long. Until now the last card was on screen.
             self.moved();
         }
         if self.said != self.held() {
@@ -314,9 +325,19 @@ pub struct Sight {
     drawn: Option<Instant>,
     /// It has shown one since the window came up.
     seen: bool,
-    /// The pointer came over the card then and there, and has not moved since.
+    /// The pointer came over the card then and there, and has not gone
+    /// [`MOVE`] away since.
     rests: Option<(Instant, Point)>,
 }
+
+/// How far from there a hand has moved the pointer on purpose. Less may be a
+/// touch of the table.
+const MOVE: f32 = 10.0;
+
+/// A press this soon after the pointer came is why it came: sway takes a
+/// pointer it has hidden (`hide_cursor`) off the card, and brings it back for
+/// the click. Nobody clicks this fast on a screen that was just unlocked.
+const WITH_THE_CLICK: Duration = Duration::from_millis(30);
 
 impl Sight {
     /// A frame is drawn. Returns whether to ask when it is shown: one answer
@@ -344,7 +365,7 @@ impl Sight {
     }
 
     pub fn moved(&mut self, to: Point) {
-        self.rests.take_if(|(_, at)| *at != to);
+        self.rests.take_if(|(_, at)| at.distance(to) >= MOVE);
     }
 
     /// A button is pressed. Returns whether the card may only just have come
@@ -352,7 +373,8 @@ impl Sight {
     /// since, less than a second ago. Unlocking the screen does that, and a
     /// compositor may go on calling a card behind a lock screen shown.
     pub fn refuses_press(&mut self, now: Instant) -> bool {
-        let rests = self.rests.take().is_some_and(|(at, _)| now - at < HOLD);
+        let rested = self.rests.take().map(|(at, _)| now - at);
+        let rests = rested.is_some_and(|rested| (WITH_THE_CLICK..HOLD).contains(&rested));
         rests || self.is_hidden(now)
     }
 }
@@ -374,6 +396,9 @@ pub fn gone() -> [(Event, Cursor); 2] {
 pub struct Painter {
     renderer: iced::Renderer,
     cache: Cache,
+    /// What was measured last. Its texts are not shaped again, which for a name
+    /// in letters that no font has takes 0.3 s where 951 fonts are installed.
+    sizes: Tree,
     /// Where the pointer was at the last event, from the bottom left corner of
     /// the card. The buttons stay there when a card of another height comes,
     /// and a pointer that does not move is told nothing.
@@ -387,6 +412,7 @@ impl Painter {
         Some(Self {
             renderer: futures::executor::block_on(renderer)?,
             cache: Cache::new(),
+            sizes: Tree::empty(),
             cursor: Cursor::Unavailable,
         })
     }
@@ -397,17 +423,16 @@ impl Painter {
     }
 
     /// The height of the tallest card there can be.
-    pub fn tallest(&self) -> f32 {
+    pub fn tallest(&mut self) -> f32 {
         card::tallest(|card| self.measure(card).height)
     }
 
-    fn measure(&self, mut view: Element<'_, Message>) -> Size {
-        use iced::advanced::{layout::Limits, widget::Tree};
-        let mut tree = Tree::new(view.as_widget());
+    fn measure(&mut self, mut view: Element<'_, Message>) -> Size {
+        self.sizes.diff(view.as_widget());
         let limits = Limits::new(Size::ZERO, Size::new(card::width(), f32::INFINITY));
         let layout = view
             .as_widget_mut()
-            .layout(&mut tree, &self.renderer, &limits);
+            .layout(&mut self.sizes, &self.renderer, &limits);
         Size::new(card::width(), layout.size().height.ceil())
     }
 
@@ -679,10 +704,10 @@ mod x11 {
     use iced::{Element, Length, Point, Size, Task};
     use std::cell::Cell;
 
-    struct Screen {
-        window: PromptWindow,
-        painter: Painter,
-        open: Option<(window::Id, Size)>,
+    pub(super) struct Screen {
+        pub(super) window: PromptWindow,
+        pub(super) painter: Painter,
+        pub(super) open: Option<(window::Id, Size)>,
     }
 
     impl Screen {
@@ -690,7 +715,7 @@ mod x11 {
             self.window.view(Length::Fill)
         }
 
-        fn update(&mut self, message: Message) -> Task<Message> {
+        pub(super) fn update(&mut self, message: Message) -> Task<Message> {
             let task = self.window.update(message);
             if self.window.is_over() {
                 return iced::exit();
@@ -703,6 +728,10 @@ mod x11 {
         fn follow(&mut self) -> Task<Message> {
             let wanted = self.painter.size(&self.window);
             if wanted == self.open.map(|(_, size)| size) {
+                if self.window.visible {
+                    // iced draws it next. Measuring it took most of the time.
+                    self.window.drawn();
+                }
                 return Task::none();
             }
             let close = self
@@ -713,6 +742,7 @@ mod x11 {
                 let (id, opened) = window::open(settings(size));
                 self.open = Some((id, size));
                 self.window.moved();
+                self.window.visible = false;
                 opened.map(|_| Message::Opened)
             });
             Task::batch([close, open])

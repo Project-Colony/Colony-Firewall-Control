@@ -806,6 +806,67 @@ fn the_app_stays_back_only_while_the_tray_asks_in_its_own_window() {
     }
 }
 
+/// The tray crashed, was quit, or gave its window up, with a prompt open.
+#[test]
+fn the_app_comes_forward_when_the_tray_stops_asking() {
+    let start = || {
+        let (mut app, _) = App::new(Startup::default());
+        app.daemon = DaemonState::Connected;
+        app.tray_asks = || true;
+        app.tab = Tab::Rules;
+        let _ = app.update(Message::PromptEvent(prompt("p1", "/usr/bin/curl")));
+        let _ = app.update(Message::StatusTick);
+        assert_eq!(app.tab, Tab::Rules, "the tray asks");
+        app.tray_asks = || false;
+        app
+    };
+    let mut app = start();
+    app.prompts[0].armed_at_ms = 0;
+    app.key_target.as_mut().unwrap().1 = 0;
+    let _ = app.update(Message::StatusTick);
+    assert_eq!(app.tab, Tab::Prompts);
+    assert!(!app.prompts[0].armed(app.now_ms), "it is new to the screen");
+    assert!(app.key_target.as_ref().unwrap().1 > app.now_ms);
+    app.tab = Tab::Rules;
+    let _ = app.update(Message::StatusTick);
+    assert_eq!(app.tab, Tab::Rules, "once");
+
+    // Not over a rule being written, but after it.
+    let mut app = start();
+    app.editor = Some(RuleEditor::default());
+    let _ = app.update(Message::StatusTick);
+    assert_eq!(app.tab, Tab::Rules);
+    app.editor = None;
+    let _ = app.update(Message::StatusTick);
+    assert_eq!(app.tab, Tab::Prompts);
+
+    let mut app = start();
+    app.prompts.clear();
+    let _ = app.update(Message::StatusTick);
+    assert_eq!(app.tab, Tab::Rules, "nothing waits");
+
+    // The user is in the preferences: a tray that runs goes on as it started,
+    // and who wants the app to stay back means it.
+    let another_way: [fn(&mut App); 3] = [
+        |app| {
+            app.tray_asks = || true;
+            app.config.ask_with = AskWith::Notification;
+        },
+        |app| {
+            app.tray_asks = || true;
+            app.config.ask_with = AskWith::App;
+        },
+        |app| app.config.raise_on_prompt = false,
+    ];
+    for (case, choose) in another_way.into_iter().enumerate() {
+        let mut app = start();
+        app.prefs_open = true;
+        choose(&mut app);
+        let _ = app.update(Message::StatusTick);
+        assert!(app.prefs_open && app.tab == Tab::Rules, "case {case}");
+    }
+}
+
 #[test]
 fn a_preference_change_is_saved_at_once() {
     let dir = std::env::temp_dir().join(format!("cfc-ui-app-prefs-{}", std::process::id()));

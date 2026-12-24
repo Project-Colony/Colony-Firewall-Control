@@ -5,13 +5,14 @@
 //! the little of a window toolkit the card needs: one surface, a pointer and a
 //! finger. It never asks for the keyboard. What the card holds and does is in
 //! [`crate::prompt_window`], which its tests drive without a display. Here
-//! only the loop, [`serve`], has a test.
+//! only the loop, [`serve`], and the choice of a seat have tests.
 //!
 //! The surface is as tall as the tallest card, with the card at its bottom.
 //! Places on a surface count from its top, and a pointer at rest is not told
 //! that they changed: on a surface that grew with its card, the next click
 //! landed on another button than the one under the pointer.
 
+use futures::FutureExt as _;
 use iced::{mouse, Event, Point, Size};
 use smithay_client_toolkit as sctk;
 use std::time::Instant;
@@ -19,11 +20,11 @@ use std::time::Instant;
 use sctk::compositor::{CompositorHandler, CompositorState, Region};
 use sctk::output::{OutputHandler, OutputState};
 use sctk::reexports::client::backend::WaylandError;
-use sctk::reexports::client::globals::registry_queue_init;
+use sctk::reexports::client::globals::{registry_queue_init, GlobalList};
 use sctk::reexports::client::protocol::{
     wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch,
 };
-use sctk::reexports::client::{Connection, EventQueue, QueueHandle};
+use sctk::reexports::client::{Connection, EventQueue, Proxy as _, QueueHandle};
 use sctk::registry::{ProvidesRegistryState, RegistryState};
 use sctk::seat::pointer::{
     CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer, BTN_LEFT,
@@ -53,8 +54,10 @@ struct Shell {
     shm: Shm,
     pool: SlotPool,
     painter: Painter,
-    pointer: Option<ThemedPointer>,
-    touch: Option<wl_touch::WlTouch>,
+    /// The pointer of the first seat that has one, and that seat.
+    pointer: Option<(wl_seat::WlSeat, ThemedPointer)>,
+    /// The same for fingers.
+    touch: Option<(wl_seat::WlSeat, wl_touch::WlTouch)>,
     /// The finger that answers; others are ignored while it is down.
     finger: Option<i32>,
     /// `None` while there is nothing to show.
@@ -84,31 +87,7 @@ pub fn run(window: PromptWindow, first: iced::Task<Message>) -> Result<(), Failu
         let conn = Connection::connect_to_env()?;
         let (globals, queue) = registry_queue_init::<Shell>(&conn)?;
         let qh = queue.handle();
-        let shm = Shm::bind(&globals, &qh)?;
-        let painter = Painter::new().ok_or("no software renderer")?;
-        let shell = Shell {
-            registry: RegistryState::new(&globals),
-            seats: SeatState::new(&globals, &qh),
-            outputs: OutputState::new(&globals, &qh),
-            compositor: CompositorState::bind(&globals, &qh)?,
-            layers: LayerShell::bind(&globals, &qh)?,
-            pool: SlotPool::new(4096, &shm)?,
-            shm,
-            tallest: painter.tallest(),
-            painter,
-            pointer: None,
-            touch: None,
-            finger: None,
-            surface: None,
-            size: Size::ZERO,
-            scale: 1,
-            configured: false,
-            sight: Sight::default(),
-            events: Vec::new(),
-            moved: false,
-            redraw: false,
-            closed: false,
-        };
+        let shell = Shell::new(&globals, &qh)?;
         Ok((conn, queue, shell))
     };
     let (conn, queue, mut shell) = setup().map_err(|e| Failure::CannotShow(e.to_string()))?;
@@ -153,6 +132,9 @@ fn serve<S>(
                 Err(e) if !would_block(&e) => return Err(e.into()),
                 _ => {}
             }
+            // tokio looks at the socket only while this waits, which it would
+            // never do with a message after every frame: no click would come.
+            tokio::task::yield_now().await;
             // `None`: more was read meanwhile.
             let Some(reading) = queue.prepare_read() else {
                 continue;
@@ -172,7 +154,13 @@ fn serve<S>(
                 }
                 message = engine.next() => {
                     drop(reading);
-                    engine.update(&mut window, message);
+                    // With all that wait: a frame takes 14 ms at 2x, and 128
+                    // prompts may come at once.
+                    let mut next = Some(message);
+                    while let Some(message) = next {
+                        engine.update(&mut window, message);
+                        next = engine.next().now_or_never();
+                    }
                     news = true;
                 }
             }
@@ -190,6 +178,34 @@ fn would_block(error: &WaylandError) -> bool {
 }
 
 impl Shell {
+    fn new(globals: &GlobalList, qh: &QueueHandle<Self>) -> Result<Self, Error> {
+        let shm = Shm::bind(globals, qh)?;
+        let mut painter = Painter::new().ok_or("no software renderer")?;
+        Ok(Self {
+            registry: RegistryState::new(globals),
+            seats: SeatState::new(globals, qh),
+            outputs: OutputState::new(globals, qh),
+            compositor: CompositorState::bind(globals, qh)?,
+            layers: LayerShell::bind(globals, qh)?,
+            pool: SlotPool::new(4096, &shm)?,
+            shm,
+            tallest: painter.tallest(),
+            painter,
+            pointer: None,
+            touch: None,
+            finger: None,
+            surface: None,
+            size: Size::ZERO,
+            scale: 1,
+            configured: false,
+            sight: Sight::default(),
+            events: Vec::new(),
+            moved: false,
+            redraw: false,
+            closed: false,
+        })
+    }
+
     /// Hands what happened to the card, and draws it when it changed.
     fn turn(
         &mut self,
@@ -215,7 +231,7 @@ impl Shell {
             let events = std::mem::take(&mut self.events);
             let (messages, changed, shape) = self.painter.handle(window, self.size, events);
             self.redraw |= changed || !messages.is_empty();
-            if let Some(pointer) = &self.pointer {
+            if let Some((_, pointer)) = &self.pointer {
                 let icon = match shape {
                     mouse::Interaction::Pointer => CursorIcon::Pointer,
                     _ => CursorIcon::Default,
@@ -322,6 +338,46 @@ impl Shell {
         }
         surface.commit();
         Ok(())
+    }
+
+    /// Listens to a pointer and to a finger, where a seat other than `gone`
+    /// has one.
+    fn follow_seats(&mut self, qh: &QueueHandle<Self>, gone: Option<&wl_seat::WlSeat>) {
+        for seat in self.seats.seats().filter(|seat| Some(seat) != gone) {
+            let Some(has) = self.seats.info(&seat) else {
+                continue;
+            };
+            if has.has_pointer && self.pointer.is_none() {
+                let surface = self.compositor.create_surface(qh);
+                let shm = self.shm.wl_shm().clone();
+                let theme = ThemeSpec::default();
+                let pointer = self
+                    .seats
+                    .get_pointer_with_theme(qh, &seat, &shm, surface, theme);
+                self.pointer = pointer.ok().map(|pointer| (seat.clone(), pointer));
+            }
+            if has.has_touch && self.touch.is_none() {
+                let touch = self.seats.get_touch(qh, &seat);
+                self.touch = touch.ok().map(|touch| (seat, touch));
+            }
+        }
+    }
+
+    /// The pointer of `seat` is gone. If it was ours, nothing is pressed.
+    fn drop_pointer(&mut self, seat: &wl_seat::WlSeat) {
+        if self.pointer.take_if(|(of, _)| of == seat).is_some() {
+            self.events.extend(gone());
+        }
+    }
+
+    fn drop_touch(&mut self, seat: &wl_seat::WlSeat) {
+        if let Some((_, touch)) = self.touch.take_if(|(of, _)| of == seat) {
+            if touch.version() >= 3 {
+                touch.release();
+            }
+            self.finger = None;
+            self.events.extend(gone());
+        }
     }
 
     fn is_ours(&self, surface: &wl_surface::WlSurface) -> bool {
@@ -548,38 +604,33 @@ impl SeatHandler for Shell {
         &mut self,
         _: &Connection,
         qh: &QueueHandle<Self>,
-        seat: wl_seat::WlSeat,
-        capability: Capability,
+        _: wl_seat::WlSeat,
+        _: Capability,
     ) {
-        if capability == Capability::Pointer && self.pointer.is_none() {
-            let surface = self.compositor.create_surface(qh);
-            let shm = self.shm.wl_shm().clone();
-            let theme = ThemeSpec::default();
-            self.pointer = self
-                .seats
-                .get_pointer_with_theme(qh, &seat, &shm, surface, theme)
-                .ok();
-        }
-        if capability == Capability::Touch && self.touch.is_none() {
-            self.touch = self.seats.get_touch(qh, &seat).ok();
-        }
+        self.follow_seats(qh, None);
     }
 
     fn remove_capability(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
-        _: wl_seat::WlSeat,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
         match capability {
-            Capability::Pointer => self.pointer = None,
-            Capability::Touch => self.touch = None,
+            Capability::Pointer => self.drop_pointer(&seat),
+            Capability::Touch => self.drop_touch(&seat),
             _ => {}
         }
+        self.follow_seats(qh, None);
     }
 
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn remove_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.drop_pointer(&seat);
+        self.drop_touch(&seat);
+        // It is still in the list.
+        self.follow_seats(qh, Some(&seat));
+    }
 }
 
 impl OutputHandler for Shell {
@@ -641,6 +692,17 @@ mod tests {
         }
     }
 
+    /// Answers the `wl_display.sync` that comes first.
+    fn answer_sync(theirs: &mut UnixStream) {
+        let mut request = [0; 12];
+        theirs.read_exact(&mut request).unwrap();
+        let id = u32::from_ne_bytes(request[8..].try_into().unwrap());
+        // wl_callback.done: the object, the size and number, the data.
+        for word in [id, 12 << 16, 0] {
+            theirs.write_all(&word.to_ne_bytes()).unwrap();
+        }
+    }
+
     /// The far end of the socket answers one `wl_display.sync` and then says
     /// nothing more. The loop took a whole processor core from there on, and
     /// its end was a panic.
@@ -651,13 +713,7 @@ mod tests {
         let queue = conn.new_event_queue::<Heard>();
         conn.display().sync(&queue.handle(), ());
         let far_end = std::thread::spawn(move || {
-            let mut request = [0; 12];
-            theirs.read_exact(&mut request).unwrap();
-            let id = u32::from_ne_bytes(request[8..].try_into().unwrap());
-            // wl_callback.done: the object, the size and number, the data.
-            for word in [id, 12 << 16, 0] {
-                theirs.write_all(&word.to_ne_bytes()).unwrap();
-            }
+            answer_sync(&mut theirs);
             theirs
         });
         let out = Box::new(std::io::sink());
@@ -674,5 +730,154 @@ mod tests {
         assert_eq!(heard.0, 1);
         assert!(turns < 20, "{turns} turns in 0.6 s");
         drop(far_end.join());
+    }
+
+    /// The app's clock ticks every 400 ms. With frames as slow as that, no click
+    /// was read for as long as the card was up.
+    #[test]
+    fn the_socket_is_read_though_a_message_waits_after_every_frame() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(ours).unwrap();
+        let queue = conn.new_event_queue::<Heard>();
+        conn.display().sync(&queue.handle(), ());
+        conn.flush().unwrap();
+        answer_sync(&mut theirs);
+        let out = Box::new(std::io::sink());
+        let (window, _) = PromptWindow::new(Startup::default(), out);
+        let (mut heard, mut frames) = (Heard::default(), 0);
+        let nothing = iced::Task::none();
+        let done = serve(&conn, queue, window, nothing, |queue, _, engine, _| {
+            frames += 1;
+            queue.dispatch_pending(&mut heard)?;
+            engine.spawn(iced::Task::done(if heard.0 > 0 || frames == 200 {
+                Message::TrayGone
+            } else {
+                Message::Tick
+            }));
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        });
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(heard.0, 1, "after {frames} frames");
+    }
+
+    /// The daemon holds up to 128 prompts for a user. With a frame for each,
+    /// the last was named to the tray only after the 3 s that one waits.
+    #[test]
+    fn everything_that_waits_is_taken_in_before_the_next_frame() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(ours).unwrap();
+        let out = Box::new(std::io::sink());
+        let (window, _) = PromptWindow::new(Startup::default(), out);
+        let all = std::iter::repeat_n(Message::Tick, 128).chain([Message::TrayGone]);
+        let first = iced::Task::run(futures::stream::iter(all), |message| message);
+        let mut frames = 0;
+        let queue = conn.new_event_queue::<Heard>();
+        let done = serve(&conn, queue, window, first, |_, _, _, news| {
+            if news {
+                frames += 1;
+                std::thread::sleep(Duration::from_millis(14));
+            }
+            Ok(())
+        });
+        assert!(done.is_ok(), "{done:?}");
+        assert!(frames < 20, "{frames} frames for 129 messages");
+    }
+
+    /// As little of a compositor as [`Shell::new`] and two seats need: it says
+    /// what there is, and that it has read what it was sent.
+    struct FarEnd(UnixStream);
+
+    impl FarEnd {
+        const GLOBALS: [(&str, u32); 5] = [
+            ("wl_compositor", 4),
+            ("wl_shm", 1),
+            ("zwlr_layer_shell_v1", 4),
+            ("wl_seat", 5),
+            ("wl_seat", 5),
+        ];
+
+        fn send(&mut self, object: u32, opcode: u32, args: &[u32]) {
+            let size = 8 + 4 * args.len() as u32;
+            for word in [&[object, size << 16 | opcode], args].concat() {
+                self.0.write_all(&word.to_ne_bytes()).unwrap();
+            }
+        }
+
+        fn serve(mut self) {
+            let mut head = [0; 8];
+            while self.0.read_exact(&mut head).is_ok() {
+                let word = |bytes: &[u8]| u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+                let (object, what) = (word(&head), word(&head[4..]));
+                let mut args = vec![0; (what >> 16) as usize - 8];
+                self.0.read_exact(&mut args).unwrap();
+                match (object, what & 0xffff) {
+                    // wl_display.sync: wl_callback.done.
+                    (1, 0) => self.send(word(&args), 0, &[0]),
+                    // wl_display.get_registry: wl_registry.global for each.
+                    (1, 1) => {
+                        for (name, (interface, version)) in (1..).zip(Self::GLOBALS) {
+                            let mut text = interface.as_bytes().to_vec();
+                            text.resize(interface.len() / 4 * 4 + 4, 0);
+                            let mut global = vec![name, interface.len() as u32 + 1];
+                            global.extend(text.chunks(4).map(word));
+                            global.push(version);
+                            self.send(word(&args), 0, &global);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Another seat's mouse was unplugged, and the window let go of the one it
+    /// listened to; when that one went, it did not listen to the other.
+    #[test]
+    fn a_seat_that_loses_its_pointer_leaves_the_card_to_the_other() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut far_end = FarEnd(theirs.try_clone().unwrap());
+        let serving = std::thread::spawn(move || FarEnd(theirs).serve());
+        let conn = Connection::from_socket(ours).unwrap();
+        let (globals, mut queue) = registry_queue_init::<Shell>(&conn).unwrap();
+        let mut shell = Shell::new(&globals, &queue.handle()).unwrap();
+        let seats: Vec<wl_seat::WlSeat> = shell.seats.seats().collect();
+        let [first, second] = [&seats[0], &seats[1]];
+        let listening = |shell: &Shell| {
+            let pointer = shell.pointer.as_ref().map(|(seat, _)| seat.clone());
+            [pointer, shell.touch.as_ref().map(|(seat, _)| seat.clone())]
+        };
+        // wl_seat.capabilities: 1 is a pointer, 4 is touch.
+        for (seat, has, listened_to) in [
+            (first, 0, [None, None]),
+            (second, 1, [Some(second), None]),
+            (first, 5, [Some(second), Some(first)]),
+            (first, 4, [Some(second), Some(first)]),
+            (first, 5, [Some(second), Some(first)]),
+            (second, 4, [Some(first), Some(first)]),
+            (first, 1, [Some(first), Some(second)]),
+        ] {
+            shell.finger = Some(0);
+            let had = listening(&shell);
+            far_end.send(seat.id().protocol_id(), 0, &[has]);
+            queue.roundtrip(&mut shell).unwrap();
+            let now = listening(&shell);
+            assert_eq!(now.each_ref().map(Option::as_ref), listened_to);
+            let lost = |i: usize| had[i].is_some() && had[i] != now[i];
+            assert_eq!(shell.finger.is_none(), lost(1));
+            // Only then is what was pressed forgotten.
+            assert_eq!(shell.events.drain(..).count() > 0, lost(0) || lost(1));
+        }
+        // wl_registry.global_remove: the first seat is gone altogether.
+        far_end.send(second.id().protocol_id(), 0, &[5]);
+        far_end.send(globals.registry().id().protocol_id(), 1, &[4]);
+        queue.roundtrip(&mut shell).unwrap();
+        assert_eq!(
+            listening(&shell),
+            [Some(second.clone()), Some(second.clone())]
+        );
+        drop((shell, queue, globals, conn));
+        far_end.0.shutdown(std::net::Shutdown::Both).unwrap();
+        serving.join().unwrap();
     }
 }

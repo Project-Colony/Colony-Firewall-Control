@@ -803,6 +803,10 @@ runs inside the installed app is the app:
   D-Bus message attachment while the child writes a request on it. The
   daemon then sees the app holding the connection and accepts the request.
   This is a race, but a repeatable one;
+- the lock on `$XDG_RUNTIME_DIR/cfc-tray/asking`, by which an open app knows
+  that the tray asks. A same-user program that locks this file while no tray
+  runs keeps the app from coming forward for a prompt, which then waits, counted
+  in the sidebar, until `timeout_action` applies. It answers nothing;
 - a user-installed Vulkan layer, GTK or input-method module, or a global
   `LD_PRELOAD` (MangoHud, gamemode) loaded from your home directory makes the
   app read-only rather than trusted. The refusal names the library.
