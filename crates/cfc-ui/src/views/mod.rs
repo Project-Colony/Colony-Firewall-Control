@@ -6,9 +6,19 @@ pub mod rules;
 pub mod sidebar;
 pub mod stats;
 
-/// The software renderer, which needs no display.
+/// The software renderer, which needs no display. It has the app's own fonts,
+/// as in `main`: with the system's, a text is as wide as the machine decides.
 #[cfg(test)]
 fn renderer() -> iced::Renderer {
+    static FONTS: std::sync::Once = std::sync::Once::new();
+    FONTS.call_once(|| {
+        let mut system = iced::advanced::graphics::text::font_system()
+            .write()
+            .expect("the font system");
+        for font in colony_ui::fonts::BYTES {
+            system.load_font(font.into());
+        }
+    });
     futures::executor::block_on(<iced::Renderer as iced::advanced::renderer::Headless>::new(
         iced::Font::DEFAULT,
         iced::Pixels(16.0),
