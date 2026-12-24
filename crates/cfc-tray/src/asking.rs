@@ -1,0 +1,471 @@
+//! Who asks the open prompts: the prompt window or the notifications.
+//!
+//! No process, bus or clock here. [`crate::asker`] carries out what this
+//! returns, and tells it what happened.
+//!
+//! No prompt is lost: each one has a bubble, or a live window named it less
+//! than [`TAKE`] ago, or it is about to get a bubble. That covers a window
+//! that never starts, is slow, hangs, crashes, misses a prompt or leaves just
+//! as one arrives. None is asked twice either: bubbles need the window's
+//! process to be gone, and a window starts only while no prompt has a bubble.
+
+use cfc_client::proto::{PromptEvent, PromptState};
+use std::time::{Duration, Instant};
+
+/// How long the window may go without naming an open prompt.
+pub const TAKE: Duration = Duration::from_secs(3);
+
+/// How often [`Asking::tick`] looks.
+pub const TICK: Duration = Duration::from_millis(500);
+
+/// Windows in a row that ended with a prompt open and never showed it, after
+/// which no other is started.
+const FAILURES: u32 = 3;
+
+/// How the window's process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// By itself, or because the tray closed its input.
+    Left,
+    /// This desktop cannot show it, or it could not be started.
+    Cannot,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Do {
+    /// Start the window. It learns the prompts from the daemon.
+    Start,
+    /// Close its input: it leaves.
+    Close,
+    Kill,
+    /// Show this prompt as a notification.
+    Bubble(Box<PromptEvent>),
+}
+
+struct Open {
+    /// As last sent, for a bubble that takes over.
+    event: PromptEvent,
+    /// When it was last known to be asked.
+    asked: Instant,
+}
+
+pub struct Asking {
+    /// Whether a window is worth starting.
+    usable: bool,
+    failures: u32,
+    /// Its process is alive.
+    window: bool,
+    killed: bool,
+    /// The notifications ask, until no prompt is open.
+    bubbles: bool,
+    open: Vec<Open>,
+    ticked: Option<Instant>,
+}
+
+impl Asking {
+    pub fn new(usable: bool) -> Self {
+        Self {
+            usable,
+            failures: 0,
+            window: false,
+            killed: false,
+            bubbles: false,
+            open: Vec::new(),
+            ticked: None,
+        }
+    }
+
+    pub fn usable(&self) -> bool {
+        self.usable
+    }
+
+    /// Whether [`Self::tick`] has something to look at.
+    pub fn watches(&self) -> bool {
+        self.window && !self.killed && !self.open.is_empty()
+    }
+
+    /// A prompt that is open, new or sent again with other numbers.
+    pub fn opened(&mut self, event: &PromptEvent, now: Instant) -> Vec<Do> {
+        let known = self
+            .open
+            .iter_mut()
+            .find(|open| open.event.prompt_id == event.prompt_id);
+        if let Some(open) = known {
+            open.event = event.clone();
+            return self.bubble(event).into_iter().collect();
+        }
+        self.open.push(Open {
+            event: event.clone(),
+            asked: now,
+        });
+        if self.bubbles || self.window {
+            self.bubble(event).into_iter().collect()
+        } else {
+            self.ask()
+        }
+    }
+
+    pub fn over(&mut self, prompt_id: &str) {
+        self.open.retain(|open| open.event.prompt_id != prompt_id);
+        self.bubbles &= !self.open.is_empty();
+    }
+
+    /// The window named these prompts.
+    pub fn held(&mut self, ids: &[String], now: Instant) {
+        for open in &mut self.open {
+            if ids.contains(&open.event.prompt_id) {
+                open.asked = now;
+                self.failures = 0;
+            }
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Vec<Do> {
+        // After a stall of ours the window's lines may still be unread.
+        let on_time = |last: Instant| now.duration_since(last) < 2 * TICK;
+        let on_time = self.ticked.replace(now).is_some_and(on_time);
+        let late = |open: &Open| now.duration_since(open.asked) > TAKE;
+        if !on_time || !self.watches() || !self.open.iter().any(late) {
+            return Vec::new();
+        }
+        self.killed = true;
+        vec![Do::Kill]
+    }
+
+    /// The window's process is gone. The only place where the notifications
+    /// take over, so they never ask beside a window.
+    pub fn ended(&mut self, end: End) -> Vec<Do> {
+        self.window = false;
+        let failed = std::mem::take(&mut self.killed) || end == End::Failed;
+        if failed || !self.open.is_empty() {
+            self.failures += 1;
+        }
+        self.usable &= end != End::Cannot && self.failures < FAILURES;
+        if self.open.is_empty() {
+            Vec::new()
+        } else if failed {
+            self.bubble_all()
+        } else {
+            // It left just as a prompt arrived.
+            self.ask()
+        }
+    }
+
+    /// The connection to the daemon is lost: it sends what is still open
+    /// again, and a fresh window asks for it sooner than this one would.
+    pub fn disconnected(&mut self) -> Vec<Do> {
+        self.open.clear();
+        self.bubbles = false;
+        self.window.then_some(Do::Close).into_iter().collect()
+    }
+
+    fn ask(&mut self) -> Vec<Do> {
+        if self.usable {
+            self.window = true;
+            vec![Do::Start]
+        } else {
+            self.bubble_all()
+        }
+    }
+
+    fn bubble(&self, event: &PromptEvent) -> Option<Do> {
+        self.bubbles.then(|| Do::Bubble(Box::new(event.clone())))
+    }
+
+    fn bubble_all(&mut self) -> Vec<Do> {
+        self.bubbles = true;
+        let events = self.open.iter().map(|open| &open.event);
+        events
+            .map(|event| {
+                // The notifications never heard of it, and to them an update
+                // is about a bubble the user closed.
+                Do::Bubble(Box::new(PromptEvent {
+                    state: PromptState::Open as i32,
+                    ..event.clone()
+                }))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    fn prompt(id: &str) -> PromptEvent {
+        PromptEvent {
+            prompt_id: id.into(),
+            waiting_connections: 1,
+            ..Default::default()
+        }
+    }
+
+    fn bubble(id: &str) -> Do {
+        Do::Bubble(Box::new(prompt(id)))
+    }
+
+    #[test]
+    fn a_window_that_cannot_or_fails_three_times_is_not_tried_again() {
+        let now = Instant::now();
+        let mut asking = Asking::new(true);
+        assert_eq!(asking.opened(&prompt("1"), now), [Do::Start]);
+        assert_eq!(asking.ended(End::Cannot), [bubble("1")]);
+        asking.over("1");
+        assert!(!asking.usable());
+        assert_eq!(asking.opened(&prompt("2"), now), [bubble("2")]);
+
+        let mut asking = Asking::new(true);
+        for id in ["1", "2", "3"] {
+            assert_eq!(asking.opened(&prompt(id), now), [Do::Start]);
+            assert_eq!(asking.ended(End::Failed), [bubble(id)]);
+            asking.over(id);
+        }
+        assert_eq!(asking.opened(&prompt("4"), now), [bubble("4")]);
+
+        // One that works in between starts the count again.
+        let mut asking = Asking::new(true);
+        for id in ["1", "2", "3", "4"] {
+            assert_eq!(asking.opened(&prompt(id), now), [Do::Start]);
+            if id == "2" {
+                asking.held(&[id.into()], now);
+            }
+            asking.ended(End::Failed);
+            asking.over(id);
+        }
+        assert!(!asking.usable(), "2, 3 and 4 failed");
+    }
+
+    /// A binary that leaves at once, prompt or not, must not be started
+    /// without end.
+    #[test]
+    fn a_window_that_keeps_leaving_is_given_up() {
+        let mut asking = Asking::new(true);
+        let mut todo = asking.opened(&prompt("1"), Instant::now());
+        let mut starts = 0;
+        while todo == [Do::Start] {
+            starts += 1;
+            assert!(starts < 10);
+            todo = asking.ended(End::Left);
+        }
+        assert_eq!((starts, todo), (3, vec![bubble("1")]));
+    }
+
+    #[test]
+    fn a_bubble_that_takes_over_shows_the_latest_numbers() {
+        let mut asking = Asking::new(true);
+        let now = Instant::now();
+        asking.opened(&prompt("1"), now);
+        let crowded = PromptEvent {
+            state: PromptState::Updated as i32,
+            waiting_connections: 50,
+            ..prompt("1")
+        };
+        assert_eq!(asking.opened(&crowded, now), []);
+        let taken_over = PromptEvent {
+            state: PromptState::Open as i32,
+            ..crowded.clone()
+        };
+        assert_eq!(
+            asking.ended(End::Failed),
+            [Do::Bubble(Box::new(taken_over))]
+        );
+        // From then on the bubble follows the daemon.
+        assert_eq!(
+            asking.opened(&crowded, now),
+            [Do::Bubble(Box::new(crowded))]
+        );
+    }
+
+    /// The main loop can stall for seconds on a slow daemon.
+    #[test]
+    fn a_tray_that_stalled_reads_the_news_before_it_judges() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut asking = Asking::new(true);
+        asking.opened(&prompt("1"), start);
+        for ms in [500, 1_000, 1_500] {
+            assert_eq!(asking.tick(after(ms)), []);
+        }
+        asking.held(&["1".into()], after(1_500));
+        assert_eq!(asking.tick(after(9_000)), [], "nothing was read since");
+        asking.held(&["1".into()], after(9_100));
+        for ms in (9_500..=12_000).step_by(500) {
+            assert_eq!(asking.tick(after(ms)), [], "{ms}");
+        }
+        assert_eq!(asking.tick(after(12_500)), [Do::Kill]);
+        assert_eq!(asking.tick(after(13_000)), [], "once");
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// A window that starts slowly, hangs, crashes, misses prompts or leaves
+    /// at any moment.
+    struct Window {
+        up_at: u64,
+        hung: bool,
+        blind: bool,
+        closing: bool,
+        busy_at: u64,
+        end: Option<End>,
+    }
+
+    /// One tray, its window and its notifications, in steps of 50 ms.
+    struct World {
+        rng: Rng,
+        /// 0: the window is sound; 2: this desktop may not show it either.
+        faulty: u64,
+        asking: Asking,
+        window: Option<Window>,
+        /// The open prompts, and when each was last asked by a window.
+        open: HashMap<String, u64>,
+        bubbles: HashSet<String>,
+        starts: u32,
+        bubbled: u32,
+    }
+
+    impl World {
+        /// Carried out at once, as the main loop does.
+        fn carry_out(&mut self, todo: Vec<Do>, ms: u64) {
+            for act in todo {
+                match act {
+                    Do::Start => {
+                        assert!(self.window.is_none(), "two windows");
+                        assert!(self.bubbles.is_empty(), "a window beside bubbles");
+                        self.starts += 1;
+                        let slow = self.faulty > 0 && self.rng.below(5) == 0;
+                        let up_in = self.rng.below(if slow { 5_000 } else { 100 });
+                        let cannot = self.faulty == 2 && self.rng.below(6) == 0;
+                        self.window = Some(Window {
+                            up_at: ms + up_in,
+                            hung: false,
+                            blind: false,
+                            closing: false,
+                            busy_at: ms,
+                            end: cannot.then_some(End::Cannot),
+                        });
+                    }
+                    Do::Close => {
+                        if let Some(window) = &mut self.window {
+                            window.closing = true;
+                        }
+                    }
+                    Do::Kill => self.window.as_mut().unwrap().end = Some(End::Failed),
+                    Do::Bubble(event) => {
+                        assert!(self.window.is_none(), "a bubble beside the window");
+                        assert!(self.open.contains_key(&event.prompt_id), "it is over");
+                        assert!(self.bubbles.insert(event.prompt_id), "asked twice");
+                        self.bubbled += 1;
+                    }
+                }
+            }
+        }
+
+        fn run_window(&mut self, ms: u64, now: Instant) {
+            let Some(window) = &mut self.window else {
+                return;
+            };
+            if self.faulty > 0 {
+                window.hung |= self.rng.below(400) == 0;
+                window.blind |= self.rng.below(400) == 0;
+                if self.rng.below(400) == 0 {
+                    window.end = Some(End::Failed);
+                }
+            }
+            if window.hung || ms < window.up_at || window.end.is_some() {
+                return;
+            }
+            let held: Vec<String> = match window.blind {
+                true => Vec::new(),
+                false => self.open.keys().cloned().collect(),
+            };
+            if !held.is_empty() {
+                window.busy_at = ms;
+            }
+            if window.closing || ms - window.busy_at > 5_000 {
+                window.end = Some(End::Left);
+            }
+            for id in &held {
+                self.open.insert(id.clone(), ms);
+            }
+            if ms.is_multiple_of(1_000) || self.rng.below(4) == 0 {
+                self.asking.held(&held, now);
+            }
+        }
+    }
+
+    #[test]
+    fn whatever_the_window_does_each_prompt_is_asked_once() {
+        let (mut starts, mut bubbled, mut longest) = (0, 0, 0);
+        for seed in 1..=1_000u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut world = World {
+                faulty: rng.below(3),
+                rng,
+                asking: Asking::new(true),
+                window: None,
+                open: HashMap::new(),
+                bubbles: HashSet::new(),
+                starts: 0,
+                bubbled: 0,
+            };
+            let start = Instant::now();
+            let mut next = 0;
+            for ms in (0..120_000u64).step_by(50) {
+                let now = start + Duration::from_millis(ms);
+                if world.rng.below(60) == 0 && world.open.len() < 6 {
+                    next += 1;
+                    let id = next.to_string();
+                    world.open.insert(id.clone(), ms);
+                    let todo = world.asking.opened(&prompt(&id), now);
+                    world.carry_out(todo, ms);
+                }
+                if world.rng.below(120) == 0 {
+                    if let Some(id) = world.open.keys().next().cloned() {
+                        world.open.remove(&id);
+                        world.bubbles.remove(&id);
+                        world.asking.over(&id);
+                    }
+                }
+                if world.rng.below(1_500) == 0 {
+                    world.open.clear();
+                    world.bubbles.clear();
+                    let todo = world.asking.disconnected();
+                    world.carry_out(todo, ms);
+                }
+                world.run_window(ms, now);
+                if ms.is_multiple_of(500) && world.asking.watches() {
+                    let todo = world.asking.tick(now);
+                    world.carry_out(todo, ms);
+                }
+                // Reaped a little later.
+                let end = world.window.as_ref().and_then(|w| w.end);
+                if let Some(end) = end.filter(|_| world.rng.below(3) == 0) {
+                    world.window = None;
+                    let todo = world.asking.ended(end);
+                    world.carry_out(todo, ms);
+                }
+                for (id, asked) in &world.open {
+                    if !world.bubbles.contains(id) {
+                        longest = longest.max(ms - asked);
+                        assert!(ms - asked <= 6_000, "{id} is lost, seed {seed}");
+                    }
+                }
+            }
+            starts += world.starts;
+            bubbled += world.bubbled;
+        }
+        assert!(starts > 1_000 && bubbled > 1_000, "{starts} {bubbled}");
+        println!("{starts} windows, {bubbled} bubbles, at most {longest} ms unasked");
+    }
+}

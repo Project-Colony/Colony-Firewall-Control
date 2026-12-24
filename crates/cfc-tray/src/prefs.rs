@@ -1,28 +1,20 @@
 //! The two preferences the tray follows, read from the app's file when the
-//! tray starts (`cfc_client::preferences_file`): the language, and whether it
-//! shows prompts as notifications. The app writes them; the tray never does.
+//! tray starts (`cfc_client::preferences_file`): the language, and how to ask
+//! about prompts. The app writes them; the tray never does.
 
+use cfc_client::asking::AskWith;
 use serde_json::Value;
 use tracing::warn;
 
 use crate::i18n::{self, Locale};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrayPreferences {
     /// `None` follows the environment, like the app's "System language".
     pub locale: Option<Locale>,
-    /// Off, the tray neither shows prompt bubbles nor subscribes to prompts,
+    /// With [`AskWith::App`] the tray neither asks nor subscribes to prompts,
     /// so with no app window open the daemon applies its policy at once.
-    pub prompt_notifications: bool,
-}
-
-impl Default for TrayPreferences {
-    fn default() -> Self {
-        Self {
-            locale: None,
-            prompt_notifications: true,
-        }
-    }
+    pub ask_with: AskWith,
 }
 
 impl TrayPreferences {
@@ -36,10 +28,10 @@ impl TrayPreferences {
                 Some("fr") => Some(Locale::Fr),
                 _ => None,
             },
-            prompt_notifications: value
-                .get("tray_notifications")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
+            ask_with: AskWith::from_saved(
+                value.get("ask_with").and_then(Value::as_str),
+                value.get("tray_notifications").and_then(Value::as_bool),
+            ),
         }
     }
 
@@ -76,15 +68,18 @@ mod tests {
         assert_eq!(TrayPreferences::from_json("{}"), TrayPreferences::default());
         assert_eq!(
             TrayPreferences::from_json(
-                r#"{"selected_theme": "gruvbox", "language": "fr", "tray_notifications": false}"#
+                r#"{"selected_theme": "gruvbox", "language": "fr", "ask_with": "notification"}"#
             ),
             TrayPreferences {
                 locale: Some(Locale::Fr),
-                prompt_notifications: false,
+                ask_with: AskWith::Notification,
             }
         );
+        // Written by 0.10 or older, where it was the only way not to be asked.
+        let off = TrayPreferences::from_json(r#"{"tray_notifications": false}"#);
+        assert_eq!(off.ask_with, AskWith::App);
         // "system", or anything unknown, follows the environment.
-        let odd = TrayPreferences::from_json(r#"{"language": "system", "tray_notifications": 1}"#);
+        let odd = TrayPreferences::from_json(r#"{"language": "system", "ask_with": 1}"#);
         assert_eq!(odd, TrayPreferences::default());
     }
 }

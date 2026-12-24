@@ -10,6 +10,8 @@
 
 mod answers;
 mod app;
+mod asker;
+mod asking;
 mod i18n;
 mod icon;
 mod model;
@@ -17,6 +19,7 @@ mod notify;
 mod prefs;
 mod theme;
 mod tray;
+mod window;
 
 use anyhow::Context as _;
 
