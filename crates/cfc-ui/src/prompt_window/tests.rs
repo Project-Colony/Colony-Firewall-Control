@@ -396,6 +396,47 @@ fn a_finger_or_a_pointer_that_is_gone_leaves_no_button_pressed() {
     assert!(!click(&mut painter, &window, Side::Allow).is_empty());
 }
 
+/// Marks stacked on letters, and letters of scripts taller than ours.
+#[test]
+fn what_a_program_is_called_is_drawn_in_its_own_lines_only() {
+    let mut painter = painter();
+    let mut draw = |name: &str| {
+        let mut ev = prompt("1");
+        ev.process.as_mut().unwrap().exe = format!("/opt/{name}");
+        ev.connection.as_mut().unwrap().dst_host = format!("{name}.example");
+        let texts = card::tests::texts(&ev);
+        let (mut window, _) = window(&[]);
+        tell(&mut window, ForApp::PromptEvent(ev));
+        window.drawn();
+        // The countdown must not differ between two pictures.
+        window.app.prompts[0].event.deadline_unix_ms = window.app.now_ms + 30_000;
+        let size = painter.size(&window).unwrap();
+        (painter.draw(&window, size, 1), size, texts)
+    };
+    let (plain, size, texts) = draw("updater");
+    let own: Vec<iced::Rectangle> = texts
+        .iter()
+        .filter(|(_, text)| text.contains("updater"))
+        .map(|(bounds, _)| *bounds)
+        .collect();
+    assert_eq!(own.len(), 3, "the name, the path and the host: {texts:?}");
+    for mark in ['\u{333}', '\u{33f}', '\u{301}', '\u{323}', '\u{a9c5}'] {
+        let marks = String::from(mark).repeat(9);
+        let name: String = "updater".chars().map(|c| format!("{c}{marks}")).collect();
+        let (drawn, same, _) = draw(&name);
+        assert_eq!(size, same);
+        let mut changed = 0;
+        let pixels = plain.chunks(4).zip(drawn.chunks(4)).enumerate();
+        for (at, _) in pixels.filter(|(_, (one, other))| one != other) {
+            changed += 1;
+            let y = (at / size.width as usize) as f32;
+            let inside = |line: &iced::Rectangle| line.y < y + 1.0 && y < line.y + line.height;
+            assert!(own.iter().any(inside), "{mark:?} reaches y = {y}");
+        }
+        assert!(changed > 0, "{mark:?} is drawn");
+    }
+}
+
 /// With the app's own fonts: with the system's, a text is as wide as the
 /// machine decides.
 fn painter() -> Painter {

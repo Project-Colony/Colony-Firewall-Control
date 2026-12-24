@@ -9,7 +9,8 @@
 //! The program chooses its file's name and path, and whoever owns a domain the
 //! name of the destination. Each of them has a line of its own, is made safe
 //! as in the app, and is cut to that line with "..." where something is left
-//! out: nothing of it is hidden without a sign.
+//! out: nothing of it is hidden without a sign. Nothing of it is drawn outside
+//! that line either (see [`foreign`]).
 
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
@@ -506,7 +507,12 @@ enum Cut {
     Lines,
 }
 
-/// A text that somebody else chose, or may have, cut as by [`fit`].
+/// A text that somebody else chose, or may have: cut as by [`fit`], and drawn
+/// nowhere but in its own lines. Marks stacked on a letter are as high as a
+/// program likes and have no width, so they would be drawn over our words.
+///
+/// The renderer cuts a text only when its place is smaller than the text, not
+/// when a letter leaves both. Hence a place a hair less high than its text.
 fn foreign<'a>(
     text: &str,
     bold: bool,
@@ -515,10 +521,11 @@ fn foreign<'a>(
     cut: Cut,
     ink: Option<Color>,
 ) -> Element<'a, Message> {
-    line(fit(text, bold, size, room, cut), bold, size)
+    let (text, height) = fitted(text, bold, size, room, cut);
+    let text = line(text, bold, size)
         .wrapping(wrapping(cut))
-        .color_maybe(ink)
-        .into()
+        .color_maybe(ink);
+    container(text).height(height - 0.1).clip(true).into()
 }
 
 fn wrapping(cut: Cut) -> Wrapping {
@@ -531,14 +538,19 @@ fn wrapping(cut: Cut) -> Wrapping {
 /// `text`, cut to `room` as it is drawn: a program may be named in letters
 /// twice as wide as ours, and a line cut by the edge of the card would look
 /// like the whole of it.
+fn fit(text: &str, bold: bool, size: f32, room: f32, cut: Cut) -> String {
+    fitted(text, bold, size, room, cut).0
+}
+
+/// [`fit`], with the height it takes.
 ///
 /// Remembered, because a card is drawn several times a second and measuring
 /// costs up to 0.2 s for letters that no font of the machine has.
-fn fit(text: &str, bold: bool, size: f32, room: f32, cut: Cut) -> String {
+fn fitted(text: &str, bold: bool, size: f32, room: f32, cut: Cut) -> (String, f32) {
     type Key = (String, iced::Font, u32, u32, Cut);
     const KEPT: usize = 64;
     thread_local! {
-        static FITTED: RefCell<HashMap<Key, String>> = RefCell::default();
+        static FITTED: RefCell<HashMap<Key, (String, f32)>> = RefCell::default();
     }
     let font = if bold {
         theme::bold_font()
@@ -552,7 +564,11 @@ fn fit(text: &str, bold: bool, size: f32, room: f32, cut: Cut) -> String {
         }
         let measured = fitted.entry(key);
         measured
-            .or_insert_with(|| measure_and_cut(text, bold, size, room, cut))
+            .or_insert_with(|| {
+                let text = measure_and_cut(text, bold, size, room, cut);
+                let height = text_size(&text, bold, size, room, wrapping(cut)).height;
+                (text, height)
+            })
             .clone()
     })
 }
@@ -738,7 +754,7 @@ pub(crate) mod tests {
     }
 
     /// The texts of a card and where they are drawn.
-    fn texts(ev: &proto::PromptEvent) -> Vec<(iced::Rectangle, String)> {
+    pub(crate) fn texts(ev: &proto::PromptEvent) -> Vec<(iced::Rectangle, String)> {
         use iced::advanced::{layout::Limits, widget::operation::Operation, widget::Tree, Layout};
         #[derive(Default)]
         struct Texts(Vec<(iced::Rectangle, String)>);
