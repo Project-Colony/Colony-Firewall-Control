@@ -94,7 +94,8 @@ seconds after its input was closed, or after 40 seconds without a word.
 An app that is already open does not come forward while the tray asks. The tray
 holds a lock on `$XDG_RUNTIME_DIR/cfc-tray/asking` for as long as it is
 subscribed to prompts; without that lock the app raises itself, as it does with
-the other two choices.
+the other two choices. While a prompt it stayed back for is open, the app looks
+at the lock again every 2 seconds.
 
 ## Repository layout
 

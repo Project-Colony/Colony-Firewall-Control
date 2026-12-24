@@ -64,7 +64,8 @@ draws no buttons, the tray starts the window again instead. After the third
 failure it does not ask for a minute.
 
 While the tray asks in this window, the app does not come forward for a prompt.
-It does when no tray is running.
+It does when no tray is running, and within 2 seconds when the tray stops asking
+with a prompt open.
 
 ## Notifications
 

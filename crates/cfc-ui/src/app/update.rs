@@ -19,6 +19,21 @@ use crate::views::{self, prompts::PromptAction};
 use colony_ui::preferences::Change;
 
 impl App {
+    /// Whether the tray asks in front of whatever the user is doing.
+    fn tray_window_asks(&self) -> bool {
+        self.config.ask_with == AskWith::Window && (self.tray_asks)()
+    }
+
+    fn come_forward(&mut self) -> Task<Message> {
+        self.tab = Tab::Prompts;
+        self.prefs_open = false;
+        // The cards take the place of whatever was about to be clicked, or
+        // typed into.
+        self.disarm_buttons();
+        self.hold_keys();
+        raise_window()
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let before = self.surroundings();
         let task = self.react(message);
@@ -142,6 +157,15 @@ impl App {
                 if self.tab == Tab::Blocked {
                     tasks.push(self.fetch_blocked_task());
                 }
+                if self.stayed_back
+                    && self.editor.is_none()
+                    && self.prompts.iter().any(PromptCard::answerable)
+                    && !self.tray_window_asks()
+                {
+                    // It crashed, was quit, or its window kept failing.
+                    self.stayed_back = false;
+                    tasks.push(self.come_forward());
+                }
                 Task::batch(tasks)
             }
             Message::DeadlineTick => {
@@ -225,18 +249,19 @@ impl App {
                 // the right tab is not an ask, it is a countdown they lose.
                 // With the prompt window the tray asks, in front of whatever
                 // the user is doing. Without a tray nobody would.
-                let raise = self.config.raise_on_prompt
-                    && should_raise(self.prompts.len(), self.editor.is_some())
-                    && !(self.config.ask_with == AskWith::Window && (self.tray_asks)());
+                let wanted = self.config.raise_on_prompt
+                    && should_raise(self.prompts.len(), self.editor.is_some());
+                let raise = wanted && !self.tray_window_asks();
+                if self.prompts.is_empty() {
+                    self.stayed_back = wanted && !raise;
+                }
                 let mut card = PromptCard::new(ev, self.now_ms);
                 card.focus_count = self.focus_count;
                 self.prompts.push(card);
                 self.sync_key_target();
                 let icons = self.load_icons();
                 if raise {
-                    self.tab = Tab::Prompts;
-                    self.prefs_open = false;
-                    Task::batch([raise_window(), icons])
+                    Task::batch([self.come_forward(), icons])
                 } else {
                     icons
                 }
