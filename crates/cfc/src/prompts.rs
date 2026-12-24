@@ -185,12 +185,17 @@ fn to_json<'a>(
 }
 
 /// The human line for a prompt about a flow a rule may cover but could not
-/// decide, because the program is only partly identified.
+/// decide, because the program is only partly identified. A grouped prompt can
+/// be answered for the whole program.
 fn undecided_line(ev: &proto::PromptEvent) -> Option<String> {
+    let covers = if ev.waiting_connections > 0 {
+        ""
+    } else {
+        "; the answer applies to this connection"
+    };
     opt(&ev.undecided_rule_id).map(|id| {
         format!(
-            "  rule     {} may apply, but the program could not be fully identified; \
-             the answer applies to this connection",
+            "  rule     {} may apply, but the program could not be fully identified{covers}",
             output::terminal_safe(id)
         )
     })
@@ -1535,7 +1540,13 @@ mod tests {
         assert_eq!(u["undecided_rule_id"], "r1");
         let line = undecided_line(&undecided).unwrap();
         assert!(line.contains("r1 may apply"), "{line}");
-        assert!(line.contains("could not be fully identified"), "{line}");
+        assert!(line.ends_with("could not be fully identified"), "{line}");
+        let one_connection = proto::PromptEvent {
+            waiting_connections: 0,
+            ..undecided
+        };
+        let line = undecided_line(&one_connection).unwrap();
+        assert!(line.ends_with("applies to this connection"), "{line}");
         assert_eq!(v["prompt_id"], "17");
         assert_eq!(v["exe"], "/usr/bin/curl");
         assert_eq!(v["uid"], 1000);
