@@ -177,17 +177,27 @@ fn open_gui() {
     }
 }
 
-/// Sends the verdict for one answered prompt. Late answers (the daemon
-/// already applied its default) surface as a brief follow-up; a created
-/// block rule gets a brief confirmation. Allow/Deny once and "Not now"
-/// succeed silently.
+/// Sends the verdict for one answered prompt on a task of its own, and says
+/// what became of it in a brief notification. The daemon replies once the
+/// rule is stored, which may take it 10 s, and the main loop must keep showing
+/// prompts meanwhile.
+fn spawn_submit(socket: PathBuf, prompt_id: String, choice: PromptChoice, exe: String) {
+    tokio::spawn(async move {
+        if let Some(body) = submit_prompt_verdict(&socket, &prompt_id, choice, &exe).await {
+            notify_brief(body);
+        }
+    });
+}
+
+/// Sends the verdict and returns what to tell the user about it. Late answers
+/// (the daemon already applied its default) and failures are said; a created
+/// rule is confirmed. Allow/Deny once and "Not now" succeed silently.
 async fn submit_prompt_verdict(
-    client: &mut Option<Client>,
     socket: &Path,
     prompt_id: &str,
     choice: PromptChoice,
     exe: &str,
-) {
+) -> Option<String> {
     // A RuleScope with an empty exe_path matches EVERYTHING. As a deny that
     // is a machine with no network; as an allow it is a firewall that permits
     // every program on the system. Both persisted choices are refused here
@@ -201,22 +211,20 @@ async fn submit_prompt_verdict(
             exe,
             "persisted verdict for an exe that cannot scope a rule ignored"
         );
-        return;
+        return None;
     }
-    if client.is_none() {
-        match Client::connect(socket).await {
-            Ok(c) => *client = Some(c),
-            Err(e) => {
-                warn!("cannot submit verdict: {e}");
-                return;
-            }
-        }
-    }
-    let c = client.as_mut().expect("connected above");
-    match c
-        .answer_prompt(model::verdict_request(prompt_id, choice, exe))
-        .await
-    {
+    let request = model::verdict_request(prompt_id, choice, exe);
+    let answered = async {
+        // The ordinary 5 s are over before a slow disk has stored the rule,
+        // and a rule that exists would be reported as a failure.
+        let mut client = if request.persist_scope.is_some() {
+            Client::connect_interactive(socket).await?
+        } else {
+            Client::connect(socket).await?
+        };
+        client.answer_prompt(request).await
+    };
+    match answered.await {
         Ok(o) if o.accepted => {
             debug!(prompt_id, ?choice, "verdict accepted");
             // Both persisted choices confirm. Allow now grants standing
@@ -230,13 +238,15 @@ async fn submit_prompt_verdict(
             // that does not exist is worse than announcing nothing - the user
             // stops watching for the prompt that will come back.
             match (choice, o.rule_persisted) {
-                (PromptChoice::DenyOnce | PromptChoice::AllowOnce | PromptChoice::NotNow, _) => {}
+                (PromptChoice::DenyOnce | PromptChoice::AllowOnce | PromptChoice::NotNow, _) => {
+                    None
+                }
                 // `None` here is a daemon that did not say - an older build,
                 // most likely one not yet restarted after an upgrade.
                 // Reporting a loss on silence would cry wolf on every single
                 // answer.
                 (PromptChoice::BlockAlways, Some(true) | None) => {
-                    notify_brief(with_note(model::block_confirmation(exe), &o.persist_note))
+                    Some(with_note(model::block_confirmation(exe), &o.persist_note))
                 }
                 (PromptChoice::AllowAlways, Some(true) | None) => {
                     // The note is the daemon telling the user something true
@@ -244,24 +254,21 @@ async fn submit_prompt_verdict(
                     // user-writable binary was hash-bound and a swapped file
                     // will prompt again. Dropping it would leave "Allowed
                     // always" quietly meaning less than it reads.
-                    notify_brief(with_note(model::allow_confirmation(exe), &o.persist_note))
+                    Some(with_note(model::allow_confirmation(exe), &o.persist_note))
                 }
                 (_, Some(false)) => {
                     warn!(prompt_id, ?choice, "verdict applied but no rule was saved");
-                    notify_brief(model::rule_not_saved(exe, o.persist_error.as_deref()));
+                    Some(model::rule_not_saved(exe, o.persist_error.as_deref()))
                 }
             }
         }
         Ok(_) => {
             info!(prompt_id, "verdict too late - prompt already resolved");
-            notify_brief(t("verdict_too_late").into());
+            Some(t("verdict_too_late").into())
         }
         Err(e) => {
             warn!("submitting verdict: {e}");
-            if let Some(body) = model::verdict_refused_body(&e) {
-                notify_brief(body);
-            }
-            *client = None;
+            Some(model::verdict_failed_body(&e))
         }
     }
 }
@@ -285,7 +292,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     // Notification wait tasks route their results over the same channel
-    // as menu clicks; the main loop is the only place the client lives.
+    // as menu clicks.
     let handle_tx = tx.clone();
     let pause_tx = tx.clone();
     let probe_tx = tx.clone();
@@ -442,7 +449,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                         Reaction::Ignore => {}
                         Reaction::OpenApp => open_gui(),
                         Reaction::Submit(choice) => {
-                            submit_prompt_verdict(&mut client, &socket, &prompt_id, choice, &exe).await;
+                            spawn_submit(socket.clone(), prompt_id, choice, exe);
                         }
                     }
                 }
@@ -495,5 +502,35 @@ async fn next_prompt(prompts: &mut Option<PromptStream>) -> Option<StreamItem<pr
     match prompts {
         Some(s) => s.next().await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The daemon may take 10 s to store a rule. The tray gave up after 5 s,
+    /// only logged it, and the rule was there without a word.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_with_a_rule_outwaits_the_daemon_and_a_failure_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("cfc.sock");
+        // A daemon that takes the call and never answers.
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        for (choice, waits) in [
+            (PromptChoice::AllowAlways, cfc_client::INTERACTIVE_TIMEOUT),
+            (PromptChoice::BlockAlways, cfc_client::INTERACTIVE_TIMEOUT),
+            (PromptChoice::NotNow, cfc_client::REQUEST_TIMEOUT),
+        ] {
+            let asked = tokio::time::Instant::now();
+            let said = submit_prompt_verdict(&socket, "1", choice, "/usr/bin/curl").await;
+            let waited = asked.elapsed();
+            assert!(
+                waited >= waits && waited < waits + Duration::from_secs(1),
+                "{choice:?}: {waited:?}"
+            );
+            let said = said.expect("a lost answer is said");
+            assert!(said.contains("may not have been applied"), "{said}");
+        }
     }
 }

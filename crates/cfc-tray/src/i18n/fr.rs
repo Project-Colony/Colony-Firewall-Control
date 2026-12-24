@@ -151,6 +151,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Votre réponse n'a pas été acceptée : {reason}",
     ),
     (
+        "verdict_failed",
+        "Le pare-feu n'a pas confirmé votre réponse, qui n'a peut-être pas été appliquée ({error})",
+    ),
+    (
         "verdict_too_late",
         "Trop tard : le démon a déjà appliqué son choix par défaut",
     ),

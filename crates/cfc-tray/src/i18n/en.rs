@@ -135,6 +135,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("verdict_refused", "Your answer was not accepted: {reason}"),
     (
+        "verdict_failed",
+        "The firewall did not confirm your answer, which may not have been applied ({error})",
+    ),
+    (
         "verdict_too_late",
         "Too late - the daemon already applied its default",
     ),

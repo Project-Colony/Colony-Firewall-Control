@@ -27,4 +27,6 @@ tracing-subscriber = { workspace = true }
 zbus = { workspace = true }
 
 [dev-dependencies]
+# A clock the tests can run past a deadline without waiting for it.
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }

@@ -128,13 +128,14 @@ pub fn pause_failed_body(paused: bool, err: &ClientError) -> String {
     }
 }
 
-/// Notification body for a prompt answer the daemon refused, `None` when the
-/// failure was not a refusal (those are only logged). The daemon's reason
-/// already says what to do, e.g. restart the tray after an upgrade.
-pub fn verdict_refused_body(err: &ClientError) -> Option<String> {
+/// Notification body for a prompt answer that failed. A refusal is the
+/// daemon's own reason, which already says what to do, e.g. restart the tray
+/// after an upgrade. After any other failure the tray cannot tell whether the
+/// answer was applied.
+pub fn verdict_failed_body(err: &ClientError) -> String {
     match err {
-        ClientError::Denied(reason) => Some(t_fmt("verdict_refused", &[("reason", reason)])),
-        _ => None,
+        ClientError::Denied(reason) => t_fmt("verdict_refused", &[("reason", reason)]),
+        other => t_fmt("verdict_failed", &[("error", &other.to_string())]),
     }
 }
 
@@ -1025,14 +1026,14 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_answer_says_why_and_other_failures_stay_quiet() {
-        let body = verdict_refused_body(&ClientError::Denied(
+    fn a_refused_answer_says_why_and_any_other_failure_is_said() {
+        let body = verdict_failed_body(&ClientError::Denied(
             "read-only access: restart it after an upgrade".into(),
-        ))
-        .unwrap();
+        ));
         assert!(body.contains("not accepted"), "{body}");
         assert!(body.contains("restart it after an upgrade"), "{body}");
-        assert_eq!(verdict_refused_body(&ClientError::StreamClosed), None);
+        let body = verdict_failed_body(&ClientError::StreamClosed);
+        assert!(body.contains("may not have been applied"), "{body}");
     }
 
     #[test]
