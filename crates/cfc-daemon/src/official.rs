@@ -388,11 +388,19 @@ mod tests {
     }
 
     fn spawn(program: &Path) -> Reaped {
+        spawn_with(program, &["30"])
+    }
+
+    fn spawn_with(program: &Path, args: &[&str]) -> Reaped {
         // A freshly copied binary can be briefly "busy": another test thread
         // forked while its write descriptor was open.
         let mut attempt = 0;
         let child = loop {
-            match Command::new(program).arg("30").spawn() {
+            match Command::new(program)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+            {
                 Ok(child) => break Reaped(child),
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 100 => {
                     attempt += 1;
@@ -518,15 +526,12 @@ mod tests {
     #[test]
     fn a_deleted_image_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let copy = dir.path().join("sleep");
-        if std::fs::copy("/usr/bin/sleep", &copy).is_err() {
-            eprintln!("skipped: no /usr/bin/sleep");
-            return;
-        }
-        let child = spawn(&copy);
+        let copy = dir.path().join("sh");
+        std::fs::copy("/bin/sh", &copy).unwrap();
+        let child = spawn_with(&copy, &crate::process_resolve::SH_WAITS);
         std::fs::remove_file(&copy).unwrap();
         let proc = PathBuf::from(format!("/proc/{}", child.0.id()));
-        let error = image_matches(&proc, &["/usr/bin/sleep".into()]).unwrap_err();
+        let error = image_matches(&proc, &["/bin/sh".into()]).unwrap_err();
         assert!(error.contains("restart"), "{error}");
     }
 

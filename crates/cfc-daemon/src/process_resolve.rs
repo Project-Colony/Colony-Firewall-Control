@@ -1432,6 +1432,15 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
     }
 }
 
+/// Arguments that make a copy of `/bin/sh` wait until its stdin closes, for
+/// tests that need a live process with an image of their own.
+///
+/// `sleep` cannot be that image. Where the coreutils are uutils (Ubuntu 26.04)
+/// it exits when its file is renamed or deleted, and a dead process resolves
+/// to `<unknown>`.
+#[cfg(test)]
+pub(crate) const SH_WAITS: [&str; 2] = ["-c", "read _"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2327,10 +2336,10 @@ mod tests {
         assert_ne!(after.sha256, before.sha256);
     }
 
-    /// Runs a fresh copy of `sleep` under `wrapper`, deletes the copy once it
-    /// is mapped and resolves the process. `None` when it never got mapped.
-    fn resolve_deleted_image(sleep: &Path, image: &Path, wrapper: &[&str]) -> Option<PathBuf> {
-        fs::copy(sleep, image).unwrap();
+    /// Runs a fresh copy of `sh` under `wrapper`, deletes the copy once it is
+    /// mapped and resolves the process. `None` when it never got mapped.
+    fn resolve_deleted_image(image: &Path, wrapper: &[&str]) -> Option<PathBuf> {
+        fs::copy("/bin/sh", image).unwrap();
         let mut command = match wrapper.split_first() {
             Some((program, args)) => {
                 let mut c = std::process::Command::new(program);
@@ -2339,7 +2348,7 @@ mod tests {
             }
             None => std::process::Command::new(image),
         };
-        command.arg("30");
+        command.args(SH_WAITS).stdin(std::process::Stdio::piped());
         // Another test thread's fork() can briefly hold the new copy open for
         // writing.
         let mut child = (0..20)
@@ -2374,23 +2383,16 @@ mod tests {
         // In its own user and mount namespace a process can mount its bytes
         // at /usr/bin/curl, run them and delete them. Without the suffix the
         // path would be the host curl's; a temporary copy stands in for it.
-        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .map(Path::new)
-            .find(|p| p.exists())
-        else {
-            return;
-        };
         let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("sleep");
+        let image = dir.path().join("image");
 
         // Here, an upgraded program keeps the path its rules name.
         assert_eq!(
-            resolve_deleted_image(sleep, &image, &[]).as_deref(),
+            resolve_deleted_image(&image, &[]).as_deref(),
             Some(image.as_path())
         );
 
-        let Some(exe) = resolve_deleted_image(sleep, &image, &["unshare", "--user"]) else {
+        let Some(exe) = resolve_deleted_image(&image, &["unshare", "--user"]) else {
             return; // no unprivileged user namespaces here
         };
         let mut deleted = image.into_os_string();
@@ -2405,19 +2407,11 @@ mod tests {
         // link reads the child's path, which names nothing here.
         use std::io::{BufRead as _, BufReader};
         use std::process::{Command, Stdio};
-        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .map(Path::new)
-            .find(|p| p.exists())
-        else {
-            return;
-        };
         let dir = tempfile::tempdir().unwrap();
         let mut holder = Command::new("unshare")
             .args(["-rm", "sh", "-c"])
-            .arg(r#"mount -t tmpfs tmpfs "$0" && cp "$1" "$0/sleep" && echo ready && read _"#)
+            .arg(r#"mount -t tmpfs tmpfs "$0" && cp /bin/sh "$0/image" && echo ready && read _"#)
             .arg(dir.path())
-            .arg(sleep)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -2429,10 +2423,14 @@ mod tests {
             let _ = holder.wait();
             return; // no unprivileged user namespaces here
         }
-        let image = dir.path().join("sleep");
+        let image = dir.path().join("image");
         let via_child = PathBuf::from(format!("/proc/{}/root", holder.id()))
             .join(image.strip_prefix("/").unwrap());
-        let mut child = Command::new(&via_child).arg("30").spawn().unwrap();
+        let mut child = Command::new(&via_child)
+            .args(SH_WAITS)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
         let link = format!("/proc/{}/exe", child.id());
         let deadline = Instant::now() + Duration::from_secs(5);
         while fs::read_link(&link).ok().as_deref() != Some(&image) && Instant::now() < deadline {
@@ -2480,26 +2478,20 @@ mod tests {
     #[test]
     fn an_absent_path_is_confirmed_only_in_the_host_mount_namespace() {
         // A user mounts a tmpfs over a directory in a mount namespace of their
-        // own and runs a copy of sleep from it. The path reads like a host
+        // own and runs a copy of sh from it. The path reads like a host
         // path, but nothing is there on the host. Our own mount namespace
         // stands in for the host's, which tests cannot read.
         use std::io::{BufRead as _, BufReader};
         use std::process::{Command, Stdio};
-        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .map(Path::new)
-            .find(|p| p.exists())
-        else {
-            return;
-        };
         let ours = "/proc/self/ns/mnt";
         let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("sleep");
+        let image = dir.path().join("image");
         let mut child = Command::new("unshare")
             .args(["-rm", "sh", "-c"])
-            .arg(r#"mount -t tmpfs tmpfs "$0" && cp "$1" "$0/sleep" && echo ready && exec "$0/sleep" 30"#)
+            .arg(r#"mount -t tmpfs tmpfs "$0" && cp /bin/sh "$0/image" && echo ready && exec "$0/image" "$@""#)
             .arg(dir.path())
-            .arg(sleep)
+            .args(SH_WAITS)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -2533,14 +2525,20 @@ mod tests {
         // The same kind of path in our own namespace is confirmed: here the
         // upgraded image of a running program, which no longer has a name.
         let copy = dir.path().join("upgraded");
-        fs::copy(sleep, &copy).unwrap();
+        fs::copy("/bin/sh", &copy).unwrap();
         let mut child = (0..20)
-            .find_map(|_| match Command::new(&copy).arg("30").spawn() {
-                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                    std::thread::sleep(Duration::from_millis(50));
-                    None
+            .find_map(|_| {
+                match Command::new(&copy)
+                    .args(SH_WAITS)
+                    .stdin(Stdio::piped())
+                    .spawn()
+                {
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        None
+                    }
+                    other => Some(other),
                 }
-                other => Some(other),
             })
             .unwrap()
             .unwrap();
@@ -2671,28 +2669,25 @@ mod tests {
     #[test]
     fn live_credentials_survive_a_name_that_is_not_utf8() {
         use std::os::unix::ffi::OsStrExt as _;
-        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .map(Path::new)
-            .find(|p| p.exists())
-        else {
-            return;
-        };
         // The comm is the file name, so the status file's Name line is not
         // UTF-8 either.
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join(std::ffi::OsStr::from_bytes(b"sl\xffep"));
-        fs::copy(sleep, &image).unwrap();
+        fs::copy("/bin/sh", &image).unwrap();
         let mut child = (0..20)
-            .find_map(
-                |_| match std::process::Command::new(&image).arg("30").spawn() {
+            .find_map(|_| {
+                match std::process::Command::new(&image)
+                    .args(SH_WAITS)
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                {
                     Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
                         std::thread::sleep(Duration::from_millis(50));
                         None
                     }
                     other => Some(other),
-                },
-            )
+                }
+            })
             .unwrap()
             .unwrap();
         let pid = child.id();

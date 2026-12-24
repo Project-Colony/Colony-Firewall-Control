@@ -1128,6 +1128,7 @@ pub(super) fn stats(map: &PerCpuArray<&MapData, u64>) -> anyhow::Result<EnforceS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process_resolve::SH_WAITS;
     use cfc_core::Action;
 
     /// The whole point of `proc_view` is that it reads the *resolved* path and
@@ -1184,6 +1185,7 @@ mod tests {
         let mut child = spawn_retrying(
             std::process::Command::new(program)
                 .args(args)
+                .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()),
         )
@@ -1215,21 +1217,16 @@ mod tests {
     /// the kernel while the packet path prompted for it.
     #[test]
     fn proc_exe_applies_the_packet_paths_namespace_checks() {
-        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .find(|p| Path::new(p).exists())
-        else {
-            return;
-        };
         let dir = tempfile::tempdir().expect("tempdir");
         let host = dir.path().join("curl");
-        let image = dir.path().join("sleep");
+        let image = dir.path().join("image");
         std::fs::write(&host, b"the host's file at this path").expect("write");
-        std::fs::copy(sleep, &image).expect("copy sleep");
+        std::fs::copy("/bin/sh", &image).expect("copy sh");
 
         // Bytes mounted over `host` in a private namespace: same path, other
         // file.
-        let script = r#"mount --bind "$1" "$0" && exec "$0" 30"#;
+        let [dash_c, wait] = SH_WAITS.map(std::ffi::OsStr::new);
+        let script = r#"mount --bind "$1" "$0" && exec "$0" "$2" "$3""#;
         let elsewhere = proc_exe_of(
             "unshare",
             &[
@@ -1239,6 +1236,8 @@ mod tests {
                 script.as_ref(),
                 host.as_os_str(),
                 image.as_os_str(),
+                dash_c,
+                wait,
             ],
             &host,
             || {},
@@ -1254,14 +1253,14 @@ mod tests {
         suffixed.push(crate::process_resolve::DELETED_SUFFIX);
 
         // Here, an upgraded program keeps the path its rules name...
-        let exe = proc_exe_of(image.to_str().unwrap(), &["30".as_ref()], &image, deleted);
+        let exe = proc_exe_of(image.to_str().unwrap(), &[dash_c, wait], &image, deleted);
         assert_eq!(exe.as_deref(), Some(image.as_path()));
 
         // ...and from another user namespace it keeps the suffix.
-        std::fs::copy(sleep, &image).expect("copy sleep");
+        std::fs::copy("/bin/sh", &image).expect("copy sh");
         if let Some(exe) = proc_exe_of(
             "unshare",
-            &["--user".as_ref(), image.as_os_str(), "30".as_ref()],
+            &["--user".as_ref(), image.as_os_str(), dash_c, wait],
             &image,
             deleted,
         ) {
@@ -1278,15 +1277,9 @@ mod tests {
         if nix::unistd::Uid::effective().is_root() {
             return;
         }
-        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .find(|p| Path::new(p).exists())
-        else {
-            return;
-        };
         let dir = tempfile::tempdir().expect("tempdir");
         let image = dir.path().join("cfc-exec-only");
-        std::fs::copy(sleep, &image).expect("copy sleep");
+        std::fs::copy("/bin/sh", &image).expect("copy sh");
         // Made unreadable, even by its owner, once it runs: exec'ing an
         // unreadable image would also hide /proc/<pid>/exe from this test.
         let unreadable = || {
@@ -1295,7 +1288,7 @@ mod tests {
         };
         let exe = proc_exe_of(
             image.to_str().unwrap(),
-            &["30".as_ref()],
+            &SH_WAITS.map(std::ffi::OsStr::new),
             &image,
             unreadable,
         );
@@ -1342,20 +1335,18 @@ mod tests {
     #[test]
     fn a_process_named_in_bytes_that_are_not_utf8_is_dated() {
         use std::os::unix::ffi::OsStrExt as _;
-        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .find(|p| Path::new(p).exists())
-        else {
-            return;
-        };
         let dir = tempfile::tempdir().expect("tempdir");
         // The kernel names a process after the basename it was exec'd by.
         let alias = dir
             .path()
             .join(std::ffi::OsStr::from_bytes(b"cfc-\xff\xfe"));
-        std::os::unix::fs::symlink(sleep, &alias).expect("symlink");
-        let mut child =
-            spawn_retrying(std::process::Command::new(&alias).arg("30")).expect("spawn");
+        std::os::unix::fs::symlink("/bin/sh", &alias).expect("symlink");
+        let mut child = spawn_retrying(
+            std::process::Command::new(&alias)
+                .args(SH_WAITS)
+                .stdin(std::process::Stdio::piped()),
+        )
+        .expect("spawn");
         let pid = child.id();
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let named = loop {
@@ -1439,17 +1430,10 @@ mod tests {
     /// and an entry whose process is gone is planned for clearing.
     #[test]
     fn resync_judges_processes_the_exec_table_never_saw() {
-        let Some(sleep) = ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .map(Path::new)
-            .find(|p| p.exists())
-        else {
-            return;
-        };
         let dir = tempfile::tempdir().expect("tempdir");
         let image = dir.path().join("cfc-resync-probe");
-        std::fs::copy(sleep, &image).expect("copy sleep");
-        let mut child = spawn_showing(&image, &["30"], &image, std::process::Stdio::null());
+        std::fs::copy("/bin/sh", &image).expect("copy sh");
+        let mut child = spawn_showing(&image, &SH_WAITS, &image, std::process::Stdio::piped());
 
         // Above pid_max on every configuration: no process can hold it.
         let gone = u32::MAX;
