@@ -208,6 +208,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "La règle « {rule} » peut s'appliquer, mais le programme n'a pas pu être entièrement \
          identifié ; votre réponse s'applique à cette connexion.",
     ),
+    (
+        "prompt_undecided_program",
+        "La règle « {rule} » peut s'appliquer, mais le programme n'a pas pu être entièrement \
+         identifié.",
+    ),
     ("prompt_pid", "pid {pid}"),
     ("prompt_pid_parent", "pid {pid} (pid parent {ppid})"),
     ("prompt_incoming", "Connexion entrante"),
@@ -221,6 +226,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_details_hide", "{line} (masquer)"),
     ("prompt_command_lines", "Commandes différentes, 5 au plus :"),
     ("prompt_other_targets", "Autres destinations, les 5 dernières :"),
+    ("prompt_same_target", "Même destination que celle affichée"),
     ("prompt_over", "Cette demande est terminée"),
     ("prompt_answering", "Réponse envoyée, en attente du démon"),
     ("prompt_action_allow_program", "Autoriser ce programme"),

@@ -187,6 +187,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Rule \"{rule}\" may apply, but the program could not be fully identified; your \
          answer applies to this connection.",
     ),
+    (
+        "prompt_undecided_program",
+        "Rule \"{rule}\" may apply, but the program could not be fully identified.",
+    ),
     ("prompt_pid", "pid {pid}"),
     ("prompt_pid_parent", "pid {pid} (parent pid {ppid})"),
     ("prompt_incoming", "Incoming connection"),
@@ -200,6 +204,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_details_hide", "{line} (hide)"),
     ("prompt_command_lines", "Different command lines, 5 at most:"),
     ("prompt_other_targets", "Other destinations, the last 5:"),
+    ("prompt_same_target", "Same destination as the one shown"),
     ("prompt_over", "This prompt is over"),
     ("prompt_answering", "Answer sent, waiting for the daemon"),
     ("prompt_action_allow_program", "Allow this program"),

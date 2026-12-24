@@ -245,7 +245,9 @@ pub fn detail_rows(ev: &proto::PromptEvent) -> Vec<DetailRow> {
 
 /// Why this flow was asked about although a rule may cover it: the daemon
 /// could not fully identify the program, so it could not decide that rule.
-/// Names the rule from the loaded list, or by id when it is not there.
+/// Names the rule from the loaded list, or by id when it is not there. That
+/// the answer is for this connection is said only without grouping: the
+/// buttons of a grouped card cover the whole program.
 pub fn undecided_warning(ev: &proto::PromptEvent, rules: &[proto::RuleInfo]) -> Option<String> {
     if ev.undecided_rule_id.is_empty() {
         return None;
@@ -255,7 +257,12 @@ pub fn undecided_warning(ev: &proto::PromptEvent, rules: &[proto::RuleInfo]) -> 
         .find(|r| r.id == ev.undecided_rule_id)
         .map(|r| convert::display_safe(&r.name))
         .unwrap_or_else(|| convert::display_safe(&ev.undecided_rule_id));
-    Some(t_fmt("prompt_undecided", &[("rule", &rule)]))
+    let key = if ev.waiting_connections > 0 {
+        "prompt_undecided_program"
+    } else {
+        "prompt_undecided"
+    };
+    Some(t_fmt(key, &[("rule", &rule)]))
 }
 
 /// `"pid 4242 (parent pid 1310)"`.
@@ -329,6 +336,9 @@ pub fn joined_lines(ev: &proto::PromptEvent) -> Vec<String> {
                 .iter()
                 .map(|target| format!("  {}", target_label(target))),
         );
+    } else if ev.waiting_connections > 1 {
+        // The daemon lists only the destinations that differ.
+        lines.push(t("prompt_same_target").to_string());
     }
     lines
 }
@@ -1154,6 +1164,15 @@ mod tests {
         assert!(line.contains("\"block telemetry\""), "{line}");
         assert!(line.contains("could not be fully identified"), "{line}");
         assert!(line.contains("this connection"), "{line}");
+        // A prompt for the whole program does not talk of one connection.
+        let grouped = proto::PromptEvent {
+            undecided_rule_id: "r1".into(),
+            ..alone()
+        };
+        assert_eq!(
+            undecided_warning(&grouped, &rules).unwrap(),
+            "Rule \"block telemetry\" may apply, but the program could not be fully identified."
+        );
         // A rule not in the loaded list is still named, by its id.
         assert!(undecided_warning(&ev, &[]).unwrap().contains("\"r1\""));
     }
@@ -1310,6 +1329,9 @@ mod tests {
             ..alone()
         };
         assert_eq!(others_line(&two), "+1 other connection");
+        // Parallel connections to one server: the box is not empty.
+        assert_eq!(joined_lines(&two), ["Same destination as the one shown"]);
+        assert!(joined_lines(&alone()).is_empty());
         let mut many = crowded();
         assert_eq!(others_line(&many), "+49 other connections, 3 processes");
 
