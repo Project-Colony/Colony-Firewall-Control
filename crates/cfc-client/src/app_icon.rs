@@ -30,7 +30,7 @@ const MAX_STEPS: usize = 256;
 
 /// Programs that run the code of other programs, without their version
 /// number. Their own icon would say nothing about who is asking.
-const INTERPRETERS: [&str; 26] = [
+const INTERPRETERS: [&str; 30] = [
     "bash",
     "bun",
     "dash",
@@ -41,6 +41,8 @@ const INTERPRETERS: [&str; 26] = [
     "gjs",
     "gjs-console",
     "java",
+    "jshell",
+    "julia",
     "ksh",
     "lua",
     "luajit",
@@ -49,8 +51,10 @@ const INTERPRETERS: [&str; 26] = [
     "nodejs",
     "perl",
     "php",
+    "pwsh",
     "pypy",
     "python",
+    "R",
     "ruby",
     "sh",
     "tclsh",
@@ -641,7 +645,7 @@ mod tests {
     #[test]
     fn an_interpreter_has_no_icon_and_lends_none() {
         let m = Machine::new();
-        for name in ["python3.14", "electron", "java"] {
+        for name in ["python3.14", "electron", "java", "jshell", "R"] {
             let exe = m.file(&format!("usr/lib/{name}/{name}"), "");
             m.entry(name, &format!("{} %F", exe.display()), name);
             m.icon(name);
