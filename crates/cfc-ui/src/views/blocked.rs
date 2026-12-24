@@ -4,7 +4,7 @@
 
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
-use iced::widget::{button, column, container, row, scrollable};
+use iced::widget::{button, column, container, row, scrollable, text::Wrapping};
 use iced::{Element, Length};
 use std::collections::HashSet;
 
@@ -13,6 +13,14 @@ use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::theme::{self, sz, ui_text, ui_text_bold};
 use crate::views::prompts::target_label;
+
+/// Longest host name shown whole.
+const HOST_MAX_CHARS: usize = 40;
+
+/// Height of the last destination: two lines of text, filled or not. In the
+/// 1024 px window, a name that long, an IPv6 address and the note about the
+/// name need both.
+const TARGET_HEIGHT: f32 = 30.0;
 
 pub struct ListArgs<'a> {
     /// `None` until the daemon has sent the list.
@@ -60,9 +68,9 @@ pub fn path_label(p: &proto::BlockedProgram) -> String {
         .unwrap_or_default()
 }
 
-/// Why, how often, where to and until when. Always four lines: a row that
-/// grew or shrank at a refresh would slide the Allow button of the row below
-/// under the cursor.
+/// Why, how often, until when and where to. Always four parts of a fixed
+/// height: a row that grew or shrank at a refresh would slide the Allow button
+/// of the row below under the cursor.
 pub fn detail_lines(p: &proto::BlockedProgram) -> [String; 4] {
     let reason = t(match p.reason() {
         proto::BlockedReason::ForNow => "blocked_reason_for_now",
@@ -70,17 +78,21 @@ pub fn detail_lines(p: &proto::BlockedProgram) -> [String; 4] {
         proto::BlockedReason::NoUi => "blocked_reason_no_ui",
         proto::BlockedReason::Unspecified => "blocked_reason_unspecified",
     });
-    let target = p
-        .targets
-        .first()
-        .map_or_else(|| t("unknown").to_string(), target_label);
+    let target = p.targets.first().map_or_else(
+        || t("unknown").to_string(),
+        |target| {
+            target_label(&proto::PromptTarget {
+                host: format::ellipsize_host(&target.host, HOST_MAX_CHARS),
+                ..target.clone()
+            })
+        },
+    );
     let last = format::format_local_ms(p.last_unix_ms);
     [
         t_fmt(
             "blocked_refused",
             &[("reason", reason), ("count", &p.refused.to_string())],
         ),
-        t_fmt("blocked_last_target", &[("target", &target)]),
         t_fmt("blocked_last_time", &[("time", &last)]),
         if p.quiet_until_unix_ms > 0 {
             let until = format::format_local_ms(p.quiet_until_unix_ms);
@@ -88,6 +100,7 @@ pub fn detail_lines(p: &proto::BlockedProgram) -> [String; 4] {
         } else {
             t("blocked_asks_again").to_string()
         },
+        t_fmt("blocked_last_target", &[("target", &target)]),
     ]
 }
 
@@ -102,18 +115,19 @@ fn program_row(p: &proto::BlockedProgram, armed: bool) -> Element<'_, Message> {
         .process
         .as_ref()
         .map_or_else(|| t("unknown").to_string(), convert::process_display);
+    let [why, last, next, target] = detail_lines(p);
     // Cut at the edge rather than wrapped, for the same reason.
-    let details = detail_lines(p).into_iter().map(|line| {
-        ui_text(line)
-            .size(sz(11))
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into()
-    });
+    let line = |text: String| ui_text(text).size(sz(11)).wrapping(Wrapping::None);
     let about = column![
         ui_text_bold(name).size(sz(14)),
         ui_text(path_label(p)).size(sz(11)),
+        line(why),
+        line(last),
+        line(next),
+        container(line(target).wrapping(Wrapping::WordOrGlyph))
+            .height(theme::scaled(TARGET_HEIGHT))
+            .clip(true),
     ]
-    .extend(details)
     .extend(p.cannot_allow_program.then(|| {
         ui_text(t("blocked_cannot_allow"))
             .size(sz(11))
@@ -169,7 +183,7 @@ mod tests {
             reason: proto::BlockedReason::Unanswered as i32,
             ..Default::default()
         };
-        let [why, target, _, next] = detail_lines(&p);
+        let [why, _, next, target] = detail_lines(&p);
         assert_eq!(why, "Not answered in time. Connections refused: 12");
         assert_eq!(
             target,
@@ -180,7 +194,7 @@ mod tests {
 
         p.quiet_until_unix_ms = 1_700_000_600_000;
         p.targets.clear();
-        let [_, target, _, next] = detail_lines(&p);
+        let [_, _, next, target] = detail_lines(&p);
         assert_eq!(target, "Last destination: unknown");
         assert!(next.starts_with("Refused without asking until 2023-11-1"));
 
@@ -194,6 +208,39 @@ mod tests {
         reasons.sort();
         reasons.dedup();
         assert_eq!(reasons.len(), 4);
+    }
+
+    /// The owner of a domain chooses how long its names are. One that starts
+    /// like a site the user knows pushed its own end, the address and the
+    /// warning out of the row.
+    #[test]
+    fn a_long_host_name_hides_neither_its_domain_nor_the_address() {
+        let host = format!("www.kernel.org.{}evil.example", "cdn-edge.".repeat(12));
+        let ip = "2001:db8:1111:2222:3333:4444:5555:6666";
+        let p = proto::BlockedProgram {
+            targets: vec![proto::PromptTarget {
+                ip: ip.into(),
+                port: 65535,
+                protocol: proto::Protocol::Tcp as i32,
+                host,
+                host_verified: false,
+            }],
+            ..Default::default()
+        };
+        let [.., target] = detail_lines(&p);
+        let end = format!("evil.example ({ip}):65535 tcp (unverified name)");
+        assert!(target.ends_with(&end), "{target}");
+        assert!(!target.contains("kernel.org"), "{target}");
+
+        // What is left for the text in the 1024 px window.
+        let text = ui_text(target).size(sz(11));
+        let height = crate::views::lay_out(text.wrapping(Wrapping::WordOrGlyph).into(), 588.0)
+            .size()
+            .height;
+        assert!(
+            height <= TARGET_HEIGHT * colony_ui::font_scale(),
+            "{height}"
+        );
     }
 
     #[test]

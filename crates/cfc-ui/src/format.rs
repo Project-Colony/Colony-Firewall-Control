@@ -194,6 +194,17 @@ pub fn ellipsize(s: &str, max_chars: usize) -> String {
     format!("{head}...")
 }
 
+/// [`ellipsize`] for a host name: keeps the end, which names the domain. The
+/// domain's owner chooses everything before it.
+pub fn ellipsize_host(host: &str, max_chars: usize) -> String {
+    let cut = host.chars().count().saturating_sub(max_chars);
+    if cut == 0 {
+        return host.to_string();
+    }
+    let tail: String = host.chars().skip(cut).collect();
+    format!("...{tail}")
+}
+
 /// The name a rule should be scoped to: the hostname when we know it,
 /// otherwise the literal address.
 pub fn dest_key(dst_host: &str, dst_ip: &str) -> String {
@@ -484,6 +495,13 @@ mod tests {
             ellipsize(&"é".repeat(10), 4),
             format!("{}...", "é".repeat(4))
         );
+    }
+
+    #[test]
+    fn a_long_host_name_keeps_its_domain() {
+        assert_eq!(ellipsize_host("www.example.com", 15), "www.example.com");
+        assert_eq!(ellipsize_host("www.example.com", 11), "...example.com");
+        assert_eq!(ellipsize_host("", 11), "");
     }
 
     #[test]
