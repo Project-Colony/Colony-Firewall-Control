@@ -2,7 +2,7 @@
 //! then Prompts and Notifications, then About (design/settings-page.md).
 //! It replaces the content area; the sidebar stays.
 
-use cfc_client::proto;
+use cfc_client::{asking::AskWith, proto};
 use colony_ui::widgets::{self, PreferencesView, ABOUT_CATEGORY, STANDARD_CATEGORIES};
 use colony_ui::{Palette, Typography};
 use iced::widget::{column, Space};
@@ -179,6 +179,25 @@ fn prompts<'a>(typo: &Typography, args: &Args<'_>) -> Element<'a, Message> {
 }
 
 fn notifications<'a>(typo: &Typography, args: &Args<'_>) -> Element<'a, Message> {
+    let label = |choice| {
+        t(match choice {
+            AskWith::Window => "preferences_ask_window",
+            AskWith::Notification => "preferences_ask_notification",
+            AskWith::App => "preferences_ask_app",
+        })
+        .to_string()
+    };
+    let picker = widgets::dropdown(
+        typo,
+        AskWith::ALL.map(|choice| (choice, label(choice))),
+        &args.config.ask_with,
+        Message::SetAskWith,
+    );
+    let consequence = t(match args.config.ask_with {
+        AskWith::Window => "preferences_ask_window_desc",
+        AskWith::Notification => "preferences_ask_notification_desc",
+        AskWith::App => "preferences_ask_app_desc",
+    });
     widgets::category_heading(
         typo,
         t("preferences_cat_notifications"),
@@ -190,12 +209,11 @@ fn notifications<'a>(typo: &Typography, args: &Args<'_>) -> Element<'a, Message>
         "tray",
         t("preferences_section_tray"),
         t("preferences_tray_desc"),
-        vec![widgets::functional_toggle(
+        vec![widgets::setting_row(
             typo,
-            t("preferences_tray_notifications"),
-            t("preferences_tray_notifications_desc"),
-            args.config.tray_notifications,
-            Message::ToggleTrayNotifications,
+            t("preferences_ask_with"),
+            consequence,
+            picker,
         )],
     ))
     .into()

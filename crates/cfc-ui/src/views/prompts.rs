@@ -36,7 +36,7 @@ const CMDLINE_MAX_CHARS: usize = 96;
 /// Longest host name shown whole.
 pub const HOST_MAX_CHARS: usize = 40;
 
-/// Longest program name put inside a sentence.
+/// Longest name of a program or a rule put inside a sentence.
 pub const NAME_MAX_CHARS: usize = 40;
 
 /// Width of the label column, so every value starts at the same x.
@@ -289,6 +289,7 @@ pub fn undecided_warning(ev: &proto::PromptEvent, rules: &[proto::RuleInfo]) -> 
         .find(|r| r.id == ev.undecided_rule_id)
         .map(|r| convert::display_safe(&r.name))
         .unwrap_or_else(|| convert::display_safe(&ev.undecided_rule_id));
+    let rule = format::ellipsize(&rule, NAME_MAX_CHARS);
     let key = if ev.waiting_connections > 0 {
         "prompt_undecided_program"
     } else {
@@ -401,7 +402,7 @@ pub fn target_label(target: &proto::PromptTarget) -> String {
 
 /// How far to trust a destination's name: one from an observed DNS answer is
 /// whatever the answering server said.
-fn name_note(host: &str, verified: bool) -> &'static str {
+pub fn name_note(host: &str, verified: bool) -> &'static str {
     match (host.is_empty(), verified) {
         (true, _) => "",
         (false, true) => t("prompt_note_verified_name"),
@@ -752,7 +753,7 @@ fn program_row<'a>(r: DetailRow, icon: Option<&Handle>) -> Element<'a, Message> 
         row_label(r.label),
         // A name with no room left beside the icon goes below it.
         row![
-            icons::place(icon),
+            icons::place(icon, icons::SIDE),
             ui_text_bold(r.value)
                 .size(sz(14))
                 .wrapping(Wrapping::WordOrGlyph),
@@ -795,21 +796,25 @@ pub fn detail_row<'a>(r: DetailRow) -> Element<'a, Message> {
     .into()
 }
 
+/// What the button of `choice` sends; `None` when the prompt has no such
+/// answer.
+pub fn submit(choice: PromptAction, ev: &proto::PromptEvent) -> Option<Message> {
+    verdict_for(choice, ev).map(|v| Message::SubmitVerdict {
+        prompt_id: ev.prompt_id.clone(),
+        action: v.action,
+        scope: v.scope,
+        duration: v.duration,
+        keep_quiet: v.keep_quiet,
+    })
+}
+
 /// The button of `choice`. Rendered disabled until `armed`.
 fn action_row<'a>(
     choice: PromptAction,
     ev: &proto::PromptEvent,
     armed: bool,
 ) -> Element<'a, Message> {
-    let press = verdict_for(choice, ev)
-        .filter(|_| armed)
-        .map(|v| Message::SubmitVerdict {
-            prompt_id: ev.prompt_id.clone(),
-            action: v.action,
-            scope: v.scope,
-            duration: v.duration,
-            keep_quiet: v.keep_quiet,
-        });
+    let press = submit(choice, ev).filter(|_| armed);
     let (style, prominent): (ButtonStyle, bool) = match choice {
         PromptAction::AllowProgram | PromptAction::AllowConnection => {
             (iced::widget::button::success, true)
@@ -860,6 +865,25 @@ fn choice_button<'a>(
     .into()
 }
 
+/// How much of the prompt's time is left, and the style of a bar that shows
+/// it: amber for the last seconds.
+pub fn countdown(
+    ev: &proto::PromptEvent,
+    status: Option<&proto::StatusResponse>,
+    now_ms: i64,
+) -> (f32, fn(&iced::Theme) -> progress_bar::Style) {
+    let total = status.map_or(0, |s| s.prompt_timeout_secs);
+    let left = format::remaining_secs(ev.deadline_unix_ms, now_ms);
+    (
+        format::countdown_fraction(ev.deadline_unix_ms, now_ms, total),
+        if left.is_some_and(|secs| secs <= URGENT_SECS) {
+            theme::countdown_bar_urgent
+        } else {
+            theme::countdown_bar
+        },
+    )
+}
+
 pub fn countdown_row<'a>(
     card: &PromptCard,
     status: Option<&proto::StatusResponse>,
@@ -880,14 +904,6 @@ pub fn countdown_row<'a>(
     };
 
     let timeout_action = status.map_or(proto::Action::Unspecified as i32, |s| s.timeout_action);
-    let timeout_secs = status.map_or(0, |s| s.prompt_timeout_secs);
-    let fraction = format::countdown_fraction(card.event.deadline_unix_ms, now_ms, timeout_secs);
-    let style = if left <= URGENT_SECS {
-        theme::countdown_bar_urgent
-    } else {
-        theme::countdown_bar
-    };
-
     let label = settled.map_or_else(
         || {
             t_fmt(
@@ -906,6 +922,7 @@ pub fn countdown_row<'a>(
     if !colony_ui::effects_enabled() {
         return label.into();
     }
+    let (fraction, style) = countdown(&card.event, status, now_ms);
     column![
         progress_bar(0.0..=1.0, fraction)
             .length(Length::Fill)

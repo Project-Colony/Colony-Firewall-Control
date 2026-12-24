@@ -13,12 +13,14 @@ Two long-running processes, plus an optional third:
    [iced](https://iced.rs/).
 
 3. **`colony-firewall-tray`** (per user session, optional) - a
-   StatusNotifierItem with the status, a pending-prompt badge, prompt
-   notifications and pause/resume. It opens the GUI on demand. Prompt and
-   overflow bubbles are sent with direct D-Bus `Notify` calls and answered
-   over the same session-bus connection, because dunst and GNOME Shell send
-   a click only to the connection that showed the bubble; `notify-rust`
-   still sends the plain count notification and the short follow-ups.
+   StatusNotifierItem with the status, a pending-prompt badge and
+   pause/resume. It opens the GUI on demand, and it sees to it that prompts
+   are asked, in [the prompt window](#the-prompt-window) or in notifications.
+   Prompt and overflow bubbles are sent with direct D-Bus `Notify` calls and
+   answered over the same session-bus connection, because dunst and GNOME
+   Shell send a click only to the connection that showed the bubble;
+   `notify-rust` still sends the plain count notification and the short
+   follow-ups.
 
 The CLI tool `cfc` shares the same gRPC client path as the UI, and covers
 the same surface: it can answer prompts (`sudo cfc prompts`), which is how a
@@ -53,6 +55,45 @@ headless machine gets a say. Run without sudo it is read-only (see
 |   sd_notify: READY / WATCHDOG / STOPPING          |
 +--------------------------------------------------+
 ```
+
+### The prompt window
+
+`colony-firewall --prompts` is the GUI binary without its main window: the same
+state, connection and verdicts (`App`), and one card at a time. It is not a
+program of its own because the daemon takes answers only from the installed
+app and tray. The tray starts it when a prompt arrives, from the directory the
+tray itself runs from, and it leaves 30 seconds after its last card.
+
+On Wayland it is a `wlr-layer-shell` surface on the overlay layer (`layer.rs`),
+made with `smithay-client-toolkit`, which iced's clipboard already brings in;
+winit has no layer surfaces. The surface always has the height of the tallest
+card, with the card at its bottom and clicks beside the card passed through.
+Were it to change height, every button would get another place on it, and a
+compositor does not tell that to a pointer at rest: the next click would land on
+another button. On X11 it is an iced window with `override_redirect`, which no
+window manager places or focuses. Both use iced's software renderer: the first
+frame comes about 30 ms after the process starts and the whole process takes
+32 MB, where the graphics card would need 200 ms and 218 MB.
+
+The tray hears from it over one pipe (`cfc_client::asking`). `held 41 42` names
+the prompts the window has, once they are drawn, at each change and every
+second. `open` means that Details was pressed. Nothing is written in the other
+direction, and the window leaves when its input ends. Its logs go to stderr.
+
+`Asking`, in the tray, decides who asks. A prompt that the window has not named
+for 3 seconds gets the window killed, and once the process is gone every open
+prompt becomes a notification. Notifications then go on until no prompt is open.
+Where they cannot be answered, for want of a server or of buttons, another window
+is started in their place. After a window that says it cannot be shown (exit
+code 3), or three in a row that fail, the tray starts no other. A prompt is
+therefore in a bubble, in a window that named it a moment ago, or in one that is
+starting. Without an open prompt the window is killed when it is still there 3
+seconds after its input was closed, or after 40 seconds without a word.
+
+An app that is already open does not come forward while the tray asks. The tray
+holds a lock on `$XDG_RUNTIME_DIR/cfc-tray/asking` for as long as it is
+subscribed to prompts; without that lock the app raises itself, as it does with
+the other two choices.
 
 ## Repository layout
 

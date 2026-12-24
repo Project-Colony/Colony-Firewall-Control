@@ -421,7 +421,7 @@ async fn icon_in_time(look: impl FnOnce() -> Option<String> + Send + 'static) ->
 /// notification server to read. `None` for a path that a URI cannot hold as
 /// it is.
 fn icon_uri(exe: &Path) -> Option<String> {
-    let path = app_icon::find(exe)?.path;
+    let path = app_icon::find(exe, app_icon::WANTED_PIXELS)?.path;
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._-+@".contains(&b);
     let path = path.to_str().filter(|path| path.bytes().all(plain))?;
     Some(format!("file://{path}"))

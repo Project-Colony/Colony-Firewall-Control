@@ -611,7 +611,7 @@ Symptom: a program has no network, no rule names it, and no prompt appears.
 It is probably in a quiet period. The daemon refuses a program without asking:
 
 - for 10 minutes after "Block for now" (`b` in `sudo cfc prompts`, "Not now"
-  on a tray bubble);
+  in the prompt window or on a notification);
 - for 60 seconds after a prompt nobody answered in time, and for 10 minutes
   when the program's next prompt goes unanswered too. Any answer starts that
   count again.
@@ -671,6 +671,32 @@ A program marked `block only` cannot be allowed from the list, because the
 content of its file could not be identified (over 64 MiB on a path its user can
 write, for one). Allow its connections one at a time when it asks, or see
 [hardening](hardening.md#rule-design-principles).
+
+## The prompt window does not appear
+
+The tray is what asks, so look at it first: start it with
+`colony-firewall-tray`, or check its autostart entry. While there is no tray, an
+open app comes forward by itself. Then look at Preferences > Notifications: the
+tray may have been told to ask in another way. It reads the choice when it
+starts.
+
+When a notification appears in place of the window, the desktop cannot show it
+(GNOME on Wayland), or the window failed. Ask it directly, from a terminal of
+that desktop:
+
+```sh
+colony-firewall --prompts; echo "exit $?"
+```
+
+3 means that the desktop cannot show it, and the line above says why. If it can,
+the command waits for prompts and leaves after 30 seconds without one; Ctrl+C
+ends it before.
+
+The tray logs the reason too. Quit it from its menu, run `colony-firewall-tray`
+in a terminal and wait for a prompt: `the prompt window cannot be shown here` is
+the first case above, `the prompt window failed` the second, and the lines of the
+window itself are beside them. The tray starts the `colony-firewall` that lies in
+its own directory, whatever `$PATH` says.
 
 ## Prompts never appear on a headless server
 

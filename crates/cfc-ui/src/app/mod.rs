@@ -6,7 +6,7 @@ mod update;
 #[cfg(test)]
 mod tests;
 
-use cfc_client::{proto, Client, ClientError};
+use cfc_client::{asking, asking::AskWith, proto, Client, ClientError};
 use colony_ui::preferences::Change;
 use iced::keyboard;
 use iced::widget::{button, column, container, row, stack, Space};
@@ -56,7 +56,7 @@ const DEADLINE_TICK_MS: u64 = 400;
 /// the card above expired, Pause replaced Reconnect) must not land on a
 /// control the user never saw, and neither may typing meant for the window
 /// that had focus.
-const PROMPT_ARM_MS: i64 = 1_000;
+pub const PROMPT_ARM_MS: i64 = 1_000;
 
 /// What `main` settles before the window opens.
 #[derive(Debug, Clone, Default)]
@@ -144,6 +144,8 @@ pub struct App {
     /// Shown as a banner until a change goes through, so it does not scroll
     /// out of the status log or live only in the log file.
     pub read_only: Option<String>,
+    /// Whether a running tray asks about prompts. Another answer in tests.
+    pub tray_asks: fn() -> bool,
     /// Cached wall clock, refreshed on every tick so views stay pure.
     pub now_ms: i64,
 }
@@ -367,7 +369,7 @@ pub enum Message {
     Preference(Change),
     SetLanguage(Language),
     ToggleRaiseOnPrompt,
-    ToggleTrayNotifications,
+    SetAskWith(AskWith),
     DismissToast,
 }
 
@@ -388,7 +390,7 @@ pub struct HandshakeData {
     pub rules: Vec<proto::RuleInfo>,
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
@@ -441,6 +443,7 @@ impl App {
             pause_pending: false,
             stream_trouble: false,
             read_only: None,
+            tray_asks: asking::tray_asks,
             now_ms: now_ms(),
         };
         let socket = app.socket_path.clone();
@@ -505,7 +508,7 @@ impl App {
         let listed = listed.filter_map(views::blocked::vouched_exe);
         let on_screen = cards.chain(listed).map(str::to_string).collect();
         Task::batch(self.icons.missing(&on_screen).into_iter().map(|exe| {
-            Task::perform(icons::load(exe.clone()), move |icon| {
+            Task::perform(icons::load(exe.clone(), self.icons.pixels), move |icon| {
                 Message::IconLoaded(exe.clone(), icon)
             })
         }))
@@ -701,7 +704,7 @@ impl App {
 
     /// Disables, for [`PROMPT_ARM_MS`], every button that answers a prompt or
     /// decides a blocked program: they moved, or are about to.
-    fn disarm_buttons(&mut self) {
+    pub fn disarm_buttons(&mut self) {
         // From now, not from the last tick, which can be two seconds old.
         self.now_ms = now_ms();
         let armed_at = self.now_ms.saturating_add(PROMPT_ARM_MS);
@@ -1071,8 +1074,17 @@ impl App {
                 iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
                 _ => None,
             }),
+            self.prompt_subscription(),
         ];
+        if self.connected() {
+            subs.push(streams::live_subscription(self.socket_path.clone()));
+        }
+        Subscription::batch(subs)
+    }
 
+    /// What the cards need: the prompts, the state of the daemon and the clock.
+    pub fn prompt_subscription(&self) -> Subscription<Message> {
+        let mut subs = Vec::new();
         if self.connected() {
             subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Message::StatusTick));
             // Countdown cadence, only while there is something to count down: a
@@ -1084,7 +1096,6 @@ impl App {
                         .map(|_| Message::DeadlineTick),
                 );
             }
-            subs.push(streams::live_subscription(self.socket_path.clone()));
             subs.push(streams::prompts_subscription(self.socket_path.clone()));
         } else {
             // Drives the backoff retry from both Connecting and Failed.

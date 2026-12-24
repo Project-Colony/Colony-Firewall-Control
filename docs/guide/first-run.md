@@ -160,9 +160,12 @@ one, nothing changes (``bundle `NAME` refused; no rules were changed``).
 field, when a delete fails, and exits non-zero (1 for a refused delete, 3 if
 the rule is already gone, 4 if the daemon cannot be reached).
 
-**3. Give prompts somewhere to go.** On a desktop, launch the GUI:
+**3. Give prompts somewhere to go.** On a desktop, start the tray, which asks in
+a small window, and the GUI, which lists every prompt. Either one is enough. Both
+start at login once their autostart entries are installed.
 
 ```sh
+colony-firewall-tray &
 colony-firewall
 ```
 

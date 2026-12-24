@@ -100,10 +100,11 @@ flowchart TB
 ### The app, the tray and `cfc`
 
 - An iced app with a parchment and burgundy theme, five tabs (Prompts, Rules,
-  Live, Stats, Blocked programs), a countdown on every prompt, and desktop
-  notifications while the window is hidden
+  Live, Stats, Blocked programs) and a countdown on every prompt
 - A tray companion (`colony-firewall-tray`): the status at a glance, a
-  pending-prompt badge with notifications, and pause and resume
+  pending-prompt badge, and pause and resume. It asks about each program in a
+  small window in the corner of the screen that never takes the keyboard, or in
+  a desktop notification where that window cannot be shown (GNOME on Wayland)
 - `cfc` for the status, rule editing, the live feed, prompts, blocked
   programs and the log. `sudo cfc prompts` answers prompts on a headless
   server or over SSH
@@ -264,7 +265,7 @@ stays on this machine:
 | System journal | stored | blocked connections (program, pid, uid, destination) and every accepted or refused change (who asked, which program, the polkit answer), through systemd-journald like any service log |
 | Blocked programs | stored in memory | programs refused without a rule: path, pid, uid, command line, working directory, digest, package and the last 5 destinations. At most 256 programs, 64 per user; gone when the daemon stops |
 | Host names | stored in memory; sent only if you opt in | with the eBPF layer on, DNS answers this machine receives are read in the kernel to label flows; they stay in the daemon's memory, and the event log keeps only confirmed names. With `[dns] reverse_lookups = true` (off by default) the daemon also names a newly allowed destination by a reverse (PTR) lookup, confirmed by a forward lookup, through the system resolver, so your DNS server sees those lookups |
-| App and tray | stored | `$XDG_CONFIG_HOME/Colony/Colony Firewall Control/preferences.json` (`~/.config` when unset): the choices made in Preferences (language, theme, accent, text size, accessibility, prompt and notification options) and nothing else. The app writes it, the tray only reads it. The tray also writes its icon to `$XDG_RUNTIME_DIR/cfc-tray/icons`, which lives in memory until you log out, only when the icon theme lacks it |
+| App and tray | stored | `$XDG_CONFIG_HOME/Colony/Colony Firewall Control/preferences.json` (`~/.config` when unset): the choices made in Preferences (language, theme, accent, text size, accessibility, prompt and notification options) and nothing else. The app writes it, the tray only reads it. The tray also writes its icon to `$XDG_RUNTIME_DIR/cfc-tray/icons`, which lives in memory until you log out, only when the icon theme lacks it, and keeps an empty file, `$XDG_RUNTIME_DIR/cfc-tray/asking`, locked while it asks about prompts |
 | Rule exports | stored | only where `cfc rules export --out` is told to write |
 
 The app, the tray and `cfc` talk to the daemon only through the local socket

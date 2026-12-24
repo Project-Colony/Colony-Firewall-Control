@@ -16,6 +16,12 @@ buttons on the card:
 | Block for now | refuses everything that waits, then refuses the program without asking for 10 minutes (`[prompts] quiet_secs`) |
 | Customize | opens the rule editor: a destination, a duration (always, 1 hour, until restart), or this connection only |
 
+With the tray running you do not need the app open to answer: each prompt
+appears in a small window in the corner of the screen, with Allow, Block and
+"Not now", which is Block for now. "Details" opens the app. [The prompt
+window](preferences.md#the-prompt-window) has the rest, and how to be asked in
+another way.
+
 The icon beside the program's name, on a card and in the Blocked programs tab,
 comes from the installed application whose menu entry starts that program. A
 program in a home directory, an interpreter such as Python and a program with no

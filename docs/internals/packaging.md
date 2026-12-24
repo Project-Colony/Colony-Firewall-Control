@@ -50,8 +50,9 @@ Key design points:
   Installed to
   `/usr/share/polkit-1/actions/`; polkit is an optional dependency, and
   without it only `sudo cfc` can do those.
-- **XDG autostart** launches the GUI in every desktop session so prompts
-  actually reach the user. Per-user opt-out: copy the file to
+- **XDG autostart** launches the GUI and the tray in every desktop session so
+  prompts actually reach the user. The tray starts the prompt window from the
+  `colony-firewall` in its own directory, so the two go in the same one. Per-user opt-out: copy the file to
   `~/.config/autostart/` and set `Hidden=true`.
 
 ## Arch Linux (AUR)

@@ -2,7 +2,7 @@
 //! per tab and the keyboard shortcuts, in the Colony order
 //! (design/navigation.md).
 
-use colony_ui::{widgets, Typography};
+use colony_ui::{widgets, Palette, Typography};
 use iced::widget::{button, column, container, row, Space};
 use iced::{Alignment, Element, Length};
 
@@ -62,7 +62,8 @@ pub fn view<'a>(
 
     // Not the kit's `nav_hint`, the faintest text of each theme: with a prompt
     // open, only these lines say what the keys do.
-    let hint = |text: &'static str| ui_text(text).size(typo.sz(10)).color(theme::sidebar_hint());
+    let ink = theme::hint_on(Palette::BG_SIDEBAR());
+    let hint = |text: &'static str| ui_text(text).size(typo.sz(10)).color(ink);
     let hints = column![
         hint(t(switch_hint)),
         hint(t("hint_keys_title")),

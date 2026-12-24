@@ -138,7 +138,7 @@ fn program_row<'a>(
     let line = |text: String| ui_text(text).size(sz(11)).wrapping(Wrapping::None);
     let about = column![
         row![
-            icons::place(vouched_exe(p).and_then(|exe| icons.get(exe))),
+            icons::place(vouched_exe(p).and_then(|exe| icons.get(exe)), icons::SIDE),
             ui_text_bold(name).size(sz(14)),
         ]
         .spacing(8)
@@ -263,9 +263,10 @@ mod tests {
 
         // Less than what is left for the text in the 1024 px window.
         let text = ui_text(target).size(sz(11));
-        let height = crate::views::lay_out(text.wrapping(Wrapping::WordOrGlyph).into(), 588.0)
-            .size()
-            .height;
+        let height =
+            crate::views::lay_out::<Message>(text.wrapping(Wrapping::WordOrGlyph).into(), 588.0)
+                .size()
+                .height;
         assert!(
             height <= TARGET_HEIGHT * colony_ui::font_scale(),
             "{height}"

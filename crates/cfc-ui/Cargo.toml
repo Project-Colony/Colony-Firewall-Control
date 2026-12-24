@@ -18,6 +18,11 @@ cfc-core = { workspace = true }
 cfc-client = { workspace = true }
 
 iced = { workspace = true }
+# The prompt window on Wayland is a layer surface, which iced's own windows
+# cannot be. These two are what iced itself runs on: its loop, and the Wayland
+# toolkit of its clipboard.
+iced_runtime = "0.14.0"
+smithay-client-toolkit = { version = "0.20.0", default-features = false }
 # Decodes and shrinks the icons of applications. iced builds this version too.
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 tokio = { workspace = true }
@@ -29,3 +34,9 @@ chrono = { workspace = true }
 ipnet = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+# The prompt window's tests serve the daemon side over a Unix socket.
+tempfile = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }

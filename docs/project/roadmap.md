@@ -55,6 +55,7 @@ found by using it.
 - [x] Live feed scrolling list
 - [x] Stats counter cards (read from GetStatus, 2s polling)
 - [x] Desktop notifications via notify-rust on new prompts
+- [x] Prompt window opened by the tray: a layer surface on Wayland, an unmanaged window on X11
 - [x] Inline rule editor in Rules tab (name, action, duration, exe, host, net, port, protocol)
 - [x] System tray icon (ksni): `colony-firewall-tray`: status, pending-prompt badge, pause/resume, opens the GUI
 
