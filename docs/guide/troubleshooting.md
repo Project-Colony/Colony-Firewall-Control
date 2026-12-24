@@ -695,8 +695,10 @@ ends it before.
 The tray logs the reason too. Quit it from its menu, run `colony-firewall-tray`
 in a terminal and wait for a prompt: `the prompt window cannot be shown here` is
 the first case above, `the prompt window failed` the second, and the lines of the
-window itself are beside them. The tray starts the `colony-firewall` that lies in
-its own directory, whatever `$PATH` says.
+window itself are beside them. After three failures in a row, as with the only
+screen unplugged, the tray waits a minute before it tries the window again. It
+starts the `colony-firewall` that lies in its own directory, whatever `$PATH`
+says.
 
 ## Prompts never appear on a headless server
 

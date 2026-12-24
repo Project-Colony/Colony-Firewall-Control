@@ -85,8 +85,8 @@ for 3 seconds gets the window killed, and once the process is gone every open
 prompt becomes a notification. Notifications then go on until no prompt is open.
 Where they cannot be answered, for want of a server or of buttons, another window
 is started in their place, with 3 seconds of its own. After a window that says
-it cannot be shown (exit code 3), or three in a row that fail, the tray starts no
-other. A prompt is
+it cannot be shown (exit code 3) the tray starts no other, and after three in a
+row that fail it starts none for a minute. A prompt is
 therefore in a bubble, in a window that named it a moment ago, or in one that is
 starting. Without an open prompt the window is killed when it is still there 3
 seconds after its input was closed, or after 40 seconds without a word.

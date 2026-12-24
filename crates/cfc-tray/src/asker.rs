@@ -44,7 +44,7 @@ impl Asker {
     }
 
     pub fn window_usable(&self) -> bool {
-        self.asking.usable()
+        self.asking.usable(Instant::now())
     }
 
     /// Whether notifications could take over from the window, as far as known.
