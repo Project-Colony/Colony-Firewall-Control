@@ -1403,6 +1403,7 @@ mod tests {
                 timeout_action: Action::Deny,
                 inbound_action: Action::Deny,
                 prompt_timeout_secs: 10,
+                quiet_secs: 600,
             })),
         )
     }
@@ -1930,6 +1931,7 @@ mod tests {
                 timeout_action: Action::Deny,
                 inbound_action: Action::Deny,
                 prompt_timeout_secs: 10,
+                quiet_secs: 600,
             })),
         );
         let with = run(Some(engine));

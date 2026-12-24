@@ -120,8 +120,9 @@ async fn run() -> anyhow::Result<()> {
 
     let store = storage::RuleStore::open(&cfg.storage.path).context("opening rule store")?;
 
-    // The default policy is shared between the decision engine and the
-    // prompt router and hot-reloads on SIGHUP (see `reload_policy`).
+    // The default policy, `[prompts] quiet_secs` included, is shared between
+    // the decision engine and the prompt router and hot-reloads on SIGHUP
+    // (see `reload_policy`).
     // Everything else is bound at startup and does NOT hot-reload:
     // [nfqueue] queue_num / queue_max_len, [storage] path and the IPC
     // socket path all require a restart to change.
@@ -140,6 +141,8 @@ async fn run() -> anyhow::Result<()> {
     // NFQUEUE worker thread over a std channel.
     let (verdict_tx, verdict_rx) = std::sync::mpsc::channel();
     let router = prompts::PromptRouter::new(policy.clone(), stats.clone(), verdict_tx);
+    let census = router.census();
+    let blocked = router.spawn_blocked_list();
 
     // Every verdict is persisted by the bounded async event pipeline: the
     // worker queues its refusals into `events` after the verdict, and Allow
@@ -181,6 +184,8 @@ async fn run() -> anyhow::Result<()> {
             // answers into the same cache, and they are started after READY=1
             // (see below) so the handle has to outlive this call.
             dns_cache.clone(),
+            census,
+            blocked,
         )
         .context("starting NFQUEUE worker")?
     };

@@ -3,6 +3,7 @@ use crate::config::DefaultPolicy;
 use cfc_core::{Rule, RuleScope, RuleSet};
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 const IPPROTO_TCP: u8 = 6;
@@ -32,6 +33,7 @@ fn dp_allow() -> DefaultPolicy {
         timeout_action: Action::Allow,
         inbound_action: Action::Deny,
         prompt_timeout_secs: 15,
+        quiet_secs: 600,
     }
 }
 
@@ -41,6 +43,7 @@ fn dp_deny() -> DefaultPolicy {
         timeout_action: Action::Deny,
         inbound_action: Action::Deny,
         prompt_timeout_secs: 10,
+        quiet_secs: 600,
     }
 }
 
@@ -230,15 +233,15 @@ fn a_prompt_backlog_at_its_cap_refuses_instead_of_parking() {
     // production would hold. Spread over enough owners that no owner's
     // share runs out first.
     for i in 0..MAX_PARKED_PROMPTS {
-        let mut process = test_process(4242, "/usr/bin/curl");
+        // A distinct program per park: one program's packets share a prompt,
+        // which is the behaviour under test elsewhere and would collapse
+        // this to a single waiter.
+        let mut process = test_process(4242, &format!("/usr/bin/tool{i}"));
         process.uid = Some(1000 + (i % 8) as u32);
         h.worker()
             .park_for_prompt(
                 FakeMsg::new(i as u32, tcp_packet(443)),
-                // A distinct destination per park: `FlowKey` folds packets of
-                // the same flow onto one prompt, which is the behaviour under
-                // test elsewhere and would collapse this to a single waiter.
-                conn_to(1024 + i as u16, 1111),
+                conn_to(443, 1111),
                 process,
                 Verdict::default_deny(),
                 None,
@@ -292,81 +295,43 @@ fn a_prompt_backlog_at_its_cap_refuses_instead_of_parking() {
     assert_eq!(observed.verdict.action, Action::Deny);
 }
 
-/// A flow that keeps sending while its prompt sits unanswered must not
-/// park without bound.
-///
-/// [`FlowKey`] folds every packet of a flow onto one prompt on purpose,
-/// so [`MAX_PARKED_PROMPTS`] never bites - `waiters.len()` sits at 1 -
-/// and each parked packet keeps a kernel queue slot until the verdict.
-/// Unbounded riding let one chatty flow (unreplied UDP, a SYN spray
-/// across source ports) fill the whole queue within a prompt timeout
-/// and blackhole every new flow on the machine. Past the per-prompt
-/// cap, overflow is refused, counted and published like any other
-/// denial, while the prompt itself stays intact.
+/// A program that keeps connecting while its prompt sits unanswered must not
+/// park without bound: each parked packet keeps a kernel queue slot until
+/// the verdict. Past the cap a connection is refused without being recorded
+/// as blocked, since the user is looking at its prompt, and is counted there.
 #[test]
-fn a_full_prompt_refuses_overflow_instead_of_parking() {
+fn the_connection_past_the_cap_is_refused_unrecorded_and_counted() {
     let mut h = LoopHarness::new(vec![], vec![], dp_deny());
-
-    // One flow throughout: the destination stays fixed and the source
-    // port varies, as a parallel-connection burst would.
-    for i in 0..MAX_PACKETS_PER_PROMPT {
-        h.worker()
-            .park_for_prompt(
-                FakeMsg::new(i as u32, tcp_packet(443)),
-                conn_to(443, 1111 + i as u16),
-                test_process(4242, "/usr/bin/curl"),
-                Verdict::default_deny(),
-                None,
-            )
-            .unwrap();
+    let curl = test_process(4242, "/usr/bin/curl");
+    let cap = MAX_CONNECTIONS_PER_PROMPT as u32;
+    for i in 0..cap {
+        h.park(i, conn_to(443, 1111 + i as u16), curl.clone());
     }
-    assert_eq!(h.worker().waiters.len(), 1, "one flow is one prompt");
-    assert!(h.verdicts().is_empty(), "up to the cap, packets park");
-    assert_eq!(h.stats.connections_total(), 0);
+    assert_eq!(h.worker().waiters.len(), 1, "one program is one prompt");
+    assert!(h.verdicts().is_empty(), "up to the cap, connections park");
 
-    // One more packet of the same flow. It must be answered, not parked.
-    let overflow_id = MAX_PACKETS_PER_PROMPT as u32;
-    h.worker()
-        .park_for_prompt(
-            FakeMsg::new(overflow_id, tcp_packet(443)),
-            conn_to(443, 9999),
-            test_process(4242, "/usr/bin/curl"),
-            Verdict::default_deny(),
-            None,
-        )
-        .unwrap();
-
+    // One more connection, and its retransmit.
+    for id in [cap, cap + 1] {
+        h.park(id, conn_to(443, 9999), curl.clone());
+    }
     assert_eq!(
         h.verdicts(),
-        vec![(overflow_id, NfqVerdict::Drop)],
-        "overflow is refused"
+        vec![(cap, NfqVerdict::Drop), (cap + 1, NfqVerdict::Drop)]
     );
-    assert_eq!(
-        h.stats.connections_denied(),
-        1,
-        "the overflow denial is counted"
-    );
-    let observed = h
-        .observed_rx
-        .try_recv()
-        .expect("the overflow denial reaches the feed");
-    assert_eq!(observed.verdict.action, Action::Deny);
-    assert_eq!(observed.connection.src_port, 9999);
+    h.assert_nothing_recorded();
+    let req = h.prompt_rx.try_recv().expect("prompt dispatched");
+    assert_eq!(asking(&req).waiting_connections, cap + 1, "counted once");
 
     // The prompt survives its own overflow: resolving it frees exactly
     // the packets that parked, none of them double-verdicted.
-    let req = h.prompt_rx.try_recv().expect("prompt dispatched");
     h.send_verdict(req.prompt_id, Verdict::default_allow());
     h.worker().drain_verdicts().unwrap();
-
-    let expected: Vec<_> = std::iter::once((overflow_id, NfqVerdict::Drop))
-        .chain((0..MAX_PACKETS_PER_PROMPT).map(|i| (i as u32, NfqVerdict::Accept)))
-        .collect();
-    assert_eq!(h.verdicts(), expected);
+    let freed: Vec<_> = h.verdicts().split_off(2);
+    let expected: Vec<_> = (0..cap).map(|i| (i, NfqVerdict::Accept)).collect();
+    assert_eq!(freed, expected);
     // Each parked packet receives its own policy decision and audit record.
-    assert_eq!(h.stats.connections_allowed(), MAX_PACKETS_PER_PROMPT as u64);
-    assert!(h.worker().waiters.is_empty());
-    assert!(h.worker().pending_flows.is_empty());
+    assert_eq!(h.stats.connections_allowed(), u64::from(cap));
+    h.assert_nothing_waits();
 }
 
 /// The worker must declare its thread to be the datapath.
@@ -438,6 +403,7 @@ fn an_unparseable_inbound_packet_cannot_default_to_allow() {
         timeout_action: Action::Allow,
         inbound_action: Action::Deny,
         prompt_timeout_secs: 15,
+        quiet_secs: 600,
     };
     let env = TestEnv::new(vec![], policy);
     // Two bytes: a version nibble and nothing else to parse.
@@ -601,6 +567,7 @@ fn the_inbound_default_is_the_configured_one() {
         timeout_action: Action::Allow,
         inbound_action: Action::Reject,
         prompt_timeout_secs: 15,
+        quiet_secs: 600,
     };
     let env = TestEnv::new(vec![], policy);
     match env.handle(&tcp_packet(22), &INBOUND_META) {
@@ -941,15 +908,15 @@ fn legacy_hostname_policy_refuses_independently_of_diagnostic_dns() {
 }
 
 /// Overflow while a prompt may be on screen is refused even when the
-/// operator set `no_ui_action` and `timeout_action` to Allow. Before,
-/// the fifth parallel connection of a program took `no_ui_action` and
-/// was accepted while the user was still looking at the first four.
+/// operator set `no_ui_action` and `timeout_action` to Allow. Before, a
+/// connection past the cap took `no_ui_action` and was accepted while the
+/// user was still looking at the prompt.
 #[test]
 fn overflow_is_refused_even_when_the_policy_allows() {
     let mut h = LoopHarness::new(vec![], vec![], dp_allow());
     let fallback = h.worker().engine.fallback_verdict();
     assert_eq!(fallback.action, Action::Allow);
-    for i in 0..=MAX_PACKETS_PER_PROMPT {
+    for i in 0..=MAX_CONNECTIONS_PER_PROMPT {
         h.worker()
             .park_for_prompt(
                 FakeMsg::new(i as u32, tcp_packet(443)),
@@ -962,8 +929,8 @@ fn overflow_is_refused_even_when_the_policy_allows() {
     }
     assert_eq!(
         h.verdicts(),
-        vec![(MAX_PACKETS_PER_PROMPT as u32, NfqVerdict::Drop)],
-        "the packet past the per-prompt cap is refused"
+        vec![(MAX_CONNECTIONS_PER_PROMPT as u32, NfqVerdict::Drop)],
+        "the connection past the per-prompt cap is refused"
     );
 
     // A full router channel is the same situation: refused.
@@ -972,8 +939,8 @@ fn overflow_is_refused_even_when_the_policy_allows() {
         h.worker()
             .park_for_prompt(
                 FakeMsg::new(100 + port, tcp_packet(443)),
-                conn_to(2000 + port as u16, 1111),
-                test_process(4242, "/usr/bin/curl"),
+                conn_to(443, 1111),
+                test_process(4242, &format!("/usr/bin/tool{port}")),
                 fallback,
                 None,
             )
@@ -982,8 +949,8 @@ fn overflow_is_refused_even_when_the_policy_allows() {
     h.worker()
         .park_for_prompt(
             FakeMsg::new(200, tcp_packet(443)),
-            conn_to(3000, 1111),
-            test_process(4242, "/usr/bin/curl"),
+            conn_to(443, 1111),
+            test_process(4242, "/usr/bin/wget"),
             fallback,
             None,
         )
@@ -996,8 +963,8 @@ fn overflow_is_refused_even_when_the_policy_allows() {
     h.worker()
         .park_for_prompt(
             FakeMsg::new(300, tcp_packet(443)),
-            conn_to(4000, 1111),
-            test_process(4242, "/usr/bin/curl"),
+            conn_to(443, 1111),
+            test_process(4242, "/usr/bin/wget"),
             fallback,
             None,
         )
@@ -1014,8 +981,8 @@ fn one_owner_cannot_fill_the_prompt_backlog_for_everyone() {
         h.worker()
             .park_for_prompt(
                 FakeMsg::new(i as u32, tcp_packet(443)),
-                conn_to(1024 + i as u16, 1111),
-                test_process(4242, "/usr/bin/curl"),
+                conn_to(443, 1111),
+                test_process(4242, &format!("/usr/bin/tool{i}")),
                 Verdict::default_deny(),
                 None,
             )
@@ -1232,7 +1199,11 @@ fn an_ordinary_uid_is_never_looked_up_as_a_tree() {
     assert_eq!(env.resolver.tree_lookups.load(Ordering::Relaxed), 0);
 }
 
-// ---- FlowKey dedup ----
+// ---- Who shares a prompt, and what one answer covers ----
+
+fn program(conn: &Connection, proc: &Process) -> ProgramKey {
+    FlowKey::for_flow(conn, proc).program
+}
 
 fn conn_to(dst_port: u16, src_port: u16) -> Connection {
     Connection::new(
@@ -1258,10 +1229,14 @@ fn flow_key_dedups_retransmits_and_parallel_connections() {
         FlowKey::for_flow(&conn_to(443, 1111), &proc),
         FlowKey::for_flow(&conn_to(443, 2222), &proc)
     );
-    // Different destination port: different key.
+    // Different destination port: another flow of the same program.
     assert_ne!(
         FlowKey::for_flow(&conn_to(443, 1111), &proc),
         FlowKey::for_flow(&conn_to(80, 1111), &proc)
+    );
+    assert_eq!(
+        program(&conn_to(443, 1111), &proc),
+        program(&conn_to(80, 1111), &proc)
     );
 }
 
@@ -1272,20 +1247,14 @@ fn prompts_do_not_share_authorization_between_users_or_images() {
     owner.sha256 = Some("aa".repeat(32));
     let mut other = owner.clone();
     other.uid = Some(1001);
-    assert_ne!(
-        FlowKey::for_flow(&conn, &owner),
-        FlowKey::for_flow(&conn, &other)
-    );
+    assert_ne!(program(&conn, &owner), program(&conn, &other));
     other.uid = owner.uid;
     other.sha256 = Some("bb".repeat(32));
-    assert_ne!(
-        FlowKey::for_flow(&conn, &owner),
-        FlowKey::for_flow(&conn, &other)
-    );
+    assert_ne!(program(&conn, &owner), program(&conn, &other));
 }
 
-/// Retransmits and parallel connections of one process ride one prompt,
-/// with the start time the production resolver reports for it.
+/// Parallel connections of one process ride one prompt, with the start time
+/// the production resolver reports for it. A retransmit is not one more.
 #[test]
 fn one_process_parks_its_parallel_connections_on_one_prompt() {
     let me = std::process::id();
@@ -1312,44 +1281,39 @@ fn one_process_parks_its_parallel_connections_on_one_prompt() {
     assert!(h.prompt_rx.try_recv().is_err(), "one prompt only");
     assert_eq!(h.worker().waiters.len(), 1);
     let parked = h.worker().waiters.values().next().unwrap().packets.len();
-    assert_eq!(parked, 3);
+    assert_eq!(parked, 2);
+    assert_eq!(h.verdicts(), vec![(2, NfqVerdict::Drop)]);
 }
 
-/// The answer to a prompt reaches only the process the card showed. A
-/// second process of the same image, connecting to the same place while
-/// the prompt is open, gets a prompt of its own.
+/// An answer without a rule reaches only the process the card showed. A
+/// second process of the same image, connecting to the same place while the
+/// prompt is open, waits behind the same prompt and is then asked about.
 #[test]
 fn an_answer_does_not_release_another_process_of_the_same_image() {
     let mut h = LoopHarness::new(vec![], vec![], dp_deny());
-    let shown = test_process(4242, "/usr/bin/python3");
-    let other = test_process(5353, "/usr/bin/python3");
-    for (id, process) in [(1, shown), (2, other)] {
-        h.worker()
-            .park_for_prompt(
-                FakeMsg::new(id, tcp_packet(443)),
-                conn_to(443, 10000 + id as u16),
-                process,
-                Verdict::default_deny(),
-                None,
-            )
-            .unwrap();
-    }
-    let first = h.prompt_rx.try_recv().expect("first process prompted");
-    let second = h.prompt_rx.try_recv().expect("second process prompted");
+    h.park(
+        1,
+        conn_to(443, 10001),
+        test_process(4242, "/usr/bin/python3"),
+    );
+    h.park(
+        2,
+        conn_to(443, 10002),
+        test_process(5353, "/usr/bin/python3"),
+    );
+    let first = h.prompt_rx.try_recv().expect("the program is prompted");
     assert_eq!(first.process.pid, 4242);
-    assert_eq!(second.process.pid, 5353);
+    assert_eq!(asking(&first).process_count, 2);
+    assert!(h.prompt_rx.try_recv().is_err(), "once");
 
-    h.worker()
-        .resolve_prompt(PromptVerdict {
-            prompt_id: first.prompt_id,
-            verdict: Verdict {
-                action: Action::Allow,
-                source: VerdictSource::UserPrompt,
-            },
-        })
-        .unwrap();
+    h.end(
+        first.prompt_id,
+        PromptOutcome::ReleaseShown(user(Action::Allow)),
+    );
     assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Accept)]);
-    assert_eq!(h.worker().waiters.len(), 1, "the other process still waits");
+    let second = h.prompt_rx.try_recv().expect("the other is asked about");
+    assert_eq!(second.process.pid, 5353);
+    assert_eq!(h.worker().waiters.len(), 1, "and still waits");
 }
 
 #[test]
@@ -1383,12 +1347,10 @@ fn prompt_release_checks_each_packets_current_policy() {
     let mut deny = deny_port_rule(443);
     deny.scope.src_port = Some(10001);
     h.worker().engine.upsert_rule(deny);
-    h.worker()
-        .resolve_prompt(PromptVerdict {
-            prompt_id: request.prompt_id,
-            verdict: Verdict::default_allow(),
-        })
-        .unwrap();
+    h.end(
+        request.prompt_id,
+        PromptOutcome::ReleaseShown(user(Action::Allow)),
+    );
     assert_eq!(
         h.verdicts(),
         vec![(1, NfqVerdict::Accept), (2, NfqVerdict::Drop)]
@@ -1474,11 +1436,16 @@ fn ambiguous_udp_with_no_rules_is_prompted() {
 #[test]
 fn flow_key_is_one_process_of_a_known_image() {
     let conn = conn_to(443, 1111);
-    // Same image, different processes: the card shows one process, so
-    // each gets its own prompt.
+    // Same image, different processes: one prompt, but it shows one
+    // process, so an answer without a rule covers that one.
+    let (one, two) = (
+        test_process(1, "/usr/bin/curl"),
+        test_process(2, "/usr/bin/curl"),
+    );
+    assert_eq!(program(&conn, &one), program(&conn, &two));
     assert_ne!(
-        FlowKey::for_flow(&conn, &test_process(1, "/usr/bin/curl")),
-        FlowKey::for_flow(&conn, &test_process(2, "/usr/bin/curl"))
+        FlowKey::for_flow(&conn, &one),
+        FlowKey::for_flow(&conn, &two)
     );
     // A reused pid is another process.
     let reused = Process {
@@ -1489,31 +1456,29 @@ fn flow_key_is_one_process_of_a_known_image() {
         FlowKey::for_flow(&conn, &test_process(1, "/usr/bin/curl")),
         FlowKey::for_flow(&conn, &reused)
     );
-    // Without a start time the pid cannot be told from a reused one.
+    // Different apps: separate prompts.
+    assert_ne!(
+        program(&conn, &one),
+        program(&conn, &test_process(1, "/usr/bin/wget"))
+    );
+    // Without a start time the pid cannot be told from a reused one, and an
+    // unknown execution has no identity at all: the destination stands in for
+    // the program, and an answer covers one exact 5-tuple.
     let timeless = Process {
         started_at: None,
         ..test_process(1, "/usr/bin/curl")
     };
-    assert_ne!(
-        FlowKey::for_flow(&conn, &timeless),
-        FlowKey::for_flow(&conn, &timeless)
-    );
-    // Different apps: separate prompts.
-    assert_ne!(
-        FlowKey::for_flow(&conn, &test_process(1, "/usr/bin/curl")),
-        FlowKey::for_flow(&conn, &test_process(1, "/usr/bin/wget"))
-    );
-    // An unknown execution cannot share authorization, even at one PID.
-    assert_ne!(
-        FlowKey::for_flow(&conn, &Process::unknown(7)),
-        FlowKey::for_flow(&conn, &Process::unknown(7))
-    );
-    assert_ne!(
-        FlowKey::for_flow(&conn, &Process::unknown(7)),
-        FlowKey::for_flow(&conn, &Process::unknown(8))
-    );
+    for unknown in [timeless, Process::unknown(7)] {
+        let key = |conn: &Connection| FlowKey::for_flow(conn, &unknown);
+        assert_eq!(key(&conn), key(&conn_to(443, 1111)), "a retransmit");
+        assert_eq!(key(&conn).program, key(&conn_to(443, 2222)).program);
+        assert_ne!(key(&conn), key(&conn_to(443, 2222)));
+        assert_ne!(key(&conn).program, key(&conn_to(80, 1111)).program);
+    }
 }
 
+/// Without a digest, only a confirmed root-sealed path names an image that
+/// several processes can share. Anything else is grouped per process.
 #[test]
 fn digest_less_images_share_a_prompt_only_on_a_sealed_path() {
     let sealed = "/usr/bin/env";
@@ -1525,48 +1490,44 @@ fn digest_less_images_share_a_prompt_only_on_a_sealed_path() {
         sha256: None,
         ..test_process(pid, exe)
     };
-    // Over 64 MiB, so no digest: retransmits and parallel connections of
-    // one process still share.
     assert_eq!(
-        FlowKey::for_flow(&conn, &digest_less(1, sealed)),
-        FlowKey::for_flow(&conn_to(443, 2222), &digest_less(1, sealed))
-    );
-    // Not when the path is unconfirmed: another mount namespace may
-    // have a different file there.
-    let unconfirmed = Process {
-        exe_confirmed: false,
-        ..digest_less(1, sealed)
-    };
-    assert_ne!(
-        FlowKey::for_flow(&conn, &unconfirmed),
-        FlowKey::for_flow(&conn, &unconfirmed)
+        program(&conn, &digest_less(1, sealed)),
+        program(&conn, &digest_less(2, sealed))
     );
     let other_user = Process {
         uid: Some(1001),
         ..digest_less(1, sealed)
     };
     assert_ne!(
-        FlowKey::for_flow(&conn, &digest_less(1, sealed)),
-        FlowKey::for_flow(&conn, &other_user)
+        program(&conn, &digest_less(1, sealed)),
+        program(&conn, &other_user)
+    );
+    let per_process = |process: &dyn Fn(u32) -> Process| {
+        assert_eq!(
+            program(&conn, &process(1)),
+            program(&conn_to(80, 2222), &process(1))
+        );
+        assert_ne!(program(&conn, &process(1)), program(&conn, &process(2)));
+    };
+    // An unconfirmed path: another mount namespace may have a different file
+    // there. It must not pass for the sealed one either.
+    let unconfirmed = |pid| Process {
+        exe_confirmed: false,
+        ..digest_less(pid, sealed)
+    };
+    per_process(&unconfirmed);
+    assert_ne!(
+        program(&conn, &unconfirmed(1)),
+        program(&conn, &digest_less(1, sealed))
     );
     // Root-owned and read-only, but on a nosuid mount, the kind a user can
-    // make: the prompt binding refuses it, so the flow key does too.
-    let nosuid = "/proc/version";
-    if cfc_core::exe_path::is_root_sealed(std::path::Path::new(nosuid)).unwrap_or(false) {
-        assert_ne!(
-            FlowKey::for_flow(&conn, &digest_less(1, nosuid)),
-            FlowKey::for_flow(&conn, &digest_less(1, nosuid))
-        );
-    }
+    // make: the prompt binding refuses it, so the key does too.
+    per_process(&|pid| digest_less(pid, "/proc/version"));
     // A path its user can rewrite is no identity without the digest.
     let dir = tempfile::tempdir().unwrap();
     let tool = dir.path().join("tool");
     std::fs::write(&tool, b"user image").unwrap();
-    let tool = tool.to_str().unwrap();
-    assert_ne!(
-        FlowKey::for_flow(&conn, &digest_less(1, tool)),
-        FlowKey::for_flow(&conn, &digest_less(1, tool))
-    );
+    per_process(&|pid| digest_less(pid, tool.to_str().unwrap()));
 }
 
 // ---- Worker loop, driven through the PacketQueue seam ----
@@ -1698,6 +1659,24 @@ struct LoopHarness {
     observed_rx: broadcast::Receiver<ObservedConnection>,
     /// The event writer's end of the worker's [`EventSink`].
     events: mpsc::Receiver<crate::storage::EventRow>,
+    router: crate::prompts::PromptRouter,
+    /// What the worker reported to the blocked programs list.
+    blocked_rx: mpsc::Receiver<Refused>,
+}
+
+/// The user's own answer.
+fn user(action: Action) -> Verdict {
+    Verdict {
+        action,
+        source: VerdictSource::UserPrompt,
+    }
+}
+
+/// What the router would publish about a question now.
+fn asking(req: &PromptRequest) -> cfc_proto::v1::PromptEvent {
+    let mut event = Default::default();
+    req.waiting.publish_into(&mut event);
+    event
 }
 
 impl LoopHarness {
@@ -1708,7 +1687,13 @@ impl LoopHarness {
         let (observed_tx, observed_rx) = broadcast::channel(16);
         let stats = Stats::new();
         let (sink, events) = EventSink::channel(256);
+        let (blocked, blocked_rx) = BlockedSink::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let policy = Arc::new(parking_lot::RwLock::new(policy));
+        // Only its census is used: the tests play the router themselves, on
+        // the worker's own channel, so hanging up is theirs to do too.
+        let (unheard, _) = std::sync::mpsc::channel();
+        let router = crate::prompts::PromptRouter::new(policy.clone(), Stats::new(), unheard);
         let worker = Worker {
             queue: FakeQueue {
                 script: script.into(),
@@ -1716,10 +1701,7 @@ impl LoopHarness {
             },
             loopback_ifindex: 1,
             uid_reported: false,
-            engine: Engine::new(
-                RuleSet { rules },
-                Arc::new(parking_lot::RwLock::new(policy)),
-            ),
+            engine: Engine::new(RuleSet { rules }, policy),
             rejecter: Rejecter::open(),
             prompt_tx,
             verdict_rx,
@@ -1739,7 +1721,11 @@ impl LoopHarness {
                 tree_lookups: std::sync::atomic::AtomicUsize::new(0),
             }),
             waiters: HashMap::new(),
-            pending_flows: HashMap::new(),
+            pending_programs: HashMap::new(),
+            counted: process_resolve::TtlCache::new(COUNTED_TTL, COUNTED_CAP),
+            quiet: QuietTable::default(),
+            census: router.census(),
+            blocked,
             next_prompt_id: 1,
             verdict_channel_open: true,
             tuning: test_tuning(),
@@ -1758,7 +1744,47 @@ impl LoopHarness {
             prompt_rx,
             observed_rx,
             events,
+            router,
+            blocked_rx,
         }
+    }
+
+    /// Hands the worker one packet no rule decided.
+    fn park(&mut self, id: u32, conn: Connection, process: Process) {
+        let fallback = self.worker().engine.fallback_verdict();
+        self.worker()
+            .park_for_prompt(
+                FakeMsg::new(id, tcp_packet(443)),
+                conn,
+                process,
+                fallback,
+                None,
+            )
+            .unwrap();
+    }
+
+    /// Ends a prompt the way the router would.
+    fn end(&mut self, prompt_id: u64, outcome: PromptOutcome) {
+        self.worker().resolve_prompt(prompt_id, outcome).unwrap();
+    }
+
+    /// The only prompt the worker asked for since the last call.
+    fn only_prompt(&mut self) -> PromptRequest {
+        let req = self.prompt_rx.try_recv().expect("a prompt");
+        assert!(self.prompt_rx.try_recv().is_err(), "one prompt only");
+        req
+    }
+
+    /// No event row, no count, no live-feed entry.
+    fn assert_nothing_recorded(&mut self) {
+        assert!(self.audited().is_empty());
+        assert_eq!(self.stats.connections_total(), 0);
+        assert!(self.observed_rx.try_recv().is_err());
+    }
+
+    fn assert_nothing_waits(&mut self) {
+        assert!(self.worker().waiters.is_empty());
+        assert!(self.worker().pending_programs.is_empty());
     }
 
     fn with_event_queue_depth(mut self, depth: usize) -> Self {
@@ -1812,7 +1838,10 @@ impl LoopHarness {
         self.verdict_tx
             .as_ref()
             .expect("verdict channel dropped")
-            .send(PromptVerdict { prompt_id, verdict })
+            .send(RouterMessage::Outcome {
+                prompt_id,
+                outcome: PromptOutcome::ReleaseShown(verdict),
+            })
             .expect("worker still listening");
     }
 
@@ -1915,12 +1944,11 @@ fn prompt_refusals_and_unavailable_router_use_the_same_audit_gate() {
         .handle_message(FakeMsg::new(1, tcp_packet(443)))
         .unwrap();
     let prompt = h.prompt_rx.try_recv().unwrap();
-    h.worker()
-        .resolve_prompt(PromptVerdict {
-            prompt_id: prompt.prompt_id,
-            verdict: Verdict::from_policy(Action::Reject),
-        })
-        .unwrap();
+    h.end(
+        prompt.prompt_id,
+        PromptOutcome::TimedOut(Verdict::from_policy(Action::Reject)),
+    );
+    h.worker().quiet = QuietTable::default();
     h.prompt_rx.close();
     h.worker()
         .handle_message(FakeMsg::new(2, tcp_packet(80)))
@@ -1938,12 +1966,12 @@ fn prompt_refusals_and_unavailable_router_use_the_same_audit_gate() {
 #[test]
 fn a_rule_allow_added_while_parked_beats_the_fallback_but_not_the_user() {
     for (answer, expected) in [
-        (Verdict::from_policy(Action::Deny), NfqVerdict::Accept),
         (
-            Verdict {
-                action: Action::Deny,
-                source: VerdictSource::UserPrompt,
-            },
+            PromptOutcome::TimedOut(Verdict::from_policy(Action::Deny)),
+            NfqVerdict::Accept,
+        ),
+        (
+            PromptOutcome::ReleaseShown(user(Action::Deny)),
             NfqVerdict::Drop,
         ),
     ] {
@@ -1955,12 +1983,7 @@ fn a_rule_allow_added_while_parked_beats_the_fallback_but_not_the_user() {
         let rule = allow_port_rule(443);
         let id = rule.id;
         h.worker().engine.upsert_rule(rule);
-        h.worker()
-            .resolve_prompt(PromptVerdict {
-                prompt_id: prompt.prompt_id,
-                verdict: answer,
-            })
-            .unwrap();
+        h.end(prompt.prompt_id, answer);
         assert_eq!(h.verdicts(), vec![(1, expected)], "{answer:?}");
         // The rule is credited only when its answer was the one applied.
         let hits = h.worker().engine.snapshot().rules[0].hit_count;
@@ -2089,11 +2112,11 @@ fn resolve_prompt_applies_the_users_allow_to_an_undecided_flow() {
 fn an_undecided_prompt_past_the_cap_is_refused_and_keeps_its_rule() {
     let rule = exe_rule(Action::Deny, "/usr/bin/curl");
     let mut h = unattributed_harness(vec![rule.clone()], dp_deny());
-    // Unknown identities never share a prompt, so every packet parks its
-    // own until the cap for packets with no known owner.
+    // An unknown process is asked about per destination, so each of these
+    // parks its own prompt until the cap for flows with no known owner.
     for i in 0..MAX_PARKED_PROMPTS_PER_UID {
         h.worker()
-            .handle_message(FakeMsg::new(i as u32, tcp_packet(443)))
+            .handle_message(FakeMsg::new(i as u32, tcp_packet(1000 + i as u16)))
             .unwrap();
         while h.prompt_rx.try_recv().is_ok() {}
     }
@@ -2240,11 +2263,13 @@ fn loop_parks_a_prompt_and_releases_it_on_the_verdict() {
 }
 
 #[test]
-fn two_packets_of_one_flow_share_a_prompt_and_both_get_verdicted() {
+fn two_connections_of_one_flow_share_a_prompt_and_both_get_verdicted() {
+    let mut parallel = tcp_packet(443);
+    parallel[20..22].copy_from_slice(&6666u16.to_be_bytes());
     let mut h = LoopHarness::new(
         vec![
             Ok(FakeMsg::new(1, tcp_packet(443))),
-            Ok(FakeMsg::new(2, tcp_packet(443))),
+            Ok(FakeMsg::new(2, parallel)),
         ],
         vec![],
         dp_deny(),
@@ -2272,12 +2297,12 @@ fn two_packets_of_one_flow_share_a_prompt_and_both_get_verdicted() {
 }
 
 #[test]
-fn distinct_flows_get_distinct_prompts() {
+fn distinct_programs_get_distinct_prompts() {
+    // The same image run by two users is two programs.
+    let mut other_user = FakeMsg::new(2, tcp_packet(443));
+    other_user.uid = Some(1001);
     let mut h = LoopHarness::new(
-        vec![
-            Ok(FakeMsg::new(1, tcp_packet(443))),
-            Ok(FakeMsg::new(2, tcp_packet(8443))),
-        ],
+        vec![Ok(FakeMsg::new(1, tcp_packet(443))), Ok(other_user)],
         vec![],
         dp_deny(),
     );
@@ -2420,7 +2445,7 @@ fn idle_wait_consumes_a_verdict_from_the_channel() {
 
     assert_eq!(h.verdicts(), vec![(4, NfqVerdict::Accept)]);
     assert!(h.worker().waiters.is_empty());
-    assert!(h.worker().pending_flows.is_empty());
+    assert!(h.worker().pending_programs.is_empty());
 }
 
 #[test]
@@ -2516,15 +2541,15 @@ fn stop_flag_ends_the_loop_with_prompts_outstanding() {
 }
 
 #[test]
-fn stale_pending_flow_entry_reprompts_instead_of_panicking() {
-    // The waiters/pending_flows bijection is an invariant, not a
+fn stale_pending_program_entry_reprompts_instead_of_panicking() {
+    // The waiters/pending_programs bijection is an invariant, not a
     // guarantee: violating it used to `.expect()` and take the whole
     // datapath thread down with it.
     let mut h = LoopHarness::new(vec![], vec![], dp_deny());
     let conn = conn_to(443, 1111);
     let proc = test_process(4242, "/usr/bin/curl");
-    let flow = FlowKey::for_flow(&conn, &proc);
-    h.worker().pending_flows.insert(flow.clone(), 99);
+    let program = program(&conn, &proc);
+    h.worker().pending_programs.insert(program.clone(), 99);
 
     h.worker()
         .park_for_prompt(
@@ -2538,7 +2563,586 @@ fn stale_pending_flow_entry_reprompts_instead_of_panicking() {
 
     let req = h.prompt_rx.try_recv().expect("flow re-prompted");
     assert_eq!(req.prompt_id, 1);
-    assert_eq!(h.worker().pending_flows.get(&flow), Some(&1));
+    assert_eq!(h.worker().pending_programs.get(&program), Some(&1));
     assert_eq!(h.worker().waiters.len(), 1);
     assert!(h.verdicts().is_empty(), "the packet is parked, not dropped");
+}
+
+// ---- One question per program ----
+
+/// A connection to 1.2.0.`host`:443.
+fn conn_host(host: u8, src_port: u16) -> Connection {
+    let mut conn = conn_to(443, src_port);
+    conn.dst_ip = IpAddr::V4(Ipv4Addr::new(1, 2, 0, host));
+    conn
+}
+
+fn firefox() -> Process {
+    test_process(4242, "/usr/lib/firefox/firefox")
+}
+
+/// A known process whose image has no digest at a path its user can write.
+fn electron(pid: u32) -> Process {
+    Process {
+        sha256: None,
+        ..test_process(pid, "/home/u/apps/electron")
+    }
+}
+
+/// Firefox restoring a session: `n` destinations, packet ids 1 to `n`.
+/// Returns the one question they raise.
+fn restore_session(h: &mut LoopHarness, n: u8) -> PromptRequest {
+    for host in 1..=n {
+        h.park(host.into(), conn_host(host, 1111), firefox());
+    }
+    assert!(h.verdicts().is_empty(), "everything waits");
+    h.only_prompt()
+}
+
+#[test]
+fn fifty_destinations_are_one_question_and_a_rule_releases_them_all() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    let req = restore_session(&mut h, 50);
+    assert_eq!(asking(&req).waiting_connections, 50);
+
+    let rule = exe_rule(Action::Allow, "/usr/lib/firefox/firefox");
+    h.worker().engine.upsert_rule(rule.clone());
+    h.end(
+        req.prompt_id,
+        PromptOutcome::Rejudge {
+            shown: Some(user(Action::Allow)),
+        },
+    );
+    let expected: Vec<_> = (1..=50).map(|id| (id, NfqVerdict::Accept)).collect();
+    assert_eq!(h.verdicts(), expected);
+    assert_eq!(h.worker().engine.snapshot().rules[0].hit_count, 50);
+    h.assert_nothing_waits();
+}
+
+#[test]
+fn once_releases_the_shown_flow_and_asks_about_the_rest_as_one_question() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    let req = restore_session(&mut h, 50);
+    h.end(
+        req.prompt_id,
+        PromptOutcome::ReleaseShown(user(Action::Allow)),
+    );
+    assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Accept)]);
+    let next = h.only_prompt();
+    assert_ne!(next.prompt_id, req.prompt_id);
+    assert_eq!(next.connection.dst_ip, conn_host(2, 0).dst_ip);
+    assert_eq!(asking(&next).waiting_connections, 49);
+}
+
+/// Answering one connection at a time ends: every question loses the flow it
+/// showed, and every packet gets exactly one verdict.
+#[test]
+fn asking_again_ends() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    let mut req = restore_session(&mut h, 20);
+    for left in (0..20).rev() {
+        h.end(
+            req.prompt_id,
+            PromptOutcome::ReleaseShown(user(Action::Deny)),
+        );
+        if left > 0 {
+            req = h.only_prompt();
+        }
+    }
+    let expected: Vec<_> = (1..=20).map(|id| (id, NfqVerdict::Drop)).collect();
+    assert_eq!(h.verdicts(), expected);
+    assert!(h.prompt_rx.try_recv().is_err());
+    h.assert_nothing_waits();
+}
+
+/// What a rule does not decide is asked about, not covered by the answer that
+/// made the rule.
+#[test]
+fn a_narrow_rule_leaves_the_rest_a_question() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    let req = restore_session(&mut h, 3);
+    let mut rule = exe_rule(Action::Allow, "/usr/lib/firefox/firefox");
+    rule.scope.dst_net = Some("1.2.0.2/32".parse().unwrap());
+    h.worker().engine.upsert_rule(rule);
+    h.end(
+        req.prompt_id,
+        PromptOutcome::Rejudge {
+            shown: Some(user(Action::Allow)),
+        },
+    );
+    assert_eq!(
+        h.verdicts(),
+        vec![(1, NfqVerdict::Accept), (2, NfqVerdict::Accept)],
+        "the shown one by the answer, the second by the rule"
+    );
+    let rest = h.only_prompt();
+    assert_eq!(rest.connection.dst_ip, conn_host(3, 0).dst_ip);
+}
+
+/// While a password dialog is up, the shown flow has its answer, the others
+/// keep waiting, and new ones join the same question.
+#[test]
+fn an_answer_waiting_on_a_password_keeps_the_question() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    let req = restore_session(&mut h, 2);
+    h.end(
+        req.prompt_id,
+        PromptOutcome::AnswerShown(user(Action::Allow)),
+    );
+    assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Accept)]);
+    h.park(3, conn_host(3, 1111), firefox());
+    assert!(h.prompt_rx.try_recv().is_err(), "no second question");
+
+    // Refused: the others are asked about, without the answered one.
+    h.end(req.prompt_id, PromptOutcome::Rejudge { shown: None });
+    assert_eq!(h.verdicts().len(), 1);
+    let next = h.only_prompt();
+    assert_eq!(asking(&next).waiting_connections, 2);
+
+    // A question can hold nothing at that point.
+    h.end(
+        next.prompt_id,
+        PromptOutcome::RefuseAll {
+            verdict: user(Action::Deny),
+            quiet: false,
+        },
+    );
+    h.park(4, conn_host(4, 1111), firefox());
+    let lone = h.only_prompt();
+    h.end(
+        lone.prompt_id,
+        PromptOutcome::AnswerShown(user(Action::Allow)),
+    );
+    assert_eq!(h.worker().waiters.len(), 1);
+    h.end(lone.prompt_id, PromptOutcome::Rejudge { shown: None });
+    assert!(h.prompt_rx.try_recv().is_err());
+    h.assert_nothing_waits();
+}
+
+/// Electron and Chromium outside a root-owned path have no digest. Every
+/// packet used to open a prompt of its own, retransmits included.
+#[test]
+fn a_digest_less_process_asks_once_and_can_be_quiet() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    for host in 1..=30 {
+        for id in [u32::from(host), 100 + u32::from(host)] {
+            h.park(id, conn_host(host, 1111), electron(1));
+        }
+    }
+    let req = h.only_prompt();
+    assert_eq!(asking(&req).waiting_connections, 30);
+    h.assert_nothing_recorded();
+    h.end(
+        req.prompt_id,
+        PromptOutcome::RefuseAll {
+            verdict: user(Action::Deny),
+            quiet: true,
+        },
+    );
+    h.park(200, conn_host(99, 1), electron(1));
+    assert_eq!(h.verdicts().last(), Some(&(200, NfqVerdict::Drop)));
+    assert!(h.prompt_rx.try_recv().is_err(), "quiet");
+    // It is the process that is quiet, not the path it reports: another
+    // process, or the same path once it has an identity, is asked about.
+    h.park(201, conn_host(99, 1), electron(2));
+    let identified = Process {
+        sha256: Some("cc".repeat(32)),
+        ..electron(1)
+    };
+    h.park(202, conn_host(99, 1), identified);
+    assert_eq!(h.worker().waiters.len(), 2);
+}
+
+#[test]
+fn an_unknown_process_asks_per_destination_and_one_answer_frees_one_5_tuple() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    let unknown = || Process {
+        uid: Some(1000),
+        ..Process::unknown(0)
+    };
+    h.park(1, conn_host(1, 1111), unknown());
+    h.park(2, conn_host(1, 1111), unknown()); // retransmit
+    h.park(3, conn_host(1, 2222), unknown());
+    let first = h.only_prompt();
+    h.park(4, conn_host(2, 1111), unknown());
+    let elsewhere = h.only_prompt();
+
+    h.end(
+        first.prompt_id,
+        PromptOutcome::ReleaseShown(user(Action::Allow)),
+    );
+    assert_eq!(
+        h.verdicts(),
+        vec![(2, NfqVerdict::Drop), (1, NfqVerdict::Accept)]
+    );
+    let next = h.only_prompt();
+    assert_eq!(next.connection.src_port, 2222);
+    // Refused for now, per destination, and not listed: nothing names it.
+    for prompt_id in [next.prompt_id, elsewhere.prompt_id] {
+        h.end(
+            prompt_id,
+            PromptOutcome::RefuseAll {
+                verdict: user(Action::Deny),
+                quiet: true,
+            },
+        );
+    }
+    h.park(5, conn_host(1, 3333), unknown());
+    assert!(h.prompt_rx.try_recv().is_err());
+    h.park(6, conn_host(3, 3333), unknown());
+    assert!(h.prompt_rx.try_recv().is_ok());
+    assert!(h.blocked_rx.try_recv().is_err());
+}
+
+/// The held packet is what the answer releases; its copies are dropped
+/// without looking like blocked connections. UDP packets of one socket are
+/// not copies of each other, so two are held.
+#[test]
+fn a_retransmit_of_a_waiting_connection_is_dropped_unrecorded() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_allow());
+    for id in 1..=3 {
+        h.park(id, conn_host(1, 1111), firefox());
+    }
+    let mut udp = conn_host(2, 1111);
+    udp.protocol = Protocol::Udp;
+    for id in 11..=14 {
+        h.park(id, udp.clone(), firefox());
+    }
+    let dropped: Vec<_> = [2, 3, 13, 14]
+        .into_iter()
+        .map(|id| (id, NfqVerdict::Drop))
+        .collect();
+    assert_eq!(h.verdicts(), dropped);
+    h.assert_nothing_recorded();
+    let req = h.only_prompt();
+    assert_eq!(asking(&req).waiting_connections, 2);
+}
+
+/// Past a uid's packets, and past everyone's, a new connection is refused:
+/// counted on its prompt if it has one, recorded if it could open none.
+#[test]
+fn parked_packets_are_capped_per_uid_and_in_total() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_allow());
+    let per_uid = MAX_PARKED_PACKETS_PER_UID / MAX_CONNECTIONS_PER_PROMPT;
+    let uids = (MAX_PARKED_PACKETS / MAX_PARKED_PACKETS_PER_UID) as u32;
+    let tool = |uid, name: usize| Process {
+        uid: Some(uid),
+        ..test_process(1, &format!("/usr/bin/tool{name}"))
+    };
+    let mut id = 0;
+    for uid in 1..=uids {
+        for name in 0..per_uid {
+            for port in 0..MAX_CONNECTIONS_PER_PROMPT as u16 {
+                // One short of the share.
+                if (name, port) == (0, 0) {
+                    continue;
+                }
+                id += 1;
+                h.park(id, conn_host(1, 1000 + port), tool(uid, name));
+            }
+        }
+        id += 1;
+        h.park(id, conn_host(1, 1), tool(uid, 100));
+        while h.prompt_rx.try_recv().is_ok() {}
+        assert!(h.verdicts().is_empty(), "uid {uid} has room for one more");
+        // The share is full, though that program holds one connection only:
+        // a second one of it, then a program with no prompt yet.
+        id += 1;
+        h.park(id, conn_host(1, 2), tool(uid, 100));
+        assert_eq!(h.verdicts(), vec![(id, NfqVerdict::Drop)]);
+        h.assert_nothing_recorded();
+        h.log.lock().unwrap().verdicts.clear();
+        id += 1;
+        h.park(id, conn_host(1, 1), tool(uid, 9999));
+        assert_eq!(h.verdicts(), vec![(id, NfqVerdict::Drop)]);
+        assert_eq!(h.audited().len(), 1, "recorded: nothing on screen says so");
+        h.log.lock().unwrap().verdicts.clear();
+        while h.observed_rx.try_recv().is_ok() {}
+        // A fresh count, for `assert_nothing_recorded` on the next uid.
+        h.stats = Stats::new();
+        h.worker().stats = h.stats.clone();
+        let parked: usize = h.worker().waiters.values().map(|p| p.packets.len()).sum();
+        assert_eq!(parked, uid as usize * MAX_PARKED_PACKETS_PER_UID);
+    }
+    // The total is reached: a user with nothing parked is refused too.
+    h.park(id + 1, conn_host(1, 1), tool(77, 1));
+    assert_eq!(h.verdicts(), vec![(id + 1, NfqVerdict::Drop)]);
+}
+
+// ---- Quiet periods ----
+
+/// Asks about Firefox and lets nobody answer.
+fn miss_a_question(h: &mut LoopHarness, id: u32) {
+    h.park(id, conn_host(1, 1), firefox());
+    let req = h.only_prompt();
+    h.end(
+        req.prompt_id,
+        PromptOutcome::TimedOut(Verdict::from_policy(Action::Deny)),
+    );
+}
+
+fn quiet_left_secs(h: &mut LoopHarness) -> Option<i64> {
+    let key = program(&conn_host(1, 1), &firefox());
+    let quiet = h.worker().quiet.active(&key, Instant::now(), unix_ms())?;
+    // Rounded up: the test itself takes a few milliseconds.
+    Some((quiet.until_unix_ms - unix_ms() + 999) / 1000)
+}
+
+#[test]
+fn a_quiet_program_is_refused_and_recorded_without_a_question() {
+    for (action, source) in [(Action::Deny, "user"), (Action::Reject, "user")] {
+        let mut h = LoopHarness::new(vec![], vec![], dp_allow());
+        let req = restore_session(&mut h, 3);
+        h.end(
+            req.prompt_id,
+            PromptOutcome::RefuseAll {
+                verdict: user(action),
+                quiet: true,
+            },
+        );
+        assert_eq!(h.verdicts().len(), 3, "everything that waited is refused");
+        assert_eq!(quiet_left_secs(&mut h), Some(600));
+        h.audited();
+        h.park(9, conn_host(9, 1), firefox());
+        assert_eq!(h.verdicts().last(), Some(&(9, NfqVerdict::Drop)));
+        assert!(h.prompt_rx.try_recv().is_err());
+        let rows = h.audited();
+        assert_eq!(rows.len(), 1, "a normal refusal");
+        assert_eq!(rows[0].source, source);
+        assert_eq!(h.stats.connections_denied(), 4);
+    }
+}
+
+#[test]
+fn a_missed_question_is_quiet_for_a_minute_then_for_the_full_time() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    miss_a_question(&mut h, 1);
+    assert_eq!(quiet_left_secs(&mut h), Some(60));
+    h.audited();
+    h.park(2, conn_host(2, 1), firefox());
+    assert_eq!(h.audited()[0].source, "default");
+    h.worker().quiet.expire_all();
+    miss_a_question(&mut h, 3);
+    assert_eq!(quiet_left_secs(&mut h), Some(600));
+
+    // An answer resets the count.
+    h.worker().quiet.expire_all();
+    h.park(4, conn_host(1, 1), firefox());
+    let req = h.only_prompt();
+    h.end(
+        req.prompt_id,
+        PromptOutcome::ReleaseShown(user(Action::Deny)),
+    );
+    miss_a_question(&mut h, 5);
+    assert_eq!(quiet_left_secs(&mut h), Some(60));
+}
+
+/// The engine decides first: a quiet period only stands where a question
+/// would have been asked.
+#[test]
+fn a_rule_decides_a_quiet_program_both_ways() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    h.worker()
+        .handle_message(FakeMsg::new(1, tcp_packet(443)))
+        .unwrap();
+    let req = h.only_prompt();
+    h.end(
+        req.prompt_id,
+        PromptOutcome::RefuseAll {
+            verdict: user(Action::Deny),
+            quiet: true,
+        },
+    );
+    h.worker().engine.upsert_rule(allow_port_rule(443));
+    h.worker()
+        .handle_message(FakeMsg::new(2, tcp_packet(443)))
+        .unwrap();
+    assert_eq!(h.verdicts().last(), Some(&(2, NfqVerdict::Accept)));
+    h.worker()
+        .handle_message(FakeMsg::new(3, tcp_packet(80)))
+        .unwrap();
+    assert_eq!(h.verdicts().last(), Some(&(3, NfqVerdict::Drop)));
+    assert!(h.prompt_rx.try_recv().is_err());
+}
+
+/// Nobody was asked, or `timeout_action` lets unanswered questions through:
+/// neither says that the user is tired of this program.
+#[test]
+fn no_ui_and_an_allowing_timeout_start_no_quiet_period() {
+    for (outcome, expected) in [
+        (
+            PromptOutcome::NoUi(Verdict::from_policy(Action::Deny)),
+            NfqVerdict::Drop,
+        ),
+        (
+            PromptOutcome::TimedOut(Verdict::from_policy(Action::Allow)),
+            NfqVerdict::Accept,
+        ),
+    ] {
+        let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+        let req = restore_session(&mut h, 2);
+        h.end(req.prompt_id, outcome);
+        assert_eq!(h.verdicts(), vec![(1, expected), (2, expected)]);
+        assert_eq!(h.worker().quiet.len(), 0);
+        h.park(3, conn_host(3, 1), firefox());
+        assert!(h.prompt_rx.try_recv().is_ok(), "asked again");
+    }
+}
+
+#[test]
+fn a_late_answer_lifts_the_quiet_period_and_releases_nothing() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    miss_a_question(&mut h, 1);
+    let lift = RouterMessage::LiftQuiet(program(&conn_host(1, 1), &firefox()));
+    h.verdict_tx.as_ref().unwrap().send(lift).unwrap();
+    h.worker().drain_verdicts().unwrap();
+    assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Drop)]);
+    h.park(2, conn_host(1, 1), firefox());
+    assert!(h.prompt_rx.try_recv().is_ok(), "asked again");
+    assert_eq!(h.verdicts().len(), 1, "and it waits");
+}
+
+/// `cfc prompts --auto-allow` is not tired of questions. A quiet period for
+/// one of its user's programs would hang the install it is there to answer.
+#[test]
+fn an_unattended_subscriber_is_asked_despite_a_quiet_period() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    miss_a_question(&mut h, 1);
+    let router = h.router.clone();
+    let read_only = router.subscribe_as(1000, false, true);
+    let stranger = router.subscribe_as(1001, true, true);
+    let attended = router.subscribe_as(1000, true, false);
+    h.park(2, conn_host(2, 1), firefox());
+    assert!(
+        h.prompt_rx.try_recv().is_err(),
+        "none of these answer for it"
+    );
+    drop((read_only, stranger, attended));
+    let unattended = router.subscribe_as(0, true, true);
+    h.park(3, conn_host(3, 1), firefox());
+    let req = h.only_prompt();
+    h.end(
+        req.prompt_id,
+        PromptOutcome::ReleaseShown(user(Action::Allow)),
+    );
+    drop(unattended);
+    assert_eq!(h.verdicts().last(), Some(&(3, NfqVerdict::Accept)));
+}
+
+#[test]
+fn quiet_secs_zero_switches_quiet_periods_off() {
+    let mut policy = dp_deny();
+    policy.quiet_secs = 0;
+    let mut h = LoopHarness::new(vec![], vec![], policy);
+    miss_a_question(&mut h, 1);
+    miss_a_question(&mut h, 2);
+    assert_eq!(h.worker().quiet.len(), 0);
+}
+
+/// "Block for now", and the end of an answer that never finished, refuse
+/// everything no rule allows. Nothing sent this way can open a connection.
+#[test]
+fn refusing_all_never_allows_what_no_rule_allows() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_allow());
+    let req = restore_session(&mut h, 3);
+    let mut rule = exe_rule(Action::Allow, "/usr/lib/firefox/firefox");
+    rule.scope.dst_net = Some("1.2.0.2/31".parse().unwrap());
+    h.worker().engine.upsert_rule(rule);
+    h.end(
+        req.prompt_id,
+        PromptOutcome::RefuseAll {
+            verdict: Verdict::default_allow(),
+            quiet: true,
+        },
+    );
+    assert_eq!(
+        h.verdicts(),
+        vec![
+            (1, NfqVerdict::Drop),
+            (2, NfqVerdict::Accept),
+            (3, NfqVerdict::Accept)
+        ]
+    );
+    h.assert_nothing_waits();
+}
+
+/// The user refuses the flow on screen while a rule that allows it arrives
+/// from another window: their answer stands for that flow.
+#[test]
+fn a_users_refusal_of_the_shown_flow_beats_a_new_allow_rule() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    let req = restore_session(&mut h, 2);
+    let rule = exe_rule(Action::Allow, "/usr/lib/firefox/firefox");
+    h.worker().engine.upsert_rule(rule);
+    h.end(
+        req.prompt_id,
+        PromptOutcome::RefuseAll {
+            verdict: user(Action::Deny),
+            quiet: true,
+        },
+    );
+    assert_eq!(
+        h.verdicts(),
+        vec![(1, NfqVerdict::Drop), (2, NfqVerdict::Accept)]
+    );
+}
+
+#[test]
+fn a_router_that_goes_away_leaves_nothing_waiting() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    restore_session(&mut h, 5);
+    for pid in 1..=3 {
+        h.park(10 + pid, conn_host(1, 1), electron(pid));
+    }
+    h.worker().close_verdict_channel().unwrap();
+    assert_eq!(h.verdicts().len(), 8);
+    assert!(h.verdicts().iter().all(|(_, v)| *v == NfqVerdict::Drop));
+    h.assert_nothing_waits();
+}
+
+/// One report per question, whatever waited behind it, then one per refused
+/// packet while the program is quiet.
+#[test]
+fn refusals_no_rule_decided_are_reported_for_the_blocked_list() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    let list = crate::blocked::BlockedPrograms::default();
+    let engine = h.worker().engine.clone();
+    let file = |h: &mut LoopHarness| {
+        let mut reports = 0;
+        while let Ok(refused) = h.blocked_rx.try_recv() {
+            list.file(refused);
+            reports += 1;
+        }
+        let mut seen = list.list(crate::blocked::Viewer::All, &engine);
+        (reports, seen.pop())
+    };
+    let req = restore_session(&mut h, 7);
+    h.end(
+        req.prompt_id,
+        PromptOutcome::NoUi(Verdict::from_policy(Action::Deny)),
+    );
+    let (reports, entry) = file(&mut h);
+    let entry = entry.unwrap();
+    assert_eq!((reports, entry.refused), (1, 7));
+    assert_eq!(entry.reason(), BlockedReason::NoUi);
+    assert_eq!(entry.quiet_until_unix_ms, 0);
+    assert_eq!(entry.targets[0].ip, "1.2.0.7");
+
+    miss_a_question(&mut h, 20);
+    h.park(21, conn_host(2, 1), firefox());
+    let (reports, entry) = file(&mut h);
+    let entry = entry.unwrap();
+    assert_eq!((reports, entry.refused), (2, 9));
+    assert_eq!(entry.reason(), BlockedReason::Unanswered);
+    assert!(entry.quiet_until_unix_ms > unix_ms());
+
+    // An answer, or a rule, is not the list's business.
+    h.worker().quiet = QuietTable::default();
+    h.park(22, conn_host(3, 1), firefox());
+    let req = h.only_prompt();
+    h.end(
+        req.prompt_id,
+        PromptOutcome::ReleaseShown(user(Action::Deny)),
+    );
+    assert_eq!(file(&mut h).0, 0);
 }

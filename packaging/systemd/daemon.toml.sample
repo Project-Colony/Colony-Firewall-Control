@@ -2,8 +2,8 @@
 #
 # RELOADING
 # ---------
-# `profile`, everything under [default_policy], and [provenance] are re-read
-# on SIGHUP:
+# `profile`, everything under [default_policy], [prompts] and [provenance]
+# are re-read on SIGHUP:
 #
 #     sudo systemctl kill -s HUP colony-firewalld
 #
@@ -89,6 +89,28 @@ profile = "balanced"
 # # Deny tells a scanner less. The profiles differ here: "relaxed" uses
 # # Reject, "balanced" and "strict" use Deny.
 # inbound_action = "Deny"
+
+# Reloads on SIGHUP. A quiet period that already runs keeps its end, except
+# that setting 0 stops them all.
+[prompts]
+# A prompt stands for a program, not for a destination: connections the
+# program opens while its prompt waits are held behind it, up to 64 at a time.
+#
+# How long, in seconds, a program is refused without a new prompt after you
+# chose "Block for now". Refusals in that time are logged like any other, and
+# the program is listed under blocked programs (`ListBlockedPrograms`), where
+# it can be allowed or blocked for good. A rule about the program always comes
+# first, so a quiet period can only keep closed what no rule opens.
+#
+# A prompt nobody answered makes the program quiet too: for 60 seconds the
+# first time (less if this value is lower), for the whole period when its next
+# prompt goes unanswered as well. Any answer starts the count again. With
+# timeout_action = "Allow" there is nothing to keep quiet, so no period starts.
+#
+# At most 86400 (one day); a higher value is cut to that with a warning. 0
+# switches quiet periods off: the program is asked about at its next
+# connection. They are kept in memory and end when the daemon restarts.
+quiet_secs = 600
 
 # Needs a restart (the queue is bound once, at startup).
 [nfqueue]
@@ -282,9 +304,10 @@ reverse_lookups = false
 #      chmods it 0660, so the kernel refuses connect(2) to anyone outside
 #      the group. Membership is what lets a process connect at all.
 #   2. Peer identity. Every connection carries SO_PEERCRED. Read-only RPCs
-#      (ListRules, GetStatus, ListEvents, StreamConnections, StreamPrompts)
-#      are open to any peer that got through layer 1. Changes (SubmitVerdict,
-#      UpsertRule, DeleteRule, SetPaused, ApplyRules) are accepted only from:
+#      (ListRules, GetStatus, ListEvents, ListBlockedPrograms,
+#      StreamConnections, StreamPrompts) are open to any peer that got through
+#      layer 1. Changes (SubmitVerdict, UpsertRule, DeleteRule, SetPaused,
+#      ApplyRules, DecideBlockedProgram) are accepted only from:
 #        - root (sudo cfc ...);
 #        - the installed Colony Firewall app and tray (official_clients
 #          below), run by a member of the group: the daemon checks that the

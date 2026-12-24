@@ -2,34 +2,49 @@
 //!
 //! Bridges the sync NFQUEUE worker (which produces `PromptRequest`s through
 //! a bounded tokio mpsc) with async UI subscribers (which receive
-//! `PromptEvent`s via a broadcast channel). Responses travel back to the
-//! worker over the std-mpsc verdict channel as `PromptVerdict`s.
+//! `PromptEvent`s via a broadcast channel). Outcomes travel back to the
+//! worker over the std-mpsc channel as [`RouterMessage`]s.
 //!
-//! Exactly-once resolution: for every prompt, precisely one of {user
-//! answer, timeout sweeper, no-UI fast path, vanished-subscriber reclaim}
-//! sends the `PromptVerdict`. The `pending` map is the arbiter - whichever
-//! path removes the id first wins, the loser is ignored.
+//! # Exactly-once resolution
+//!
+//! A question is open, then being answered, then gone. The `pending` map is
+//! the arbiter: the timeout sweeper takes only an open question, and
+//! [`PromptRouter::claim`] moves one from open to being answered, after which
+//! nobody else can answer it and it cannot time out. The holder of the
+//! [`Claim`] stores the rule first and releases the packets second. A claim
+//! dropped without an outcome (a panic, an aborted task) refuses everything
+//! that waits.
+//!
+//! # Updates
+//!
+//! One prompt stands for a program, and connections keep joining it. The
+//! worker notes them in [`Waiting`]; one task per question publishes the new
+//! numbers at most once per [`UPDATE_EVERY`], and [`RouterInner::close`]
+//! publishes the end. Every event about a question is sent under the
+//! `pending` lock, so a subscriber sees them in order.
 //!
 //! # Uid-scoped delivery
 //!
 //! The transport is still a single broadcast, but a prompt is *addressed*:
 //! [`should_deliver`] decides, per subscriber, whether it may see a given
 //! prompt. `ipc.rs` applies it when handing events to a client stream; the
-//! router applies the very same predicate over its census of live
-//! subscriber uids ([`RouterInner::has_audience`]) so the "nobody is
-//! listening, answer with `no_ui_action` now" fast path stays truthful. One
-//! predicate, two call sites: they cannot drift into a state where a prompt
-//! is broadcast that no stream will ever deliver.
+//! router applies the very same predicate over its [`Census`] of live
+//! subscriber uids so the "nobody is listening, answer with `no_ui_action`
+//! now" fast path stays truthful. One predicate, two call sites: they cannot
+//! drift into a state where a prompt is broadcast that no stream will ever
+//! deliver.
 
+use crate::blocked::{self, BlockedPrograms, BlockedSink};
 use crate::config::DefaultPolicy;
 use crate::convert;
 use crate::decision::SharedPolicy;
-use crate::nfqueue::{PromptRequest, PromptVerdict, VerdictTx};
+use crate::nfqueue::VerdictTx;
+use crate::question::{ProgramKey, PromptOutcome, PromptRequest, RouterMessage, Waiting};
 use crate::stats::Stats;
-use cfc_core::Verdict;
+use cfc_core::{Action, Verdict};
 use cfc_proto::v1 as pb;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
@@ -97,49 +112,72 @@ pub struct PromptBinding {
     pub sha256: Option<String>,
 }
 
+impl PromptBinding {
+    /// No rule can name the program: no path, or one a rule cannot carry (the
+    /// wire holds UTF-8 only, and `reject_unmatchable_exe` has the rest).
+    pub fn cannot_block(&self) -> bool {
+        let nameable = self.exe.as_ref().is_some_and(|exe| {
+            let scope = cfc_core::RuleScope {
+                exe_path: Some(exe.clone()),
+                ..cfc_core::RuleScope::any()
+            };
+            exe.to_str().is_some() && scope.reject_unmatchable_exe().is_ok()
+        });
+        !nameable
+    }
+
+    /// No standing Allow can be stored for the program: it cannot be named,
+    /// or it needs a digest that is missing.
+    pub fn cannot_allow(&self) -> bool {
+        self.cannot_block() || (self.hash_expected && self.sha256.is_none())
+    }
+}
+
 /// Slots in the prompt broadcast: the worker's cap on parked prompts
 /// (`nfqueue::MAX_PARKED_PROMPTS`), so a burst the worker accepts fits.
 const FEED_CAPACITY: usize = 512;
 
-/// A prompt waiting for its answer: what the persist path needs, and the
-/// event as it was broadcast, so a UI that subscribes later (or fell behind
-/// the broadcast) can still be shown it with its original deadline.
-struct Pending {
-    binding: PromptBinding,
-    event: pb::PromptEvent,
+/// The least time between two events about one question that is still open.
+/// A browser opening fifty connections is one update, not fifty.
+const UPDATE_EVERY: Duration = Duration::from_secs(1);
+
+/// Prompt ids remembered after a timeout, for an answer that comes too late.
+/// See [`PromptRouter::late_answer`].
+const TIMED_OUT_KEPT: usize = 512;
+
+/// Who is listening for prompts and may answer them (root, or the official
+/// app and tray): peer uid -> its open streams. Read-only watchers are not
+/// counted. Maintained by [`PromptSubscription`], which registers on creation
+/// and deregisters on drop. The stream task in the `ipc` module drops its
+/// subscription as soon as its client hangs up. Shared with the packet
+/// worker, which holds the lock only for a lookup.
+#[derive(Debug, Default)]
+pub struct Census {
+    by_uid: Mutex<HashMap<u32, Streams>>,
 }
 
-struct RouterInner {
-    /// Prompts broadcast to the UI and not yet resolved, with what was known
-    /// about each at prompt time. Present means "unresolved"; the first
-    /// resolution path to remove an id sends the verdict.
-    pending: Mutex<HashMap<u64, Pending>>,
-    broadcast_tx: broadcast::Sender<pb::PromptEvent>,
-    /// Census of live *answering* `StreamPrompts` subscribers (root, or the
-    /// official app and tray): peer uid -> how many streams that uid has
-    /// open. Read-only watchers are not counted. Maintained by [`PromptSubscription`],
-    /// which registers on creation and deregisters on drop. The stream task
-    /// in the `ipc` module drops its subscription as soon as its client hangs
-    /// up.
-    subscribers: Mutex<HashMap<u32, usize>>,
-    default_policy: SharedPolicy,
-    stats: Stats,
-    /// Response path back to the NFQUEUE worker thread. std mpsc is
-    /// unbounded, so sending from async context never blocks.
-    verdict_tx: VerdictTx,
+#[derive(Debug, Default, Clone, Copy)]
+struct Streams {
+    open: usize,
+    /// How many of them said that no person is watching.
+    unattended: usize,
 }
 
-impl RouterInner {
-    fn register(&self, uid: u32) {
-        *self.subscribers.lock().entry(uid).or_insert(0) += 1;
+impl Census {
+    fn register(&self, uid: u32, unattended: bool) {
+        let mut by_uid = self.by_uid.lock();
+        let streams = by_uid.entry(uid).or_default();
+        streams.open += 1;
+        streams.unattended += usize::from(unattended);
     }
 
-    fn unregister(&self, uid: u32) {
-        let mut g = self.subscribers.lock();
-        if let Some(n) = g.get_mut(&uid) {
-            *n -= 1;
-            if *n == 0 {
-                g.remove(&uid);
+    fn unregister(&self, uid: u32, unattended: bool) {
+        let mut by_uid = self.by_uid.lock();
+        if let Some(streams) = by_uid.get_mut(&uid) {
+            streams.open -= 1;
+            streams.unattended -= usize::from(unattended);
+            if streams.open == 0 {
+                by_uid.remove(&uid);
             }
         }
     }
@@ -148,13 +186,70 @@ impl RouterInner {
     /// prompt about a process owned by `process_uid`. Same predicate as the
     /// per-stream filter, so "the router broadcast it" and "some stream
     /// will deliver it" mean the same thing.
-    fn has_audience(&self, process_uid: Option<u32>) -> bool {
-        self.subscribers
+    pub fn has_audience(&self, process_uid: Option<u32>) -> bool {
+        self.by_uid
             .lock()
             .keys()
             .any(|&uid| should_deliver(process_uid, uid))
     }
 
+    /// True when a program rather than a person would answer such a prompt.
+    /// It is not tired of questions, so quiet periods do not apply.
+    pub fn is_unattended(&self, process_uid: Option<u32>) -> bool {
+        self.by_uid
+            .lock()
+            .iter()
+            .any(|(&uid, streams)| streams.unattended > 0 && should_deliver(process_uid, uid))
+    }
+}
+
+/// One event of the prompt feed, with the owner of the process it is about.
+/// A `RESOLVED` event names no process, and must still reach only the
+/// sessions that were shown the question.
+#[derive(Debug, Clone)]
+pub struct FeedEvent {
+    pub owner: Option<u32>,
+    pub event: pb::PromptEvent,
+}
+
+/// A question that is not over: what the persist path needs, and the event
+/// as last published, so a UI that subscribes later (or fell behind the
+/// broadcast) can still be shown it with its original deadline.
+struct Pending {
+    binding: PromptBinding,
+    program: ProgramKey,
+    waiting: Arc<Waiting>,
+    /// State OPEN, with the latest numbers and revision.
+    event: pb::PromptEvent,
+    /// Claimed: nobody else can answer it, and it cannot time out.
+    answering: bool,
+}
+
+impl Pending {
+    fn feed(&self, event: pb::PromptEvent) -> FeedEvent {
+        FeedEvent {
+            owner: self.program.uid,
+            event,
+        }
+    }
+}
+
+struct RouterInner {
+    /// Questions broadcast to the UI and not yet over. See the module docs.
+    pending: Mutex<HashMap<u64, Pending>>,
+    /// The last [`TIMED_OUT_KEPT`] prompts that timed out, oldest first.
+    timed_out: Mutex<VecDeque<(u64, ProgramKey)>>,
+    broadcast_tx: broadcast::Sender<FeedEvent>,
+    census: Arc<Census>,
+    blocked: Arc<BlockedPrograms>,
+    default_policy: SharedPolicy,
+    stats: Stats,
+    /// Response path back to the NFQUEUE worker thread. std mpsc is
+    /// unbounded, so sending from async context never blocks.
+    verdict_tx: VerdictTx,
+}
+
+impl RouterInner {
     /// Copies the current shared policy. SIGHUP swaps it at runtime, so
     /// each read observes the latest reload.
     fn policy(&self) -> DefaultPolicy {
@@ -166,6 +261,96 @@ impl RouterInner {
     fn no_ui_verdict(&self) -> Verdict {
         Verdict::from_policy(self.policy().no_ui_action)
     }
+
+    fn tell_worker(&self, prompt_id: u64, outcome: PromptOutcome) {
+        let _ = self
+            .verdict_tx
+            .send(RouterMessage::Outcome { prompt_id, outcome });
+    }
+
+    /// Ends a question for the clients. The packets are the caller's part.
+    fn close(&self, pending: &mut HashMap<u64, Pending>, prompt_id: u64) -> Option<Pending> {
+        let gone = pending.remove(&prompt_id)?;
+        self.stats.prompts_dec();
+        let _ = self
+            .broadcast_tx
+            .send(gone.feed(resolved_event(prompt_id, gone.event.revision + 1)));
+        gone.waiting.wake();
+        Some(gone)
+    }
+
+    /// Applies `timeout_action` to a question nobody answered. One being
+    /// answered is left to its [`Claim`].
+    fn time_out(&self, prompt_id: u64) {
+        let mut pending = self.pending.lock();
+        if pending.get(&prompt_id).is_none_or(|p| p.answering) {
+            return;
+        }
+        debug!(prompt_id, "prompt timed out");
+        self.tell_worker(
+            prompt_id,
+            PromptOutcome::TimedOut(Verdict::from_policy(self.policy().timeout_action)),
+        );
+        if let Some(gone) = self.close(&mut pending, prompt_id) {
+            let mut timed_out = self.timed_out.lock();
+            if timed_out.len() >= TIMED_OUT_KEPT {
+                timed_out.pop_front();
+            }
+            timed_out.push_back((prompt_id, gone.program));
+        }
+    }
+
+    /// Publishes what joined the question since its last event, if anything.
+    fn publish_update(&self, prompt_id: u64) {
+        let mut pending = self.pending.lock();
+        let Some(question) = pending.get_mut(&prompt_id) else {
+            return;
+        };
+        if !question.waiting.publish_into(&mut question.event) {
+            return;
+        }
+        question.event.revision += 1;
+        let mut event = question.event.clone();
+        event.set_state(pb::PromptState::Updated);
+        let _ = self.broadcast_tx.send(question.feed(event));
+    }
+
+    /// Follows one question until it is over: its updates and its timeout.
+    async fn follow(self: Arc<Self>, prompt_id: u64, waiting: Arc<Waiting>, timeout: Duration) {
+        let opened = tokio::time::Instant::now();
+        let deadline = opened + timeout;
+        let mut last_event = opened;
+        let mut update_due = None;
+        let mut timed_out = false;
+        while self.pending.lock().contains_key(&prompt_id) {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline), if !timed_out => {
+                    timed_out = true;
+                    self.time_out(prompt_id);
+                }
+                () = waiting.changed(), if update_due.is_none() => {
+                    update_due = Some(last_event + UPDATE_EVERY);
+                }
+                // The branch is disabled while nothing is due, so the
+                // fallback instant is never slept on.
+                () = tokio::time::sleep_until(update_due.unwrap_or(deadline)), if update_due.is_some() => {
+                    self.publish_update(prompt_id);
+                    last_event = tokio::time::Instant::now();
+                    update_due = None;
+                }
+            }
+        }
+    }
+}
+
+/// "Take this question down": the id, the state and the revision, no more.
+pub fn resolved_event(prompt_id: u64, revision: u32) -> pb::PromptEvent {
+    pb::PromptEvent {
+        prompt_id: prompt_id.to_string(),
+        state: pb::PromptState::Resolved as i32,
+        revision,
+        ..Default::default()
+    }
 }
 
 impl PromptRouter {
@@ -174,13 +359,33 @@ impl PromptRouter {
         Self {
             inner: Arc::new(RouterInner {
                 pending: Mutex::new(HashMap::new()),
+                timed_out: Mutex::new(VecDeque::new()),
                 broadcast_tx,
-                subscribers: Mutex::new(HashMap::new()),
+                census: Arc::default(),
+                blocked: Arc::default(),
                 default_policy,
                 stats,
                 verdict_tx,
             }),
         }
+    }
+
+    /// Who is listening, for the packet worker.
+    pub fn census(&self) -> Arc<Census> {
+        self.inner.census.clone()
+    }
+
+    /// The programs refused without a rule.
+    pub fn blocked(&self) -> &BlockedPrograms {
+        &self.inner.blocked
+    }
+
+    /// Starts the task that files refused programs, and returns the packet
+    /// worker's end of it. Needs a running tokio runtime.
+    pub fn spawn_blocked_list(&self) -> BlockedSink {
+        let (sink, reports) = BlockedSink::channel();
+        tokio::spawn(blocked::run(reports, self.inner.blocked.clone()));
+        sink
     }
 
     /// Subscribes the peer running as `peer_uid` to the prompt feed.
@@ -196,13 +401,25 @@ impl PromptRouter {
     /// `prompt_timeout_secs` that nobody can answer instead of letting
     /// `no_ui_action` apply now.
     pub fn subscribe(&self, peer_uid: u32, answering: bool) -> PromptSubscription {
+        self.subscribe_as(peer_uid, answering, false)
+    }
+
+    /// [`Self::subscribe`], for a client that may have said that a program
+    /// answers its prompts (`SubscribeRequest.unattended`).
+    pub fn subscribe_as(
+        &self,
+        peer_uid: u32,
+        answering: bool,
+        unattended: bool,
+    ) -> PromptSubscription {
         if answering {
-            self.inner.register(peer_uid);
+            self.inner.census.register(peer_uid, unattended);
         }
         PromptSubscription {
             rx: self.inner.broadcast_tx.subscribe(),
-            inner: self.inner.clone(),
+            census: self.inner.census.clone(),
             uid: answering.then_some(peer_uid),
+            unattended,
         }
     }
 
@@ -210,34 +427,70 @@ impl PromptRouter {
     /// process.
     #[cfg(test)]
     pub(crate) fn has_answering_ui(&self, uid: u32) -> bool {
-        self.inner.has_audience(Some(uid))
+        self.inner.census.has_audience(Some(uid))
     }
 
-    /// Resolves a pending prompt with the user's verdict. Returns what the
-    /// prompt remembered about its process, or `None` if the id is unknown or
-    /// the prompt already resolved another way (e.g. it timed out first), in
-    /// which case the verdict is discarded.
-    pub fn submit(&self, prompt_id: &str, verdict: Verdict) -> Option<PromptBinding> {
-        let id = prompt_id.parse::<u64>().ok()?;
-        let pending = self.inner.pending.lock().remove(&id)?;
-        self.inner.stats.prompts_dec();
-        let _ = self.inner.verdict_tx.send(PromptVerdict {
-            prompt_id: id,
-            verdict,
-        });
-        Some(pending.binding)
+    /// Reserves an open question for the caller to answer. `None` if the id
+    /// is unknown, already being answered, or over (e.g. it timed out first).
+    pub fn claim(&self, prompt_id: &str) -> Option<Claim> {
+        let prompt_id = prompt_id.parse::<u64>().ok()?;
+        let mut pending = self.inner.pending.lock();
+        let question = pending.get_mut(&prompt_id).filter(|p| !p.answering)?;
+        question.answering = true;
+        Some(Claim {
+            inner: self.inner.clone(),
+            prompt_id,
+            binding: question.binding.clone(),
+            settled: false,
+        })
     }
 
-    /// Every prompt still waiting for an answer, oldest first, as it was
-    /// broadcast. A subscriber filters it like the live feed.
-    pub fn pending_events(&self) -> Vec<pb::PromptEvent> {
+    /// Answers the shown flow of an open question, once.
+    #[cfg(test)]
+    pub(crate) fn submit(&self, prompt_id: &str, verdict: Verdict) -> Option<PromptBinding> {
+        let mut claim = self.claim(prompt_id)?;
+        claim.send(PromptOutcome::ReleaseShown(verdict));
+        Some(claim.binding().clone())
+    }
+
+    /// Somebody answered `prompt_id` after it timed out. The answer
+    /// authorizes nothing, but a person is there now, so the program is asked
+    /// about again at its next connection instead of staying quiet.
+    pub fn late_answer(&self, prompt_id: u64) {
+        let program = {
+            let mut timed_out = self.inner.timed_out.lock();
+            let Some(at) = timed_out.iter().position(|(id, _)| *id == prompt_id) else {
+                return;
+            };
+            timed_out.remove(at).map(|(_, program)| program)
+        };
+        if let Some(program) = program {
+            self.lift_quiet(program);
+        }
+    }
+
+    /// Ends the quiet period of `program`, if one runs.
+    pub fn lift_quiet(&self, program: ProgramKey) {
+        self.inner.blocked.quiet_lifted(&program);
+        let _ = self
+            .inner
+            .verdict_tx
+            .send(RouterMessage::LiftQuiet(program));
+    }
+
+    /// Every question still open, oldest first, as last published. A
+    /// subscriber filters it like the live feed. One being answered is left
+    /// out: nobody could answer it.
+    pub fn open_events(&self) -> Vec<FeedEvent> {
         let pending = self.inner.pending.lock();
-        let mut ids: Vec<u64> = pending.keys().copied().collect();
-        ids.sort_unstable();
-        ids.iter().map(|id| pending[id].event.clone()).collect()
+        let mut open: Vec<_> = pending.iter().filter(|(_, p)| !p.answering).collect();
+        open.sort_unstable_by_key(|(id, _)| **id);
+        open.into_iter()
+            .map(|(_, p)| p.feed(p.event.clone()))
+            .collect()
     }
 
-    /// Whether `prompt_id` still waits for an answer.
+    /// Whether `prompt_id` is not over: open, or being answered.
     pub fn is_pending(&self, prompt_id: u64) -> bool {
         self.inner.pending.lock().contains_key(&prompt_id)
     }
@@ -258,20 +511,18 @@ impl PromptRouter {
         // "no UI" is the truth for it - waiting out prompt_timeout_secs
         // would stall the packet for nothing and then answer with the
         // wrong knob (timeout_action instead of no_ui_action).
-        if !self.inner.has_audience(owner_uid) {
+        if !self.inner.census.has_audience(owner_uid) {
             trace!(
                 prompt_id,
                 owner_uid = ?owner_uid,
                 "no UI subscriber may see this prompt; answering with no_ui_action"
             );
-            let _ = self.inner.verdict_tx.send(PromptVerdict {
-                prompt_id,
-                verdict: self.inner.no_ui_verdict(),
-            });
+            self.inner
+                .tell_worker(prompt_id, PromptOutcome::NoUi(self.inner.no_ui_verdict()));
             return;
         }
 
-        let event = pb::PromptEvent {
+        let mut event = pb::PromptEvent {
             prompt_id: prompt_id.to_string(),
             connection: Some(convert::connection_to_pb(&req.connection)),
             // The binding's digest, when there is one, is this process's own.
@@ -281,68 +532,102 @@ impl PromptRouter {
             // the hash, not the path" changes what clicking Allow means.
             binds_to_hash: binding.hash_expected,
             undecided_rule_id: req.undecided.map(|id| id.to_string()).unwrap_or_default(),
+            state: pb::PromptState::Open as i32,
+            revision: 1,
+            cannot_allow_program: binding.cannot_allow(),
+            cannot_block_program: binding.cannot_block(),
             ..Default::default()
         };
+        req.waiting.publish_into(&mut event);
+        let question = Pending {
+            binding,
+            program: req.program,
+            waiting: req.waiting.clone(),
+            event: event.clone(),
+            answering: false,
+        };
+        let opening = question.feed(event);
 
-        self.inner.pending.lock().insert(
-            prompt_id,
-            Pending {
-                binding,
-                event: event.clone(),
-            },
-        );
-        self.inner.stats.prompts_inc();
-
-        if self.inner.broadcast_tx.send(event).is_err() {
-            // All receivers vanished between the census check and the
-            // send. Reclaim and fall back.
-            if self.inner.pending.lock().remove(&prompt_id).is_some() {
-                self.inner.stats.prompts_dec();
-                let _ = self.inner.verdict_tx.send(PromptVerdict {
-                    prompt_id,
-                    verdict: self.inner.no_ui_verdict(),
-                });
+        {
+            let mut pending = self.inner.pending.lock();
+            pending.insert(prompt_id, question);
+            self.inner.stats.prompts_inc();
+            if self.inner.broadcast_tx.send(opening).is_err() {
+                // All receivers vanished between the census check and the
+                // send. Reclaim and fall back.
+                self.inner.close(&mut pending, prompt_id);
+                self.inner
+                    .tell_worker(prompt_id, PromptOutcome::NoUi(self.inner.no_ui_verdict()));
+                return;
             }
-            return;
         }
+        tokio::spawn(self.inner.clone().follow(prompt_id, req.waiting, timeout));
+    }
+}
 
-        // Timeout sweeper: if nobody answered by `timeout`, apply
-        // timeout_action.
-        let inner = self.inner.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(timeout).await;
-            if inner.pending.lock().remove(&prompt_id).is_some() {
-                inner.stats.prompts_dec();
-                debug!(prompt_id, "prompt timed out");
-                let _ = inner.verdict_tx.send(PromptVerdict {
-                    prompt_id,
-                    verdict: Verdict::from_policy(inner.policy().timeout_action),
-                });
-            }
-        });
+/// The right to answer one question, held by one caller at a time.
+///
+/// [`Claim::send`] tells the worker what to do with the packets; dropping the
+/// claim ends the question for the clients. Dropped before an outcome that
+/// closes the question was sent, it refuses everything that waits: no packet
+/// is left behind a question nobody can answer any more.
+pub struct Claim {
+    inner: Arc<RouterInner>,
+    prompt_id: u64,
+    binding: PromptBinding,
+    settled: bool,
+}
+
+impl Claim {
+    /// What the prompt remembered about its process.
+    pub fn binding(&self) -> &PromptBinding {
+        &self.binding
+    }
+
+    pub fn send(&mut self, outcome: PromptOutcome) {
+        self.settled |= outcome.closes();
+        self.inner.tell_worker(self.prompt_id, outcome);
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if !self.settled {
+            warn!(
+                prompt_id = self.prompt_id,
+                "a prompt's answer ended without an outcome; refusing what waited"
+            );
+            self.send(PromptOutcome::RefuseAll {
+                verdict: Verdict::from_policy(Action::Deny),
+                quiet: false,
+            });
+        }
+        let mut pending = self.inner.pending.lock();
+        self.inner.close(&mut pending, self.prompt_id);
     }
 }
 
 /// One client's view of the prompt feed.
 ///
 /// Wraps the broadcast receiver together with the peer uid it belongs to,
-/// and keeps that uid in the router's subscriber census for exactly as long
+/// and keeps that uid in the router's [`Census`] for exactly as long
 /// as it lives - so the router's "can anyone see this prompt?" question and
 /// the stream's "may I show this prompt?" answer are always about the same
 /// set of subscribers.
 pub struct PromptSubscription {
-    rx: broadcast::Receiver<pb::PromptEvent>,
-    inner: Arc<RouterInner>,
+    rx: broadcast::Receiver<FeedEvent>,
+    census: Arc<Census>,
     /// The census entry this subscription holds; `None` for a read-only one.
     uid: Option<u32>,
+    unattended: bool,
 }
 
 impl PromptSubscription {
-    /// Next prompt on the feed - including ones this subscriber may not
+    /// Next event on the feed - including ones this subscriber may not
     /// see. Filtering is the caller's job ([`should_deliver`]); the
     /// broadcast is shared, so every subscriber observes every event and
     /// drops what is not addressed to it.
-    pub async fn recv(&mut self) -> Result<pb::PromptEvent, broadcast::error::RecvError> {
+    pub async fn recv(&mut self) -> Result<FeedEvent, broadcast::error::RecvError> {
         self.rx.recv().await
     }
 }
@@ -350,7 +635,7 @@ impl PromptSubscription {
 impl Drop for PromptSubscription {
     fn drop(&mut self) {
         if let Some(uid) = self.uid {
-            self.inner.unregister(uid);
+            self.census.unregister(uid, self.unattended);
         }
     }
 }
@@ -380,7 +665,7 @@ pub async fn run_router_task(mut prompt_rx: mpsc::Receiver<PromptRequest>, route
 /// file the process never ran. Denies never bind
 /// (see the persist path): a hash-bound deny is one file swap away from not
 /// applying, while the path-bound one covers whatever bytes sit there next.
-fn compute_binding(process: &cfc_core::Process) -> PromptBinding {
+pub(crate) fn compute_binding(process: &cfc_core::Process) -> PromptBinding {
     if !process.exe_is_known() || !process.exe.is_absolute() {
         return PromptBinding::default();
     }
@@ -419,7 +704,6 @@ fn compute_binding(process: &cfc_core::Process) -> PromptBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cfc_core::Action;
     use cfc_core::{Connection, Direction, Process, Protocol, VerdictSource};
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -469,6 +753,7 @@ mod tests {
             timeout_action: Action::Deny,
             inbound_action: Action::Deny,
             prompt_timeout_secs,
+            quiet_secs: 600,
         }
     }
 
@@ -479,26 +764,60 @@ mod tests {
     /// A prompt about an *unattributed* process (uid `None`), which only a
     /// root subscriber may see.
     fn req(prompt_id: u64) -> PromptRequest {
-        PromptRequest {
-            prompt_id,
-            connection: Connection::new(
-                Protocol::Tcp,
-                Direction::Outbound,
-                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                1234,
-                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-                443,
-            ),
-            process: Process::unknown(1),
-            undecided: None,
-        }
+        req_about(prompt_id, Process::unknown(1))
+    }
+
+    fn connection(last_octet: u8) -> Connection {
+        Connection::new(
+            Protocol::Tcp,
+            Direction::Outbound,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            1234,
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, last_octet)),
+            443,
+        )
+    }
+
+    fn req_about(prompt_id: u64, process: Process) -> PromptRequest {
+        PromptRequest::new(prompt_id, connection(1), process, None)
     }
 
     /// A prompt about a process owned by `uid`.
     fn req_owned_by(prompt_id: u64, uid: u32) -> PromptRequest {
-        let mut r = req(prompt_id);
-        r.process.uid = Some(uid);
-        r
+        req_about(
+            prompt_id,
+            Process {
+                uid: Some(uid),
+                ..Process::unknown(1)
+            },
+        )
+    }
+
+    /// One outcome the router sent the worker.
+    #[derive(Debug)]
+    struct Told {
+        prompt_id: u64,
+        outcome: PromptOutcome,
+        verdict: Verdict,
+    }
+
+    /// The next outcome on the worker's channel, if any.
+    fn told(rx: &std::sync::mpsc::Receiver<RouterMessage>) -> Option<Told> {
+        match rx.try_recv().ok()? {
+            RouterMessage::Outcome { prompt_id, outcome } => Some(Told {
+                prompt_id,
+                outcome,
+                verdict: match outcome {
+                    PromptOutcome::AnswerShown(v)
+                    | PromptOutcome::ReleaseShown(v)
+                    | PromptOutcome::TimedOut(v)
+                    | PromptOutcome::NoUi(v)
+                    | PromptOutcome::RefuseAll { verdict: v, .. } => v,
+                    PromptOutcome::Rejudge { .. } => panic!("carries no verdict"),
+                },
+            }),
+            other => panic!("not an outcome: {other:?}"),
+        }
     }
 
     fn user_allow() -> Verdict {
@@ -549,15 +868,15 @@ mod tests {
         let router = PromptRouter::new(shared(dp(3600)), stats.clone(), tx);
         let _user_ui = router.subscribe(1000, true);
         router.enqueue(req(12), PromptBinding::default());
-        let pv = rx.try_recv().expect("no_ui_action applies at once");
+        let pv = told(&rx).expect("no_ui_action applies at once");
         assert_eq!(pv.prompt_id, 12);
         assert_eq!(pv.verdict.source, VerdictSource::DefaultPolicy);
         assert_eq!(stats.prompts_pending(), 0);
 
         let mut root_ui = router.subscribe(0, true);
         router.enqueue(req(13), PromptBinding::default());
-        assert!(rx.try_recv().is_err(), "root's UI owes an answer");
-        assert_eq!(root_ui.recv().await.unwrap().prompt_id, "13");
+        assert!(told(&rx).is_none(), "root's UI owes an answer");
+        assert_eq!(root_ui.recv().await.unwrap().event.prompt_id, "13");
     }
 
     #[tokio::test]
@@ -572,7 +891,7 @@ mod tests {
 
         router.enqueue(req_owned_by(5, 1001), PromptBinding::default());
 
-        let pv = rx.try_recv().expect("verdict should already be queued");
+        let pv = told(&rx).expect("verdict should already be queued");
         assert_eq!(pv.prompt_id, 5);
         assert_eq!(pv.verdict.action, Action::Deny); // no_ui_action
         assert_eq!(pv.verdict.source, VerdictSource::DefaultPolicy);
@@ -590,18 +909,15 @@ mod tests {
 
         // Only a watcher: no_ui_action now, nothing held for the timeout.
         router.enqueue(req_owned_by(1, 1000), PromptBinding::default());
-        let pv = rx.try_recv().expect("no_ui_action applies immediately");
+        let pv = told(&rx).expect("no_ui_action applies immediately");
         assert_eq!(pv.verdict.source, VerdictSource::DefaultPolicy);
         assert_eq!(stats.prompts_pending(), 0);
 
         // With an answering UI it waits, and the watcher sees it too.
         let _ui = router.subscribe(1000, true);
         router.enqueue(req_owned_by(2, 1000), PromptBinding::default());
-        assert!(
-            rx.try_recv().is_err(),
-            "an answering UI makes the prompt wait"
-        );
-        assert_eq!(watcher.recv().await.unwrap().prompt_id, "2");
+        assert!(told(&rx).is_none(), "an answering UI makes the prompt wait");
+        assert_eq!(watcher.recv().await.unwrap().event.prompt_id, "2");
     }
 
     #[tokio::test]
@@ -613,9 +929,9 @@ mod tests {
 
         router.enqueue(req_owned_by(6, 1000), PromptBinding::default());
 
-        assert_eq!(sub.recv().await.unwrap().prompt_id, "6");
+        assert_eq!(sub.recv().await.unwrap().event.prompt_id, "6");
         assert_eq!(stats.prompts_pending(), 1);
-        assert!(rx.try_recv().is_err(), "the UI owes us an answer");
+        assert!(told(&rx).is_none(), "the UI owes us an answer");
     }
 
     #[tokio::test]
@@ -626,8 +942,8 @@ mod tests {
 
         router.enqueue(req_owned_by(8, 1001), PromptBinding::default());
 
-        assert_eq!(sub.recv().await.unwrap().prompt_id, "8");
-        assert!(rx.try_recv().is_err(), "root's UI owes us an answer");
+        assert_eq!(sub.recv().await.unwrap().event.prompt_id, "8");
+        assert!(told(&rx).is_none(), "root's UI owes us an answer");
     }
 
     #[tokio::test]
@@ -641,12 +957,12 @@ mod tests {
         let sub_b = router.subscribe(1000, true);
         drop(sub_a);
         router.enqueue(req_owned_by(1, 1000), PromptBinding::default());
-        assert!(rx.try_recv().is_err(), "uid 1000 still has a UI open");
+        assert!(told(&rx).is_none(), "uid 1000 still has a UI open");
 
         drop(sub_b);
         router.enqueue(req_owned_by(2, 1000), PromptBinding::default());
         assert_eq!(
-            rx.try_recv().expect("no UI left; answer now").prompt_id,
+            told(&rx).expect("no UI left; answer now").prompt_id,
             2,
             "the census must forget a closed subscription"
         );
@@ -664,11 +980,12 @@ mod tests {
             timeout_action: Action::Reject,
             inbound_action: Action::Deny,
             prompt_timeout_secs: 15,
+            quiet_secs: 600,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let router = PromptRouter::new(shared(policy), Stats::new(), tx);
         router.enqueue(req(11), PromptBinding::default());
-        let pv = rx.try_recv().expect("verdict should already be queued");
+        let pv = told(&rx).expect("verdict should already be queued");
         assert_eq!(pv.verdict.action, Action::Reject);
         assert_eq!(pv.verdict.source, VerdictSource::DefaultPolicy);
     }
@@ -678,7 +995,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let router = PromptRouter::new(shared(dp(15)), Stats::new(), tx);
         router.enqueue(req(7), PromptBinding::default());
-        let pv = rx.try_recv().expect("verdict should already be queued");
+        let pv = told(&rx).expect("verdict should already be queued");
         assert_eq!(pv.prompt_id, 7);
         assert_eq!(pv.verdict.action, Action::Deny);
         // Nothing is pending: a late submit is rejected.
@@ -699,8 +1016,11 @@ mod tests {
             PromptBinding::default(),
         );
         router.enqueue(req_owned_by(4, 1000), PromptBinding::default());
-        assert_eq!(ui.recv().await.unwrap().undecided_rule_id, rule.to_string());
-        assert_eq!(ui.recv().await.unwrap().undecided_rule_id, "");
+        assert_eq!(
+            ui.recv().await.unwrap().event.undecided_rule_id,
+            rule.to_string()
+        );
+        assert_eq!(ui.recv().await.unwrap().event.undecided_rule_id, "");
     }
 
     #[tokio::test]
@@ -715,7 +1035,7 @@ mod tests {
             },
             PromptBinding::default(),
         );
-        let pv = rx.try_recv().expect("no_ui_action applies immediately");
+        let pv = told(&rx).expect("no_ui_action applies immediately");
         assert_eq!(pv.prompt_id, 9);
         assert_eq!(pv.verdict.source, VerdictSource::DefaultPolicy);
     }
@@ -728,19 +1048,19 @@ mod tests {
         let mut sub = router.subscribe(1000, true);
 
         router.enqueue(req_owned_by(1, 1000), PromptBinding::default());
-        let event = sub.recv().await.unwrap();
+        let event = sub.recv().await.unwrap().event;
         assert_eq!(event.prompt_id, "1");
         assert_eq!(stats.prompts_pending(), 1);
 
         assert!(router.submit("1", user_allow()).is_some());
         assert_eq!(stats.prompts_pending(), 0);
-        let pv = rx.try_recv().unwrap();
+        let pv = told(&rx).unwrap();
         assert_eq!(pv.prompt_id, 1);
         assert_eq!(pv.verdict.action, Action::Allow);
 
         // A second answer loses: rejected, no duplicate verdict.
         assert!(router.submit("1", user_allow()).is_none());
-        assert!(rx.try_recv().is_err());
+        assert!(told(&rx).is_none());
     }
 
     #[tokio::test]
@@ -759,13 +1079,13 @@ mod tests {
 
         // No UI subscribed: the fast path answers with no_ui_action.
         router.enqueue(req(1), PromptBinding::default());
-        assert_eq!(rx.try_recv().unwrap().verdict.action, Action::Deny);
+        assert_eq!(told(&rx).unwrap().verdict.action, Action::Deny);
 
         // Swap the shared policy in place (what SIGHUP does in main).
         policy.write().no_ui_action = Action::Allow;
 
         router.enqueue(req(2), PromptBinding::default());
-        assert_eq!(rx.try_recv().unwrap().verdict.action, Action::Allow);
+        assert_eq!(told(&rx).unwrap().verdict.action, Action::Allow);
     }
 
     #[tokio::test(start_paused = true)]
@@ -781,13 +1101,13 @@ mod tests {
         // Paused time auto-advances past the sweeper's deadline.
         tokio::time::sleep(Duration::from_secs(2)).await;
 
-        let pv = rx.try_recv().expect("timeout verdict should be queued");
+        let pv = told(&rx).expect("timeout verdict should be queued");
         assert_eq!(pv.prompt_id, 9);
         assert_eq!(pv.verdict.action, Action::Deny);
         assert_eq!(stats.prompts_pending(), 0);
         // The user answering afterwards is a no-op.
         assert!(router.submit("9", user_allow()).is_none());
-        assert!(rx.try_recv().is_err());
+        assert!(told(&rx).is_none());
     }
 
     #[test]
@@ -909,7 +1229,7 @@ mod tests {
         };
         router.enqueue(req_owned_by(9, 1000), binding);
 
-        let event = sub.recv().await.unwrap();
+        let event = sub.recv().await.unwrap().event;
         assert!(event.binds_to_hash, "the prompt must announce the binding");
 
         let got = router.submit("9", user_allow()).expect("pending");
@@ -926,7 +1246,229 @@ mod tests {
         let router = PromptRouter::new(shared(dp(3600)), Stats::new(), tx);
         let mut sub = router.subscribe(1000, true);
         router.enqueue(req_owned_by(10, 1000), PromptBinding::default());
-        let event = sub.recv().await.unwrap();
+        let event = sub.recv().await.unwrap().event;
         assert!(!event.binds_to_hash);
+    }
+
+    // -- answering ----------------------------------------------------------
+
+    fn user_deny() -> Verdict {
+        Verdict {
+            action: Action::Deny,
+            ..user_allow()
+        }
+    }
+
+    fn owned_by_1000() -> Process {
+        Process {
+            uid: Some(1000),
+            ..Process::unknown(1)
+        }
+    }
+
+    /// Question 1 about uid 1000's process, open for `timeout_secs`, with the
+    /// worker's end of the channel and that user's app listening.
+    fn open_question(
+        timeout_secs: u32,
+    ) -> (
+        PromptRouter,
+        std::sync::mpsc::Receiver<RouterMessage>,
+        PromptSubscription,
+        Arc<Waiting>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let router = PromptRouter::new(shared(dp(timeout_secs)), Stats::new(), tx);
+        let sub = router.subscribe(1000, true);
+        let req = req_owned_by(1, 1000);
+        let waiting = req.waiting.clone();
+        router.enqueue(req, PromptBinding::default());
+        (router, rx, sub, waiting)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_claimed_question_has_one_answer_and_no_timeout() {
+        let (router, rx, _sub, _) = open_question(1);
+        let mut claim = router.claim("1").expect("open");
+        assert!(router.claim("1").is_none(), "already being answered");
+        assert!(router.open_events().is_empty(), "not offered to a late UI");
+        assert!(router.is_pending(1), "but not over either");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(told(&rx).is_none(), "the sweeper left it alone");
+
+        claim.send(PromptOutcome::RefuseAll {
+            verdict: user_deny(),
+            quiet: true,
+        });
+        drop(claim);
+        let sent = told(&rx).expect("the claim's own outcome");
+        assert_eq!(sent.prompt_id, 1);
+        assert_eq!(sent.verdict, user_deny());
+        assert!(rx.try_recv().is_err(), "and nothing after it");
+        assert!(!router.is_pending(1));
+    }
+
+    #[tokio::test]
+    async fn a_claim_dropped_without_an_outcome_refuses_everything() {
+        // Both ways to end early: before anything was sent, and after the
+        // shown flow alone was answered.
+        for answered in [false, true] {
+            let (router, rx, _sub, _) = open_question(3600);
+            let mut claim = router.claim("1").unwrap();
+            let task = tokio::spawn(async move {
+                if answered {
+                    claim.send(PromptOutcome::AnswerShown(user_allow()));
+                }
+                panic!("the answer task died");
+            });
+            assert!(task.await.is_err());
+            if answered {
+                assert_eq!(
+                    told(&rx).unwrap().outcome,
+                    PromptOutcome::AnswerShown(user_allow())
+                );
+            }
+            assert_eq!(
+                told(&rx).expect("refused").outcome,
+                PromptOutcome::RefuseAll {
+                    verdict: Verdict::from_policy(Action::Deny),
+                    quiet: false
+                }
+            );
+            assert!(!router.is_pending(1), "and the card goes away");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_answer_that_came_too_late_lifts_a_quiet_period() {
+        let (router, rx, _sub, _) = open_question(1);
+        router.late_answer(1);
+        assert!(rx.try_recv().is_err(), "the question is still open");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(matches!(
+            told(&rx).unwrap().outcome,
+            PromptOutcome::TimedOut(_)
+        ));
+        router.late_answer(2);
+        assert!(rx.try_recv().is_err(), "an id nobody knows");
+        router.late_answer(1);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            RouterMessage::LiftQuiet(req_owned_by(1, 1000).program)
+        );
+        router.late_answer(1);
+        assert!(rx.try_recv().is_err(), "once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_prompts_are_remembered_up_to_a_bound() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let router = PromptRouter::new(shared(dp(1)), Stats::new(), tx);
+        let _sub = router.subscribe(1000, true);
+        for id in 0..=TIMED_OUT_KEPT as u64 {
+            router.enqueue(req_owned_by(id, 1000), PromptBinding::default());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        assert_eq!(router.inner.timed_out.lock().len(), TIMED_OUT_KEPT);
+        while told(&rx).is_some() {}
+        router.late_answer(0);
+        assert!(rx.try_recv().is_err(), "the oldest was forgotten");
+        router.late_answer(1);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    // -- updates ------------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn joining_connections_are_published_at_most_once_a_second() {
+        let (router, _rx, mut sub, waiting) = open_question(3600);
+        let opened = tokio::time::Instant::now();
+        let open = sub.recv().await.unwrap().event;
+        assert_eq!(open.state(), pb::PromptState::Open);
+        assert_eq!((open.revision, open.waiting_connections), (1, 1));
+        assert!(open.cannot_allow_program && open.cannot_block_program);
+
+        // A connection every 10 ms for two and a half seconds.
+        tokio::spawn(async move {
+            for _ in 0..250 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                waiting.join(&connection(2), &owned_by_1000());
+            }
+        });
+        let mut last = (1, 1);
+        for second in 1..=3 {
+            let update = sub.recv().await.unwrap().event;
+            assert_eq!(update.state(), pb::PromptState::Updated);
+            assert_eq!(update.prompt_id, "1");
+            assert!(opened.elapsed() >= UPDATE_EVERY * second);
+            assert!(update.revision > last.0 && update.waiting_connections > last.1);
+            assert_eq!(update.deadline_unix_ms, open.deadline_unix_ms);
+            last = (update.revision, update.waiting_connections);
+        }
+        assert_eq!(last, (4, 251), "the last update has them all");
+        let quiet = tokio::time::timeout(Duration::from_secs(30), sub.recv());
+        assert!(quiet.await.is_err(), "nothing joined, nothing sent");
+
+        // A UI that comes now is shown the current numbers.
+        let late = router.open_events().remove(0).event;
+        assert_eq!(late.state(), pb::PromptState::Open);
+        assert_eq!((late.revision, late.waiting_connections), last);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_question_is_published_once_and_to_its_owner() {
+        // Answered, and timed out.
+        for answer in [true, false] {
+            let (router, _rx, mut sub, waiting) = open_question(5);
+            sub.recv().await.unwrap();
+            if answer {
+                let mut claim = router.claim("1").unwrap();
+                claim.send(PromptOutcome::Rejudge { shown: None });
+                let not_yet = tokio::time::timeout(Duration::from_secs(1), sub.recv());
+                assert!(not_yet.await.is_err(), "the claim is still held");
+                drop(claim);
+            }
+            let end = sub.recv().await.unwrap();
+            assert_eq!(end.owner, Some(1000));
+            assert_eq!(end.event, resolved_event(1, 2));
+            // Something the worker noted too late changes nothing.
+            waiting.join(&connection(3), &owned_by_1000());
+            let after = tokio::time::timeout(Duration::from_secs(60), sub.recv());
+            assert!(after.await.is_err());
+        }
+    }
+
+    #[test]
+    fn the_census_tells_programs_from_people() {
+        let census = Census::default();
+        census.register(1000, false);
+        assert!(census.has_audience(Some(1000)) && !census.is_unattended(Some(1000)));
+        census.register(1000, true);
+        census.register(0, true);
+        assert!(census.is_unattended(Some(1000)) && census.is_unattended(None));
+        census.unregister(0, true);
+        assert!(!census.is_unattended(None) && !census.is_unattended(Some(1001)));
+        census.unregister(1000, true);
+        assert!(census.has_audience(Some(1000)) && !census.is_unattended(Some(1000)));
+        census.unregister(1000, false);
+        assert!(!census.has_audience(Some(1000)));
+    }
+
+    #[test]
+    fn a_binding_says_which_rules_it_can_carry() {
+        let binding = |exe: &str, hash_expected, sha256: Option<&str>| PromptBinding {
+            exe: Some(exe.into()),
+            hash_expected,
+            sha256: sha256.map(str::to_string),
+        };
+        for (binding, allow, block) in [
+            (binding("/usr/bin/curl", false, None), true, true),
+            (binding("/home/u/x", true, Some("ab")), true, true),
+            (binding("/home/u/electron", true, None), false, true),
+            (binding(cfc_core::UNKNOWN_EXE, false, None), false, false),
+            (PromptBinding::default(), false, false),
+        ] {
+            assert_eq!(binding.cannot_allow(), !allow, "{binding:?}");
+            assert_eq!(binding.cannot_block(), !block, "{binding:?}");
+        }
     }
 }

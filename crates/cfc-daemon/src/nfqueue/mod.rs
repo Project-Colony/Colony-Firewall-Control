@@ -11,16 +11,22 @@
 //! Prompting is asynchronous: packets awaiting a user verdict are parked in
 //! the worker's `waiters` table while the rest of the datapath keeps
 //! verdicting, so a single unanswered prompt no longer stalls every flow
-//! behind it. Repeat SYNs and parallel connections of the same flow attach
-//! to the already-outstanding prompt instead of re-prompting -- up to
-//! [`MAX_PACKETS_PER_PROMPT`] of them; past that, extra packets are refused
-//! rather than given a kernel queue slot (see [`overflow_refusal`]).
+//! behind it.
+//!
+//! A prompt stands for a program ([`ProgramKey`]), not for a destination:
+//! every connection the program opens meanwhile waits behind the same prompt,
+//! up to [`MAX_CONNECTIONS_PER_PROMPT`] of them; past that, extra ones are
+//! refused rather than given a kernel queue slot (see [`overflow_refusal`]).
+//! The prompt shows one flow, and an answer without a rule covers that flow
+//! only ([`FlowKey`]). When the prompt ends, [`Worker::resolve_prompt`] has
+//! the rules judge the rest, and what no rule decides is asked about again.
 //!
 //! Channel topology:
 //!
 //! ```text
 //! worker --PromptRequest (tokio mpsc)--> prompt router (async)
-//! worker <--PromptVerdict (std mpsc)---- prompt router
+//! worker <--RouterMessage (std mpsc)---- prompt router
+//! worker --Refused (tokio mpsc)--------> blocked programs list
 //! ```
 //!
 //! # Recv mode, and why the worker never parks indefinitely
@@ -62,6 +68,7 @@
 //! move the idle wait to a `poll()` on it: that buys back the added latency
 //! *and* keeps the bounded stop.
 
+use crate::blocked::{BlockedSink, Refused};
 use crate::config::NfqConfig;
 use crate::confinement;
 use crate::decision::{Decision, Engine};
@@ -69,14 +76,17 @@ use crate::dns::DnsCache;
 use crate::ipc::EventSink;
 use crate::packet;
 use crate::process_resolve;
+use crate::prompts::Census;
+use crate::question::{socket_tuple, FlowKey, ProgramKey, SocketTuple, Waiting};
+use crate::quiet::{Cause, QuietTable};
 use crate::reject::Rejecter;
 use crate::stats::Stats;
 use anyhow::Context as _;
 use cfc_core::{Action, Connection, Direction, Process, Protocol, Verdict, VerdictSource};
+use cfc_proto::v1::BlockedReason;
 use nfq::{Message, Queue, Verdict as NfqVerdict};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
@@ -104,38 +114,48 @@ const RECV_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// How many prompts may be waiting for an answer at once.
 ///
-/// Not a UI limit - it is one axis of a residency bound, and it is worth
-/// being explicit that it is only one: this caps how many prompts hold
-/// packets, [`MAX_PACKETS_PER_PROMPT`] caps how many packets each of them
-/// holds. Every parked packet pins the 68 KiB buffer it arrived in *and* a
-/// slot in the kernel queue, so the two caps together are worth
-/// 512 x 4 = 2048 packets: ~136 MB of worst-case residency inside the
-/// packet worker, and half the default 4096-slot queue. Neither cap bounds
-/// anything alone - this one sat at 1 while a single chatty flow parked
-/// packets without limit, because [`FlowKey`] folds a whole flow onto one
-/// prompt.
+/// Not a UI limit, and not a memory limit on its own: a prompt holds up to
+/// [`MAX_CONNECTIONS_PER_PROMPT`] connections, so [`MAX_PARKED_PACKETS`] is
+/// what bounds the packets.
 const MAX_PARKED_PROMPTS: usize = 512;
 
-/// How many packets one prompt may hold parked at once, first one included.
+/// How many distinct connections one prompt may hold parked, the shown one
+/// included.
 ///
-/// The scarce resource is not daemon memory but the kernel queue: an
-/// enqueued packet keeps one of the `queue_max_len` slots (4096 by default,
-/// set at bind time in [`spawn`]) until its verdict, and [`FlowKey`]
-/// deliberately folds every packet of a flow onto one prompt. Without this
-/// bound, one unanswered prompt over a chatty flow - unreplied UDP is
-/// conntrack-NEW on every datagram, so each one is queued - filled the
-/// whole queue inside a single prompt timeout, and the kernel then dropped
-/// every ct-state-new packet machine-wide, inbound included.
-/// [`MAX_PARKED_PROMPTS`] never fired against it: `waiters.len()` sat at 1.
+/// Counted in connections (5-tuples) and not in packets: a browser restoring
+/// its session opens a few dozen at once and resends the QUIC packets nobody
+/// answers, and four packets per destination would use the room of sixteen
+/// real connections. How many packets each one may hold is
+/// [`packets_per_connection`].
+const MAX_CONNECTIONS_PER_PROMPT: usize = 64;
+
+/// How many packets may be parked at once, over all prompts, and how many of
+/// them for one owner uid.
 ///
-/// Four covers what riding exists for - the first packet plus a retransmit
-/// or a couple of parallel connections - and it is chosen against the
-/// queue: one prompt pins at most 4 of 4096 slots, and even all 512
-/// prompts at this cap pin 2048, half the default queue, so parked packets
-/// can never starve live ones. Overflow is refused instead of given a slot
-/// ([`overflow_refusal`]); a dropped SYN is retransmitted, and the retry
-/// lands on whatever the answer produced.
-const MAX_PACKETS_PER_PROMPT: usize = 4;
+/// The scarce resource is the kernel queue: an enqueued packet keeps one of
+/// the `queue_max_len` slots (4096 by default, set at bind time in [`spawn`])
+/// until its verdict. Without a bound, one unanswered prompt over a chatty
+/// flow - unreplied UDP is conntrack-NEW on every datagram, so each one is
+/// queued - filled the whole queue inside a single prompt timeout, and the
+/// kernel then dropped every ct-state-new packet machine-wide, inbound
+/// included. Half the default queue is left for live packets. Every parked
+/// packet also pins the 68 KiB buffer it arrived in, so 2048 of them are
+/// ~136 MB of worst-case residency inside the packet worker. A quarter per
+/// uid keeps one user's programs from using it all up.
+const MAX_PARKED_PACKETS: usize = 2048;
+const MAX_PARKED_PACKETS_PER_UID: usize = MAX_PARKED_PACKETS / 4;
+
+/// How many packets of one connection are held. A further one (a retransmit)
+/// is dropped: the held one is what the answer releases. Two for UDP, where
+/// one socket's packets are not copies of each other: glibc sends its A and
+/// AAAA queries from the same port.
+fn packets_per_connection(protocol: Protocol) -> usize {
+    if protocol == Protocol::Udp {
+        2
+    } else {
+        1
+    }
+}
 
 /// How many of the [`MAX_PARKED_PROMPTS`] one owner uid may hold.
 ///
@@ -147,9 +167,15 @@ const MAX_PACKETS_PER_PROMPT: usize = 4;
 /// known uid share one bucket.
 const MAX_PARKED_PROMPTS_PER_UID: usize = MAX_PARKED_PROMPTS / 4;
 
+/// Connections refused past a prompt's caps that are remembered, so that a
+/// retransmit is not counted on the prompt as one more connection. Past the
+/// cap the oldest is forgotten, and its next retransmit counts again.
+const COUNTED_CAP: usize = 1024;
+const COUNTED_TTL: Duration = Duration::from_secs(120);
+
 /// The verdict for a packet that cannot park while a prompt may be on
-/// screen: a prompt at its packet cap, the backlog at its cap, an owner at
-/// its share, or a router whose channel is full.
+/// screen: a prompt or a uid at its cap, the backlog at its cap, or a router
+/// whose channel is full.
 ///
 /// Always Deny, never the configured policy. `no_ui_action` answers "nobody
 /// can be asked" and `timeout_action` answers "nobody answered", and an
@@ -166,9 +192,6 @@ fn overflow_refusal() -> Verdict {
 /// after it) and kernel WireGuard's handshake retries every 5 s.
 const UNOWNED_TTL: Duration = Duration::from_secs(60);
 const UNOWNED_CAP: usize = 1024;
-
-/// A flow's protocol, local address and port, remote address and port.
-type SocketTuple = (Protocol, IpAddr, u16, IpAddr, u16);
 
 /// `NF_INET_LOCAL_IN` - a packet addressed to this machine.
 const NF_INET_LOCAL_IN: u8 = 1;
@@ -213,28 +236,11 @@ pub type PromptTx = mpsc::Sender<PromptRequest>;
 
 /// Sender half of the verdict back-channel (async prompt router -> worker
 /// thread). std mpsc: unbounded, so `send` never blocks an async task.
-pub type VerdictTx = Sender<PromptVerdict>;
+pub type VerdictTx = Sender<RouterMessage>;
 /// Receiver half of the verdict back-channel, owned by the worker thread.
-pub type VerdictRx = Receiver<PromptVerdict>;
+pub type VerdictRx = Receiver<RouterMessage>;
 
-/// A request from the NFQUEUE worker to the prompt router asking for a
-/// user verdict on a flow.
-pub struct PromptRequest {
-    /// Worker-allocated id; the router echoes it back in [`PromptVerdict`].
-    pub prompt_id: u64,
-    pub connection: Connection,
-    pub process: Process,
-    /// A rule that may apply but cannot be decided, because the process
-    /// identity is incomplete. See [`Decision::NeedsPrompt`].
-    pub undecided: Option<uuid::Uuid>,
-}
-
-/// A resolved prompt flowing back from the router to the worker.
-#[derive(Debug, Clone, Copy)]
-pub struct PromptVerdict {
-    pub prompt_id: u64,
-    pub verdict: Verdict,
-}
+pub use crate::question::{PromptOutcome, PromptRequest, RouterMessage};
 
 /// Observed connection (post-decision) broadcast to the live feed.
 #[derive(Debug, Clone)]
@@ -472,6 +478,8 @@ pub fn spawn(
     stats: Stats,
     events: EventSink,
     dns_cache: DnsCache,
+    census: Arc<Census>,
+    blocked: BlockedSink,
 ) -> anyhow::Result<NfqHandles> {
     // Interface metadata, rather than destination addresses, includes every
     // local host address routed over lo. A missing index cannot grant access.
@@ -556,7 +564,11 @@ pub fn spawn(
         dns: Box::new(dns_cache),
         resolver: Box::new(ProcfsResolver::default()),
         waiters: HashMap::new(),
-        pending_flows: HashMap::new(),
+        pending_programs: HashMap::new(),
+        counted: process_resolve::TtlCache::new(COUNTED_TTL, COUNTED_CAP),
+        quiet: QuietTable::default(),
+        census,
+        blocked,
         next_prompt_id: prompt_session_seed(),
         verdict_channel_open: true,
         tuning: Tuning::default(),
@@ -581,98 +593,26 @@ pub fn spawn(
     })
 }
 
-/// Identity of a flow for prompt dedup: one outstanding prompt per
-/// (UID, process, executable image, destination, protocol). The source port
-/// is deliberately not part of the key so SYN retransmits *and* parallel
-/// connections from one process to the same destination share a single
-/// prompt.
-///
-/// The process (pid and start time) is part of the key because the prompt
-/// shows one process: its command line, working directory and pid. A user's
-/// answer is released to every packet parked on the prompt, so a packet
-/// from another process of the same image, which the user never saw, must
-/// not park there. Another process gets its own prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct FlowKey {
-    origin: FlowOrigin,
-    uid: Option<u32>,
-    dst_ip: IpAddr,
-    dst_port: u16,
-    protocol: Protocol,
-}
-
-/// Only one process of a known image may share a prompt; uncertain
-/// identities never do.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum FlowOrigin {
-    /// `sha256` is `None` only for a confirmed root-sealed path. `started_at`
-    /// tells a reused pid from the process the prompt showed.
-    Exe {
-        path: PathBuf,
-        sha256: Option<String>,
-        pid: u32,
-        started_at: chrono::DateTime<chrono::Utc>,
-    },
-    Unattributed(uuid::Uuid),
-}
-
-impl FlowKey {
-    fn for_flow(conn: &Connection, proc: &Process) -> Self {
-        let origin = match (&proc.sha256, proc.exe_is_known(), proc.uid, proc.started_at) {
-            (Some(sha256), true, Some(_), Some(started_at)) => FlowOrigin::Exe {
-                path: proc.exe.clone(),
-                sha256: Some(sha256.clone()),
-                pid: proc.pid,
-                started_at,
-            },
-            // Images over 64 MiB (Chromium, Electron, VS Code) have no
-            // digest. A root-sealed image (on a mount no user made) still
-            // names one file only root can change, which is why a standing
-            // Allow for it is path-only - but only when the path is
-            // confirmed to name the mapped file here. A process in another
-            // mount namespace can report a host path that names a different
-            // file in its own. Without this every packet, retransmits
-            // included, opened its own prompt. The test is the prompt
-            // binding's, so the two agree on which paths identify an image.
-            (None, true, Some(_), Some(started_at))
-                if proc.exe_confirmed
-                    && cfc_core::exe_path::is_root_sealed_image(&proc.exe).unwrap_or(false) =>
-            {
-                FlowOrigin::Exe {
-                    path: proc.exe.clone(),
-                    sha256: None,
-                    pid: proc.pid,
-                    started_at,
-                }
-            }
-            // Neither a PID without its start time nor a path identifies an
-            // unknown execution. Such packets must receive independent
-            // authorization.
-            _ => FlowOrigin::Unattributed(uuid::Uuid::new_v4()),
-        };
-        Self {
-            origin,
-            uid: proc.uid,
-            dst_ip: conn.dst_ip,
-            dst_port: conn.dst_port,
-            protocol: conn.protocol,
-        }
-    }
-}
-
 /// Per-prompt bookkeeping on the worker thread.
 struct PendingPrompt<M> {
-    flow: FlowKey,
+    program: ProgramKey,
+    /// The flow the prompt shows, which an answer without a rule covers.
+    shown: FlowKey,
     /// Current closed policy is checked separately for every parked packet.
+    /// Empty only while an answer whose rule waits on a password has already
+    /// released the shown flow.
     packets: Vec<ParkedPacket<M>>,
     /// Applied if the router disappears before answering.
     fallback: Verdict,
+    /// What the router shows about everything waiting here.
+    waiting: Arc<Waiting>,
 }
 
 struct ParkedPacket<M> {
     message: M,
     connection: Connection,
     process: Process,
+    flow: FlowKey,
 }
 
 /// Loop timings. Constant in production; the tests shrink them so that
@@ -699,11 +639,12 @@ impl Default for Tuning {
 ///
 /// Invariants:
 ///
-/// - `waiters.len()` == number of outstanding prompts, and every entry
-///   holds at least one parked packet.
-/// - `pending_flows` and `waiters` form a bijection: each waiter's `flow`
-///   maps back to its prompt id and vice versa. Both entries are created
-///   together in [`Worker::park_for_prompt`] and removed together in
+/// - `waiters.len()` == number of outstanding prompts. An entry leaves only
+///   through [`Worker::resolve_prompt`], which answers or re-parks every
+///   packet it holds.
+/// - `pending_programs` and `waiters` form a bijection: each waiter's
+///   `program` maps back to its prompt id and vice versa. Both entries are
+///   created together in [`Worker::open_prompt`] and removed together in
 ///   [`Worker::resolve_prompt`]. A violation is repaired and logged, never
 ///   panicked on: this state machine runs *on* the datapath.
 /// - The queue socket is nonblocking for the worker's whole life, so no
@@ -732,7 +673,15 @@ struct Worker<Q: PacketQueue> {
     /// Process attribution seam; [`ProcfsResolver`] in production.
     resolver: Box<dyn ProcessResolver + Send>,
     waiters: HashMap<u64, PendingPrompt<Q::Msg>>,
-    pending_flows: HashMap<FlowKey, u64>,
+    pending_programs: HashMap<ProgramKey, u64>,
+    /// Connections already counted on a prompt that could not hold them.
+    counted: process_resolve::TtlCache<(u64, SocketTuple), ()>,
+    /// Programs refused without a question for a while.
+    quiet: QuietTable,
+    /// Who is listening for prompts, shared with the router.
+    census: Arc<Census>,
+    /// Where refusals no rule decided are reported.
+    blocked: BlockedSink,
     next_prompt_id: u64,
     /// Cleared once the router hangs up. The idle path must stop calling
     /// `recv_timeout` after that: a disconnected channel returns instantly,
@@ -851,7 +800,7 @@ impl<Q: PacketQueue> Worker<Q> {
             return Ok(());
         }
         match self.verdict_rx.recv_timeout(self.tuning.poll_interval) {
-            Ok(pv) => self.resolve_prompt(pv)?,
+            Ok(message) => self.hear(message)?,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => self.close_verdict_channel()?,
         }
@@ -865,7 +814,7 @@ impl<Q: PacketQueue> Worker<Q> {
         }
         loop {
             match self.verdict_rx.try_recv() {
-                Ok(pv) => self.resolve_prompt(pv)?,
+                Ok(message) => self.hear(message)?,
                 Err(TryRecvError::Empty) => return Ok(()),
                 Err(TryRecvError::Disconnected) => {
                     return self.close_verdict_channel();
@@ -881,6 +830,18 @@ impl<Q: PacketQueue> Worker<Q> {
         self.flush_waiters_disconnected()
     }
 
+    fn hear(&mut self, message: RouterMessage) -> anyhow::Result<()> {
+        match message {
+            RouterMessage::Outcome { prompt_id, outcome } => {
+                self.resolve_prompt(prompt_id, outcome)
+            }
+            RouterMessage::LiftQuiet(program) => {
+                self.quiet.forget(&program);
+                Ok(())
+            }
+        }
+    }
+
     /// The router side of the verdict channel is gone; no pending prompt
     /// can ever resolve. Apply each prompt's fallback so its parked packets
     /// aren't stranded until the kernel times them out.
@@ -894,67 +855,218 @@ impl<Q: PacketQueue> Worker<Q> {
         );
         let ids: Vec<u64> = self.waiters.keys().copied().collect();
         for prompt_id in ids {
-            let verdict = self.waiters[&prompt_id].fallback;
-            self.resolve_prompt(PromptVerdict { prompt_id, verdict })?;
+            let fallback = self.waiters[&prompt_id].fallback;
+            self.resolve_prompt(prompt_id, PromptOutcome::NoUi(fallback))?;
         }
         Ok(())
     }
 
-    /// Applies a resolved prompt: verdicts every parked packet, drops the
-    /// waiters + pending_flows entries, and records each actual verdict.
-    fn resolve_prompt(&mut self, pv: PromptVerdict) -> anyhow::Result<()> {
-        let Some(pending) = self.waiters.remove(&pv.prompt_id) else {
+    /// Applies the end of a prompt: answers each parked packet or asks about
+    /// it again, and drops the waiters + pending_programs entries.
+    ///
+    /// The rules are read again for every packet, so a rule stored just
+    /// before this message covers what waits. Asking again ends: a prompt
+    /// that is answered always loses its shown flow.
+    fn resolve_prompt(&mut self, prompt_id: u64, outcome: PromptOutcome) -> anyhow::Result<()> {
+        if let PromptOutcome::AnswerShown(answer) = outcome {
+            return self.answer_shown(prompt_id, answer);
+        }
+        let Some(pending) = self.waiters.remove(&prompt_id) else {
             // Late duplicate (the prompt already resolved another way);
             // the first resolution won.
-            trace!(
-                prompt_id = pv.prompt_id,
-                "verdict for already-resolved prompt, ignoring"
-            );
+            trace!(prompt_id, "outcome for already-resolved prompt, ignoring");
             return Ok(());
         };
-        self.pending_flows.remove(&pending.flow);
+        self.pending_programs.remove(&pending.program);
+        let program = pending.program;
 
-        for packet in pending.packets {
-            // Per packet, not per prompt: a Reject response is derived from
-            // the individual segment (its sequence numbers, its source
-            // port), and parallel connections share one prompt.
-            let mut undecided = None;
-            let verdict = match self.engine.peek(&packet.connection, &packet.process) {
-                // A refusal decided since the prompt opened always wins.
-                Decision::Resolved(current) if current.action != Action::Allow => current,
-                // So does a rule's Allow over a fallback nobody chose: a rule
-                // added while this prompt waited (another prompt's "Allow
-                // always" for the same program) must not lose to the timeout
-                // Deny. A user's own answer stands.
-                Decision::Resolved(current)
-                    if matches!(current.source, VerdictSource::Rule(_))
-                        && pv.verdict.source == VerdictSource::DefaultPolicy =>
-                {
-                    current
-                }
-                // The user's answer applies to a flow whose identity is
-                // incomplete: no rule can decide it, that is why it was asked.
-                Decision::NeedsPrompt { undecided: u, .. } => {
-                    undecided = u;
-                    pv.verdict
-                }
-                _ => pv.verdict,
-            };
-            // Only a rule whose answer was applied gets the hit.
-            if let VerdictSource::Rule(id) = verdict.source {
-                self.engine.count_hit(id);
+        // `shown` answers the shown flow, `others` the rest. Without one, a
+        // packet no rule decides is asked about again.
+        let mut report = None;
+        let (shown, others) = match outcome {
+            PromptOutcome::AnswerShown(answer) | PromptOutcome::ReleaseShown(answer) => {
+                self.quiet.forget(&program);
+                (Some(answer), None)
             }
-            self.deliver(
-                packet.message,
-                ObservedConnection {
-                    connection: packet.connection,
-                    process: packet.process,
+            PromptOutcome::Rejudge { shown } => {
+                self.quiet.forget(&program);
+                (shown, None)
+            }
+            PromptOutcome::RefuseAll { verdict, quiet } => {
+                let verdict = refusal(verdict);
+                self.quiet.forget(&program);
+                if quiet {
+                    let until = self.start_quiet(&program, verdict, Cause::ForNow);
+                    report = Some((BlockedReason::ForNow, until));
+                }
+                (Some(verdict), Some(verdict))
+            }
+            PromptOutcome::TimedOut(verdict) => {
+                if verdict.action != Action::Allow {
+                    let until = self.start_quiet(&program, verdict, Cause::Unanswered);
+                    report = Some((BlockedReason::Unanswered, until));
+                }
+                (Some(verdict), Some(verdict))
+            }
+            PromptOutcome::NoUi(verdict) => {
+                if verdict.action != Action::Allow {
+                    report = Some((BlockedReason::NoUi, 0));
+                }
+                (Some(verdict), Some(verdict))
+            }
+        };
+
+        let mut refused: Option<Refused> = None;
+        let mut counted = HashSet::new();
+        let mut ask_again = Vec::new();
+        for packet in pending.packets {
+            let is_shown = packet.flow == pending.shown;
+            let answer = if is_shown { shown } else { others };
+            match self.judge(&packet, answer, is_shown) {
+                Judged::Verdict {
                     verdict,
                     undecided,
-                },
-            )?;
+                    by_answer,
+                } => {
+                    // One report for the whole prompt, counting connections.
+                    if let (true, Some((reason, until))) = (by_answer, report) {
+                        if counted.insert(socket_tuple(&packet.connection)) {
+                            let (process, conn) =
+                                (packet.process.clone(), packet.connection.clone());
+                            match &mut refused {
+                                Some(refused) => refused.and(process, conn),
+                                None => {
+                                    refused = Some(Refused::new(
+                                        program.clone(),
+                                        process,
+                                        conn,
+                                        reason,
+                                        until,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    self.release(packet, verdict, undecided)?;
+                }
+                Judged::Undecided {
+                    fallback,
+                    undecided,
+                } => ask_again.push((packet, fallback, undecided)),
+            }
+        }
+        if let Some(refused) = refused {
+            self.blocked.push(refused);
+        }
+        // Last, so the old prompt no longer counts against the caps. The
+        // first of these opens the new prompt and the others join it.
+        for (packet, fallback, undecided) in ask_again {
+            self.park(packet, fallback, undecided)?;
         }
         Ok(())
+    }
+
+    /// Releases the shown flow and leaves the prompt with the rest.
+    fn answer_shown(&mut self, prompt_id: u64, answer: Verdict) -> anyhow::Result<()> {
+        let Some(pending) = self.waiters.get_mut(&prompt_id) else {
+            trace!(prompt_id, "answer for already-resolved prompt, ignoring");
+            return Ok(());
+        };
+        let (answered, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut pending.packets)
+            .into_iter()
+            .partition(|packet| packet.flow == pending.shown);
+        pending.packets = waiting;
+        self.quiet.forget(&pending.program);
+        for packet in answered {
+            if let Judged::Verdict {
+                verdict, undecided, ..
+            } = self.judge(&packet, Some(answer), true)
+            {
+                self.release(packet, verdict, undecided)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The verdict for a parked packet, from the current rules and `answer`,
+    /// what the end of its prompt says about it. `is_shown`: the prompt
+    /// showed this very flow.
+    fn judge(
+        &self,
+        packet: &ParkedPacket<Q::Msg>,
+        answer: Option<Verdict>,
+        is_shown: bool,
+    ) -> Judged {
+        match self.engine.peek(&packet.connection, &packet.process) {
+            Decision::Resolved(current) => {
+                // A refusal decided since the prompt opened always wins. So
+                // does a rule's Allow over a fallback nobody chose: a rule
+                // added while this prompt waited must not lose to the timeout
+                // Deny. A user's own refusal of the flow on screen stands.
+                let own_refusal = answer.filter(|answer| {
+                    is_shown
+                        && current.action == Action::Allow
+                        && answer.action != Action::Allow
+                        && answer.source == VerdictSource::UserPrompt
+                });
+                Judged::Verdict {
+                    verdict: own_refusal.unwrap_or(current),
+                    undecided: None,
+                    by_answer: own_refusal.is_some(),
+                }
+            }
+            // The user's answer applies to a flow whose identity is
+            // incomplete: no rule can decide it, that is why it was asked.
+            Decision::NeedsPrompt {
+                fallback,
+                undecided,
+                ..
+            } => match answer {
+                Some(verdict) => Judged::Verdict {
+                    verdict,
+                    undecided,
+                    by_answer: true,
+                },
+                None => Judged::Undecided {
+                    fallback,
+                    undecided,
+                },
+            },
+        }
+    }
+
+    /// Verdicts and records a parked packet.
+    fn release(
+        &mut self,
+        packet: ParkedPacket<Q::Msg>,
+        verdict: Verdict,
+        undecided: Option<uuid::Uuid>,
+    ) -> anyhow::Result<()> {
+        // Only a rule whose answer was applied gets the hit.
+        if let VerdictSource::Rule(id) = verdict.source {
+            self.engine.count_hit(id);
+        }
+        self.deliver(
+            packet.message,
+            ObservedConnection {
+                connection: packet.connection,
+                process: packet.process,
+                verdict,
+                undecided,
+            },
+        )
+    }
+
+    /// Returns when the period ends in unix milliseconds, 0 for none.
+    fn start_quiet(&mut self, program: &ProgramKey, verdict: Verdict, cause: Cause) -> i64 {
+        self.quiet.start(
+            program,
+            verdict,
+            cause,
+            self.engine.quiet_secs(),
+            Instant::now(),
+            unix_ms(),
+        )
     }
 
     fn handle_message(&mut self, msg: Q::Msg) -> anyhow::Result<()> {
@@ -999,11 +1111,8 @@ impl<Q: PacketQueue> Worker<Q> {
         }
     }
 
-    /// Parks a packet awaiting a user verdict. If the flow already has an
-    /// outstanding prompt the packet rides it; otherwise a new prompt is
-    /// dispatched to the router. A packet that cannot park is answered now:
-    /// with [`overflow_refusal`] while a prompt may be on screen, or with
-    /// `fallback` (`no_ui_action`) when the router is gone.
+    /// Parks a packet that just came off the queue, or answers it if it
+    /// cannot wait.
     fn park_for_prompt(
         &mut self,
         msg: Q::Msg,
@@ -1012,85 +1121,164 @@ impl<Q: PacketQueue> Worker<Q> {
         fallback: Verdict,
         undecided: Option<uuid::Uuid>,
     ) -> anyhow::Result<()> {
-        let flow = FlowKey::for_flow(&connection, &process);
-        if let Some(&prompt_id) = self.pending_flows.get(&flow) {
-            if let Some(pending) = self.waiters.get_mut(&prompt_id) {
-                // Riding is bounded per prompt, not just per table: the cap
-                // on `waiters` below counts prompts, and counting prompts
-                // bounds nothing when every packet of a flood shares one -
-                // which is exactly what `FlowKey` makes them do. Each packet
-                // parked here keeps a kernel queue slot until the verdict,
-                // so an unbounded ride let one unanswered prompt fill the
-                // queue and blackhole every new flow on the machine. Past
-                // the cap, overflow is refused.
-                if pending.packets.len() >= MAX_PACKETS_PER_PROMPT {
-                    trace!(
-                        prompt_id,
-                        parked = pending.packets.len(),
-                        "prompt already holds its packet cap; refusing the overflow"
-                    );
-                    return self.deliver_unparked(
-                        msg,
-                        connection,
-                        process,
-                        overflow_refusal(),
-                        undecided,
-                    );
-                }
-                trace!(
-                    prompt_id,
-                    "flow already prompting; parking packet on existing prompt"
-                );
-                pending.packets.push(ParkedPacket {
-                    message: msg,
-                    connection,
-                    process,
-                });
-                return Ok(());
+        let packet = ParkedPacket {
+            flow: FlowKey::for_flow(&connection, &process),
+            message: msg,
+            connection,
+            process,
+        };
+        self.park(packet, fallback, undecided)
+    }
+
+    /// Parks a packet awaiting a user verdict: behind its program's
+    /// outstanding prompt if there is one, else behind a new one.
+    fn park(
+        &mut self,
+        packet: ParkedPacket<Q::Msg>,
+        fallback: Verdict,
+        undecided: Option<uuid::Uuid>,
+    ) -> anyhow::Result<()> {
+        if let Some(&prompt_id) = self.pending_programs.get(&packet.flow.program) {
+            if self.waiters.contains_key(&prompt_id) {
+                return self.join_prompt(prompt_id, packet);
             }
-            // The waiters/pending_flows bijection documented on [`Worker`]
-            // was violated: a flow points at a prompt that no longer
-            // exists. Killing the worker thread over it would take the
-            // whole datapath down, so drop the stale mapping and let the
+            // The waiters/pending_programs bijection documented on
+            // [`Worker`] was violated: a program points at a prompt that no
+            // longer exists. Killing the worker thread over it would take
+            // the whole datapath down, so drop the stale mapping and let the
             // packet open a fresh prompt below.
             error!(
                 prompt_id,
-                "pending_flows entry without matching waiters entry; re-prompting flow"
+                "pending_programs entry without matching waiters entry; re-prompting"
             );
-            self.pending_flows.remove(&flow);
+            self.pending_programs.remove(&packet.flow.program);
+        }
+        self.open_prompt(packet, fallback, undecided)
+    }
+
+    /// Adds a packet to an outstanding prompt, or refuses it past the caps.
+    ///
+    /// Neither a dropped retransmit nor an overflow is recorded as a blocked
+    /// connection: the first is still waiting, and the second is counted on
+    /// the prompt the user is looking at. Both come back when the program
+    /// retries, and meet whatever the answer produced.
+    fn join_prompt(&mut self, prompt_id: u64, packet: ParkedPacket<Q::Msg>) -> anyhow::Result<()> {
+        let tuple = socket_tuple(&packet.connection);
+        let room = self.has_packet_room(packet.flow.program.uid);
+        let Some(pending) = self.waiters.get_mut(&prompt_id) else {
+            return self.drop_unrecorded(packet.message);
+        };
+        let mut connections = HashSet::new();
+        let mut held = 0;
+        for parked in &pending.packets {
+            let other = socket_tuple(&parked.connection);
+            held += usize::from(other == tuple);
+            connections.insert(other);
+        }
+        if held > 0 {
+            if held < packets_per_connection(packet.connection.protocol) && room {
+                pending.packets.push(packet);
+                return Ok(());
+            }
+            trace!(
+                prompt_id,
+                "connection already waits; dropping a further packet"
+            );
+            return self.drop_unrecorded(packet.message);
+        }
+        if connections.len() < MAX_CONNECTIONS_PER_PROMPT && room {
+            trace!(prompt_id, "program already prompting; parking behind it");
+            pending.waiting.join(&packet.connection, &packet.process);
+            pending.packets.push(packet);
+            return Ok(());
+        }
+        trace!(
+            prompt_id,
+            "no room behind the prompt; refusing a connection"
+        );
+        let now = Instant::now();
+        if self.counted.get(&(prompt_id, tuple), now).is_none() {
+            pending.waiting.join(&packet.connection, &packet.process);
+            self.counted.insert((prompt_id, tuple), (), now);
+        }
+        self.drop_unrecorded(packet.message)
+    }
+
+    /// Whether one more packet of `uid` may be parked. A linear count: at
+    /// most 512 prompts, and only for a packet that would park.
+    fn has_packet_room(&self, uid: Option<u32>) -> bool {
+        let (mut all, mut mine) = (0, 0);
+        for pending in self.waiters.values() {
+            all += pending.packets.len();
+            if pending.program.uid == uid {
+                mine += pending.packets.len();
+            }
+        }
+        all < MAX_PARKED_PACKETS && mine < MAX_PARKED_PACKETS_PER_UID
+    }
+
+    /// Asks the router about a new program and parks the packet, unless the
+    /// program is in a quiet period or a cap is reached. A packet that cannot
+    /// park is answered now: with the quiet period's refusal, with
+    /// [`overflow_refusal`] while a prompt may be on screen, or with
+    /// `fallback` (`no_ui_action`) when the router is gone.
+    fn open_prompt(
+        &mut self,
+        packet: ParkedPacket<Q::Msg>,
+        fallback: Verdict,
+        undecided: Option<uuid::Uuid>,
+    ) -> anyhow::Result<()> {
+        let program = packet.flow.program.clone();
+
+        // No rule decided this packet, or it would not be here. The refusal
+        // applies whether or not somebody is listening: with nobody there and
+        // `no_ui_action = "Allow"`, closing the app would otherwise open what
+        // its user had just blocked for now.
+        if self.engine.quiet_secs() > 0 {
+            if let Some(quiet) = self.quiet.active(&program, Instant::now(), unix_ms()) {
+                if !self.census.is_unattended(program.uid) {
+                    let reason = match quiet.cause {
+                        Cause::ForNow => BlockedReason::ForNow,
+                        Cause::Unanswered => BlockedReason::Unanswered,
+                    };
+                    self.blocked.push(Refused::new(
+                        program,
+                        packet.process.clone(),
+                        packet.connection.clone(),
+                        reason,
+                        quiet.until_unix_ms,
+                    ));
+                    return self.deliver_unparked(packet, quiet.verdict, undecided);
+                }
+            }
         }
 
         // A parked packet is not free. Each one holds the nfq `Message` it
         // arrived in, and that owns the 68 KiB netlink receive buffer the
-        // kernel copied it into - so 512 unanswered prompts is at least
-        // ~34 MB pinned inside the packet worker, and nothing bounded the
-        // prompt count. A process opening new flows faster than a human
-        // answers bubbles - a torrent client reaching for peers, a scan -
-        // reaches that in seconds.
+        // kernel copied it into. A process that starts new programs faster
+        // than a human answers prompts reaches any bound in seconds.
         //
-        // Over the cap, refuse, like a saturated router below. That
+        // Over a cap, refuse, like a saturated router below. That
         // replaces an out-of-memory path with a verdict.
-        if self.waiters.len() >= MAX_PARKED_PROMPTS {
-            trace!(
-                parked = self.waiters.len(),
-                "prompt backlog at its cap; refusing rather than parking"
-            );
-            return self.deliver_unparked(msg, connection, process, overflow_refusal(), undecided);
-        }
+        //
         // A linear count: at most 512 entries, and only when a new prompt
         // would open.
         let owned = self
             .waiters
             .values()
-            .filter(|p| p.flow.uid == flow.uid)
+            .filter(|p| p.program.uid == program.uid)
             .count();
-        if owned >= MAX_PARKED_PROMPTS_PER_UID {
+        if self.waiters.len() >= MAX_PARKED_PROMPTS
+            || owned >= MAX_PARKED_PROMPTS_PER_UID
+            || !self.has_packet_room(program.uid)
+        {
             trace!(
-                uid = ?flow.uid,
-                parked = owned,
-                "this owner holds its share of the prompt backlog; refusing rather than parking"
+                uid = ?program.uid,
+                parked = self.waiters.len(),
+                owned,
+                "prompt backlog or packets at a cap; refusing rather than parking"
             );
-            return self.deliver_unparked(msg, connection, process, overflow_refusal(), undecided);
+            return self.deliver_unparked(packet, overflow_refusal(), undecided);
         }
 
         let prompt_id = self.next_prompt_id;
@@ -1098,69 +1286,67 @@ impl<Q: PacketQueue> Worker<Q> {
             .next_prompt_id
             .checked_add(1)
             .unwrap_or_else(prompt_session_seed);
-        let req = PromptRequest {
+        let req = PromptRequest::about(
+            program.clone(),
             prompt_id,
-            connection: connection.clone(),
-            process: process.clone(),
+            packet.connection.clone(),
+            packet.process.clone(),
             undecided,
-        };
+        );
+        let waiting = req.waiting.clone();
         match self.prompt_tx.try_send(req) {
             Ok(()) => {
-                self.pending_flows.insert(flow.clone(), prompt_id);
+                self.pending_programs.insert(program.clone(), prompt_id);
                 self.waiters.insert(
                     prompt_id,
                     PendingPrompt {
-                        flow,
-                        packets: vec![ParkedPacket {
-                            message: msg,
-                            connection,
-                            process,
-                        }],
+                        program,
+                        shown: packet.flow.clone(),
+                        packets: vec![packet],
                         fallback,
+                        waiting,
                     },
                 );
+                Ok(())
             }
             // Saturated: the router is alive and a UI may be answering.
             Err(mpsc::error::TrySendError::Full(_)) => {
                 trace!("prompt channel full; refusing rather than parking");
-                return self.deliver_unparked(
-                    msg,
-                    connection,
-                    process,
-                    overflow_refusal(),
-                    undecided,
-                );
+                self.deliver_unparked(packet, overflow_refusal(), undecided)
             }
             // Gone: nobody can be asked, which is what `no_ui_action` is for.
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 trace!("prompt router gone; applying no_ui_action");
-                return self.deliver_unparked(msg, connection, process, fallback, undecided);
+                self.deliver_unparked(packet, fallback, undecided)
             }
         }
-        Ok(())
+    }
+
+    /// Refuses a packet with no event row, stats count, feed entry or journal
+    /// line. See [`Self::join_prompt`].
+    fn drop_unrecorded(&mut self, msg: Q::Msg) -> anyhow::Result<()> {
+        self.send_verdict(msg, nfq_verdict_for(overflow_refusal().action))
     }
 
     /// Answers a packet that cannot park right now, with everything a
     /// resolved prompt would have produced: the verdict, the stats count
-    /// and the feed entry. Every path that cannot park - a prompt at its
-    /// packet cap, the prompt backlog or an owner's share of it at its cap,
-    /// a saturated or vanished router - comes through here, because the
-    /// backlog-cap branch once applied only the verdict: the flood it
-    /// existed for was denied with nothing in the stats, nothing in the
-    /// feed, and only a trace line to say so.
+    /// and the feed entry. Every path that opens no prompt - a quiet period,
+    /// the prompt backlog or an owner's share of it at its cap, a saturated
+    /// or vanished router - comes through here, because the backlog-cap
+    /// branch once applied only the verdict: the flood it existed for was
+    /// denied with nothing in the stats, nothing in the feed, and only a
+    /// trace line to say so.
     fn deliver_unparked(
         &mut self,
-        msg: Q::Msg,
-        connection: Connection,
-        process: Process,
+        packet: ParkedPacket<Q::Msg>,
         verdict: Verdict,
         undecided: Option<uuid::Uuid>,
     ) -> anyhow::Result<()> {
         self.deliver(
-            msg,
+            packet.message,
             ObservedConnection {
-                connection,
-                process,
+                connection: packet.connection,
+                process: packet.process,
                 verdict,
                 undecided,
             },
@@ -1222,6 +1408,32 @@ impl<Q: PacketQueue> Worker<Q> {
     fn send_verdict(&mut self, mut msg: Q::Msg, verdict: NfqVerdict) -> anyhow::Result<()> {
         msg.set_verdict(verdict);
         self.queue.verdict(msg).context("setting NFQUEUE verdict")
+    }
+}
+
+/// What [`Worker::judge`] says about one parked packet.
+enum Judged {
+    Verdict {
+        verdict: Verdict,
+        /// A rule that may be about the flow and could not be decided.
+        undecided: Option<uuid::Uuid>,
+        /// The verdict came from the prompt's end, not from a rule.
+        by_answer: bool,
+    },
+    /// No rule decides and nobody answered for this flow: ask.
+    Undecided {
+        fallback: Verdict,
+        undecided: Option<uuid::Uuid>,
+    },
+}
+
+/// `verdict`, or Deny if it was an Allow: what refuses everything that waits
+/// must not be able to open it.
+fn refusal(verdict: Verdict) -> Verdict {
+    if verdict.action == Action::Allow {
+        Verdict::from_policy(Action::Deny)
+    } else {
+        verdict
     }
 }
 
@@ -1406,13 +1618,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
     // search does find. So the search runs once per 5-tuple, and a miss is
     // remembered: retransmits and handshake retries do not pay again.
     let fileless = meta.uid_reported && meta.uid.is_none();
-    let tuple = (
-        conn.protocol,
-        conn.src_ip,
-        conn.src_port,
-        conn.dst_ip,
-        conn.dst_port,
-    );
+    let tuple = socket_tuple(&conn);
     let now = Instant::now();
     let owner = if conn.direction == Direction::Inbound
         || (fileless && deps.unowned.borrow_mut().get(&tuple, now).is_some())

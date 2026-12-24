@@ -18,8 +18,9 @@
 //!    connect. In the live feed and the event log a non-root peer sees its
 //!    own uid's flows in full and other flows without what the kernel hides
 //!    from it ([`convert::redact_connection_event`]).
-//!    Changing the firewall (answering a prompt, writing or deleting
-//!    rules, pause and resume, importing rules) is open to:
+//!    Changing the firewall (answering a prompt, settling a blocked program,
+//!    writing or deleting rules, pause and resume, importing rules) is open
+//!    to:
 //!    - **root**, and the daemon's own uid (root in production; a process
 //!      with the daemon's uid could ptrace it anyway);
 //!    - **the official app and tray**: a proved member of the group (the
@@ -67,11 +68,12 @@
 //! every prompt, so every subscriber was in every audience. Step 1 is what
 //! makes the recorded audience mean "the sessions this prompt was for".
 
+use crate::blocked::{Entry, Viewer};
 use crate::config::IpcConfig;
 use crate::convert;
 use crate::decision::{Engine, SharedPolicy};
 use crate::nfqueue::{ObservedConnection, PromptRequest, PromptTx};
-use crate::prompts::{should_deliver, PromptRouter, PromptSubscription};
+use crate::prompts::{resolved_event, should_deliver, FeedEvent, PromptRouter, PromptSubscription};
 use crate::stats::Stats;
 use crate::storage::{EventFilter, EventRow, RuleStore};
 use anyhow::Context;
@@ -91,6 +93,8 @@ use tokio::task::JoinHandle;
 use tonic::transport::server::Connected;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
+
+mod answer;
 
 /// Validates a rule's explicit executable target without blocking IPC.
 ///
@@ -224,10 +228,12 @@ fn bind_prompt_allow(
 
 use cfc_proto::v1::{
     firewall_server::{Firewall, FirewallServer},
-    ApplyRulesRequest, ApplyRulesResponse, ConnectionEvent, DeleteRuleRequest, DeleteRuleResponse,
-    ListEventsRequest, ListEventsResponse, ListRulesRequest, ListRulesResponse, PromptEvent,
-    RuleInfo, SetPausedRequest, SetPausedResponse, StatusRequest, StatusResponse, SubscribeRequest,
-    UpsertRuleRequest, UpsertRuleResponse, VerdictRequest, VerdictResponse,
+    ApplyRulesRequest, ApplyRulesResponse, ConnectionEvent, DecideBlockedProgramRequest,
+    DecideBlockedProgramResponse, DeleteRuleRequest, DeleteRuleResponse,
+    ListBlockedProgramsRequest, ListBlockedProgramsResponse, ListEventsRequest, ListEventsResponse,
+    ListRulesRequest, ListRulesResponse, PromptEvent, PromptState, RuleInfo, SetPausedRequest,
+    SetPausedResponse, StatusRequest, StatusResponse, SubscribeRequest, UpsertRuleRequest,
+    UpsertRuleResponse, VerdictRequest, VerdictResponse,
 };
 
 /// Hard ceiling on a pause, regardless of what a client asks for. A pause
@@ -713,20 +719,31 @@ const PROMPT_RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs
 /// many, keeping the ones still pending.
 const SHOWN_PRUNE_AT: usize = 1024;
 
+/// What a stream remembers about a prompt it has shown.
+struct Shown {
+    /// Of the last event sent about it.
+    revision: u32,
+    /// The client was told it is over.
+    over: bool,
+}
+
 /// One client's `StreamPrompts` task.
 ///
 /// Besides the live broadcast it shows the client every prompt still
-/// pending when an answering client subscribes (a GUI opened from a tray
+/// open when an answering client subscribes (a GUI opened from a tray
 /// bubble) and again after the client fell behind the broadcast, so a
 /// prompt is not lost to the timeout because the UI was late. `shown`
-/// keeps the client from getting the same prompt twice.
+/// keeps the client from getting the same event twice.
 struct PromptStream {
     peer: PeerId,
     answering: bool,
+    /// The client follows its prompts to their end
+    /// (`SubscribeRequest.updates`). Otherwise it gets one event per prompt.
+    updates: bool,
     /// The control check to repeat and when it last passed; `None` for a
     /// read-only stream.
     recheck: Option<(Control, Option<std::time::Instant>)>,
-    shown: HashSet<u64>,
+    shown: HashMap<u64, Shown>,
     audience: Arc<PromptAudience>,
     router: PromptRouter,
     tx: mpsc::Sender<Result<PromptEvent, Status>>,
@@ -751,13 +768,9 @@ impl PromptStream {
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     warn!(
                         peer_uid = self.peer.uid,
-                        "prompt stream client lagged by {n} prompts; resending the pending ones"
+                        "prompt stream client lagged by {n} events; resending the open prompts"
                     );
-                    if self.answering {
-                        self.replay().await
-                    } else {
-                        ControlFlow::Continue(())
-                    }
+                    self.resync().await
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             };
@@ -767,31 +780,59 @@ impl PromptStream {
         }
     }
 
-    /// Offers every prompt still pending, oldest first.
+    /// Offers every prompt still open, oldest first.
     async fn replay(&mut self) -> ControlFlow<()> {
-        for event in self.router.pending_events() {
+        for event in self.router.open_events() {
             self.offer(event).await?;
         }
         ControlFlow::Continue(())
     }
 
-    /// Hands `event` to the client when this peer may see it and has not
-    /// been shown it yet. `Break` ends the stream.
-    async fn offer(&mut self, event: PromptEvent) -> ControlFlow<()> {
+    /// Catches up after events were lost: the end of every prompt that is
+    /// over, then the state of those still open.
+    async fn resync(&mut self) -> ControlFlow<()> {
+        if self.updates {
+            let over: Vec<_> = self
+                .shown
+                .iter()
+                .filter(|(id, shown)| !shown.over && !self.router.is_pending(**id))
+                .map(|(id, shown)| (*id, shown.revision + 1))
+                .collect();
+            for (id, revision) in over {
+                self.follow_up(id, resolved_event(id, revision)).await?;
+            }
+        }
+        if self.answering || self.updates {
+            self.replay().await?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Hands `event` to the client when this peer may see it and it is news
+    /// to it. `Break` ends the stream.
+    async fn offer(&mut self, FeedEvent { owner, mut event }: FeedEvent) -> ControlFlow<()> {
         // Addressing: the feed is shared, this stream is not. Skip prompts
         // about another session's process, so this peer never learns the id
-        // and never enters the prompt's audience. A prompt with no process
-        // info at all (the router always fills it in, so: never) counts as
-        // unowned and reaches root only.
-        let owner_uid = event.process.as_ref().and_then(|p| p.uid);
-        if !should_deliver(owner_uid, self.peer.uid) {
+        // and never enters the prompt's audience.
+        if !should_deliver(owner, self.peer.uid) {
             return ControlFlow::Continue(());
         }
         // The router's ids are always numeric.
         let Ok(id) = event.prompt_id.parse::<u64>() else {
             return ControlFlow::Continue(());
         };
-        if self.shown.contains(&id) {
+        if let Some(shown) = self.shown.get(&id) {
+            if !self.updates || shown.over || event.revision <= shown.revision {
+                return ControlFlow::Continue(());
+            }
+            // An open prompt offered again after a lag, with newer numbers.
+            if event.state() == PromptState::Open {
+                event.set_state(PromptState::Updated);
+            }
+            return self.follow_up(id, event).await;
+        }
+        // Updates and the end only concern a prompt the client was shown.
+        if event.state() != PromptState::Open {
             return ControlFlow::Continue(());
         }
         if let Some((control, checked_at)) = &mut self.recheck {
@@ -811,14 +852,24 @@ impl PromptStream {
         if self.answering {
             self.audience.record(id, self.peer.uid);
         }
+        self.follow_up(id, event).await?;
+        if self.shown.len() > SHOWN_PRUNE_AT {
+            let router = &self.router;
+            self.shown.retain(|id, _| router.is_pending(*id));
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Sends an event and remembers it.
+    async fn follow_up(&mut self, id: u64, event: PromptEvent) -> ControlFlow<()> {
+        let shown = Shown {
+            revision: event.revision,
+            over: event.state() == PromptState::Resolved,
+        };
         if self.tx.send(Ok(event)).await.is_err() {
             return ControlFlow::Break(());
         }
-        self.shown.insert(id);
-        if self.shown.len() > SHOWN_PRUNE_AT {
-            let router = &self.router;
-            self.shown.retain(|id| router.is_pending(*id));
-        }
+        self.shown.insert(id, shown);
         ControlFlow::Continue(())
     }
 }
@@ -871,6 +922,7 @@ impl Control {
     }
 }
 
+#[derive(Clone)]
 struct FirewallService {
     engine: Engine,
     store: RuleStore,
@@ -972,9 +1024,11 @@ impl FirewallService {
             .rule
             .ok_or_else(|| Status::invalid_argument("rule required"))?;
         let mut rule = convert::rule_from_pb(&proto).map_err(Status::invalid_argument)?;
-        self.confirm_generic_allow(peer, &rule)
-            .await
-            .map_err(Status::permission_denied)?;
+        if self.needs_password(peer, &rule) {
+            self.ask_password(peer)
+                .await
+                .map_err(Status::permission_denied)?;
+        }
         // Every caller must select the canonical mapped target explicitly.
         // Missing targets with unchanged ancestry remain valid for preinstallation.
         if !keeps_stored_exe(&self.engine.snapshot(), &rule) {
@@ -1087,94 +1141,25 @@ impl FirewallService {
         .map_err(|error| Status::internal(format!("rule write worker failed: {error}")))?
     }
 
-    /// Stores the standing rule a prompt answer asked for. `Ok` carries the
-    /// rule id and a note for the user, `Err` the reason no rule was stored.
-    /// The verdict itself has already been applied either way.
-    async fn persist_prompt_rule(
-        &self,
-        peer: PeerId,
-        req: &VerdictRequest,
-        scope: cfc_proto::v1::RuleScope,
-        binding: &crate::prompts::PromptBinding,
-    ) -> Result<(uuid::Uuid, String), String> {
-        // One authority on what a storable rule is: `rule_from_pb`, the same
-        // conversion the UpsertRule path runs, gates and all. This path used
-        // to replicate a single gate of the list by hand (`reject_unscoped`),
-        // so the *higher volume* of the two paths - every "Allow always"
-        // click in the tray, every prompt answered in the GUI - happily
-        // persisted scopes UpsertRule refuses: a parent_exe-only scope that
-        // matches every process, or the `<unknown>` placeholder as an exe. A
-        // copied gate list would just drift again the next time one is added.
-        let rule_pb = RuleInfo {
-            id: String::new(),
-            name: format!("user prompt {}", req.prompt_id),
-            enabled: true,
-            action: req.action,
-            duration: req.duration,
-            scope: Some(scope),
-            created_at_unix_ms: 0,
-            hit_count: 0,
-            duration_seconds: 0,
-        };
-        let mut rule = convert::rule_from_pb(&rule_pb)?;
-        // Persist only an explicit mapped target. Checked first, so a
-        // refusal here never costs the user a polkit dialog.
-        let bound = bind_prompt_allow(&mut rule, binding)?;
-        // "Customize" in the app can turn the answer into a rule for every
-        // program; that needs what UpsertRule needs.
-        self.confirm_generic_allow(peer, &rule).await?;
-        resolve_exe_off_thread(&mut rule.scope)
-            .await
-            .map_err(|status| status.message().to_string())?;
-        let note = if bound {
-            "the allow is bound to the prompted binary's sha256; a changed file will prompt again"
-                .to_string()
-        } else {
-            String::new()
-        };
-        let id = rule.id;
-        let prompt_id = req.prompt_id.clone();
-        self.mutate(move |engine, store| {
-            store
-                .upsert(&rule)
-                .map_err(|e| Status::internal(e.to_string()))?;
-            // Logged with the write: a client that hangs up now drops the
-            // handler, not this blocking task.
-            info!(
-                rpc = "SubmitVerdict",
-                peer_uid = peer.uid,
-                peer_pid = ?peer.pid,
-                prompt_id = %prompt_id,
-                rule_id = %rule.id,
-                action = ?rule.action,
-                duration = ?rule.duration,
-                "prompt rule stored"
-            );
-            engine.upsert_rule(rule);
-            Ok(())
-        })
-        .await
-        .map_err(|status| status.message().to_string())?;
-        Ok((id, note))
+    /// From the app or tray, an Allow that applies to every program needs
+    /// polkit's [`crate::polkit::GENERIC_ALLOW`]; root never does.
+    fn needs_password(&self, peer: PeerId, rule: &cfc_core::Rule) -> bool {
+        opens_for_every_program(rule)
+            && gate(peer.uid, self.control.own_uid, true) != Gate::Privileged
     }
 
-    /// From the app or tray, an Allow that applies to every program needs
-    /// polkit's [`crate::polkit::GENERIC_ALLOW`]; root never does. `Err` is
-    /// the reason to show.
-    async fn confirm_generic_allow(
+    /// Asks polkit for it. `Err` is the reason to show.
+    fn ask_password(
         &self,
         peer: PeerId,
-        rule: &cfc_core::Rule,
-    ) -> Result<(), String> {
-        if !opens_for_every_program(rule)
-            || gate(peer.uid, self.control.own_uid, true) == Gate::Privileged
-        {
-            return Ok(());
-        }
+    ) -> futures::future::BoxFuture<'static, Result<(), String>> {
         let action = crate::polkit::GENERIC_ALLOW;
-        (self.polkit)(peer, action)
-            .await
-            .map_err(|reason| format!("{reason} (polkit action {action})"))
+        let asked = (self.polkit)(peer, action);
+        Box::pin(async move {
+            asked
+                .await
+                .map_err(|reason| format!("{reason} (polkit action {action})"))
+        })
     }
 
     fn policy(&self) -> crate::config::DefaultPolicy {
@@ -1193,6 +1178,7 @@ impl Firewall for FirewallService {
         let peer = self
             .authorize(&req, "StreamPrompts", Access::ReadOnly)
             .await?;
+        let options = req.into_inner();
         let slot = self.stream_slot(peer)?;
         // Every peer is shown the prompts addressed to it; only one that may
         // answer them is counted as a UI and enters their audience.
@@ -1211,16 +1197,19 @@ impl Firewall for FirewallService {
         let (tx, rx) = mpsc::channel(64);
         // Subscribed before the replay reads the pending set, so a prompt
         // enqueued in between arrives one way or the other.
-        let sub = self.router.subscribe(peer.uid, answering);
+        let sub = self
+            .router
+            .subscribe_as(peer.uid, answering, options.unattended);
         let stream = PromptStream {
             peer,
             answering,
+            updates: options.updates,
             // Asked again before prompts: an upgrade replaces the binary
             // under a running app or tray, whose answers are then refused.
             // Left counted as a UI, it would hold every prompt for the full
             // timeout.
             recheck: answering.then(|| (self.control.clone(), None)),
-            shown: HashSet::new(),
+            shown: HashMap::new(),
             audience: self.audience.clone(),
             router: self.router.clone(),
             tx,
@@ -1239,108 +1228,9 @@ impl Firewall for FirewallService {
         let peer = self
             .authorize(&req, "SubmitVerdict", Access::Control)
             .await?;
-        let mut req = req.into_inner();
-
-        // Ownership: only a peer this prompt was actually delivered to may
-        // answer it. Root is exempt (it can do everything anyway).
-        let numeric_id = req.prompt_id.parse::<u64>().ok();
-        if peer.uid != 0 {
-            let owned = numeric_id.is_some_and(|id| self.audience.allows(id, peer.uid));
-            if !owned {
-                warn!(
-                    rpc = "SubmitVerdict",
-                    peer_uid = peer.uid,
-                    peer_pid = ?peer.pid,
-                    prompt_id = %req.prompt_id,
-                    outcome = "permission_denied",
-                    "verdict rejected: prompt was not delivered to this peer"
-                );
-                return Err(Status::permission_denied(
-                    cfc_proto::PROMPT_NOT_DELIVERED_DENIAL,
-                ));
-            }
-        }
-
-        let action = convert::action_from_pb(req.action).map_err(Status::invalid_argument)?;
-        let verdict = cfc_core::Verdict {
-            action,
-            source: cfc_core::VerdictSource::UserPrompt,
-        };
-
-        // The prompt is answered FIRST, and the standing rule only follows if
-        // the answer landed.
-        //
-        // The other order persisted unconditionally and then discovered the
-        // prompt was gone - so a click on a card whose prompt had already timed
-        // out created a permanent rule while every client said "too late". For
-        // "Allow always" that is standing network access granted by a click the
-        // user was told did nothing. Prompt ids start from a random seed each
-        // session (`nfqueue::prompt_session_seed`), which makes a stale card
-        // naming a live id unlikely, not impossible. A verdict that reached
-        // nothing should leave nothing behind.
-        let binding = self.router.submit(&req.prompt_id, verdict);
-        let accepted = binding.is_some();
-        if let Some(id) = numeric_id {
-            self.audience.forget(id);
-        }
-        // Logged before any await: the persist below can wait minutes on a
-        // polkit dialog, and a client that hangs up meanwhile drops this
-        // handler. The standing rule gets its own line.
-        info!(
-            rpc = "SubmitVerdict",
-            peer_uid = peer.uid,
-            peer_pid = ?peer.pid,
-            prompt_id = %req.prompt_id,
-            action = ?action,
-            persist_requested = req.persist_scope.is_some(),
-            outcome = if accepted { "accepted" } else { "no-such-prompt" },
-            "verdict submitted"
-        );
-
-        let persisted = match (binding, req.persist_scope.take()) {
-            (Some(binding), Some(scope)) => {
-                Some(self.persist_prompt_rule(peer, &req, scope, &binding).await)
-            }
-            _ => None,
-        };
-        // NOT a Status error when the rule fails: the verdict was already
-        // submitted above and reached the waiting connection, so failing the
-        // RPC now would tell the client nothing happened when half of it did -
-        // and the client would invite a retry of a prompt that no longer
-        // exists. The rule degrades to a one-shot answer instead, and the
-        // reason travels back so the client can say why no standing rule
-        // exists. Nor may it turn into `accepted = false`: a client that says
-        // "Rule created" on the strength of `accepted` alone is telling the
-        // user something untrue, which for a firewall is the worst kind of
-        // wrong.
-        let (persisted_rule, persist_note, persist_error) = match persisted {
-            Some(Ok((id, note))) => (Some(id), note, String::new()),
-            Some(Err(error)) => {
-                warn!(
-                    rpc = "SubmitVerdict",
-                    peer_uid = peer.uid,
-                    peer_pid = ?peer.pid,
-                    prompt_id = %req.prompt_id,
-                    persist_error = error.as_str(),
-                    "prompt rule not stored"
-                );
-                (
-                    None,
-                    String::new(),
-                    format!(
-                        "the verdict was applied, but the standing rule could not be saved: {error}"
-                    ),
-                )
-            }
-            None => (None, String::new(), String::new()),
-        };
-
-        Ok(Response::new(VerdictResponse {
-            accepted,
-            persisted_rule_id: persisted_rule.map(|id| id.to_string()).unwrap_or_default(),
-            persist_error,
-            persist_note,
-        }))
+        self.answer_prompt(peer, req.into_inner())
+            .await
+            .map(Response::new)
     }
 
     async fn list_rules(
@@ -1466,23 +1356,34 @@ impl Firewall for FirewallService {
 
     async fn list_blocked_programs(
         &self,
-        _: Request<cfc_proto::v1::ListBlockedProgramsRequest>,
-    ) -> Result<Response<cfc_proto::v1::ListBlockedProgramsResponse>, Status> {
-        Err(Status::unimplemented("ListBlockedPrograms"))
+        req: Request<ListBlockedProgramsRequest>,
+    ) -> Result<Response<ListBlockedProgramsResponse>, Status> {
+        let peer = self
+            .authorize(&req, "ListBlockedPrograms", Access::ReadOnly)
+            .await?;
+        Ok(Response::new(ListBlockedProgramsResponse {
+            programs: self.router.blocked().list(self.viewer(peer), &self.engine),
+        }))
     }
 
     async fn decide_blocked_program(
         &self,
-        _: Request<cfc_proto::v1::DecideBlockedProgramRequest>,
-    ) -> Result<Response<cfc_proto::v1::DecideBlockedProgramResponse>, Status> {
-        Err(Status::unimplemented("DecideBlockedProgram"))
+        req: Request<DecideBlockedProgramRequest>,
+    ) -> Result<Response<DecideBlockedProgramResponse>, Status> {
+        let peer = self
+            .authorize(&req, "DecideBlockedProgram", Access::Control)
+            .await?;
+        self.decide_blocked(peer, req.into_inner())
+            .await
+            .map(Response::new)
+            .inspect_err(|status| log_refusal("DecideBlockedProgram", peer, status))
     }
 
     async fn get_status(
         &self,
         req: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
-        self.authorize(&req, "GetStatus", Access::ReadOnly).await?;
+        let peer = self.authorize(&req, "GetStatus", Access::ReadOnly).await?;
         let rules_count = self.engine.rule_count() as u64;
         let policy = self.policy();
         let paused = self.stats.is_paused();
@@ -1515,10 +1416,9 @@ impl Firewall for FirewallService {
             enforcement: crate::ebpf::enforcement_level()
                 .map_or("starting", |l| l.as_str())
                 .to_string(),
-            // Grouping is not built yet.
-            quiet_seconds: 0,
-            blocked_programs: 0,
-            groups_prompts: false,
+            quiet_seconds: policy.quiet_secs,
+            blocked_programs: self.router.blocked().count(self.viewer(peer), &self.engine) as u64,
+            groups_prompts: true,
         }))
     }
 

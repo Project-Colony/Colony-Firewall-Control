@@ -60,6 +60,12 @@ pub struct DefaultPolicy {
     pub inbound_action: Action,
     /// Prompt timeout, seconds.
     pub prompt_timeout_secs: u32,
+    /// `[prompts] quiet_secs`: how long a program is refused without a
+    /// question after "block for now", or after questions about it went
+    /// unanswered. 0 switches quiet periods off. Kept here, although it has a
+    /// section of its own in the file, because the packet worker, the router
+    /// and the SIGHUP reload already share this struct.
+    pub quiet_secs: u32,
 }
 
 impl Default for DefaultPolicy {
@@ -137,6 +143,7 @@ impl DefaultPolicyToml {
                 other => other,
             },
             prompt_timeout_secs: self.prompt_timeout_secs.unwrap_or(base.prompt_timeout_secs),
+            quiet_secs: base.quiet_secs,
         }
     }
 }
@@ -213,12 +220,14 @@ impl Profile {
                 timeout_action: Action::Deny,
                 inbound_action: Action::Reject,
                 prompt_timeout_secs: 60,
+                quiet_secs: DEFAULT_QUIET_SECS,
             },
             Profile::Balanced => DefaultPolicy {
                 no_ui_action: Action::Deny,
                 timeout_action: Action::Deny,
                 inbound_action: Action::Deny,
                 prompt_timeout_secs: 30,
+                quiet_secs: DEFAULT_QUIET_SECS,
             },
             // Strict drops rather than rejects: a refusal tells a scanner the
             // host is there.
@@ -227,8 +236,44 @@ impl Profile {
                 timeout_action: Action::Deny,
                 inbound_action: Action::Deny,
                 prompt_timeout_secs: 15,
+                quiet_secs: DEFAULT_QUIET_SECS,
             },
         }
+    }
+}
+
+/// Ten minutes: long enough that "block for now" is worth clicking, short
+/// enough that a program refused by mistake asks again the same evening.
+const DEFAULT_QUIET_SECS: u32 = 600;
+/// Longest quiet period, one day. For longer, a rule is the honest answer: it
+/// is listed, and it survives a restart.
+const MAX_QUIET_SECS: u32 = 86_400;
+
+/// `[prompts]`. Resolved into [`DefaultPolicy::quiet_secs`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+struct PromptsToml {
+    quiet_secs: u64,
+}
+
+impl Default for PromptsToml {
+    fn default() -> Self {
+        Self {
+            quiet_secs: DEFAULT_QUIET_SECS.into(),
+        }
+    }
+}
+
+impl PromptsToml {
+    /// The configured period, cut to [`MAX_QUIET_SECS`] with a warning.
+    fn quiet_secs(self) -> u32 {
+        if self.quiet_secs > MAX_QUIET_SECS.into() {
+            tracing::warn!(
+                quiet_secs = self.quiet_secs,
+                "[prompts] quiet_secs is longer than a day; using {MAX_QUIET_SECS}"
+            );
+        }
+        self.quiet_secs.min(MAX_QUIET_SECS.into()) as u32
     }
 }
 
@@ -504,6 +549,7 @@ impl<'de> Deserialize<'de> for EbpfMode {
 struct ConfigToml {
     profile: Option<String>,
     default_policy: DefaultPolicyToml,
+    prompts: PromptsToml,
     nfqueue: NfqConfig,
     storage: StorageConfig,
     pause: PauseConfig,
@@ -528,6 +574,10 @@ impl ConfigToml {
                 }
             },
             None => Profile::Balanced.policy(),
+        };
+        let base = DefaultPolicy {
+            quiet_secs: self.prompts.quiet_secs(),
+            ..base
         };
         Config {
             default_policy: self.default_policy.resolve(base),
@@ -795,6 +845,21 @@ enabled = " Auto ""#
     }
 
     #[test]
+    fn quiet_secs_defaults_to_ten_minutes_and_is_capped_at_a_day() {
+        let quiet = |text: &str| {
+            Config::from_toml_str(text)
+                .unwrap()
+                .default_policy
+                .quiet_secs
+        };
+        assert_eq!(quiet(""), 600);
+        assert_eq!(quiet("profile = \"strict\"\n[prompts]\n"), 600);
+        assert_eq!(quiet("[prompts]\nquiet_secs = 0\n"), 0);
+        assert_eq!(quiet("[prompts]\nquiet_secs = 90\n"), 90);
+        assert_eq!(quiet("[prompts]\nquiet_secs = 9999999999\n"), 86_400);
+    }
+
+    #[test]
     fn missing_file_yields_defaults() {
         // Loading applies the defaults' provenance switch process-wide.
         let _switch = crate::provenance::enabled_test_lock();
@@ -1000,6 +1065,7 @@ enabled = " Auto ""#
         let cfg = Config::from_toml_str(sample).unwrap();
         assert_eq!(cfg.profile.as_deref(), Some("balanced"));
         assert_eq!(cfg.default_policy.prompt_timeout_secs, 30);
+        assert_eq!(cfg.default_policy.quiet_secs, DEFAULT_QUIET_SECS);
         assert_eq!(cfg.nfqueue.queue_num, 0);
         assert_eq!(cfg.nfqueue.queue_max_len, 4096);
         assert!(!cfg.nfqueue.fail_open);
