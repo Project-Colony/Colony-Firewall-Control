@@ -20,7 +20,7 @@ use crate::editor::{saved_rule_line, RuleEditor};
 use crate::i18n::{t, t_fmt};
 use crate::preferences::{Config, Language};
 use crate::session_stats::SessionStats;
-use crate::status_log::StatusLog;
+use crate::status_log::{LogEntry, StatusLog};
 use crate::theme::{sz, ui_text, ui_text_bold};
 use crate::views::live::VerdictFilter;
 use crate::views::prompts::PromptAction;
@@ -151,7 +151,8 @@ pub struct PromptCard {
     /// prompt itself; 0 means it attached no deadline.
     pub event: proto::PromptEvent,
     /// Wall clock before which the verdict buttons stay disabled: a second
-    /// after the card arrives, and again after it moves up.
+    /// after the card arrives, and again whenever it may have moved (see
+    /// [`App::disarm_buttons`]).
     pub armed_at_ms: i64,
     /// A verdict for it is on its way to the daemon. The card stays until
     /// the daemon confirms, so a verdict that never arrived can be given
@@ -468,9 +469,9 @@ impl App {
     /// Shows the list the daemon sent. It comes sorted by last refusal, which
     /// changes all the time: a row that moved under the cursor would turn a
     /// click on Allow into an Allow for another program. So the rows on
-    /// screen keep their place, new ones go below them, and when one has to
-    /// move because a row above it is gone, the buttons are disarmed for
-    /// [`PROMPT_ARM_MS`] as they are when the list first appears.
+    /// screen keep their place and new ones go below them. When a row is
+    /// gone, the last one included (see [`App::retire_cards`]), the buttons
+    /// are disarmed as they are when the list first appears.
     fn show_blocked(&mut self, mut programs: Vec<proto::BlockedProgram>) {
         let shown = self.blocked.take().unwrap_or_default();
         // A stable sort: the new ones stay in the daemon's order.
@@ -480,9 +481,9 @@ impl App {
                 .position(|old| old.id == new.id)
                 .unwrap_or(usize::MAX)
         });
-        if shown.is_empty() || shown.iter().zip(&programs).any(|(a, b)| a.id != b.id) {
-            self.now_ms = now_ms();
-            self.blocked_armed_at_ms = self.now_ms.saturating_add(PROMPT_ARM_MS);
+        let gone = |old: &proto::BlockedProgram| !programs.iter().any(|new| new.id == old.id);
+        if shown.is_empty() || shown.iter().any(gone) {
+            self.disarm_buttons();
         }
         if let Some(status) = &mut self.status {
             status.blocked_programs = programs.len() as u64;
@@ -654,26 +655,43 @@ impl App {
         }
     }
 
-    /// Drops the cards `keep` rejects and disarms, for [`PROMPT_ARM_MS`],
-    /// every card that moved up to take a dropped card's place.
+    /// Drops the cards `keep` rejects, and disarms the ones left when there
+    /// was any.
     ///
     /// A card's buttons are otherwise armed from its arrival, so the second
     /// click of a double-click on one card, or a click on a card that
-    /// expired under the cursor, landed on the button of the program below
-    /// that just moved into the same spot.
-    fn retire_cards(&mut self, mut keep: impl FnMut(&PromptCard) -> bool) {
-        let rearm_at = self.now_ms.saturating_add(PROMPT_ARM_MS);
-        let mut moved = false;
-        self.prompts.retain_mut(|card| {
-            if !keep(card) {
-                moved = true;
-                return false;
-            }
-            if moved {
-                card.armed_at_ms = card.armed_at_ms.max(rearm_at);
-            }
-            true
-        });
+    /// expired under the cursor, landed on the button of another program that
+    /// just moved into the same spot. The cards below move up, and with the
+    /// list scrolled to its end the cards above move down.
+    fn retire_cards(&mut self, keep: impl FnMut(&PromptCard) -> bool) {
+        let before = self.prompts.len();
+        self.prompts.retain(keep);
+        if self.prompts.len() != before {
+            self.disarm_buttons();
+        }
+    }
+
+    /// Disables, for [`PROMPT_ARM_MS`], every button that answers a prompt or
+    /// decides a blocked program: they moved, or are about to.
+    fn disarm_buttons(&mut self) {
+        // From now, not from the last tick, which can be two seconds old.
+        self.now_ms = now_ms();
+        let armed_at = self.now_ms.saturating_add(PROMPT_ARM_MS);
+        for card in &mut self.prompts {
+            card.armed_at_ms = card.armed_at_ms.max(armed_at);
+        }
+        self.blocked_armed_at_ms = self.blocked_armed_at_ms.max(armed_at);
+    }
+
+    /// The text of the banners above the tab's content and of the status log
+    /// below it. A line more or less there moves the content.
+    fn surroundings(&self) -> (Vec<String>, Option<String>, Option<String>) {
+        let failure = match &self.daemon {
+            DaemonState::Failed(detail) => Some(detail.clone()),
+            _ => None,
+        };
+        let log = self.log.iter().map(LogEntry::display).collect();
+        (log, self.read_only.clone(), failure)
     }
 
     /// Settles the card a verdict was sent for: gone once the daemon has

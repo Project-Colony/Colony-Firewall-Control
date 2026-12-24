@@ -20,6 +20,15 @@ use colony_ui::preferences::Change;
 
 impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let before = self.surroundings();
+        let task = self.react(message);
+        if self.surroundings() != before {
+            self.disarm_buttons();
+        }
+        task
+    }
+
+    fn react(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::TabSelected(tab) => {
                 self.tab = tab;

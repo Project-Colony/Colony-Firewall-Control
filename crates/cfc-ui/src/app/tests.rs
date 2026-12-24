@@ -615,6 +615,58 @@ fn a_card_that_moves_up_is_disarmed_again() {
     assert!(app.prompts[0].armed(app.now_ms + PROMPT_ARM_MS));
 }
 
+/// With the list scrolled to its end, the cards above a dropped one move down
+/// into its place.
+#[test]
+fn the_cards_above_a_dropped_one_are_disarmed_too() {
+    let (mut app, _) = App::new(Startup::default());
+    for id in ["1", "2", "3"] {
+        app.prompts
+            .push(PromptCard::new(prompt(id, "/usr/bin/curl"), 0));
+    }
+    app.prompts[2].submitting = true;
+    let _ = app.update(Message::VerdictSubmitted(Ok(done("3", true, false))));
+    assert_eq!(app.prompts.len(), 2);
+    assert!(app.prompts.iter().all(|card| !card.armed(app.now_ms)));
+
+    // A tick that drops nothing leaves them armed.
+    let armed_at = app.prompts[0].armed_at_ms;
+    let _ = app.update(Message::DeadlineTick);
+    assert_eq!(app.prompts[0].armed_at_ms, armed_at);
+}
+
+/// The status log and the banner take their height from the lists between
+/// them, which then move under the cursor.
+#[test]
+fn a_line_that_comes_or_goes_around_the_lists_disarms_their_buttons() {
+    let (mut app, _) = App::new(Startup::default());
+    app.prompts
+        .push(PromptCard::new(prompt("p", "/usr/bin/curl"), 0));
+    let moved = |app: &mut App, message| {
+        app.prompts[0].armed_at_ms = 0;
+        app.blocked_armed_at_ms = 0;
+        let _ = app.update(message);
+        let card = !app.prompts[0].armed(app.now_ms);
+        assert_eq!(card, app.now_ms < app.blocked_armed_at_ms);
+        card
+    };
+    assert!(!moved(&mut app, Message::DeadlineTick));
+    assert!(moved(
+        &mut app,
+        Message::RuleDeleted(Ok(("r".into(), true)))
+    ));
+    assert!(!moved(&mut app, Message::DeadlineTick), "the line stays");
+    app.log.prune(i64::MAX);
+    app.log.info("old", now_ms() - status_log::TTL_MS);
+    assert!(moved(&mut app, Message::DeadlineTick), "the line expired");
+
+    // The banner alone: this answer writes no line.
+    app.read_only = Some("banner".into());
+    let accepted = Message::VerdictSubmitted(Ok(done("other", true, false)));
+    assert!(moved(&mut app, accepted));
+    assert!(app.read_only.is_none() && app.log.is_empty());
+}
+
 #[test]
 fn pause_ignores_a_click_right_after_resuming() {
     let (mut app, _) = App::new(Startup::default());
@@ -1061,6 +1113,13 @@ fn blocked_programs_keep_their_rows_and_disarm_when_they_move() {
     load(&mut app, &["c", "b"]);
     assert_eq!(blocked_ids(&app), ["b", "c"]);
     assert!(app.now_ms < app.blocked_armed_at_ms, "both rows moved up");
+
+    // With the list scrolled to its end, the rows above the last one move
+    // down when it goes.
+    app.blocked_armed_at_ms = 0;
+    load(&mut app, &["b"]);
+    assert_eq!(blocked_ids(&app), ["b"]);
+    assert!(app.now_ms < app.blocked_armed_at_ms, "the last row is gone");
 }
 
 #[test]
