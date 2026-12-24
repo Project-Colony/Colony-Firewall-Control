@@ -77,8 +77,8 @@ pub struct Args<'a> {
     pub failure: Option<&'a str>,
     /// "Details" was pressed for this prompt already.
     pub opened: bool,
-    /// Changes when the card does or when it moves: see [`forget_presses`].
-    pub turn: bool,
+    /// Counts how often the card changed or moved: see [`forget_presses`].
+    pub turn: u8,
     pub frame: Frame,
 }
 
@@ -175,7 +175,7 @@ pub fn tallest<T>(measure: impl FnOnce(Element<'_, Message>) -> T) -> T {
         now_ms: 0,
         failure: Some(&["x"; NOTE_LINES].join("\n")),
         opened: false,
-        turn: false,
+        turn: 0,
         frame: Frame {
             square: false,
             height: Length::Shrink,
@@ -211,13 +211,18 @@ fn panel(content: Element<'_, Message>, frame: Frame) -> Element<'_, Message> {
 ///
 /// iced keeps what it knows of a widget while the widget in its place has the
 /// same type, and a disabled button keeps a press it saw before. Held for a
-/// second while the card changed, that press answered the next program.
-fn forget_presses(content: Element<'_, Message>, turn: bool) -> Element<'_, Message> {
-    if turn {
-        column![content].into()
-    } else {
-        mouse_area(content).into()
-    }
+/// second while the card changed, that press answered the next program. A key
+/// does not help: iced compares them only when the number of children changes.
+/// So each bit of `turn` picks one of two types, and a frame that comes after
+/// several changes still differs from the last one.
+fn forget_presses(content: Element<'_, Message>, turn: u8) -> Element<'_, Message> {
+    (0..u8::BITS).fold(content, |content, bit| {
+        if turn >> bit & 1 == 1 {
+            column![content].into()
+        } else {
+            mouse_area(content).into()
+        }
+    })
 }
 
 /// The icon, the program's name and what it wants; then the seconds left and
@@ -712,7 +717,7 @@ pub(crate) mod tests {
             now_ms: shown.now_ms,
             failure: shown.failure.as_deref(),
             opened: false,
-            turn: false,
+            turn: 0,
             frame: Frame {
                 square: false,
                 height: Length::Shrink,

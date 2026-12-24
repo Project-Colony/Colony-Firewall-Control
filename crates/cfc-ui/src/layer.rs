@@ -36,7 +36,9 @@ use sctk::shell::wlr_layer::{
 use sctk::shell::WaylandSurface as _;
 use sctk::shm::{slot::SlotPool, Shm, ShmHandler};
 
-use crate::prompt_window::{with_shadow, Engine, Failure, Message, Painter, PromptWindow, MARGIN};
+use crate::prompt_window::{
+    gone, with_shadow, Engine, Failure, Message, Painter, PromptWindow, MARGIN,
+};
 use crate::views::prompt_window::RADIUS;
 
 type Error = Box<dyn std::error::Error>;
@@ -372,9 +374,7 @@ impl PointerHandler for Shell {
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                     self.pointer_at(event.position, Some(Mouse::ButtonReleased(Left)));
                 }
-                PointerEventKind::Leave { .. } => self
-                    .events
-                    .push((Event::Mouse(Mouse::CursorLeft), mouse::Cursor::Unavailable)),
+                PointerEventKind::Leave { .. } => self.events.extend(gone()),
                 _ => {}
             }
         }
@@ -420,10 +420,7 @@ impl TouchHandler for Shell {
             .last()
             .map_or_else(|| self.painter.cursor, |(_, at)| *at);
         self.events.push((Event::Mouse(release), last));
-        self.events.push((
-            Event::Mouse(mouse::Event::CursorLeft),
-            mouse::Cursor::Unavailable,
-        ));
+        self.events.extend(gone());
     }
 
     fn motion(
@@ -463,10 +460,7 @@ impl TouchHandler for Shell {
 
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
         self.finger = None;
-        self.events.push((
-            Event::Mouse(mouse::Event::CursorLeft),
-            mouse::Cursor::Unavailable,
-        ));
+        self.events.extend(gone());
     }
 }
 

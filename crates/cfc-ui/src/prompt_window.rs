@@ -15,8 +15,8 @@
 use cfc_client::asking::{Said, EXIT_CANNOT_SHOW, HELD_EVERY};
 use futures::{channel::mpsc, StreamExt as _};
 use iced::advanced::renderer::{Headless as _, Style};
-use iced::mouse::{Cursor, Interaction};
-use iced::{window, Color, Element, Event, Length, Size, Subscription, Task, Vector};
+use iced::mouse::{self, Cursor, Interaction};
+use iced::{touch, window, Color, Element, Event, Length, Point, Size, Subscription, Task, Vector};
 use iced_runtime::futures::{subscription::into_recipes, Runtime};
 use iced_runtime::user_interface::{Cache, State, UserInterface};
 use iced_runtime::{task, Action};
@@ -85,8 +85,8 @@ pub struct PromptWindow {
     opened: Option<String>,
     /// The card on screen and when its buttons are armed.
     target: Option<(String, i64)>,
-    /// Flips when `target` changes.
-    turn: bool,
+    /// Counts the changes of `target`.
+    turn: u8,
     /// The corners of the window are square: X11 draws nothing through them.
     square: bool,
     over: bool,
@@ -110,7 +110,7 @@ impl PromptWindow {
             outcome_at: None,
             opened: None,
             target: None,
-            turn: false,
+            turn: 0,
             square: false,
             over: false,
         };
@@ -200,7 +200,7 @@ impl PromptWindow {
         let target = first.map(|card| (card.event.prompt_id.clone(), card.armed_at_ms));
         if target != self.target {
             self.target = target;
-            self.turn = !self.turn;
+            self.turn = self.turn.wrapping_add(1);
         }
     }
 
@@ -286,6 +286,19 @@ impl PromptWindow {
             .and_then(|()| self.out.flush())
             .is_err();
     }
+}
+
+/// What the card is told when the pointer or the finger is gone without a
+/// release: iced forgets a press only for a finger it lost.
+pub fn gone() -> [(Event, Cursor); 2] {
+    let lost = touch::Event::FingerLost {
+        id: touch::Finger(0),
+        position: Point::ORIGIN,
+    };
+    [
+        (Event::Touch(lost), Cursor::Unavailable),
+        (Event::Mouse(mouse::Event::CursorLeft), Cursor::Unavailable),
+    ]
 }
 
 /// Lays out and draws a [`PromptWindow`] in memory. Shown by [`crate::layer`].

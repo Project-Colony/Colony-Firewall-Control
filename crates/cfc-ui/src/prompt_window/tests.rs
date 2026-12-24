@@ -275,6 +275,46 @@ fn a_press_on_one_card_does_not_answer_the_next() {
     assert!(release(&mut painter, &window, Side::Allow).is_empty());
 }
 
+/// Two programs with the same deadline: the frame that shows the second card
+/// is never drawn.
+#[test]
+fn a_press_is_forgotten_however_many_cards_ended_before_the_next_frame() {
+    let mut painter = painter();
+    for ended in 1..=4 {
+        for moved in [false, true] {
+            let ids = ["1", "2", "3", "4", "5"];
+            let (mut window, _) = window(&ids);
+            pass(&mut window, 2);
+            press(&mut painter, &window, Side::Allow);
+            for id in &ids[..ended] {
+                over(&mut window, id);
+            }
+            if moved {
+                window.moved();
+            }
+            redraw(&mut painter, &window);
+            pass(&mut window, 5);
+            let sent = release(&mut painter, &window, Side::Allow);
+            assert!(sent.is_empty(), "{ended} {moved}: {sent:?}");
+        }
+    }
+}
+
+/// The compositor took the finger for a gesture of its own, or the pointer
+/// away: no button is pressed any more.
+#[test]
+fn a_finger_or_a_pointer_that_is_gone_leaves_no_button_pressed() {
+    let mut painter = painter();
+    let (mut window, _) = window(&["1"]);
+    pass(&mut window, 2);
+    press(&mut painter, &window, Side::Allow);
+    let size = painter.size(&window).unwrap();
+    let sent = painter.handle(&window, size, gone().into()).0;
+    assert!(sent.is_empty());
+    assert!(release(&mut painter, &window, Side::Allow).is_empty());
+    assert!(!click(&mut painter, &window, Side::Allow).is_empty());
+}
+
 /// With the app's own fonts: with the system's, a text is as wide as the
 /// machine decides.
 fn painter() -> Painter {
