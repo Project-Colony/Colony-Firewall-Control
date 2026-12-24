@@ -19,7 +19,8 @@
 //! refused rather than given a kernel queue slot (see [`overflow_refusal`]).
 //! The prompt shows one flow, and an answer without a rule covers that flow
 //! only ([`FlowKey`]). When the prompt ends, [`Worker::resolve_prompt`] has
-//! the rules judge the rest, and what no rule decides is asked about again.
+//! the rules judge the rest, and what no rule decides is asked about again,
+//! or passes while the firewall is paused, as a new connection would.
 //!
 //! Channel topology:
 //!
@@ -146,9 +147,9 @@ const MAX_PARKED_PACKETS: usize = 2048;
 const MAX_PARKED_PACKETS_PER_UID: usize = MAX_PARKED_PACKETS / 4;
 
 /// How many packets of one connection are held. A further one (a retransmit)
-/// is dropped: the held one is what the answer releases. Two for UDP, where
-/// one socket's packets are not copies of each other: glibc sends its A and
-/// AAAA queries from the same port.
+/// takes the place of the oldest, which is dropped. Two for UDP, where one
+/// socket's packets are not copies of each other: glibc sends its A and AAAA
+/// queries from the same port.
 fn packets_per_connection(protocol: Protocol) -> usize {
     if protocol == Protocol::Udp {
         2
@@ -602,7 +603,8 @@ struct PendingPrompt<M> {
     /// Empty only while an answer whose rule waits on a password has already
     /// released the shown flow.
     packets: Vec<ParkedPacket<M>>,
-    /// Applied if the router disappears before answering.
+    /// Applied if the router disappears before answering. Never an Allow when
+    /// the packets already waited behind an earlier prompt.
     fallback: Verdict,
     /// What the router shows about everything waiting here.
     waiting: Arc<Waiting>,
@@ -909,6 +911,13 @@ impl<Q: PacketQueue> Worker<Q> {
                 (Some(verdict), Some(verdict))
             }
             PromptOutcome::NoUi(verdict) => {
+                // `no_ui_action = "Allow"` is for connections nobody could be
+                // asked about. These may have been on somebody's screen.
+                let verdict = if pending.fallback.action == Action::Allow {
+                    verdict
+                } else {
+                    refusal(verdict)
+                };
                 if verdict.action != Action::Allow {
                     report = Some((BlockedReason::NoUi, 0));
                 }
@@ -961,7 +970,12 @@ impl<Q: PacketQueue> Worker<Q> {
         // Last, so the old prompt no longer counts against the caps. The
         // first of these opens the new prompt and the others join it.
         for (packet, fallback, undecided) in ask_again {
-            self.park(packet, fallback, undecided)?;
+            // What `handle_packet` does with a new connection while paused.
+            if self.stats.is_paused() && undecided.is_none() {
+                self.release(packet, Verdict::default_allow(), None)?;
+            } else {
+                self.park(packet, refusal(fallback), undecided)?;
+            }
         }
         Ok(())
     }
@@ -1158,7 +1172,11 @@ impl<Q: PacketQueue> Worker<Q> {
 
     /// Adds a packet to an outstanding prompt, or refuses it past the caps.
     ///
-    /// Neither a dropped retransmit nor an overflow is recorded as a blocked
+    /// A retransmit replaces the copy already held. The kernel may have
+    /// flushed that one (see [`Self::note_stale_verdict`]), and an answer
+    /// given to it would release nothing.
+    ///
+    /// Neither the replaced copy nor an overflow is recorded as a blocked
     /// connection: the first is still waiting, and the second is counted on
     /// the prompt the user is looking at. Both come back when the program
     /// retries, and meet whatever the answer produced.
@@ -1182,9 +1200,17 @@ impl<Q: PacketQueue> Worker<Q> {
             }
             trace!(
                 prompt_id,
-                "connection already waits; dropping a further packet"
+                "connection already waits; keeping its last packet"
             );
-            return self.drop_unrecorded(packet.message);
+            // Newest to oldest, each takes the place of the one before it,
+            // and the oldest is left over.
+            let mut left_over = packet;
+            for parked in pending.packets.iter_mut().rev() {
+                if socket_tuple(&parked.connection) == tuple {
+                    std::mem::swap(parked, &mut left_over);
+                }
+            }
+            return self.drop_unrecorded(left_over.message);
         }
         if connections.len() < MAX_CONNECTIONS_PER_PROMPT && room {
             trace!(prompt_id, "program already prompting; parking behind it");

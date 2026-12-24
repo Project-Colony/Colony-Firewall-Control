@@ -1282,7 +1282,7 @@ fn one_process_parks_its_parallel_connections_on_one_prompt() {
     assert_eq!(h.worker().waiters.len(), 1);
     let parked = h.worker().waiters.values().next().unwrap().packets.len();
     assert_eq!(parked, 2);
-    assert_eq!(h.verdicts(), vec![(2, NfqVerdict::Drop)]);
+    assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Drop)]);
 }
 
 /// An answer without a rule reaches only the process the card showed. A
@@ -2773,7 +2773,7 @@ fn an_unknown_process_asks_per_destination_and_one_answer_frees_one_5_tuple() {
     );
     assert_eq!(
         h.verdicts(),
-        vec![(2, NfqVerdict::Drop), (1, NfqVerdict::Accept)]
+        vec![(1, NfqVerdict::Drop), (2, NfqVerdict::Accept)]
     );
     let next = h.only_prompt();
     assert_eq!(next.connection.src_port, 2222);
@@ -2794,7 +2794,7 @@ fn an_unknown_process_asks_per_destination_and_one_answer_frees_one_5_tuple() {
     assert!(h.blocked_rx.try_recv().is_err());
 }
 
-/// The held packet is what the answer releases; its copies are dropped
+/// The last copy is what the answer releases; the ones before it are dropped
 /// without looking like blocked connections. UDP packets of one socket are
 /// not copies of each other, so two are held.
 #[test]
@@ -2808,7 +2808,7 @@ fn a_retransmit_of_a_waiting_connection_is_dropped_unrecorded() {
     for id in 11..=14 {
         h.park(id, udp.clone(), firefox());
     }
-    let dropped: Vec<_> = [2, 3, 13, 14]
+    let dropped: Vec<_> = [1, 2, 11, 12]
         .into_iter()
         .map(|id| (id, NfqVerdict::Drop))
         .collect();
@@ -2816,6 +2816,147 @@ fn a_retransmit_of_a_waiting_connection_is_dropped_unrecorded() {
     h.assert_nothing_recorded();
     let req = h.only_prompt();
     assert_eq!(asking(&req).waiting_connections, 2);
+}
+
+/// A ruleset reload makes the kernel drop what is parked, and the program
+/// sends its packets again. An answer must release those: one given to the
+/// dead packets would be logged as allowed and let nothing through.
+#[test]
+fn an_answer_releases_the_packet_that_came_last() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    for id in 1..=3u8 {
+        h.park(id.into(), conn_host(id, 1111), electron(1));
+    }
+    let mut req = h.only_prompt();
+    for id in 1..=3u8 {
+        h.park(100 + u32::from(id), conn_host(id, 1111), electron(1));
+    }
+    assert_eq!(
+        h.verdicts(),
+        [1, 2, 3].map(|id| (id, NfqVerdict::Drop)),
+        "the kernel may no longer hold these"
+    );
+    for id in 1..=3u8 {
+        assert_eq!(req.connection.dst_ip, conn_host(id, 0).dst_ip, "in order");
+        h.end(
+            req.prompt_id,
+            PromptOutcome::ReleaseShown(user(Action::Allow)),
+        );
+        let expected = (100 + u32::from(id), NfqVerdict::Accept);
+        assert_eq!(h.verdicts().last(), Some(&expected));
+        if id < 3 {
+            req = h.only_prompt();
+        }
+    }
+    h.assert_nothing_waits();
+}
+
+/// The first process is gone and another one of the same image has taken its
+/// port: the answer was not about that one.
+#[test]
+fn a_reused_port_does_not_inherit_the_answer() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    for (id, pid) in [(1, 10), (2, 20)] {
+        h.park(
+            id,
+            conn_host(1, 1111),
+            test_process(pid, "/usr/bin/python3"),
+        );
+    }
+    let req = h.only_prompt();
+    h.end(
+        req.prompt_id,
+        PromptOutcome::ReleaseShown(user(Action::Allow)),
+    );
+    assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Drop)]);
+    assert_eq!(h.only_prompt().process.pid, 20);
+}
+
+/// The router's answer to `req` when no UI is connected.
+async fn ask_an_empty_room(h: &mut LoopHarness, policy: DefaultPolicy, req: PromptRequest) {
+    let router = crate::prompts::PromptRouter::new(
+        Arc::new(parking_lot::RwLock::new(policy)),
+        Stats::new(),
+        h.verdict_tx.clone().unwrap(),
+    );
+    let (tx, rx) = mpsc::channel(1);
+    tx.send(req).await.unwrap();
+    drop(tx);
+    crate::prompts::run_router_task(rx, router).await;
+    h.worker().drain_verdicts().unwrap();
+}
+
+/// `no_ui_action = "Allow"` lets connections through that nobody could be
+/// asked about. Those left over from an answered prompt are not among them:
+/// they may have been on the screen of the app that just closed.
+#[tokio::test]
+async fn connections_asked_about_again_are_refused_once_nobody_is_left() {
+    let policy = DefaultPolicy {
+        no_ui_action: Action::Allow,
+        ..dp_deny()
+    };
+    for router_gone in [false, true] {
+        let mut h = LoopHarness::new(vec![], vec![], policy);
+        let req = restore_session(&mut h, 3);
+        if router_gone {
+            h.prompt_rx.close();
+        }
+        h.end(
+            req.prompt_id,
+            PromptOutcome::ReleaseShown(user(Action::Deny)),
+        );
+        if !router_gone {
+            let again = h.only_prompt();
+            ask_an_empty_room(&mut h, policy, again).await;
+        }
+        assert_eq!(h.verdicts(), [1, 2, 3].map(|id| (id, NfqVerdict::Drop)));
+        h.assert_nothing_waits();
+    }
+
+    let mut h = LoopHarness::new(vec![], vec![], policy);
+    let first = restore_session(&mut h, 1);
+    ask_an_empty_room(&mut h, policy, first).await;
+    assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Accept)], "never asked");
+}
+
+/// Pause means no questions. What the answered prompt leaves over gets what a
+/// new connection of the program gets, unless a rule may be about it.
+#[test]
+fn nothing_is_asked_about_again_while_paused() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    let req = restore_session(&mut h, 3);
+    h.stats.set_paused(true);
+    h.end(
+        req.prompt_id,
+        PromptOutcome::ReleaseShown(user(Action::Deny)),
+    );
+    assert_eq!(
+        h.verdicts(),
+        vec![
+            (1, NfqVerdict::Drop),
+            (2, NfqVerdict::Accept),
+            (3, NfqVerdict::Accept)
+        ]
+    );
+    assert!(h.prompt_rx.try_recv().is_err());
+    h.assert_nothing_waits();
+
+    let rule = exe_rule(Action::Deny, "/usr/bin/curl");
+    let mut h = LoopHarness::new(vec![], vec![rule], dp_deny());
+    let unknown = || Process {
+        uid: Some(1000),
+        ..Process::unknown(0)
+    };
+    h.park(1, conn_host(1, 1111), unknown());
+    h.park(2, conn_host(1, 2222), unknown());
+    let req = h.only_prompt();
+    h.stats.set_paused(true);
+    h.end(
+        req.prompt_id,
+        PromptOutcome::ReleaseShown(user(Action::Deny)),
+    );
+    assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Drop)]);
+    assert!(h.only_prompt().undecided.is_some());
 }
 
 /// Past a uid's packets, and past everyone's, a new connection is refused:
