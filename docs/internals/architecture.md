@@ -140,18 +140,20 @@ colony-firewalld worker thread
           |
           +-- paused?  --> ACCEPT without prompting
           |
-          +-- flow already has a prompt outstanding?
-          |      --> park this packet on the existing prompt (4 at most)
+          +-- program already has a prompt open?
+          |      --> park this connection behind it (64 at most)
+          |
+          +-- program in a quiet period? --> DROP (blocked for now, or its
+          |                                  last prompt went unanswered)
           |
           +-- no room to park --> DROP (Deny, source "default")
           |
           +-- new prompt --> park packet, push to subscribers
                               |
-                              +-- user answers        -+
-                              +-- prompt times out    -+--> verdict
-                              +-- no subscriber       -+     applied to
-                                                            every parked
-                                                            packet
+                              +-- user answers     --> the rules judge every
+                              |                        parked packet again
+                              +-- prompt times out -+-> fallback for every
+                              +-- no subscriber    -+   packet no rule decides
 ```
 
 Every resolved connection is also published on an internal broadcast feed,
@@ -166,14 +168,12 @@ every new connection on the machine. It no longer does.
 The worker keeps two maps that are created and destroyed together:
 
 - `waiters: HashMap<prompt_id, PendingPrompt>` holds the fallback and each
-  parked packet's connection and process snapshot. A prompt answer is
-  checked against current policy for every packet; a new refusal takes
-  precedence, and a rule's Allow takes precedence over a timeout or no-UI
-  fallback, though not over a user's own answer.
-- `pending_flows: HashMap<FlowKey, prompt_id>` - the deduplication index.
+  parked packet's connection and process snapshot.
+- `pending_programs: HashMap<ProgramKey, prompt_id>` finds the open prompt of
+  a program.
 
-Verdicts arrive asynchronously on a separate channel and are applied out of
-order, so a slow prompt only delays its own flow.
+Outcomes arrive asynchronously on a separate channel and are applied out of
+order, so a slow prompt only delays its own program.
 
 **The queue socket is non-blocking for the worker's whole life**, and every
 idle turn of the loop waits up to `RECV_POLL_INTERVAL` (5 ms) on the verdict
@@ -192,40 +192,171 @@ building the same daemon with the constant at 200 us and measuring both in one
 boot. These are historical measurements, not a current performance guarantee.
 Fast Allow was removed, so allowed flows also pay the queue round trip.
 
-**Prompt deduplication** requires the same UID, executable path, image digest,
-process (pid and start time from `/proc/<pid>/stat`), destination IP,
-destination port and protocol. Source address and port are excluded, so the
-retransmits and parallel connections of one process share a prompt; another
-process of the same image gets its own. A process whose start time could not
-be read never shares. An image over 64 MiB has no digest; it shares by its
-path when that path is root-sealed and confirmed to name the mapped image
-(`Process::exe_confirmed`), the same identity a path-only Allow for it uses.
-Any other incomplete identity never shares authorization. Persistent prompt
-Allows use the queued image digest; they never rehash a later image at a
-reused PID. A retargeted pathname cannot suppress the required hash binding.
+**Who shares a prompt.** A prompt stands for a program, whatever its
+destinations. Connections share one when their `ProgramKey` is equal: the same
+uid and the same origin, which is one of three.
 
-**Bounded parking.** One prompt holds at most 4 packets, at most 512 prompts
-wait at once, and one owner uid holds at most 128 of them (flows with no
-known uid share one bucket of 128). A packet that cannot park (its prompt is
-full, the backlog is full, its owner is at its share, or the prompt router's
-channel is full) is refused with Deny, recorded with source `default`. It
-never takes `no_ui_action` or `timeout_action`: a user may be looking at the
-prompt for this very flow, and either can be set to Allow. `no_ui_action`
-applies when no UI may see the prompt, or the prompt router is gone.
+- `Image`: an executable path with its digest. An image over 64 MiB has no
+  digest, and its path alone identifies it when that path is root-sealed and
+  confirmed to name the mapped image (`Process::exe_confirmed`), the same
+  identity a path-only Allow for it uses. Every process running the image
+  shares the prompt.
+- `Process`: a known path whose image has no such identity (over 64 MiB on a
+  path its user can write, or just changed and not hashed yet). The pid and
+  start time are part of the key, so each process gets its own prompt.
+- `Unknown`: no executable, or a process whose start time could not be read.
+  The destination address, port and protocol stand in for the program.
 
-**Prompt replay.** An answering UI that subscribes while prompts are pending
-is sent them with their original deadline, and a UI that fell behind the
-broadcast is sent the prompts it missed again. Clients key prompts by
-`prompt_id`, since a client that subscribes again gets the pending ones
-again.
+The first connection opens the prompt and is the one it shows. The others
+wait behind it, and the prompt carries their number, the last 5 other
+destinations, how many processes they came from (counted up to 256) and up to
+5 distinct command lines, each cut at 512 characters.
 
-**Exactly-once resolution.** Four paths can resolve a prompt: the user
-answers, the timeout fires, there was no subscriber to begin with, or the
-last subscriber vanished. They race through one `HashSet` of pending ids -
-whoever removes the id first wins and the losers are discarded. Nothing is
-resolved twice, and nothing is left unresolved. If the verdict channel
-disconnects entirely, every outstanding prompt gets its fallback applied so
-no packet is stranded.
+**What an answer covers.** An answer without a rule covers the `FlowKey`
+shown: that process (pid and start time) to that destination address, port and
+protocol. The source port is left out, so parallel connections of the process
+to the same place are answered together. A second process of the same image is
+not covered, since the prompt showed the first one only. For an unknown
+process the key is the exact 5-tuple. When an answer arrives, the daemon
+stores its rule first and then sends the worker one of these outcomes
+(`question.rs`):
+
+| Outcome | Sent for | Shown connection | Other connections |
+|---|---|---|---|
+| `ReleaseShown` | an answer without a rule, or an Allow whose rule could not be stored | the answer | judged by the rules; those no rule decides are asked about in a new prompt |
+| `Rejudge` | an answer whose rule was stored; a rule stored from the blocked programs while a prompt about the program is open; a password that was refused | judged by the rules, else the answer; asked about again when there is no answer or `AnswerShown` already gave it | as for `ReleaseShown` |
+| `AnswerShown` | a rule that waits for a password; one of the others follows | the answer, before the dialog opens | keep waiting |
+| `RefuseAll` | "block for now", a refusal whose rule could not be stored, a password dialog that outlasts the prompt timeout, an answer that crashed | refused unless a rule allows it | refused unless a rule allows it |
+| `TimedOut`, `NoUi` | nobody answered, nobody could be asked | `timeout_action` or `no_ui_action`, unless a rule decides | as for the shown one |
+
+In every row a rule that refuses the packet when it is released wins. A user's
+own refusal of the connection shown stands even when a rule added meanwhile
+would allow it. Asking again ends, because each answered prompt loses at least
+the connection it showed.
+
+A connection asked about again never takes an Allow from `no_ui_action`: it may
+have been on somebody's screen, so it is refused if the last UI has gone. While
+the firewall is paused such a connection passes instead of raising a new
+prompt, unless a rule about it could not be decided.
+
+Persistent prompt Allows use the queued image digest; they never rehash a later
+image at a reused PID. A retargeted pathname cannot suppress the required hash
+binding.
+
+**Bounded parking.** One prompt holds at most 64 distinct connections, with 1
+packet each, or 2 for UDP because a resolver sends its A and AAAA queries from
+one socket. At most 512 prompts are open at once and one owner uid holds at
+most 128 of them; at most 2048 packets are parked, 512 of them for one uid.
+Flows with no known uid share one bucket.
+
+- Once a connection holds that many, a further packet takes the place of its
+  oldest one, which is dropped and recorded nowhere. The kernel may have
+  flushed the older packet (a ruleset reload, a device going down), and an
+  answer given to it would release nothing.
+- A connection that finds no room behind its open prompt is dropped without a
+  record too, and counted on the prompt. The worker remembers the last 1024 of
+  these for 120 s, so a retransmit is not counted twice.
+- A packet that cannot open a prompt (512 prompts, its uid's share, a packet
+  cap, or a full router channel) is refused with Deny, recorded with source
+  `default`.
+
+None of them takes `no_ui_action` or `timeout_action`: a user may be looking at
+the prompt for this very program, and either can be set to Allow.
+`no_ui_action` applies when no UI may see the prompt, or the prompt router is
+gone, with the exception above for connections asked about again.
+
+**Quiet periods.** After "block for now" the worker refuses the program
+without asking for `[prompts] quiet_secs` (600 by default, 86400 at most).
+After an unanswered prompt it does so for 60 s, or `quiet_secs` if that is less,
+and for the whole `quiet_secs` when the program's next prompt goes unanswered
+too. With `quiet_secs = 0` the worker starts no period and skips the table
+without emptying it, so a period that has not ended applies again once the
+value is raised.
+
+An answer about the program clears the count of unanswered prompts and ends a
+period that a timeout started. An answer that arrives after the prompt timed
+out does the same (`AnsweredLate`): it authorizes nothing (`accepted` is
+false), but somebody is there again. The router remembers the last 512
+timed-out prompts for this.
+
+Neither of them ends a running "block for now": a late answer is about an older
+prompt, and an answer given during the period comes from an unattended client.
+It ends when its time is up and starts over when it is chosen again.
+`LiftQuiet`, sent after `DecideBlockedProgram` has stored a rule, ends either
+kind of period.
+
+The table (`quiet.rs`) belongs to the worker, is keyed by `ProgramKey` and is
+read only where no rule decides and a prompt would open. It holds only a Deny
+or a Reject, so it cannot open anything. A timeout with
+`timeout_action = "Allow"` starts no period, and neither does a prompt nobody
+could be asked. A period also refuses while no UI is connected: with
+`no_ui_action = "Allow"`, closing the app would otherwise open what its user
+had just blocked. It does not apply to a uid whose prompts an unattended
+subscriber (`SubscribeRequest.unattended`, set by `cfc prompts --auto-*`) may
+answer. A period ends by the monotonic or the wall clock, whichever comes
+first, so a suspend does not lengthen it, and a daemon restart forgets it.
+
+The table holds 1024 entries, 256 per uid. When a new one finds no room, the
+entries of any uid that ended more than `quiet_secs` ago go first, then the
+entry of this uid that ends soonest. If this uid has none, no period starts and
+the program is asked about again.
+
+**Blocked programs.** `blocked.rs` lists the `Image` and `Process` programs
+refused without a rule, with the reason: blocked for now, not answered, or
+nobody to ask. Unknown processes and confined applications are left out. The
+worker hands its reports over a channel of 1024 and drops one when it is full,
+which costs a line in the list and no verdict. During a quiet period it reports
+every refused packet, so `BlockedProgram.refused` counts retransmits. A prompt
+that ends refused counts each connection it held once.
+
+The list lives in memory only and holds 256 programs, 64 per uid. A uid at its
+share loses its own program refused longest ago. When the list is full and the
+uid is below its share, the uid that lists the most loses its oldest instead.
+An entry goes once a rule decides its last connection, which is checked when
+the list is read and when an entry is settled.
+
+`DecideBlockedProgram` stores a rule about the entry's program through the
+same checks as a prompt answer. For an Allow it judges the path again, since
+the entry may be hours old: unless the path was root-sealed at the refusal and
+still is, the rule is bound to the digest of the refused image, and it is
+refused when the file there now has another one. A file the daemon's sandbox
+hides cannot be compared, and the digest in the rule covers it. A `Process`
+entry can only be blocked. The rules are read again under the lock that writes
+the new one, so a rule stored in the meantime wins. An unknown id, another
+user's entry and an entry a rule has decided since it was listed get the same
+`NOT_FOUND`. Once the rule is stored, an open prompt about the program ends with
+`Rejudge`.
+
+**Events to clients.** A subscriber gets one event per prompt. One that sets
+`SubscribeRequest.updates` (the app, the tray, `cfc prompts`) is also sent
+`PROMPT_STATE_UPDATED` when connections join, at most once a second per prompt,
+and `PROMPT_STATE_RESOLVED` when the prompt is over. For an answered prompt
+that is after its rule was written. The worker notes joining connections in a
+structure it shares with the router (`Waiting`), so a busy program cannot fill
+the channel new prompts go through.
+
+An answering UI that subscribes while prompts are pending is sent them with
+their original deadline. A UI that fell behind the broadcast is sent the
+prompts still open again, and, if it follows updates, the end of each prompt it
+was shown that is over. Clients key prompts by `prompt_id` and must drop the
+ones they show when they reconnect: the end of one may have been missed, and
+those still open are sent again.
+
+`deadline_unix_ms` is a wall-clock time, but the daemon's timer stops during a
+suspend. A client that follows updates therefore keeps a prompt past its
+deadline until `PROMPT_STATE_RESOLVED` arrives. That event does not say how the
+prompt ended.
+
+**Exactly-once resolution.** A prompt is open, then being answered, then gone,
+and the router's `pending` map is the arbiter. An answer claims the open
+prompt. From then on nobody else can answer it and it cannot time out. The
+answer runs in a task of its own, so a client that hangs up changes nothing.
+It gives the rule write 10 s, then releases the packets. A claim dropped
+without an outcome (a panic, an aborted task) refuses everything that waits.
+The other ways out are the timeout, a rule stored from the blocked programs, no
+subscriber to begin with, and the last subscriber leaving before the prompt
+went out. If the verdict channel disconnects entirely, every outstanding prompt
+gets its fallback applied so no packet is stranded.
 
 **Pause is not a kill switch.** Rules are still evaluated while paused;
 only the prompt is skipped, and only for flows that no rule is about. An
@@ -484,11 +615,11 @@ such a rule and remembers whether it was an Allow or a refusal. If the rule
 that then answers agrees with every rule passed that way (all allow, or all
 refuse), it answers. Otherwise the flow is prompted, the prompt names the
 first rule that could not be decided (`PromptEvent.undecided_rule_id`), and
-the UIs show the identity as unknown. The user's answer applies to that
-connection; an "always" answer for an unknown program is refused as before.
-With no answering UI connected the flow takes `no_ui_action`; a packet that
-cannot park on a prompt is refused (see
-[bounded parking](#the-datapath-is-non-blocking)). A path-only Allow for a
+the UIs show the identity as unknown. An answer without a rule covers the
+connection shown. When the program's path is known, a lasting Block can still
+be stored; for an unknown program no rule can. With no answering UI connected
+the flow takes `no_ui_action`; a packet that cannot park on a prompt is refused
+(see [bounded parking](#the-datapath-is-non-blocking)). A path-only Allow for a
 process whose path is not confirmed (`Process::exe_confirmed`) is undecidable
 the same way. Neither pause nor the loopback
 allowance lifts such a flow. The recorded event and the live feed carry the
@@ -595,7 +726,9 @@ after an upgrade builds it; the schema version stays 1). A substring filter
 on the executable still scans the table. Queries run on the blocking pool,
 two at a time. Event sources are `rule`, `user` and `default`: timed-out
 prompts are recorded as `default`, like `no_ui_action`, `inbound_action`,
-refused overflow and undecidable legacy hostname rules. A row stores a
+a packet that could not open a prompt, and undecidable legacy hostname rules.
+A refusal during a quiet period keeps the source of what started it: `user`
+after "block for now", `default` after a timeout. A row stores a
 destination host name only when it was confirmed by a reverse lookup.
 
 ## IPC and the trust model
@@ -609,9 +742,9 @@ the entire attack surface. Two layers:
    exist the daemon does not refuse to start: it warns with the exact fix and
    leaves the socket 0600, root-only.
 2. **Who the peer process is.** Read-only RPCs (`ListRules`, `GetStatus`,
-   `ListEvents`, `StreamConnections`, `StreamPrompts`) are open to any peer
-   that got past layer 1. Change RPCs (`SubmitVerdict`, `UpsertRule`,
-   `DeleteRule`, `ApplyRules`, `SetPaused`) are accepted from root (or the
+   `ListEvents`, `ListBlockedPrograms`, `StreamConnections`,
+   `StreamPrompts`) are open to any peer that got past layer 1. Change RPCs
+   (`SubmitVerdict`, `DecideBlockedProgram`, `UpsertRule`, `DeleteRule`, `ApplyRules`, `SetPaused`) are accepted from root (or the
    daemon's own uid) and from the installed app and tray only. From
    `SO_PEERCRED`'s pid, `official.rs` checks, between two start-time reads,
    that the process runs in the host namespaces, is not traced, runs under
@@ -653,7 +786,8 @@ peer sees its own uid's flows in full; for other flows it gets the
 addresses, ports, protocol, verdict and owner uid, with the process shown as
 `<unknown>`, pid 0, and no command line, working directory, digest, package,
 host name or rule id. A non-root executable filter searches only the caller's
-own rows.
+own rows. `ListBlockedPrograms` returns the caller's own programs only, and
+`GetStatus` counts the same ones; root sees every user's.
 
 Resource limits apply to non-root peers only (root and the daemon's own uid
 take no share): 32 connections, 16 `StreamPrompts`/`StreamConnections`
@@ -687,8 +821,10 @@ drop these lines. See [hardening](../guide/hardening.md).
   `parking_lot::RwLock`; hit counts accumulate in memory and are flushed
   every 30s.
 - **prompt router** - bridges the sync worker to async gRPC subscribers.
-  Prompts go out on a broadcast channel; verdicts come back on a dedicated
-  channel the worker polls.
+  Prompts, their updates and their ends go out on a broadcast channel;
+  outcomes go back on a dedicated channel the worker polls. One task per open
+  prompt publishes its updates and applies its timeout, and one task files the
+  worker's reports into the list of blocked programs.
 - **ipc server** - tonic gRPC over the Unix socket.
 - **event writer** - batches every verdict into SQLite and prunes on a timer.
   The worker queues refusals into it after their verdict and never waits for
@@ -720,9 +856,9 @@ Signals:
 
 - **SIGTERM / SIGINT** - graceful shutdown: `STOPPING=1`, final hit-count
   flush, control socket removed.
-- **SIGHUP** - reloads `profile`, `[default_policy]` and `[provenance]`
-  in place, without dropping a packet. The policy lives behind a shared
-  `RwLock` that the engine and the prompt router read per decision, so the
+- **SIGHUP** - reloads `profile`, `[default_policy]`, `[prompts]` and
+  `[provenance]` in place, without dropping a packet. The policy lives behind a
+  shared `RwLock` that the engine and the prompt router read per decision, so the
   next prompt uses the new timeout. A config file that fails to parse, or is
   missing when the signal arrives, is rejected with an error and the running
   policy is kept: SIGHUP reads through `Config::load`, where a missing file
