@@ -50,6 +50,7 @@ use cfc_core::{Direction, Process, Protocol};
 use parking_lot::Mutex;
 use procfs::process::{FDTarget, Process as ProcFsProcess};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fs;
@@ -57,6 +58,7 @@ use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, trace};
@@ -1053,22 +1055,36 @@ fn table_entries(tables: &[&str], deadline: Instant) -> Option<Vec<TableEntry>> 
 /// `None` when no socket fits or sockets of several users do: the tables say
 /// neither which one the kernel would choose nor which are IPv6 only.
 ///
-/// shortcut: reads the whole tables, 2.4 ms on a desktop, at each call; keep
-/// them for a second if a kernel without sock_diag has to stand a flood.
+/// Reading the tables takes 2.4 ms on a desktop, and one of the callers is the
+/// thread every outbound connection waits for, so they are kept for a second.
 pub fn receiver_uid(
     protocol: Protocol,
     local: (IpAddr, u16),
     remote: (IpAddr, u16),
 ) -> Option<u32> {
-    let tables: &[&str] = match (protocol, local.0.to_canonical()) {
+    let tables: &[&'static str] = match (protocol, local.0.to_canonical()) {
         (Protocol::Tcp, IpAddr::V4(_)) => &["/proc/net/tcp", "/proc/net/tcp6"],
         (Protocol::Tcp, IpAddr::V6(_)) => &["/proc/net/tcp6"],
         (Protocol::Udp, IpAddr::V4(_)) => &["/proc/net/udp", "/proc/net/udp6"],
         (Protocol::Udp, IpAddr::V6(_)) => &["/proc/net/udp6"],
         _ => return None,
     };
-    let entries = table_entries(tables, Instant::now() + RESOLVE_BUDGET)?;
-    receiver_uid_in(&entries, protocol, local, remote)
+    RECEIVER_TABLES.with_borrow_mut(|kept| {
+        let now = Instant::now();
+        // The first name tells the four sets of tables apart.
+        let entries = kept.get(&tables[0], now).unwrap_or_else(|| {
+            let read = table_entries(tables, now + RESOLVE_BUDGET).map(Rc::new);
+            kept.insert(tables[0], read.clone(), now);
+            read
+        });
+        receiver_uid_in(&entries?, protocol, local, remote)
+    })
+}
+
+thread_local! {
+    /// What [`receiver_uid`] last read, a failure included.
+    static RECEIVER_TABLES: RefCell<TtlCache<&'static str, Option<Rc<Vec<TableEntry>>>>> =
+        RefCell::new(TtlCache::new(Duration::from_secs(1), 4));
 }
 
 fn receiver_uid_in(

@@ -12,8 +12,7 @@
 //!
 //! Outbound flows use [`query`]. [`receiver`] and [`listeners`] are the
 //! inbound side: which socket a packet is for, and every socket that can
-//! receive one. The inbound packet worker will call the first, the receiver
-//! search (`crate::receivers`) already calls the second.
+//! receive one. [`is_established`] is for both.
 
 use cfc_core::Protocol;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -32,6 +31,7 @@ const INET_DIAG_CGROUP_ID: u16 = 21;
 /// The state of a UDP socket that is not connected.
 const TCP_CLOSE: u8 = 7;
 const TCP_LISTEN: u8 = 10;
+const TCP_ESTABLISHED: u8 = 1;
 
 /// Answer to a query. For UDP this identifies one socket on the port, not
 /// the sender; callers must check that one owner holds every socket on the
@@ -171,6 +171,20 @@ pub fn receiver(
     req[60..64].copy_from_slice(&indev.to_ne_bytes());
     let reply = ask(&req, |reply| parse_socket(reply, protocol));
     lookup(reply, diag_works())
+}
+
+/// Whether this computer has an established TCP connection between exactly
+/// these two ends. `device` is the interface the packet uses: without it, a
+/// connection between fe80:: addresses is not found.
+pub fn is_established(local: (IpAddr, u16), remote: (IpAddr, u16), device: u32) -> bool {
+    let Some((family, proto_num)) = codes(Protocol::Tcp, local.0) else {
+        return false;
+    };
+    let mut req = build_request(family, proto_num, local, remote, next_seq());
+    req[60..64].copy_from_slice(&device.to_ne_bytes());
+    // The lookup falls back to a listener on the port, hence the state.
+    let reply = ask(&req, |reply| parse_socket(reply, Protocol::Tcp));
+    matches!(reply, Some(Ok(socket)) if socket.info.state == TCP_ESTABLISHED)
 }
 
 fn unspecified_like(ip: IpAddr) -> IpAddr {
@@ -1182,6 +1196,31 @@ mod tests {
         drop(listener);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while to((LO, 40000)).is_some() {
+            assert!(std::time::Instant::now() < deadline, "still open");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_connection_is_established_between_its_two_ends_only() {
+        if !diag_available() {
+            return;
+        }
+        let listener = listen((LO, 0).into(), |_| ());
+        let here = (LO, listener.local_addr().unwrap().port());
+        let client = std::net::TcpStream::connect(here).unwrap();
+        let there = (LO, client.local_addr().unwrap().port());
+        let (accepted, _) = listener.accept().unwrap();
+        let open = |local, remote| is_established(local, remote, lo_index());
+        assert!(open(here, there) && open(there, here), "both ends are ours");
+        // The listener answers for any other port, and is no connection.
+        assert!(!open(here, (LO, 1)));
+        assert!(!open((LO, 1), there));
+        // One side has closed, once no child another test has just forked
+        // still has it: no longer established on either.
+        drop(accepted);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while open(here, there) || open(there, here) {
             assert!(std::time::Instant::now() < deadline, "still open");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }

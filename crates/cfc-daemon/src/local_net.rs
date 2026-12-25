@@ -2,11 +2,10 @@
 //! on a local network, a virtual machine or a container here, or reached
 //! through a tunnel.
 //!
-//! Nothing calls this yet. The inbound packet worker will ask [`peer`] for
-//! rules about the local network and for the label on a question, the writer
-//! of the kernel rules will ask [`networks`], and switching inbound
-//! filtering on will ask [`tunnels`] and, for each open session,
-//! [`tunnel_of`].
+//! The packet workers ask [`peer`] for rules about the local network and for
+//! the label on a question. The writer of the kernel rules will ask
+//! [`networks`], and switching inbound filtering on will ask [`tunnels`] and,
+//! for each open session, [`tunnel_of`].
 
 use crate::sock_diag::{
     attribute, dump_messages, first_message, listeners, malformed, DiagSocket, LocalSocket,
@@ -20,6 +19,7 @@ use parking_lot::Mutex;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,6 +55,42 @@ pub enum Peer {
 /// neighbour on the home network and a stranger behind a VPN.
 pub fn peer(indev: u32, src: IpAddr, protocol: Protocol, dst_port: u16) -> Peer {
     peer_on(&interfaces(), indev, src, protocol, dst_port)
+}
+
+/// Whether `ip` is an address of this computer.
+pub fn is_own(ip: IpAddr) -> bool {
+    holds(&interfaces(), ip)
+}
+
+fn holds(interfaces: &[Interface], ip: IpAddr) -> bool {
+    let mut addresses = interfaces.iter().flat_map(|i| &i.addresses);
+    addresses.any(|net| net.addr() == ip)
+}
+
+/// Whether `ip` is the broadcast address of a network this computer is on.
+pub fn is_broadcast(ip: IpAddr) -> bool {
+    is_broadcast_on(&interfaces(), ip)
+}
+
+fn is_broadcast_on(interfaces: &[Interface], ip: IpAddr) -> bool {
+    let mut addresses = interfaces.iter().flat_map(|i| &i.addresses);
+    // A /31 and a /32 have none.
+    addresses.any(|net| net.addr().is_ipv4() && net.prefix_len() < 31 && net.broadcast() == ip)
+}
+
+/// The ports the kernel picks for programs that do not ask for one. A UDP
+/// socket on one of them is usually the near end of a call or of a web page.
+/// Every port when that cannot be read.
+pub fn temporary_ports() -> RangeInclusive<u16> {
+    fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| port_range(&range))
+        .unwrap_or(0..=u16::MAX)
+}
+
+fn port_range(text: &str) -> Option<RangeInclusive<u16>> {
+    let mut ports = text.split_whitespace().map(str::parse);
+    Some(ports.next()?.ok()?..=ports.next()?.ok()?)
 }
 
 /// The networks whose addresses [`peer`] calls local, link-local ones left
@@ -612,6 +648,40 @@ mod tests {
             .map(|n| n.parse().unwrap())
             .into();
         assert_eq!(networks_of(&all), expected);
+    }
+
+    #[test]
+    fn own_and_broadcast_addresses_are_those_of_the_interfaces() {
+        let all = [
+            interface(2, "enp1s0", &["192.168.1.10/24", "2001:db8::10/64"]),
+            interface(3, "eth1", &["10.0.0.1/31", "10.9.0.1/32"]),
+        ];
+        let own = |ip: &str| holds(&all, ip.parse().unwrap());
+        assert!(own("192.168.1.10") && own("2001:db8::10") && own("10.9.0.1"));
+        assert!(!own("192.168.1.11") && !own("192.168.1.255"));
+        let broadcast = |ip: &str| is_broadcast_on(&all, ip.parse().unwrap());
+        assert!(broadcast("192.168.1.255"));
+        for ip in [
+            "192.168.1.10",
+            "192.168.2.255",
+            "10.0.0.1",
+            "10.9.0.1",
+            "255.255.255.255",
+            "2001:db8::ffff:ffff:ffff:ffff",
+        ] {
+            assert!(!broadcast(ip), "{ip}");
+        }
+    }
+
+    #[test]
+    fn the_ports_the_kernel_picks_are_read_from_its_setting() {
+        assert_eq!(port_range("32768\t60999\n"), Some(32768..=60999));
+        for bad in ["", "32768", "32768 x", "1 70000"] {
+            assert_eq!(port_range(bad), None, "{bad:?}");
+        }
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let picked = socket.local_addr().unwrap().port();
+        assert!(temporary_ports().contains(&picked));
     }
 
     /// An interface as /sys describes it: whether its peers are never local,
