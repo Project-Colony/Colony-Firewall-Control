@@ -214,7 +214,9 @@ impl RuleScope {
     ///
     /// Nor are the words [`SrcNet::Local`] and [`SrcNet::Any`]. Counting
     /// `local` would let "allow this program from the local network" outrank
-    /// a later "block this program".
+    /// a later "block this program", and "allow this port from the local
+    /// network" a later "block this port". So `allow tcp/22 from local` loses
+    /// to `deny tcp/22`, where the same Allow for a numeric network wins.
     pub fn specificity(&self) -> u8 {
         let narrows = |net: IpNet| net.prefix_len() > 0;
         [
@@ -2835,6 +2837,22 @@ mod inbound_tests {
             let packet = inbound(other, OUTSIDE, 0);
             assert_eq!(answer(&rules, &packet, &nobody), Undecidable, "{other:?}");
         }
+    }
+
+    /// `local` adds nothing to the rank, so a refusal about a port holds for
+    /// the local network too.
+    #[test]
+    fn a_refused_port_stays_closed_beside_an_allow_from_local() {
+        use Action::{Allow, Deny};
+        let deny = port(Deny, Protocol::Tcp, 22, None);
+        let from = |src| port(Allow, Protocol::Tcp, 22, Some(src));
+        let call = inbound(Protocol::Tcp, LAN, 22);
+        let root = process(None, Some(0));
+        assert_eq!(answer(&[from("local"), deny.clone()], &call, &root), Closed);
+        assert_eq!(
+            answer(&[from("192.168.1.0/24"), deny], &call, &root),
+            Answer::Allow
+        );
     }
 
     /// Random numbers for the test below (splitmix64), the same at each run.

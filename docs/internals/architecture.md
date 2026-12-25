@@ -636,7 +636,8 @@ not depend on what SQLite happened to return:
 
 1. specificity descending (how many scope predicates are set; a `/0`
    network is not counted, since it narrows nothing within its address
-   family)
+   family, nor are the sources `local` and `any`: `allow tcp/22 from local`
+   loses to `deny tcp/22`)
 2. Deny, then Reject, then Allow
 3. oldest `created_at` first
 4. `id`, as a total-order tiebreak

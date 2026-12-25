@@ -41,6 +41,9 @@ pub struct AddArgs {
     /// The inbound counterpart of --dst-net: "who may reach us". Inbound it
     /// also takes two words: `local`, the network this machine is on when the
     /// packet arrives (to allow only), and `any`, the internet included.
+    /// Neither word makes a rule more specific, as a network does: beside a
+    /// refusal of the same port, `local` lets nobody in. Name the network
+    /// there.
     #[arg(long = "src-net")]
     pub src_net: Option<String>,
 
