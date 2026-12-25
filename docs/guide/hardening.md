@@ -851,7 +851,8 @@ Two deliberate consequences:
   *root-owned* process is not shown to an ordinary user's UI. With no root
   subscriber connected there is no audience for it, so the daemon answers
   it immediately with `no_ui_action` rather than stalling the packet until
-  `prompt_timeout_secs` expires. Run `sudo cfc prompts` if you want to be
+  `prompt_timeout_secs` expires (a program whose file changed less than 2
+  seconds ago, once those are over). Run `sudo cfc prompts` if you want to be
   asked about system daemons.
 - **Flows with no socket owner go to root only.** The kernel reports the
   socket owner's uid with each queued packet, even when the process exited
@@ -940,7 +941,9 @@ unanswered prompt. Two kinds of dropped packet are recorded nowhere, because
 their prompt is still open: the older copy of a packet that a waiting
 connection sent again, and a connection that finds no room behind the prompt
 (64 connections per prompt, 512 parked packets per user, 2048 in all). The
-prompt counts the second kind among its connections.
+prompt counts the second kind among its connections. The same two are dropped
+without a record while a program whose file has just changed waits to be
+identified, for 2 seconds at most.
 
 **3. The events table.** Every verdict is written by an asynchronous writer
 that commits in batches; no packet waits for it. Query with `cfc log`:

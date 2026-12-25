@@ -45,8 +45,8 @@ pub enum Origin {
         sha256: Option<String>,
     },
     /// One process whose image has no usable identity: over 64 MiB on a path
-    /// its user can rewrite, in another mount namespace, or just changed. A
-    /// standing Allow cannot be stored for it.
+    /// its user can rewrite, in another mount namespace, or changing all the
+    /// time. A standing Allow cannot be stored for it.
     Process {
         path: PathBuf,
         pid: u32,

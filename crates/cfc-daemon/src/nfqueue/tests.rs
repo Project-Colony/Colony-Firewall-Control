@@ -87,6 +87,23 @@ struct StubResolver {
     /// What `confined_tree` answers, and how many times it was asked.
     tree: Option<Arc<confinement::Tree>>,
     tree_lookups: std::sync::atomic::AtomicUsize,
+    /// The program's file has just changed and `process` has no digest: how
+    /// long that lasts, and what the process is afterwards.
+    unsettled: Option<(Duration, Option<Process>)>,
+}
+
+impl StubResolver {
+    /// A process that is [`fresh`], and `after` once its file has settled.
+    fn just_changed(left: Duration, after: Option<Process>) -> Self {
+        Self {
+            pid: Some(4242),
+            process: fresh(),
+            socket_lookups: std::sync::atomic::AtomicUsize::new(0),
+            tree: None,
+            tree_lookups: std::sync::atomic::AtomicUsize::new(0),
+            unsettled: Some((left, after)),
+        }
+    }
 }
 
 impl ProcessResolver for StubResolver {
@@ -105,8 +122,23 @@ impl ProcessResolver for StubResolver {
         self.pid.map(process_resolve::SocketOwner::for_test)
     }
 
-    fn resolve(&self, _owner: &process_resolve::SocketOwner) -> Process {
-        self.process.clone()
+    fn resolve(
+        &self,
+        _owner: &process_resolve::SocketOwner,
+    ) -> (Process, Option<process_resolve::Unsettled>) {
+        let left = self.unsettled.as_ref().map(|(left, _)| *left);
+        (
+            self.process.clone(),
+            left.map(process_resolve::Unsettled::for_test),
+        )
+    }
+
+    fn resolve_same(
+        &self,
+        _owner: &process_resolve::SocketOwner,
+        _was: &process_resolve::Unsettled,
+    ) -> Option<Process> {
+        self.unsettled.as_ref()?.1.clone()
     }
 
     fn confined_tree(&self, _pid: Option<u32>, _uid: u32) -> Option<Arc<confinement::Tree>> {
@@ -191,6 +223,7 @@ impl TestEnv {
                 socket_lookups: std::sync::atomic::AtomicUsize::new(0),
                 tree: None,
                 tree_lookups: std::sync::atomic::AtomicUsize::new(0),
+                unsettled: None,
             },
             unowned: unowned_cache(),
         }
@@ -1270,6 +1303,7 @@ fn one_process_parks_its_parallel_connections_on_one_prompt() {
         socket_lookups: std::sync::atomic::AtomicUsize::new(0),
         tree: None,
         tree_lookups: std::sync::atomic::AtomicUsize::new(0),
+        unsettled: None,
     });
     let syn = tcp_packet(443);
     let mut parallel = tcp_packet(443);
@@ -1719,9 +1753,11 @@ impl LoopHarness {
                 socket_lookups: std::sync::atomic::AtomicUsize::new(0),
                 tree: None,
                 tree_lookups: std::sync::atomic::AtomicUsize::new(0),
+                unsettled: None,
             }),
             waiters: HashMap::new(),
             pending_programs: HashMap::new(),
+            settling: Vec::new(),
             counted: process_resolve::TtlCache::new(COUNTED_TTL, COUNTED_CAP),
             quiet: QuietTable::default(),
             census: router.census(),
@@ -1785,6 +1821,7 @@ impl LoopHarness {
     fn assert_nothing_waits(&mut self) {
         assert!(self.worker().waiters.is_empty());
         assert!(self.worker().pending_programs.is_empty());
+        assert!(self.worker().settling.is_empty());
     }
 
     fn with_event_queue_depth(mut self, depth: usize) -> Self {
@@ -2067,6 +2104,7 @@ fn unattributed_harness(rules: Vec<Rule>, policy: DefaultPolicy) -> LoopHarness 
         socket_lookups: std::sync::atomic::AtomicUsize::new(0),
         tree: None,
         tree_lookups: std::sync::atomic::AtomicUsize::new(0),
+        unsettled: None,
     });
     h
 }
@@ -3344,4 +3382,271 @@ fn refusals_no_rule_decided_are_reported_for_the_blocked_list() {
         PromptOutcome::ReleaseShown(user(Action::Deny)),
     );
     assert_eq!(file(&mut h).0, 0);
+}
+
+// ---- A program whose file has just changed ----
+
+/// A program built or copied a moment ago: no digest yet.
+fn fresh() -> Process {
+    Process {
+        sha256: None,
+        ..test_process(4242, "/home/u/apps/tool")
+    }
+}
+
+/// The same process once its file has settled.
+fn identified() -> Process {
+    test_process(4242, "/home/u/apps/tool")
+}
+
+/// A worker whose packets all come from [`fresh`], which is `after` once its
+/// file has settled.
+fn just_changed(rules: Vec<Rule>, policy: DefaultPolicy, after: Option<Process>) -> LoopHarness {
+    let mut h = LoopHarness::new(vec![], rules, policy);
+    h.worker().resolver = Box::new(StubResolver::just_changed(Duration::from_secs(2), after));
+    h
+}
+
+impl LoopHarness {
+    fn receive(&mut self, id: u32, payload: Vec<u8>) {
+        let msg = FakeMsg::new(id, payload);
+        self.worker().handle_message(msg).unwrap();
+    }
+
+    /// Two seconds later.
+    fn let_files_settle(&mut self) {
+        let now = Instant::now();
+        for held in &mut self.worker().settling {
+            assert!(held.due > now && held.due <= now + Duration::from_millis(2_010));
+            held.due = now;
+        }
+        self.worker().ask_about_settled().unwrap();
+    }
+}
+
+fn pinned_allow() -> Rule {
+    let mut rule = exe_rule(Action::Allow, "/home/u/apps/tool");
+    rule.scope.exe_sha256 = identified().sha256;
+    rule
+}
+
+#[test]
+fn a_program_just_changed_is_asked_about_once_it_has_an_identity() {
+    let mut h = just_changed(vec![], dp_deny(), Some(identified()));
+    h.receive(1, tcp_packet(443));
+    h.receive(2, tcp_packet(80));
+    h.worker().ask_about_settled().unwrap();
+    assert!(h.prompt_rx.try_recv().is_err(), "too early to ask");
+    assert!(h.verdicts().is_empty());
+    h.assert_nothing_recorded();
+
+    h.let_files_settle();
+    let req = h.only_prompt();
+    assert_eq!(req.process, identified());
+    assert_eq!(asking(&req).waiting_connections, 2);
+    assert!(h.worker().settling.is_empty());
+    h.end(
+        req.prompt_id,
+        PromptOutcome::RefuseAll {
+            verdict: user(Action::Deny),
+            quiet: true,
+        },
+    );
+    assert_eq!(h.verdicts().len(), 2);
+
+    // Touched again, it is still the program that was blocked for now.
+    h.receive(3, tcp_packet(22));
+    h.let_files_settle();
+    assert_eq!(h.verdicts().last(), Some(&(3, NfqVerdict::Drop)));
+    assert!(h.prompt_rx.try_recv().is_err());
+    h.assert_nothing_waits();
+}
+
+/// Seen in 0.11.0: with the rule stored, a copy started right away raised a
+/// prompt, and the rule let the retransmit through after "Not now".
+#[test]
+fn a_rule_pinned_to_the_digest_decides_for_a_file_just_copied() {
+    let mut h = just_changed(vec![pinned_allow()], dp_deny(), Some(identified()));
+    h.receive(1, tcp_packet(443));
+    assert!(h.verdicts().is_empty());
+    h.let_files_settle();
+    assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Accept)]);
+    assert!(h.prompt_rx.try_recv().is_err());
+    assert_eq!(h.worker().engine.snapshot().rules[0].hit_count, 1);
+    h.assert_nothing_waits();
+}
+
+/// Another file, or the same one with other contents, says nothing about who
+/// sent the packet. A file that keeps changing does not put the question off.
+#[test]
+fn a_program_that_changed_again_is_asked_about_as_first_seen_and_waits_once() {
+    let mut h = just_changed(vec![pinned_allow()], dp_deny(), None);
+    h.receive(1, tcp_packet(443));
+    h.let_files_settle();
+    let req = h.only_prompt();
+    assert_eq!(req.process, fresh());
+    h.receive(2, tcp_packet(80));
+    assert!(h.worker().settling.is_empty(), "behind the open prompt");
+    assert_eq!(asking(&req).waiting_connections, 2);
+    assert!(h.verdicts().is_empty());
+}
+
+#[test]
+fn a_held_retransmit_takes_the_place_of_the_copy_before_it() {
+    let mut h = just_changed(vec![], dp_deny(), Some(identified()));
+    for id in 1..=3 {
+        h.receive(id, tcp_packet(443));
+    }
+    for id in 11..=13 {
+        h.receive(id, udp_packet(53));
+    }
+    let dropped = [1, 2, 11].map(|id| (id, NfqVerdict::Drop));
+    assert_eq!(h.verdicts(), dropped);
+    let settling = &h.worker().settling;
+    let held: Vec<_> = settling.iter().map(|s| s.packet.message.id).collect();
+    assert_eq!(held, [3, 12, 13]);
+    h.assert_nothing_recorded();
+}
+
+/// A file changed every half second, and a datagram as often: each copy is
+/// replaced before its own two seconds are over.
+#[test]
+fn a_replacement_takes_over_the_deadline_of_the_copy_before_it() {
+    let mut h = just_changed(vec![], dp_deny(), Some(identified()));
+    h.receive(1, tcp_packet(443));
+    let first = h.worker().settling[0].due - Duration::from_secs(1);
+    h.worker().settling[0].due = first;
+    h.receive(2, tcp_packet(443));
+    let held = &h.worker().settling;
+    assert_eq!((held.len(), held[0].packet.message.id), (1, 2));
+    assert_eq!(held[0].due, first);
+}
+
+#[test]
+fn one_program_has_as_many_connections_held_as_behind_a_prompt() {
+    let mut h = just_changed(vec![], dp_deny(), Some(identified()));
+    let most = MAX_CONNECTIONS_PER_PROMPT as u16;
+    for n in 1..=most + 1 {
+        h.receive(n.into(), tcp_packet(n));
+    }
+    let over = u32::from(most) + 1;
+    assert_eq!(h.verdicts(), vec![(over, NfqVerdict::Drop)]);
+    assert_eq!(h.worker().settling.len(), MAX_CONNECTIONS_PER_PROMPT);
+    h.assert_nothing_recorded();
+    // A retransmit of one that waits still replaces it.
+    h.receive(900, tcp_packet(1));
+    assert_eq!(h.verdicts().last(), Some(&(1, NfqVerdict::Drop)));
+}
+
+#[test]
+fn held_packets_count_against_the_share_of_their_uid() {
+    let mut h = just_changed(vec![], dp_deny(), Some(identified()));
+    let program = |pid| Process { pid, ..fresh() };
+    for n in 0..MAX_PARKED_PACKETS_PER_UID {
+        let pid = 100 + (n / MAX_CONNECTIONS_PER_PROMPT) as u32;
+        let mut resolver = StubResolver::just_changed(Duration::from_secs(2), None);
+        resolver.process = program(pid);
+        h.worker().resolver = Box::new(resolver);
+        h.receive(n as u32, tcp_packet(1 + n as u16));
+    }
+    assert!(h.verdicts().is_empty());
+    // At the cap a retransmit needs no room, a new connection does.
+    h.receive(9_998, tcp_packet(1));
+    assert_eq!(h.verdicts(), vec![(0, NfqVerdict::Drop)]);
+    h.assert_nothing_recorded();
+    let mut other = StubResolver::just_changed(Duration::from_secs(2), None);
+    other.process = program(99);
+    h.worker().resolver = Box::new(other);
+    h.receive(9_999, tcp_packet(9_999));
+    assert_eq!(h.verdicts().last(), Some(&(9_999, NfqVerdict::Drop)));
+    assert!(h.prompt_rx.try_recv().is_err());
+    assert_eq!(h.audited().len(), 1, "recorded as any refusal over a cap");
+}
+
+/// A rule for the build before this one may be about the program until its
+/// file is read. After that it is not, and local flows are never asked about.
+#[test]
+fn a_held_local_flow_passes_once_no_rule_is_about_it() {
+    let pinned_to = |action, digest: &str| {
+        let mut rule = exe_rule(action, "/home/u/apps/tool");
+        rule.scope.exe_sha256 = Some(digest.repeat(32));
+        rule
+    };
+    let run = |rule, after| {
+        let mut h = just_changed(vec![rule], dp_deny(), after);
+        let mut msg = FakeMsg::new(1, tcp_packet(5432));
+        msg.outdev = 1;
+        h.worker().handle_message(msg).unwrap();
+        assert_eq!(h.worker().settling.len(), 1);
+        h.let_files_settle();
+        let asked = h.prompt_rx.try_recv().is_ok();
+        (h.verdicts().first().map(|(_, verdict)| *verdict), asked)
+    };
+    let older = pinned_to(Action::Allow, "bb");
+    let accepted = (Some(NfqVerdict::Accept), false);
+    assert_eq!(run(older.clone(), Some(identified())), accepted);
+    let refused = (Some(NfqVerdict::Drop), false);
+    assert_eq!(
+        run(pinned_to(Action::Deny, "aa"), Some(identified())),
+        refused
+    );
+    assert_eq!(run(older, None), (None, true), "it may still be about it");
+}
+
+#[test]
+fn a_held_packet_keeps_its_own_uid_and_the_policy_of_a_new_one() {
+    let root = Process {
+        uid: Some(0),
+        gid: Some(0),
+        ..identified()
+    };
+    let mut h = just_changed(vec![], dp_allow(), Some(root));
+    h.receive(1, tcp_packet(443));
+    h.let_files_settle();
+    let req = h.only_prompt();
+    assert_eq!((req.process.uid, req.process.gid), (Some(1000), Some(1000)));
+
+    // Nobody can be asked: `no_ui_action`, as for a packet that never waited.
+    let mut h = just_changed(vec![], dp_allow(), Some(identified()));
+    h.receive(1, tcp_packet(443));
+    h.prompt_rx.close();
+    h.let_files_settle();
+    assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Accept)]);
+
+    // Paused meanwhile: a flow no rule is about passes, one that a rule may
+    // be about is asked.
+    let mut other = pinned_allow();
+    other.scope.exe_sha256 = Some("bb".repeat(32));
+    let mut h = just_changed(vec![], dp_deny(), Some(identified()));
+    h.receive(1, tcp_packet(443));
+    h.stats.set_paused(true);
+    h.let_files_settle();
+    assert_eq!(h.verdicts(), vec![(1, NfqVerdict::Accept)]);
+    let mut h = just_changed(vec![other], dp_deny(), None);
+    h.stats.set_paused(true);
+    h.receive(1, tcp_packet(443));
+    h.let_files_settle();
+    h.only_prompt();
+}
+
+/// The wait ends by itself: no other packet has to arrive.
+#[test]
+fn the_loop_asks_when_a_wait_is_over() {
+    let mut h = just_changed(vec![], dp_deny(), Some(identified()));
+    let msg = FakeMsg::new(1, tcp_packet(443));
+    h.worker().queue.script.push_back(Ok(msg));
+    let soon = StubResolver::just_changed(Duration::from_millis(20), Some(identified()));
+    h.worker().resolver = Box::new(soon);
+    let done = h.start();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let req = loop {
+        match h.prompt_rx.try_recv() {
+            Ok(req) => break req,
+            Err(_) => assert!(Instant::now() < deadline, "never asked"),
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(req.process, identified());
+    h.stop.store(true, Ordering::Relaxed);
+    done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
 }

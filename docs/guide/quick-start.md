@@ -36,6 +36,10 @@ destination; the program's other connections are asked about next. When the
 daemon cannot tell which program asks, the prompt and "Block for now" are about
 one destination, and Customize opens on a rule for its address and port.
 
+A program whose file changed less than 2 seconds ago (just built, copied or
+updated) waits until those 2 seconds are over, unless a rule already decides
+without the file's content. Its prompt can then name the exact file.
+
 A prompt nobody answers in time ends in a refusal under every profile, and the
 program is then refused without a new prompt for a minute, or for the whole 10
 minutes when its next prompt goes unanswered too. The Blocked programs tab

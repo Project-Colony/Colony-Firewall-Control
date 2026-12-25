@@ -158,6 +158,10 @@ fn packets_per_connection(protocol: Protocol) -> usize {
     }
 }
 
+/// Added to the time a changed image still needs to settle, for a wall clock
+/// that is slewed while a packet waits for it.
+const SETTLE_MARGIN: Duration = Duration::from_millis(10);
+
 /// How many of the [`MAX_PARKED_PROMPTS`] one owner uid may hold.
 ///
 /// Without a share, one user's flood (a scan, a torrent client, a loop over
@@ -566,6 +570,7 @@ pub fn spawn(
         resolver: Box::new(ProcfsResolver::default()),
         waiters: HashMap::new(),
         pending_programs: HashMap::new(),
+        settling: Vec::new(),
         counted: process_resolve::TtlCache::new(COUNTED_TTL, COUNTED_CAP),
         quiet: QuietTable::default(),
         census,
@@ -615,6 +620,15 @@ struct ParkedPacket<M> {
     connection: Connection,
     process: Process,
     flow: FlowKey,
+}
+
+/// A packet no rule decides, from a program whose file has just changed; see
+/// [`Worker::hold`].
+struct SettlingPacket<M> {
+    packet: ParkedPacket<M>,
+    owner: process_resolve::SocketOwner,
+    unsettled: process_resolve::Unsettled,
+    due: Instant,
 }
 
 /// Loop timings. Constant in production; the tests shrink them so that
@@ -676,6 +690,9 @@ struct Worker<Q: PacketQueue> {
     resolver: Box<dyn ProcessResolver + Send>,
     waiters: HashMap<u64, PendingPrompt<Q::Msg>>,
     pending_programs: HashMap<ProgramKey, u64>,
+    /// Packets to ask about once their program can be identified, oldest
+    /// first. Each waits once, for about 2 s at most.
+    settling: Vec<SettlingPacket<Q::Msg>>,
     /// Connections already counted on a prompt that could not hold them.
     counted: process_resolve::TtlCache<(u64, SocketTuple), ()>,
     /// Programs refused without a question for a while.
@@ -733,6 +750,7 @@ impl<Q: PacketQueue> Worker<Q> {
             self.stamp_activity();
             self.refusal_log.roll(Instant::now());
             self.drain_verdicts()?;
+            self.ask_about_settled()?;
 
             match self.queue.recv() {
                 Ok(msg) => {
@@ -979,12 +997,7 @@ impl<Q: PacketQueue> Worker<Q> {
         // Last, so the old prompt no longer counts against the caps. The
         // first of these opens the new prompt and the others join it.
         for (packet, fallback, undecided) in ask_again {
-            // What `handle_packet` does with a new connection while paused.
-            if self.stats.is_paused() && undecided.is_none() {
-                self.release(packet, Verdict::default_allow(), None)?;
-            } else {
-                self.park(packet, refusal(fallback), undecided)?;
-            }
+            self.ask_or_pass(packet, refusal(fallback), undecided)?;
         }
         Ok(())
     }
@@ -1093,15 +1106,20 @@ impl<Q: PacketQueue> Worker<Q> {
         )
     }
 
+    /// The packet leaves through lo, whatever its addresses.
+    fn is_loopback(&self, msg: &Q::Msg) -> bool {
+        msg.hook() == NF_INET_LOCAL_OUT
+            && self.loopback_ifindex != 0
+            && msg.outdev() == self.loopback_ifindex
+    }
+
     fn handle_message(&mut self, msg: Q::Msg) -> anyhow::Result<()> {
         let meta = PacketMeta {
             uid: msg.uid(),
             uid_reported: self.uid_reported,
             gid: msg.gid(),
             direction: direction_for_hook(msg.hook()),
-            loopback: msg.hook() == NF_INET_LOCAL_OUT
-                && self.loopback_ifindex != 0
-                && msg.outdev() == self.loopback_ifindex,
+            loopback: self.is_loopback(&msg),
         };
         let deps = PipelineDeps {
             engine: &self.engine,
@@ -1131,7 +1149,140 @@ impl<Q: PacketQueue> Worker<Q> {
                 process,
                 fallback,
                 undecided,
-            } => self.park_for_prompt(msg, connection, process, fallback, undecided),
+                unsettled,
+            } => {
+                if let Some((owner, unsettled)) = unsettled {
+                    let flow = FlowKey::for_flow(&connection, &process);
+                    if self.can_hold(&flow.program, &connection) {
+                        let packet = ParkedPacket {
+                            message: msg,
+                            connection,
+                            process,
+                            flow,
+                        };
+                        return self.hold(packet, owner, unsettled);
+                    }
+                }
+                self.park_for_prompt(msg, connection, process, fallback, undecided)
+            }
+        }
+    }
+
+    /// Whether to wait for the program's digest before asking about it. Not
+    /// when it is being asked about without one already: its file keeps
+    /// changing, and waiting has not helped.
+    fn can_hold(&self, program: &ProgramKey, connection: &Connection) -> bool {
+        let tuple = socket_tuple(connection);
+        let waits = |held: &SettlingPacket<Q::Msg>| socket_tuple(&held.packet.connection) == tuple;
+        !self.pending_programs.contains_key(program)
+            && (self.has_packet_room(program.uid) || self.settling.iter().any(waits))
+    }
+
+    /// Keeps a packet until the changed file of its program has settled.
+    ///
+    /// A file has no digest for 2 s after a change (`Unsettled`). Asked about
+    /// right away, a program just built, copied or updated was a process
+    /// without an identity: a rule pinned to its digest could not decide, no
+    /// lasting Allow could be stored, and the retransmit a second later came
+    /// from what looked like another program. That one was asked about again
+    /// in spite of a "block for now", or let through by the rule.
+    ///
+    /// One program may have as many connections wait here as behind a prompt.
+    /// A further one, like a replaced copy, is dropped without a record: it
+    /// comes back when the program retries, and is judged then.
+    fn hold(
+        &mut self,
+        packet: ParkedPacket<Q::Msg>,
+        owner: process_resolve::SocketOwner,
+        unsettled: process_resolve::Unsettled,
+    ) -> anyhow::Result<()> {
+        let tuple = socket_tuple(&packet.connection);
+        let mut connections = HashSet::new();
+        let mut copies = Vec::new();
+        for (n, held) in self.settling.iter().enumerate() {
+            let other = socket_tuple(&held.packet.connection);
+            if other == tuple {
+                copies.push(n);
+            }
+            if held.packet.flow.program == packet.flow.program {
+                connections.insert(other);
+            }
+        }
+        if copies.is_empty() && connections.len() >= MAX_CONNECTIONS_PER_PROMPT {
+            return self.drop_unrecorded(packet.message);
+        }
+        let room = copies.len() < packets_per_connection(packet.connection.protocol)
+            && self.has_packet_room(packet.flow.program.uid);
+        // A retransmit takes the place of the oldest copy, as it does behind
+        // a prompt, and its deadline: a file that keeps changing must not put
+        // the question off for ever.
+        let oldest = copies.first().filter(|_| !room);
+        let replaced = oldest.map(|&oldest| self.settling.remove(oldest));
+        let due = Instant::now() + unsettled.left + SETTLE_MARGIN;
+        self.settling.push(SettlingPacket {
+            packet,
+            owner,
+            unsettled,
+            due: replaced.as_ref().map_or(due, |old| old.due.min(due)),
+        });
+        match replaced {
+            Some(old) => self.drop_unrecorded(old.packet.message),
+            None => Ok(()),
+        }
+    }
+
+    /// Decides the held packets whose wait is over, by the current rules or
+    /// by asking. Each waits once: without a digest even now, the program is
+    /// asked about as it was first seen.
+    fn ask_about_settled(&mut self) -> anyhow::Result<()> {
+        let now = Instant::now();
+        let due: Vec<_> = self
+            .settling
+            .extract_if(.., |held| held.due <= now)
+            .collect();
+        for SettlingPacket {
+            mut packet,
+            owner,
+            unsettled,
+            ..
+        } in due
+        {
+            if let Some(process) = self.resolver.resolve_same(&owner, &unsettled) {
+                // The uid and gid stay those of the packet.
+                packet.process = Process {
+                    uid: packet.process.uid,
+                    gid: packet.process.gid,
+                    ..process
+                };
+                packet.flow = FlowKey::for_flow(&packet.connection, &packet.process);
+            }
+            match self.judge(&packet, None, false) {
+                Judged::Verdict {
+                    verdict, undecided, ..
+                } => self.release(packet, verdict, undecided)?,
+                Judged::Undecided {
+                    fallback,
+                    undecided,
+                } => self.ask_or_pass(packet, fallback, undecided)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks about a packet that has waited, or lets it through where
+    /// `handle_packet` lets a new connection through: while paused, and to
+    /// this machine, unless a rule may be about it.
+    fn ask_or_pass(
+        &mut self,
+        packet: ParkedPacket<Q::Msg>,
+        fallback: Verdict,
+        undecided: Option<uuid::Uuid>,
+    ) -> anyhow::Result<()> {
+        let passes = self.stats.is_paused() || self.is_loopback(&packet.message);
+        if passes && undecided.is_none() {
+            self.release(packet, Verdict::default_allow(), None)
+        } else {
+            self.park(packet, fallback, undecided)
         }
     }
 
@@ -1241,9 +1392,12 @@ impl<Q: PacketQueue> Worker<Q> {
     }
 
     /// Whether one more packet of `uid` may be parked. A linear count: at
-    /// most 512 prompts, and only for a packet that would park.
+    /// most 512 prompts and [`MAX_PARKED_PACKETS`] held packets, and only for
+    /// a packet that would park.
     fn has_packet_room(&self, uid: Option<u32>) -> bool {
-        let (mut all, mut mine) = (0, 0);
+        let mut all = self.settling.len();
+        let held = |held: &&SettlingPacket<Q::Msg>| held.packet.flow.program.uid == uid;
+        let mut mine = self.settling.iter().filter(held).count();
         for pending in self.waiters.values() {
             all += pending.packets.len();
             if pending.program.uid == uid {
@@ -1487,7 +1641,17 @@ trait ProcessResolver {
         dst_port: u16,
         uid: Option<u32>,
     ) -> Option<process_resolve::SocketOwner>;
-    fn resolve(&self, owner: &process_resolve::SocketOwner) -> Process;
+    /// See [`process_resolve::SocketOwner::resolve`].
+    fn resolve(
+        &self,
+        owner: &process_resolve::SocketOwner,
+    ) -> (Process, Option<process_resolve::Unsettled>);
+    /// See [`process_resolve::SocketOwner::resolve_same`].
+    fn resolve_same(
+        &self,
+        owner: &process_resolve::SocketOwner,
+        was: &process_resolve::Unsettled,
+    ) -> Option<Process>;
     /// The `cfc applications run` tree the flow belongs to, if any: by the
     /// cgroup of `pid`, else by the processes running as `uid`.
     fn confined_tree(&self, pid: Option<u32>, uid: u32) -> Option<Arc<confinement::Tree>>;
@@ -1513,8 +1677,19 @@ impl ProcessResolver for ProcfsResolver {
         process_resolve::socket_owner(protocol, direction, src_ip, src_port, dst_ip, dst_port, uid)
     }
 
-    fn resolve(&self, owner: &process_resolve::SocketOwner) -> Process {
+    fn resolve(
+        &self,
+        owner: &process_resolve::SocketOwner,
+    ) -> (Process, Option<process_resolve::Unsettled>) {
         owner.resolve()
+    }
+
+    fn resolve_same(
+        &self,
+        owner: &process_resolve::SocketOwner,
+        was: &process_resolve::Unsettled,
+    ) -> Option<Process> {
+        owner.resolve_same(was)
     }
 
     fn confined_tree(&self, pid: Option<u32>, uid: u32) -> Option<Arc<confinement::Tree>> {
@@ -1599,12 +1774,14 @@ enum PacketOutcome {
     /// `fallback` if the prompt router is gone (a packet that cannot park
     /// for any other reason is refused). Stats are recorded when
     /// the prompt resolves. `undecided` names the rule that may apply but
-    /// could not be decided, if that is why.
+    /// could not be decided, if that is why. `unsettled` when the program has
+    /// no digest yet and will have one soon; see [`Worker::hold`].
     Prompt {
         connection: Connection,
         process: Process,
         fallback: Verdict,
         undecided: Option<uuid::Uuid>,
+        unsettled: Option<(process_resolve::SocketOwner, process_resolve::Unsettled)>,
     },
 }
 
@@ -1687,9 +1864,9 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
         }
     }
 
-    let mut proc = match owner.as_ref() {
+    let (mut proc, unsettled) = match owner.as_ref() {
         Some(owner) => deps.resolver.resolve(owner),
-        None => Process::unknown(0),
+        None => (Process::unknown(0), None),
     };
     // The kernel-reported socket uid/gid come from the sk_buff itself and
     // are authoritative; they override anything the racy /proc walk found
@@ -1805,6 +1982,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
                 process: proc,
                 fallback,
                 undecided,
+                unsettled: owner.zip(unsettled),
             }
         }
     }
