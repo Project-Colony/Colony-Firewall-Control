@@ -6,6 +6,14 @@ After 0.8.0, release-please writes each section from the conventional
 commits merged since the previous release; 0.8.0 and earlier were written by
 hand in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
+## [0.11.2](https://github.com/Project-Colony/Colony-Firewall-Control/compare/v0.11.1...v0.11.2) (2026-12-25)
+
+
+### Fixes
+
+* **deps:** bump the cargo-minor group with 25 updates ([#133](https://github.com/Project-Colony/Colony-Firewall-Control/issues/133)) ([b821ed2](https://github.com/Project-Colony/Colony-Firewall-Control/commit/b821ed2cce8be4ebe94f10e445cfc540dfe572cf))
+* **deps:** bump zbus_macros from 6.6.0 to 6.7.0 ([#134](https://github.com/Project-Colony/Colony-Firewall-Control/issues/134)) ([a98e23f](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a98e23fcc806dc85a0742eba2748d209dfa73201))
+
 ## [0.11.1](https://github.com/Project-Colony/Colony-Firewall-Control/compare/v0.11.0...v0.11.1) (2026-12-25)
 
 
