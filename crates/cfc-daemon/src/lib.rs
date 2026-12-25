@@ -18,6 +18,7 @@ pub mod convert;
 pub mod decision;
 pub mod dns;
 pub mod ebpf;
+pub mod inbound;
 pub mod ipc;
 pub mod local_net;
 pub mod maintenance;

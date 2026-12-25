@@ -1,0 +1,28 @@
+# What a new inbound connection meets when the kernel cannot do more: it lacks
+# a module that the long text needs, or nobody reads the inbound queue. Also
+# what the next boot loads after the shipped file, in case the daemon does not
+# start then. No limits, and no answer for closed ports.
+flush chain inet colony_firewall_inbound judge
+table inet colony_firewall_inbound {
+    set open { type inet_proto . inet_service; }
+    set open4 { type inet_proto . inet_service . ipv4_addr; flags interval; }
+    set open6 { type inet_proto . inet_service . ipv6_addr; flags interval; }
+    set shut4 { type inet_proto . inet_service . ipv4_addr; flags interval; }
+    set shut6 { type inet_proto . inet_service . ipv6_addr; flags interval; }
+}
+flush set inet colony_firewall_inbound open
+flush set inet colony_firewall_inbound open4
+flush set inet colony_firewall_inbound open6
+flush set inet colony_firewall_inbound shut4
+flush set inet colony_firewall_inbound shut6
+@OPEN@
+table inet colony_firewall_inbound {
+    chain judge {
+        meta l4proto . th dport . ip saddr @shut4 queue num @QUEUE@
+        meta l4proto . th dport . ip6 saddr @shut6 queue num @QUEUE@
+        meta l4proto . th dport @open queue num @QUEUE@ bypass
+        meta l4proto . th dport . ip saddr @open4 queue num @QUEUE@ bypass
+        meta l4proto . th dport . ip6 saddr @open6 queue num @QUEUE@ bypass
+        queue num @QUEUE@
+    }
+}
