@@ -466,12 +466,12 @@ impl Tools {
 }
 
 fn this_host() -> Host {
-    let sysctl = |name| std::fs::read_to_string(Path::new("/proc/sys/net/ipv4").join(name));
     // Without it no port counts as root's, and more refusals close ports.
-    let unprivileged_from = sysctl("ip_unprivileged_port_start")
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(0);
+    let unprivileged_from =
+        std::fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0);
     let sockets = crate::sock_diag::listeners()
         .inspect_err(|e| debug!("cannot list the sockets for the inbound rules: {e}"))
         .ok();
@@ -480,18 +480,9 @@ fn this_host() -> Host {
         sockets,
         unprivileged_from,
         // The default of the kernel.
-        ephemeral: sysctl("ip_local_port_range")
-            .ok()
-            .and_then(|text| ephemeral_range(&text))
-            .unwrap_or((32768, 60999)),
+        ephemeral: crate::local_net::port_setting()
+            .map_or((32768, 60999), |ports| (*ports.start(), *ports.end())),
     }
-}
-
-/// The two numbers of `net.ipv4.ip_local_port_range`.
-fn ephemeral_range(text: &str) -> Option<(u16, u16)> {
-    let mut ports = text.split_whitespace().map(|port| port.parse().ok());
-    let (low, high) = (ports.next()??, ports.next()??);
-    (low <= high).then_some((low, high))
 }
 
 /// The rules the table is made from, without what does not change it: a hit

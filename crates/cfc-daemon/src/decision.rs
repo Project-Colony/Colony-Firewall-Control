@@ -113,8 +113,8 @@ impl Engine {
 
     /// Tells the in-kernel layer that time has moved past a rule's deadline.
     ///
-    /// The kernel's rule table is rebuilt on `upsert_rule` and `remove_rule`,
-    /// and wall-clock expiry is neither. Without this a `deny --for 1h` stays
+    /// The kernel's rule table is rebuilt after every change of a rule, and a
+    /// deadline that passes changes none. Without this a `deny --for 1h` stays
     /// compiled past its deadline: the packet path is unaffected - `lookup` is
     /// passed the time and skips expired rules - but the kernel would go on
     /// refusing on its own, which overstates the denial and, worse, keeps doing
@@ -544,6 +544,9 @@ impl Engine {
         self.notify_changed();
     }
 
+    /// One rule more, without the store and the kernel. Everything but a test
+    /// changes rules through [`crate::rule_change`].
+    #[cfg(test)]
     pub fn upsert_rule(&self, rule: Rule) {
         {
             let mut rs = self.inner.rules.write();
@@ -560,6 +563,8 @@ impl Engine {
         self.notify_changed();
     }
 
+    /// One rule less; see [`Self::upsert_rule`].
+    #[cfg(test)]
     pub fn remove_rule(&self, id: uuid::Uuid) {
         self.inner.rules.write().rules.retain(|r| r.id != id);
         self.notify_changed();

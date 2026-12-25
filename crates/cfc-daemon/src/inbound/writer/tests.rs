@@ -857,15 +857,6 @@ async fn a_policy_reload_changes_the_answer_of_closed_ports() {
 }
 
 #[test]
-fn the_range_of_client_ports_is_read_whole_or_not_at_all() {
-    assert_eq!(ephemeral_range("32768\t60999\n"), Some((32768, 60999)));
-    assert_eq!(ephemeral_range("1024 65535"), Some((1024, 65535)));
-    for broken in ["", "1024", "60999 32768", "1024 70000", "a b"] {
-        assert_eq!(ephemeral_range(broken), None, "{broken}");
-    }
-}
-
-#[test]
 fn a_kernel_counter_is_compared_with_the_last_look() {
     assert_eq!(grown(None, 40), 0);
     assert_eq!(grown(Some(40), 47), 7);

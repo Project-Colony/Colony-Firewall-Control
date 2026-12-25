@@ -487,6 +487,9 @@ impl RuleStore {
         self.skipped.load(Ordering::Relaxed)
     }
 
+    /// Stores one rule. Everything but a test changes rules through
+    /// [`crate::rule_change`].
+    #[cfg(test)]
     pub fn upsert(&self, rule: &Rule) -> anyhow::Result<()> {
         put_rules(&self.conn.lock(), std::slice::from_ref(rule))?;
         self.settle_owed_hits([&rule.id]);

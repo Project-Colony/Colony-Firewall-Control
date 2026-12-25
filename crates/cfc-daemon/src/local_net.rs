@@ -103,15 +103,18 @@ fn is_broadcast_on(interfaces: &[Interface], ip: IpAddr) -> bool {
 /// socket on one of them is usually the near end of a call or of a web page.
 /// Every port when that cannot be read.
 pub fn temporary_ports() -> RangeInclusive<u16> {
-    fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|range| port_range(&range))
-        .unwrap_or(0..=u16::MAX)
+    port_setting().unwrap_or(0..=u16::MAX)
+}
+
+/// `net.ipv4.ip_local_port_range`, if it can be read.
+pub fn port_setting() -> Option<RangeInclusive<u16>> {
+    port_range(&fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok()?)
 }
 
 fn port_range(text: &str) -> Option<RangeInclusive<u16>> {
     let mut ports = text.split_whitespace().map(str::parse);
-    Some(ports.next()?.ok()?..=ports.next()?.ok()?)
+    let range = ports.next()?.ok()?..=ports.next()?.ok()?;
+    (!range.is_empty()).then_some(range)
 }
 
 /// The networks whose addresses [`peer`] calls local, link-local ones left
@@ -711,7 +714,7 @@ mod tests {
     #[test]
     fn the_ports_the_kernel_picks_are_read_from_its_setting() {
         assert_eq!(port_range("32768\t60999\n"), Some(32768..=60999));
-        for bad in ["", "32768", "32768 x", "1 70000"] {
+        for bad in ["", "32768", "32768 x", "1 70000", "60999 32768"] {
             assert_eq!(port_range(bad), None, "{bad:?}");
         }
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
