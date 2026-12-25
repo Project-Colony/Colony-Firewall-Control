@@ -629,6 +629,46 @@ fn an_inbound_rule_admits_an_inbound_flow() {
     }
 }
 
+/// Nobody looks for the program behind an inbound flow yet, nor says which
+/// peer is on the local network. A rule about either must refuse, never open.
+#[test]
+fn an_inbound_rule_that_cannot_be_decided_lets_nothing_in() {
+    let inbound = |action, exe: Option<&str>, src: Option<&str>| {
+        let scope = RuleScope {
+            direction: Some(Direction::Inbound),
+            exe_path: exe.map(PathBuf::from),
+            uid: exe.map(|_| 1000),
+            dst_port: Some(22),
+            src_net: src.map(|src| src.parse().unwrap()),
+            ..RuleScope::any()
+        };
+        Rule::new(format!("{exe:?} {src:?}"), action, scope)
+    };
+    let program = Some("/usr/sbin/sshd");
+    let open_port = || inbound(Action::Allow, None, None);
+    for (rules, expected) in [
+        (
+            vec![inbound(Action::Allow, program, Some("any"))],
+            Action::Deny,
+        ),
+        (
+            vec![inbound(Action::Allow, None, Some("local"))],
+            Action::Deny,
+        ),
+        (
+            vec![open_port(), inbound(Action::Deny, program, None)],
+            Action::Deny,
+        ),
+        (vec![open_port()], Action::Allow),
+    ] {
+        let env = TestEnv::new(rules, dp_allow());
+        match env.handle(&tcp_packet(22), &INBOUND_META) {
+            PacketOutcome::Deliver { verdict, .. } => assert_eq!(verdict.action, expected),
+            other => panic!("inbound must never prompt, got {other:?}"),
+        }
+    }
+}
+
 /// The direction predicate has to bite in both directions, or every
 /// pre-existing outbound rule silently becomes an inbound hole the day
 /// the input chain is enabled. `allow_port_rule` leaves direction unset -

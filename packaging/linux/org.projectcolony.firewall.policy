@@ -10,9 +10,10 @@
   Pause asks every time, without the few minutes a kept authorization would
   give: the tray's menu can be clicked over D-Bus by any program of the
   user, and a kept authorization would let such a click pause silently.
-  An Allow for every program asks every time too: a program that types
-  into the app (synthetic input) could otherwise save another one, with no
-  dialog, for minutes after the user typed the password once.
+  An Allow for every program and a change that lets other machines in ask
+  every time too: a program that types into the app (synthetic input) could
+  otherwise save another one, with no dialog, for minutes after the user
+  typed the password once.
 -->
 
 <policyconfig>
@@ -43,6 +44,16 @@
   <action id="org.projectcolony.firewall.allow-every-program">
     <description>Allow Colony Firewall traffic for every program</description>
     <message>Authentication is required to let every program through the firewall</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.projectcolony.firewall.inbound">
+    <description>Change which incoming connections Colony Firewall lets in</description>
+    <message>Authentication is required to change which incoming connections are let in</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>

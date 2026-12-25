@@ -812,13 +812,69 @@ async fn upsert(svc: &FirewallService, rule: RuleInfo, who: PeerId) -> Result<()
 }
 
 #[test]
-fn only_an_enabled_allow_naming_no_program_opens_for_every_program() {
-    let rule = |pb: RuleInfo| convert::rule_from_pb(&pb).unwrap();
-    assert!(opens_for_every_program(&rule(allow_pb(None, true))));
-    assert!(!opens_for_every_program(&rule(allow_pb(None, false))));
+fn which_rules_ask_for_which_password() {
+    use crate::polkit::{GENERIC_ALLOW, INBOUND};
+    let asks = |rule: &RuleInfo| password_for(&convert::rule_from_pb(rule).unwrap(), 1000);
     let hash = "a".repeat(64);
-    assert!(!opens_for_every_program(&rule(allow_pb(Some(&hash), true))));
-    assert!(!opens_for_every_program(&rule(rule_pb())), "a Deny");
+    let everyone = allow_pb(None, true);
+    assert_eq!(asks(&everyone), Some(GENERIC_ALLOW));
+    assert_eq!(asks(&allow_pb(None, false)), None);
+    assert_eq!(asks(&allow_pb(Some(&hash), true)), None);
+    assert_eq!(asks(&rule_pb()), None, "a Deny");
+
+    let inbound = |mut rule: RuleInfo, uid: Option<u32>, src: &str| {
+        let scope = rule.scope.as_mut().unwrap();
+        scope.direction = cfc_proto::v1::Direction::Inbound as i32;
+        scope.has_direction = true;
+        scope.src_net = src.into();
+        scope.uid = uid.unwrap_or(0);
+        scope.has_uid = uid.is_some();
+        rule
+    };
+    let program = |uid, src| inbound(allow_pb(Some(&hash), true), Some(uid), src);
+    // The user's own program, from anywhere too.
+    assert_eq!(asks(&program(1000, "local")), None);
+    assert_eq!(asks(&program(1000, "any")), None);
+    // Another person's, and a service of the system.
+    assert_eq!(asks(&program(1001, "local")), Some(INBOUND));
+    assert_eq!(asks(&program(0, "local")), Some(INBOUND));
+    // A port, and every program of the user.
+    assert_eq!(asks(&inbound(everyone.clone(), None, "")), Some(INBOUND));
+    assert_eq!(
+        asks(&inbound(everyone.clone(), Some(1000), "local")),
+        Some(INBOUND)
+    );
+    // Nothing is opened.
+    let mut refusal = inbound(everyone, None, "");
+    refusal.action = cfc_proto::v1::Action::Deny as i32;
+    assert_eq!(asks(&refusal), None);
+    assert_eq!(asks(&inbound(allow_pb(None, false), None, "")), None);
+}
+
+#[tokio::test]
+async fn opening_a_port_needs_the_inbound_password_and_root_needs_none() {
+    let mut ssh = allow_pb(None, true);
+    let scope = ssh.scope.as_mut().unwrap();
+    scope.direction = cfc_proto::v1::Direction::Inbound as i32;
+    scope.has_direction = true;
+
+    let svc = service_with(true, polkit_denies);
+    let status = upsert(&svc, ssh.clone(), OFFICIAL).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    assert!(status.message().contains(crate::polkit::INBOUND));
+    assert_eq!(svc.engine.rule_count(), 0);
+    // The same rule as the customized answer to a prompt.
+    let _ui = pending_prompt(&svc).await;
+    let answered = persist(OFFICIAL, ssh.scope.clone().unwrap());
+    let reply = svc.submit_verdict(answered).await.unwrap().into_inner();
+    assert!(reply.persist_error.contains(crate::polkit::INBOUND));
+    assert_eq!(svc.engine.rule_count(), 0);
+
+    let svc = service_with(true, polkit_allows);
+    upsert(&svc, ssh.clone(), OFFICIAL).await.unwrap();
+    let svc = service_with(true, polkit_must_not_be_asked);
+    upsert(&svc, ssh, ROOT).await.unwrap();
+    assert_eq!(svc.engine.rule_count(), 1);
 }
 
 #[tokio::test]

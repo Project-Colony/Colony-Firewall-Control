@@ -32,11 +32,12 @@
 //!      file from outside sealed directories. `require_group = false` waives the group proof for
 //!      official clients only.
 //!
-//!    Pause, resume and `ApplyRules` change the whole firewall at once, and
-//!    an Allow rule that names no program opens it for every program, so an
-//!    official client also needs a polkit authorization for them
-//!    ([`crate::polkit`]); root does not. Answering a prompt and editing a
-//!    rule that names a program (or denies) never ask for a password.
+//!    Pause, resume and `ApplyRules` change the whole firewall at once, an
+//!    Allow rule that names no program opens it for every program, and an
+//!    inbound one can open a program that is not the user's, so an official
+//!    client also needs a polkit authorization for them ([`crate::polkit`]);
+//!    root does not. Answering a prompt and editing any other rule never ask
+//!    for a password.
 //!
 //!    Every other peer is read-only: its change RPCs get PERMISSION_DENIED
 //!    with the reason, its prompt subscription does not count as a UI (so
@@ -185,16 +186,31 @@ fn log_refusal(rpc: &'static str, peer: PeerId, status: &Status) {
     );
 }
 
-/// An enabled Allow that names no program: wherever it matches, every
-/// program gets through without a prompt, which is a pause for that much of
-/// the traffic. One `allow --protocol tcp` is most of one.
-fn opens_for_every_program(rule: &cfc_core::Rule) -> bool {
-    rule.enabled && rule.action == cfc_core::Action::Allow && !rule.scope.names_program()
+/// The polkit action an official client run by `uid` must have authorized
+/// before `rule` is stored, or `None`.
+///
+/// Outbound, an enabled Allow that names no program: wherever it matches,
+/// every program gets through without a prompt, which is a pause for that much
+/// of the traffic. One `allow --protocol tcp` is most of one.
+///
+/// Inbound, any enabled Allow but one about a program of the user's own: it
+/// opens a system service, or whatever listens on a port, to other machines.
+fn password_for(rule: &cfc_core::Rule, uid: u32) -> Option<&'static str> {
+    if !rule.enabled || rule.action != cfc_core::Action::Allow {
+        return None;
+    }
+    let scope = &rule.scope;
+    if scope.direction == Some(cfc_core::Direction::Inbound) {
+        let own_program = scope.names_program() && scope.uid == Some(uid);
+        (!own_program).then_some(crate::polkit::INBOUND)
+    } else {
+        (!scope.names_program()).then_some(crate::polkit::GENERIC_ALLOW)
+    }
 }
 
 /// Pins a prompt's Allow to the prompted image when the prompt promised a
 /// hash binding; `Ok(true)` when it did. An Allow that names no program is
-/// not about the image: [`opens_for_every_program`] gates it instead.
+/// not about the image: [`password_for`] gates it instead.
 fn bind_prompt_allow(
     rule: &mut cfc_core::Rule,
     binding: &crate::prompts::PromptBinding,
@@ -1029,8 +1045,8 @@ impl FirewallService {
             .rule
             .ok_or_else(|| Status::invalid_argument("rule required"))?;
         let mut rule = convert::rule_from_pb(&proto).map_err(Status::invalid_argument)?;
-        if self.needs_password(peer, &rule) {
-            self.ask_password(peer)
+        if let Some(action) = self.needs_password(peer, &rule) {
+            self.ask_password(peer, action)
                 .await
                 .map_err(Status::permission_denied)?;
         }
@@ -1146,19 +1162,18 @@ impl FirewallService {
         .map_err(|error| Status::internal(format!("rule write worker failed: {error}")))?
     }
 
-    /// From the app or tray, an Allow that applies to every program needs
-    /// polkit's [`crate::polkit::GENERIC_ALLOW`]; root never does.
-    fn needs_password(&self, peer: PeerId, rule: &cfc_core::Rule) -> bool {
-        opens_for_every_program(rule)
-            && gate(peer.uid, self.control.own_uid, true) != Gate::Privileged
+    /// The polkit action `peer` needs to store `rule`: [`password_for`] from
+    /// the app or tray, nothing from root.
+    fn needs_password(&self, peer: PeerId, rule: &cfc_core::Rule) -> Option<&'static str> {
+        password_for(rule, peer.uid).filter(|_| !privileged(peer.uid, self.control.own_uid))
     }
 
     /// Asks polkit for it. `Err` is the reason to show.
     fn ask_password(
         &self,
         peer: PeerId,
+        action: &'static str,
     ) -> futures::future::BoxFuture<'static, Result<(), String>> {
-        let action = crate::polkit::GENERIC_ALLOW;
         let asked = (self.polkit)(peer, action);
         Box::pin(async move {
             asked

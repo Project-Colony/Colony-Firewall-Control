@@ -260,10 +260,10 @@ impl FirewallService {
                 // "Customize" in the app can turn the answer into a rule for
                 // every program; that needs what UpsertRule needs. The flow
                 // on screen does not wait for the password.
-                let allowed = if self.needs_password(peer, &answer.rule) {
+                let allowed = if let Some(password) = self.needs_password(peer, &answer.rule) {
                     claim.send(PromptOutcome::AnswerShown(verdict));
                     shown = None;
-                    self.password_for_prompt(peer, &mut claim).await
+                    self.password_for_prompt(peer, password, &mut claim).await
                 } else {
                     Ok(())
                 };
@@ -324,13 +324,18 @@ impl FirewallService {
         reply
     }
 
-    /// Asks polkit for a rule that opens the network to every program. What
-    /// waits behind the prompt is refused once the dialog has been open for
-    /// the length of a prompt: it may stay up for two minutes, and parked
-    /// packets hold kernel queue slots.
-    async fn password_for_prompt(&self, peer: PeerId, claim: &mut Claim) -> Result<(), String> {
+    /// Asks polkit for a rule that [`Self::needs_password`]. What waits
+    /// behind the prompt is refused once the dialog has been open for the
+    /// length of a prompt: it may stay up for two minutes, and parked packets
+    /// hold kernel queue slots.
+    async fn password_for_prompt(
+        &self,
+        peer: PeerId,
+        action: &'static str,
+        claim: &mut Claim,
+    ) -> Result<(), String> {
         let hold = Duration::from_secs(self.policy().prompt_timeout_secs.into());
-        let mut asked = self.ask_password(peer);
+        let mut asked = self.ask_password(peer, action);
         match tokio::time::timeout(hold, &mut asked).await {
             Ok(answer) => answer,
             Err(_) => {
