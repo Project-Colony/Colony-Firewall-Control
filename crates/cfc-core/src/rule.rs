@@ -22,6 +22,60 @@ pub enum Duration {
     Seconds(u32),
 }
 
+/// Where a flow may come from: what the `src_net` of a rule holds.
+///
+/// `local` and `any` are words in the field that holds a network, not a field
+/// of their own. Every version before 0.12 fails to parse them and drops the
+/// whole rule, while it would ignore an unknown field and read "local
+/// network" as "anywhere".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum SrcNet {
+    Net(IpNet),
+    /// Whatever network the packet's interface is on when it arrives
+    /// ([`crate::Connection::src_local`]). Inbound Allow rules only.
+    Local,
+    /// Any address, the internet included. Inbound rules only. It narrows
+    /// nothing; it says that somebody chose "anywhere".
+    Any,
+}
+
+impl std::str::FromStr for SrcNet {
+    type Err = ipnet::AddrParseError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "local" => Ok(Self::Local),
+            "any" => Ok(Self::Any),
+            net => net.parse().map(Self::Net),
+        }
+    }
+}
+
+impl std::fmt::Display for SrcNet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Net(net) => net.fmt(f),
+            Self::Local => f.write_str("local"),
+            Self::Any => f.write_str("any"),
+        }
+    }
+}
+
+impl TryFrom<String> for SrcNet {
+    type Error = ipnet::AddrParseError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl From<SrcNet> for String {
+    fn from(src: SrcNet) -> Self {
+        src.to_string()
+    }
+}
+
 /// What this rule matches on.
 ///
 /// Every predicate is optional; `#[serde(default)]` on each field keeps old
@@ -69,7 +123,7 @@ pub struct RuleScope {
     /// turns the mistake into an error rather than a rule that quietly matches
     /// nothing.
     #[serde(default)]
-    pub src_net: Option<IpNet>,
+    pub src_net: Option<SrcNet>,
     /// The packet's source port. Rarely useful outbound (it is ephemeral);
     /// inbound it is the port the peer is calling from.
     #[serde(default)]
@@ -146,17 +200,21 @@ impl RuleScope {
     /// nothing within its address family, so `--dst-net 0.0.0.0/0` must not
     /// lift a rule above a genuinely narrower one. Matching is unchanged
     /// (an IPv4 `/0` still excludes IPv6 flows), only the ranking.
+    ///
+    /// Nor are the words [`SrcNet::Local`] and [`SrcNet::Any`]. Counting
+    /// `local` would let "allow this program from the local network" outrank
+    /// a later "block this program".
     pub fn specificity(&self) -> u8 {
-        let narrows = |net: &Option<IpNet>| net.is_some_and(|n| n.prefix_len() > 0);
+        let narrows = |net: IpNet| net.prefix_len() > 0;
         [
-            narrows(&self.src_net),
+            matches!(self.src_net, Some(SrcNet::Net(net)) if narrows(net)),
             self.src_port.is_some(),
             self.exe_path.is_some(),
             self.exe_sha256.is_some(),
             self.parent_exe.is_some(),
             self.uid.is_some(),
             self.dst_host.is_some(),
-            narrows(&self.dst_net),
+            self.dst_net.is_some_and(narrows),
             self.dst_port.is_some(),
             self.protocol.is_some(),
         ]
@@ -172,6 +230,11 @@ impl RuleScope {
     /// that names a program wins over every Allow that names none.
     pub fn names_program(&self) -> bool {
         self.exe_path.is_some() || self.exe_sha256.is_some()
+    }
+
+    /// True when this scope is about who owns the socket: a program or a uid.
+    pub fn names_owner(&self) -> bool {
+        self.names_program() || self.uid.is_some()
     }
 
     /// True when this scope says anything at all about *where* a connection
@@ -280,9 +343,8 @@ impl RuleScope {
             return Err(format!(
                 "cannot scope a rule to {}: that is what this program shows \
                  when it could not identify the process, not a path. Such a \
-                 rule would match every flow that cannot be attributed, which \
-                 is every inbound flow. Scope it to a real executable, or use \
-                 a port and source instead.",
+                 rule would match every flow that cannot be attributed. Scope \
+                 it to a real executable, or use a port and source instead.",
                 crate::UNKNOWN_EXE
             ));
         }
@@ -327,38 +389,6 @@ impl RuleScope {
         ))
     }
 
-    /// Rejects an inbound scope that names a program.
-    ///
-    /// Inbound flows are never attributed to a process: the daemon's resolver
-    /// refuses to even try (see nfqueue - "an inbound flow must not pay for
-    /// socket attribution", enforced by a test). A rule with `direction: in`
-    /// and an `exe_path` or
-    /// `exe_sha256` therefore lists, ranks, and never fires - the worst
-    /// failure a rule can have, because it is indistinguishable from working.
-    /// An allow written that way admits nothing, and its author, watching the
-    /// port stay closed, widens it - which is how a scoped rule becomes an
-    /// unscoped one. Refused at every door instead: here for the daemon, and
-    /// in the CLI with messages that name the flags.
-    pub fn reject_unattributable_inbound_scope(&self) -> Result<(), String> {
-        if self.direction != Some(crate::Direction::Inbound) {
-            return Ok(());
-        }
-        let offender = if self.exe_path.is_some() {
-            "an executable path"
-        } else if self.exe_sha256.is_some() {
-            "an executable hash"
-        } else if self.uid.is_some() {
-            "a user ID"
-        } else {
-            return Ok(());
-        };
-        Err(format!(
-            "an inbound rule cannot be scoped on {offender}: inbound flows \
-             cannot be attributed to a program, so the rule would never fire. \
-             Scope inbound rules on src_net and dst_port instead."
-        ))
-    }
-
     /// True when this scope cannot be evaluated against `proc` because the
     /// process's identity is only partly known.
     ///
@@ -395,8 +425,8 @@ impl RuleScope {
         if let Some(p) = &self.exe_path {
             // An unidentified process satisfies no exe-scoped rule. Comparing
             // the placeholder as if it were a path made a single rule match
-            // every unattributable flow - and inbound flows are always
-            // unattributable, so it silently admitted all of them.
+            // every unattributable flow, which once was every inbound one,
+            // so it silently admitted all of them.
             if !proc.exe_is_known() || &proc.exe != p {
                 return false;
             }
@@ -419,7 +449,8 @@ impl RuleScope {
     }
 
     /// A legacy hostname rule never definitely matches: no lookup can
-    /// establish the name.
+    /// establish the name. A scope does not know the action of its rule: what
+    /// a refusal leaves alone is in `Rule::covers`.
     pub fn matches(&self, conn: &crate::Connection, proc: &crate::Process) -> bool {
         self.matches_process(proc) && self.dst_host.is_none() && self.matches_known_connection(conn)
     }
@@ -448,10 +479,18 @@ impl RuleScope {
             None if conn.direction != crate::Direction::Outbound => return false,
             _ => {}
         }
-        if let Some(net) = self.src_net {
-            if !net.contains(&conn.src_ip) {
-                return false;
-            }
+        // A ping reaches no program. Without this, one "block X" rule would be
+        // undecidable for every ping and stop the ones another rule allows.
+        if conn.direction == crate::Direction::Inbound
+            && conn.protocol == crate::Protocol::Icmp
+            && self.names_owner()
+        {
+            return false;
+        }
+        match self.src_net {
+            Some(SrcNet::Net(net)) if !net.contains(&conn.src_ip) => return false,
+            Some(SrcNet::Local) if !conn.src_local => return false,
+            _ => {}
         }
         if let Some(port) = self.src_port {
             if conn.src_port != port {
@@ -522,6 +561,61 @@ impl Rule {
             created_at: chrono::Utc::now(),
             hit_count: 0,
         }
+    }
+
+    /// Refuses an inbound rule that would not do what it says, and the words
+    /// `local` and `any` where they mean nothing.
+    ///
+    /// * A rule that names a program must name a uid too, a refusal included.
+    ///   While the program behind a connection is not known, a refusal for
+    ///   "X, any user" may be about every socket, sshd's too, and would hold
+    ///   up the rule that opens port 22. With a uid it never concerns root's.
+    /// * An Allow that names a program must say who may connect. Left out, it
+    ///   would mean anywhere without anybody having chosen that. Rules
+    ///   written by 0.2.x look like this.
+    /// * ICMP goes with neither a program nor a uid: such a rule never
+    ///   matches.
+    /// * `local` is for an Allow. A peer the daemon cannot place counts as
+    ///   not local, and a refusal would then let it by.
+    pub fn reject_invalid_inbound(&self) -> Result<(), String> {
+        let scope = &self.scope;
+        if scope.direction != Some(crate::Direction::Inbound) {
+            return match scope.src_net {
+                Some(word @ (SrcNet::Local | SrcNet::Any)) => Err(format!(
+                    "src_net `{word}` is for inbound rules only; give a network, or leave it out"
+                )),
+                _ => Ok(()),
+            };
+        }
+        let problem = if scope.src_net == Some(SrcNet::Local) && self.action != Action::Allow {
+            "src_net `local` is for an Allow only: a peer that cannot be placed counts as not \
+             local, and a refusal would let it by. Give a network, or leave it out"
+        } else if scope.names_owner() && scope.protocol == Some(crate::Protocol::Icmp) {
+            "an inbound icmp rule cannot name a program or a uid: a ping reaches no program, \
+             so the rule would never match. Scope it on src_net instead"
+        } else if scope.names_program() && scope.uid.is_none() {
+            "an inbound rule that names a program must also name the uid that runs it"
+        } else if scope.names_program() && self.action == Action::Allow && scope.src_net.is_none() {
+            "an inbound Allow that names a program must say who may connect: set src_net to \
+             `local`, `any` or a network"
+        } else {
+            return Ok(());
+        };
+        Err(problem.into())
+    }
+
+    /// The connection half of a match: the scope's, less what a refusal that
+    /// names a program or a uid leaves alone.
+    ///
+    /// Every program that listens gets its own copy of a multicast or
+    /// broadcast packet, and refusing it for one refuses it for all: "block
+    /// X" would stop every `.local` name.
+    fn covers(&self, conn: &crate::Connection) -> bool {
+        let for_others_too = conn.direction == crate::Direction::Inbound
+            && self.action != Action::Allow
+            && self.scope.names_owner()
+            && conn.is_to_many();
+        !for_others_too && self.scope.matches_known_connection(conn)
     }
 
     /// True when this is an Allow scoped to an executable path alone, and
@@ -667,7 +761,7 @@ impl RuleSet {
             // predicates can exclude it before its process half is ever
             // questioned. Without that order an undecidable rule would abstain
             // for flows it can never be about.
-            if !rule.scope.matches_known_connection(conn) {
+            if !rule.covers(conn) {
                 continue;
             }
             let missing_process =
@@ -1009,17 +1103,6 @@ mod tests {
                 matches!(set.lookup(&mk_conn(), &other_uid, now()), Match::Rule(r) if r.name == "lower-allow")
             );
         }
-    }
-
-    #[test]
-    fn inbound_uid_is_rejected_like_other_unattributable_identity() {
-        let mut scope = RuleScope::any();
-        scope.direction = Some(Direction::Inbound);
-        scope.uid = Some(1000);
-        scope.dst_port = Some(443);
-        assert!(scope.reject_unattributable_inbound_scope().is_err());
-        scope.direction = Some(Direction::Outbound);
-        assert!(scope.reject_unattributable_inbound_scope().is_ok());
     }
 
     #[test]
@@ -2346,5 +2429,444 @@ mod parent_exe_tests {
         scope.parent_exe = Some(PathBuf::from(format!("/{huge}")));
         let err = scope.reject_unmatchable_parent().expect_err("refused");
         assert!(err.len() < 512, "{} bytes", err.len());
+    }
+}
+
+/// Inbound rules that name a program, a uid, or a source in words.
+#[cfg(test)]
+mod inbound_tests {
+    use super::*;
+    use crate::{Connection, Direction, Process, Protocol};
+    use std::net::IpAddr;
+
+    const X: &str = "/home/u/bin/x";
+    const Y: &str = "/usr/bin/y";
+    const LAN: &str = "192.168.1.20";
+    const OUTSIDE: &str = "203.0.113.9";
+
+    fn inbound(protocol: Protocol, src: &str, port: u16) -> Connection {
+        Connection {
+            src_local: src == LAN,
+            ..Connection::new(
+                protocol,
+                Direction::Inbound,
+                src.parse().unwrap(),
+                40_000,
+                "192.168.1.10".parse().unwrap(),
+                port,
+            )
+        }
+    }
+
+    fn process(exe: Option<&str>, uid: Option<u32>) -> Process {
+        let mut proc = Process::unknown(0);
+        proc.uid = uid;
+        if let Some(exe) = exe {
+            proc.exe = exe.into();
+            proc.exe_confirmed = true;
+        }
+        proc
+    }
+
+    fn rule(action: Action, scope: RuleScope) -> Rule {
+        Rule::new(
+            format!("{action:?}"),
+            action,
+            RuleScope {
+                direction: Some(Direction::Inbound),
+                ..scope
+            },
+        )
+    }
+
+    fn port(action: Action, protocol: Protocol, port: u16, src: Option<&str>) -> Rule {
+        rule(
+            action,
+            RuleScope {
+                protocol: Some(protocol),
+                dst_port: Some(port),
+                src_net: src.map(|src| src.parse().unwrap()),
+                ..RuleScope::any()
+            },
+        )
+    }
+
+    fn program(action: Action, exe: &str, uid: Option<u32>, src: Option<&str>) -> Rule {
+        rule(
+            action,
+            RuleScope {
+                exe_path: Some(exe.into()),
+                uid,
+                src_net: src.map(|src| src.parse().unwrap()),
+                ..RuleScope::any()
+            },
+        )
+    }
+
+    /// The action of the rule that answers, or what is left without one.
+    #[derive(Debug, PartialEq)]
+    enum Answer {
+        Allow,
+        Closed,
+        Undecidable,
+        NoRule,
+    }
+    use Answer::{Closed, NoRule, Undecidable};
+
+    fn answer(rules: &[Rule], conn: &Connection, proc: &Process) -> Answer {
+        let mut set = RuleSet {
+            rules: rules.to_vec(),
+        };
+        set.sort_deterministic();
+        match set.lookup(conn, proc, 0) {
+            Match::Rule(r) if r.action == Action::Allow => Answer::Allow,
+            Match::Rule(_) => Closed,
+            Match::Undecidable(..) => Undecidable,
+            Match::None => NoRule,
+        }
+    }
+
+    #[test]
+    fn a_source_is_a_network_or_one_of_two_words_in_the_same_json_field() {
+        for (text, src) in [
+            ("local", SrcNet::Local),
+            ("any", SrcNet::Any),
+            ("10.0.0.0/8", SrcNet::Net("10.0.0.0/8".parse().unwrap())),
+        ] {
+            let scope = RuleScope {
+                src_net: Some(src),
+                ..RuleScope::any()
+            };
+            let json = serde_json::to_value(&scope).unwrap();
+            assert_eq!(json["src_net"], text);
+            assert_eq!(serde_json::from_value::<RuleScope>(json).unwrap(), scope);
+        }
+        for bad in ["Local", "lan", "", "10.0.0.1/33"] {
+            assert!(bad.parse::<SrcNet>().is_err(), "{bad:?}");
+        }
+        // What every version before 0.12 does with the field.
+        for word in ["local", "any"] {
+            assert!(serde_json::from_value::<IpNet>(word.into()).is_err());
+        }
+    }
+
+    #[test]
+    fn what_an_inbound_rule_must_say() {
+        use Action::{Allow, Deny, Reject};
+        let ssh = |action, src| port(action, Protocol::Tcp, 22, src);
+        let hashed = |mut rule: Rule| {
+            rule.scope.exe_path = None;
+            rule.scope.exe_sha256 = Some("ab".repeat(32));
+            rule
+        };
+        let ping = |mut rule: Rule| {
+            rule.scope.protocol = Some(Protocol::Icmp);
+            rule
+        };
+        let outbound = |mut rule: Rule| {
+            rule.scope.direction = None;
+            rule
+        };
+        let user = |action| {
+            let mut rule = program(action, X, Some(1000), None);
+            rule.scope.exe_path = None;
+            rule
+        };
+        for fine in [
+            ssh(Allow, None),
+            ssh(Allow, Some("local")),
+            ssh(Allow, Some("any")),
+            ssh(Deny, Some("any")),
+            ssh(Reject, Some("10.0.0.0/8")),
+            program(Allow, X, Some(1000), Some("local")),
+            program(Allow, X, Some(1000), Some("any")),
+            program(Allow, X, Some(1000), Some("10.0.0.0/8")),
+            hashed(program(Allow, X, Some(1000), Some("any"))),
+            program(Deny, X, Some(1000), None),
+            user(Allow),
+            user(Deny),
+            ping(ssh(Allow, Some("local"))),
+            outbound(program(Allow, X, None, None)),
+            outbound(program(Deny, X, None, Some("10.0.0.0/8"))),
+        ] {
+            assert_eq!(fine.reject_invalid_inbound(), Ok(()), "{:?}", fine.scope);
+        }
+        for (missing, wrong) in [
+            ("uid", program(Allow, X, None, Some("any"))),
+            ("uid", program(Deny, X, None, None)),
+            ("uid", hashed(program(Reject, X, None, None))),
+            ("src_net", program(Allow, X, Some(1000), None)),
+            ("src_net", hashed(program(Allow, X, Some(1000), None))),
+            ("`local`", ssh(Deny, Some("local"))),
+            ("`local`", program(Reject, X, Some(1000), Some("local"))),
+            ("icmp", ping(program(Allow, X, Some(1000), Some("any")))),
+            ("icmp", ping(program(Deny, X, Some(1000), None))),
+            ("icmp", ping(user(Deny))),
+            ("inbound", outbound(ssh(Allow, Some("local")))),
+            ("inbound", outbound(program(Deny, X, None, Some("any")))),
+        ] {
+            let error = wrong.reject_invalid_inbound().expect_err(missing);
+            assert!(error.contains(missing), "{missing}: {error}");
+        }
+    }
+
+    #[test]
+    fn who_gets_in() {
+        use Action::{Allow, Deny};
+        let tcp = |src, port| inbound(Protocol::Tcp, src, port);
+        let ssh = port(Allow, Protocol::Tcp, 22, None);
+        let web = port(Allow, Protocol::Tcp, 8080, Some("192.168.0.0/16"));
+        let block_x = program(Deny, X, Some(1000), None);
+        let allow_x = program(Allow, X, Some(1000), Some("any"));
+        let allow_x_near = program(Allow, X, Some(1000), Some("local"));
+        let nobody = process(None, None);
+        let x = process(Some(X), Some(1000));
+        let y = process(Some(Y), Some(1000));
+        let root = process(None, Some(0));
+
+        // sshd's port rule answers before anything is looked up, and one
+        // program refusal leaves it open once the socket's uid is known.
+        let rules = [ssh.clone()];
+        assert_eq!(answer(&rules, &tcp(OUTSIDE, 22), &nobody), Answer::Allow);
+        let rules = [ssh, block_x.clone()];
+        assert_eq!(answer(&rules, &tcp(OUTSIDE, 22), &root), Answer::Allow);
+        assert_eq!(answer(&rules, &tcp(OUTSIDE, 22), &nobody), Undecidable);
+
+        // A blocked program stays closed behind an open port, and no other.
+        let rules = [web, block_x.clone()];
+        let near = tcp(LAN, 8080);
+        assert_eq!(answer(&rules, &near, &x), Closed);
+        assert_eq!(answer(&rules, &near, &y), Answer::Allow);
+        assert_eq!(
+            answer(&rules, &near, &process(None, Some(1000))),
+            Undecidable
+        );
+        assert_eq!(
+            answer(&rules, &near, &process(None, Some(1001))),
+            Answer::Allow
+        );
+
+        // An allowed program: for its user, once it is identified.
+        let rules = [allow_x.clone()];
+        assert_eq!(answer(&rules, &tcp(OUTSIDE, 1), &x), Answer::Allow);
+        let same_file = process(Some(X), Some(1001));
+        assert_eq!(answer(&rules, &tcp(OUTSIDE, 1), &same_file), NoRule);
+        assert_eq!(answer(&rules, &tcp(OUTSIDE, 1), &nobody), Undecidable);
+
+        // From the local network only, as the daemon says for each packet.
+        let rules = [allow_x_near.clone()];
+        assert_eq!(answer(&rules, &tcp(LAN, 1), &x), Answer::Allow);
+        assert_eq!(answer(&rules, &tcp(OUTSIDE, 1), &x), NoRule);
+        let unplaced = Connection {
+            src_local: false,
+            ..tcp(LAN, 1)
+        };
+        assert_eq!(answer(&rules, &unplaced, &x), NoRule);
+
+        // "Block" beats both answers the user gave before it.
+        for before in [allow_x, allow_x_near] {
+            assert_eq!(before.scope.specificity(), block_x.scope.specificity());
+            let rules = [before, block_x.clone()];
+            assert_eq!(answer(&rules, &tcp(LAN, 1), &x), Closed);
+        }
+
+        // None of them is about a connection this machine opens.
+        let mut out = tcp(LAN, 1);
+        out.direction = Direction::Outbound;
+        assert_eq!(answer(&[block_x], &out, &x), NoRule);
+    }
+
+    #[test]
+    fn blocking_a_program_stops_neither_pings_nor_what_is_sent_to_everyone() {
+        use Action::{Allow, Deny, Reject};
+        let nobody = process(None, None);
+        let x = process(Some(X), Some(1000));
+        let mut user = program(Deny, X, Some(1000), None);
+        user.scope.exe_path = None;
+        let block_x = program(Reject, X, Some(1000), None);
+        let mut ping_rule = port(Allow, Protocol::Icmp, 0, None);
+        ping_rule.scope.dst_port = None;
+        let mdns_rule = port(Allow, Protocol::Udp, 5353, Some("local"));
+        let ping = inbound(Protocol::Icmp, LAN, 0);
+        let to = |dst: &str| Connection {
+            dst_ip: dst.parse().unwrap(),
+            ..inbound(Protocol::Udp, LAN, 5353)
+        };
+        let subnet_broadcast = Connection {
+            dst_broadcast: true,
+            ..to("192.168.1.255")
+        };
+        for block in [block_x, user] {
+            let rules = [ping_rule.clone(), mdns_rule.clone(), block.clone()];
+            assert_eq!(answer(&rules, &ping, &nobody), Answer::Allow);
+            for many in [
+                to("224.0.0.251"),
+                to("ff02::fb"),
+                to("255.255.255.255"),
+                subnet_broadcast.clone(),
+            ] {
+                for proc in [&nobody, &x] {
+                    assert_eq!(answer(&rules, &many, proc), Answer::Allow, "{many:?}");
+                    assert_eq!(answer(std::slice::from_ref(&block), &many, proc), NoRule);
+                }
+            }
+            // Sent to this machine alone, the refusal stands.
+            let to_us = to("192.168.1.10");
+            assert_eq!(answer(std::slice::from_ref(&block), &to_us, &x), Closed);
+        }
+        // A refusal about the port, not the program, still covers them.
+        let shut = port(Deny, Protocol::Udp, 5353, None);
+        assert_eq!(answer(&[shut], &to("224.0.0.251"), &x), Closed);
+        // An allowed program receives them, and answers for no ping.
+        let allow_x = program(Allow, X, Some(1000), Some("local"));
+        assert_eq!(
+            answer(std::slice::from_ref(&allow_x), &to("224.0.0.251"), &x),
+            Answer::Allow
+        );
+        assert_eq!(answer(&[allow_x], &ping, &x), NoRule);
+    }
+
+    /// Random numbers for the test below (splitmix64), the same at each run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) % sides as u64) as usize
+        }
+
+        fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+            from[self.roll(from.len())]
+        }
+    }
+
+    /// Any rule the store could hold, valid or not.
+    fn random_rule(dice: &mut Dice, n: u32) -> Rule {
+        let text = |t: Option<&str>| t.map(str::to_owned);
+        let scope = RuleScope {
+            direction: dice.pick(&[
+                Some(Direction::Inbound),
+                Some(Direction::Inbound),
+                Some(Direction::Inbound),
+                Some(Direction::Outbound),
+                None,
+            ]),
+            exe_path: dice
+                .pick(&[None, None, Some(X), Some(Y)])
+                .map(std::path::PathBuf::from),
+            exe_sha256: text(dice.pick(&[None, None, None, Some("aa"), Some("bb")])),
+            uid: dice.pick(&[None, None, Some(0), Some(1000), Some(1001)]),
+            dst_host: (dice.roll(20) == 0).then(|| "me.example".into()),
+            dst_port: dice.pick(&[None, None, Some(22), Some(8080)]),
+            src_net: dice
+                .pick(&[
+                    None,
+                    None,
+                    Some("local"),
+                    Some("any"),
+                    Some("192.168.0.0/16"),
+                    Some("0.0.0.0/0"),
+                ])
+                .map(|src| src.parse().unwrap()),
+            src_port: dice.pick(&[None, None, None, Some(40_000), Some(1)]),
+            protocol: dice.pick(&[
+                None,
+                None,
+                Some(Protocol::Tcp),
+                Some(Protocol::Udp),
+                Some(Protocol::Icmp),
+            ]),
+            ..RuleScope::any()
+        };
+        Rule {
+            id: uuid::Uuid::from_u128(n.into()),
+            name: String::new(),
+            enabled: dice.roll(10) > 0,
+            action: dice.pick(&[Action::Allow, Action::Allow, Action::Deny, Action::Reject]),
+            duration: Duration::Always,
+            scope,
+            created_at: chrono::DateTime::from_timestamp(n.into(), 0).unwrap(),
+            hit_count: 0,
+        }
+    }
+
+    /// Judges random connections with nothing known about the program, with
+    /// the socket's uid alone, and with everything but the digest. Whenever a
+    /// rule answers, it must be what the full identity gets too: the daemon
+    /// applies such an answer without looking further. Returns how often a
+    /// rule answered, for each of the three.
+    fn partial_identity_never_changes_an_answer(sets: u32) -> [u32; 3] {
+        let mut dice = Dice(20_251_225);
+        let mut answered = [0; 3];
+        let template = inbound(Protocol::Tcp, LAN, 22);
+        for set_number in 0..sets {
+            let mut set = RuleSet {
+                rules: (0..=dice.roll(6) as u32)
+                    .map(|n| random_rule(&mut dice, n))
+                    .collect(),
+            };
+            set.sort_deterministic();
+            let mut conn = template.clone();
+            conn.protocol =
+                dice.pick(&[Protocol::Tcp, Protocol::Tcp, Protocol::Udp, Protocol::Icmp]);
+            conn.src_ip = dice
+                .pick::<&str>(&[LAN, OUTSIDE, "fe80::1"])
+                .parse::<IpAddr>()
+                .unwrap();
+            conn.src_local = dice.roll(2) == 0;
+            conn.dst_port = dice.pick(&[22, 8080, 1]);
+            conn.dst_broadcast = dice.roll(8) == 0;
+            let full = Process {
+                exe_confirmed: dice.roll(8) > 0,
+                sha256: dice
+                    .pick(&[None, Some("aa"), Some("bb")])
+                    .map(str::to_owned),
+                ..process(
+                    Some(dice.pick(&[X, Y, "/usr/bin/z"])),
+                    Some(dice.pick(&[0, 1000, 1001])),
+                )
+            };
+            let partial = [
+                process(None, None),
+                process(None, full.uid),
+                Process {
+                    sha256: None,
+                    ..full.clone()
+                },
+            ];
+            let open = |proc| match set.lookup(&conn, proc, 0) {
+                Match::Rule(r) => Some(r.action == Action::Allow),
+                _ => None,
+            };
+            for (known, count) in partial.iter().zip(&mut answered) {
+                if let Some(early) = open(known) {
+                    *count += 1;
+                    assert_eq!(
+                        Some(early),
+                        open(&full),
+                        "set {set_number}: {:#?}\n{conn:?}\nknown {known:?}\nfull {full:?}",
+                        set.rules
+                    );
+                }
+            }
+        }
+        answered
+    }
+
+    #[test]
+    fn an_answer_on_partial_identity_stands_once_everything_is_known() {
+        let sets = 500_000;
+        let answered = partial_identity_never_changes_an_answer(sets);
+        assert!(answered.iter().all(|n| *n > sets / 50), "{answered:?}");
+    }
+
+    /// By hand: `cargo test --release -p cfc-core -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "2,000,000 rule sets"]
+    fn an_answer_on_partial_identity_stands_at_full_size() {
+        println!("{:?}", partial_identity_never_changes_an_answer(2_000_000));
     }
 }

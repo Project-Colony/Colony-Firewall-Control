@@ -452,6 +452,7 @@ fn resolve_keyed(
         started_at,
         package,
         provenance,
+        service: None,
     };
     Ok((process, key))
 }

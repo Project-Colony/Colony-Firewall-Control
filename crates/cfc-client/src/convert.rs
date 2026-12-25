@@ -129,9 +129,9 @@ pub use cfc_core::UNKNOWN_EXE;
 ///
 /// * empty - `exe_path: ""` matches every program on the machine;
 /// * [`cfc_core::UNKNOWN_EXE`] - what is shown when the process could not be
-///   identified. A rule carrying it matches every unattributable flow, and
-///   inbound flows are always unattributable. One such rule, answered once in
-///   a bubble, admitted every inbound connection on a real machine;
+///   identified. A rule carrying it would match every unattributable flow.
+///   One such rule, answered once in a bubble, admitted every inbound
+///   connection on a real machine;
 /// * not absolute - rules match absolute paths, so it could never fire.
 ///
 /// The daemon refuses all three, but a UI that offers the choice and then
@@ -230,14 +230,14 @@ pub fn rule_summary(r: &pb::RuleInfo) -> String {
     let inbound =
         scope.is_some_and(|s| s.has_direction && s.direction == pb::Direction::Inbound as i32);
     if inbound {
-        // Inbound reads peer -> our port. The exe slot is dropped: inbound
-        // flows are never attributed to a program, and the boundary refuses
-        // program-scoped inbound rules outright.
+        // Inbound reads peer -> our program and port. The destination is this
+        // machine, so only a rule from before that was refused names one.
+        let ours = if target == "*" { exe } else { target };
         format!(
             "{:<7} in {} -> {}{}",
             action_label(r.action),
             src.unwrap_or_else(|| "*".into()),
-            target,
+            ours,
             port
         )
     } else if let Some(src) = src {
@@ -387,6 +387,28 @@ mod tests {
         assert!(s.contains("in "), "{s}");
         assert!(s.contains("192.168.0.0/16"), "{s}");
         assert!(s.contains(":22"), "{s}");
+    }
+
+    #[test]
+    fn an_inbound_summary_names_the_program_it_is_about() {
+        let mut scope = pb::RuleScope {
+            direction: pb::Direction::Inbound as i32,
+            has_direction: true,
+            exe_path: "/usr/bin/syncthing".into(),
+            uid: 1000,
+            has_uid: true,
+            src_net: "local".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            rule_summary(&rule(scope.clone())),
+            "allow   in local -> /usr/bin/syncthing uid=1000"
+        );
+        scope.exe_path.clear();
+        scope.has_dst_port = true;
+        scope.dst_port = 22;
+        scope.has_uid = false;
+        assert_eq!(rule_summary(&rule(scope)), "allow   in local -> *:22");
     }
 
     #[test]

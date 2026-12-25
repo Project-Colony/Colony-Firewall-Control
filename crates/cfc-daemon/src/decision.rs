@@ -275,10 +275,10 @@ impl Engine {
         {
             // An inbound rule cannot apply to `connect()`, which is outbound
             // by definition. Skip it rather than abstaining, and the
-            // difference is not academic: an inbound rule names a port and a
-            // source, never an executable, so `matches_process` says yes to
-            // *every* process on the machine. Abstaining on it therefore
-            // switched off in-kernel enforcement machine-wide.
+            // difference is not academic: an inbound rule about a port names
+            // no executable, so `matches_process` says yes to *every*
+            // process on the machine. Abstaining on it therefore switched
+            // off in-kernel enforcement machine-wide.
             //
             // Measured, because it was not theoretical: with the shipped
             // `inbound` bundle installed, a plain `deny --exe <path>` rule
@@ -363,6 +363,8 @@ impl Engine {
     /// A synthetic process with no uid cannot decide a uid-scoped rule.
     /// Excluding every executable such a rule could touch preserves the
     /// per-user decision in the packet path, where the uid is available.
+    /// Inbound rules are left out, as in [`Self::process_wide_action`]: one
+    /// that names a uid would otherwise lift a refusal about `connect()`.
     ///
     /// Returns owned paths and evaluates nothing under the lock: the caller
     /// re-enters through `process_wide_action`, which takes its own read lock,
@@ -376,6 +378,7 @@ impl Engine {
                 .rules
                 .iter()
                 .filter(|r| r.enabled && !r.is_expired(now_unix_ms))
+                .filter(|r| r.scope.direction != Some(cfc_core::Direction::Inbound))
         };
 
         // A uid-scoped rule with no executable can apply to anything.
@@ -972,6 +975,28 @@ mod tests {
             Some(Action::Deny),
             "an inbound rule must be skipped by the connect hooks, not abstained on"
         );
+    }
+
+    /// An inbound rule names a uid, which outbound means "leave this program,
+    /// or every program, to the packet path".
+    #[test]
+    fn an_inbound_rule_does_not_empty_the_kernel_table() {
+        let curl = PathBuf::from("/usr/bin/curl");
+        let mut program_in = RuleScope::any();
+        program_in.direction = Some(cfc_core::Direction::Inbound);
+        program_in.exe_path = Some(curl.clone());
+        program_in.uid = Some(1000);
+        program_in.src_net = Some(cfc_core::SrcNet::Local);
+        let mut user_in = program_in.clone();
+        user_in.exe_path = None;
+        for inbound in [program_in, user_in] {
+            let engine = engine_with(vec![
+                exe_rule("deny-curl", "/usr/bin/curl", Action::Deny),
+                Rule::new("in".to_string(), Action::Allow, inbound),
+            ]);
+            let compilable = engine.compilable_exe_paths().expect("compilable");
+            assert_eq!(compilable, std::collections::BTreeSet::from([curl.clone()]));
+        }
     }
 
     /// ...and skipping it must not turn an inbound rule into an outbound one.

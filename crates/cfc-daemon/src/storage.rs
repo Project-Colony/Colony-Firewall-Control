@@ -178,12 +178,12 @@ fn unknown_fields(json: &str, rule: &Rule) -> Vec<String> {
 ///
 /// Quarantining a Deny or Reject removes a refusal, yet the gates apply to
 /// every action. Loaded, the shapes they catch refuse nothing (an
-/// executable path or digest no process can have, a program scope on
-/// inbound flows, which are never attributed), refuse every connection (an
-/// unscoped rule; the kernel layer would hold that for every process), or
+/// executable path or digest no process can have), refuse every connection
+/// (an unscoped rule; the kernel layer would hold that for every process), or
 /// refuse more than written and cannot be edited through the API (a
 /// `parent_exe` refusal that names no program, an inbound destination
-/// scope). The one refusal kept is the program-scoped `parent_exe` one,
+/// scope, an inbound program refusal without a uid, which holds up the rules
+/// of every other program). The one refusal kept is the program-scoped `parent_exe` one,
 /// which [`heal_stored_rule`] corrects; run it first.
 fn quarantine_reason(rule: &Rule) -> Option<String> {
     // A legacy hostname never authorizes a flow. Retain its complete scope
@@ -211,7 +211,7 @@ fn quarantine_reason(rule: &Rule) -> Option<String> {
         .and_then(|()| rule.scope.reject_unmatchable_exe())
         .and_then(|()| rule.scope.reject_unmatchable_parent())
         .and_then(|()| rule.scope.reject_inbound_destination_scope())
-        .and_then(|()| rule.scope.reject_unattributable_inbound_scope())
+        .and_then(|()| rule.reject_invalid_inbound())
         .err()
 }
 
@@ -1332,27 +1332,28 @@ mod tests {
     }
 
     #[test]
-    fn an_inbound_program_scoped_rule_is_quarantined_at_load() {
-        // Inbound flows are never attributed to a process, so this rule
-        // lists, ranks, and never fires - the boundary refuses it now, and
-        // the load path must not resurrect the ones written before it did.
+    fn an_inbound_rule_is_held_to_the_same_checks_at_load() {
+        // What 0.2.x wrote: a program, and nothing about who may connect.
         let mut scope = cfc_core::RuleScope::any();
         scope.direction = Some(cfc_core::Direction::Inbound);
         scope.exe_path = Some("/usr/sbin/sshd".into());
-        let rule = Rule::new("inbound-sshd", Action::Allow, scope);
-        assert!(super::quarantine_reason(&rule)
-            .expect("an inbound program scope must be quarantined")
-            .contains("cannot be attributed"));
+        let reason = |action, scope: &cfc_core::RuleScope| {
+            super::quarantine_reason(&Rule::new("inbound", action, scope.clone()))
+        };
+        assert!(reason(Action::Allow, &scope).unwrap().contains("uid"));
+        assert!(reason(Action::Deny, &scope).unwrap().contains("uid"));
+        scope.uid = Some(0);
+        assert!(reason(Action::Allow, &scope).unwrap().contains("src_net"));
+        assert_eq!(reason(Action::Deny, &scope), None);
+        scope.src_net = Some(cfc_core::SrcNet::Any);
+        assert_eq!(reason(Action::Allow, &scope), None);
 
-        // The legitimate inbound shape still loads.
+        // A rule about a port needs neither.
         let mut ok = cfc_core::RuleScope::any();
         ok.direction = Some(cfc_core::Direction::Inbound);
         ok.src_net = Some("192.168.0.0/16".parse().unwrap());
         ok.dst_port = Some(22);
-        assert_eq!(
-            super::quarantine_reason(&Rule::new("inbound-ssh-lan", Action::Allow, ok)),
-            None
-        );
+        assert_eq!(reason(Action::Allow, &ok), None);
     }
 
     #[test]

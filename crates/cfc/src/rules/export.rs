@@ -318,7 +318,7 @@ impl ExportedRule {
             }),
         };
         if let Some(net) = self.scope.src_net.as_deref() {
-            net.parse::<ipnet::IpNet>()
+            net.parse::<cfc_core::SrcNet>()
                 .map_err(|e| format!("rule `{name}`: bad src_net `{net}`: {e}"))?;
         }
         // The same trap the daemon rejects, caught here so the message can name
@@ -328,18 +328,6 @@ impl ExportedRule {
                 "rule `{name}`: an inbound rule cannot be scoped on dst_net - \
                  inbound, the destination is this machine. Use src_net for the \
                  peer."
-            ));
-        }
-        // Same trap, program-shaped: inbound flows are never attributed to a
-        // process, so a program-scoped inbound rule can never fire. The
-        // daemon refuses it; refused here first so the message names the rule.
-        if direction_idx == Some(proto::Direction::Inbound as i32)
-            && (self.scope.exe_path.is_some() || self.scope.exe_sha256.is_some())
-        {
-            return Err(format!(
-                "rule `{name}`: an inbound rule cannot be scoped on a program \
-                 - inbound flows cannot be attributed, so the rule would \
-                 never fire. Scope it on src_net and dst_port instead."
             ));
         }
         // The three refusals below mirror the daemon's own gates
@@ -396,6 +384,26 @@ impl ExportedRule {
             net.parse::<ipnet::IpNet>()
                 .map_err(|e| format!("rule `{name}`: bad dst_net `{net}`: {e}"))?;
         }
+        cfc_core::Rule::new(
+            "",
+            match action {
+                proto::Action::Allow => cfc_core::Action::Allow,
+                _ => cfc_core::Action::Deny,
+            },
+            cfc_core::RuleScope {
+                direction: (direction_idx == Some(proto::Direction::Inbound as i32))
+                    .then_some(cfc_core::Direction::Inbound),
+                exe_path: self.scope.exe_path.as_ref().map(PathBuf::from),
+                exe_sha256: exe_sha256.clone(),
+                uid: self.scope.uid,
+                src_net: src_net.as_deref().and_then(|net| net.parse().ok()),
+                protocol: (protocol_idx == Some(proto::Protocol::Icmp as i32))
+                    .then_some(cfc_core::Protocol::Icmp),
+                ..cfc_core::RuleScope::any()
+            },
+        )
+        .reject_invalid_inbound()
+        .map_err(|e| format!("rule `{name}`: {e}"))?;
         // Give import errors local names; the daemon independently validates
         // the complete batch before its transaction.
         if duration == proto::Duration::Once {
@@ -548,6 +556,34 @@ mod json_tests {
             exported_rule(&exported("allow").try_into_proto().unwrap()).expires_at_unix_ms,
             None
         );
+    }
+
+    #[test]
+    fn an_inbound_program_rule_survives_an_export_and_an_incomplete_one_is_named() {
+        let inbound = |uid, src: Option<&str>| {
+            let mut rule = exported("allow");
+            rule.scope.direction = Some("in".into());
+            rule.scope.uid = uid;
+            rule.scope.src_net = src.map(str::to_owned);
+            rule
+        };
+        for src in ["local", "any", "10.0.0.0/8"] {
+            let wire = inbound(Some(1000), Some(src)).try_into_proto().unwrap();
+            assert_eq!(wire.scope.as_ref().unwrap().src_net, src);
+            let again = exported_rule(&wire).try_into_proto().unwrap();
+            assert_eq!(again.scope, wire.scope);
+        }
+        for (missing, rule) in [
+            ("uid", inbound(None, Some("any"))),
+            ("src_net", inbound(Some(1000), None)),
+            ("src_net", inbound(Some(1000), Some("lan"))),
+        ] {
+            let e = rule.try_into_proto().unwrap_err();
+            assert!(e.contains("`t`") && e.contains(missing), "{e}");
+        }
+        let mut outbound = inbound(Some(1000), Some("any"));
+        outbound.scope.direction = None;
+        assert!(outbound.try_into_proto().unwrap_err().contains("inbound"));
     }
 
     fn exported(action: &str) -> ExportedRule {

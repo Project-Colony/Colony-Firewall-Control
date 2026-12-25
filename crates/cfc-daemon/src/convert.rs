@@ -6,7 +6,9 @@
 //! manufactured `Allow`. Callers map the `String` error to
 //! `Status::invalid_argument`.
 
-use cfc_core::{Action, Connection, Direction, Process, Protocol, Provenance, Rule, RuleScope};
+use cfc_core::{
+    Action, Connection, Direction, Process, Protocol, Provenance, Rule, RuleScope, SrcNet,
+};
 use cfc_proto::v1 as pb;
 use std::str::FromStr;
 
@@ -255,12 +257,19 @@ pub fn scope_to_pb(s: &RuleScope) -> pb::RuleScope {
 ///
 /// The remaining fields are total by construction: a string is a string, and
 /// the `has_*` flags carry presence explicitly.
+///
+/// An inbound scope that names neither a program nor a uid stores the source
+/// `any` as no source at all. It means the same, and every version before 0.12
+/// reads it: going back to one must not close SSH.
 pub fn scope_from_pb(s: &pb::RuleScope) -> Result<RuleScope, String> {
-    let net = |text: &str, field: &str| {
+    fn net<T: FromStr<Err: std::fmt::Display>>(
+        text: &str,
+        field: &str,
+    ) -> Result<Option<T>, String> {
         empty_to_none(text)
-            .map(|n| ipnet::IpNet::from_str(&n).map_err(|e| format!("bad {field} `{n:.64}`: {e}")))
+            .map(|n| T::from_str(&n).map_err(|e| format!("bad {field} `{n:.64}`: {e}")))
             .transpose()
-    };
+    }
     let port = |has: bool, value: u32, field: &str| {
         has.then(|| {
             u16::try_from(value)
@@ -276,7 +285,7 @@ pub fn scope_from_pb(s: &pb::RuleScope) -> Result<RuleScope, String> {
         true => Some(direction_from_pb(s.direction)?),
         false => None,
     };
-    let scope = RuleScope {
+    let mut scope = RuleScope {
         direction,
         src_net: net(&s.src_net, "src_net")?,
         src_port: port(s.has_src_port, s.src_port, "src_port")?,
@@ -296,6 +305,9 @@ pub fn scope_from_pb(s: &pb::RuleScope) -> Result<RuleScope, String> {
         protocol,
     };
     scope.reject_hostname_policy()?;
+    if direction == Some(Direction::Inbound) && !scope.names_owner() {
+        scope.src_net = scope.src_net.filter(|src| *src != SrcNet::Any);
+    }
     Ok(scope)
 }
 
@@ -329,9 +341,11 @@ pub fn rule_to_pb(r: &Rule) -> pb::RuleInfo {
 ///
 /// A `/0` network adds no specificity but still counts as a scope here: it
 /// limits the rule to one address family, and refusing it would quarantine
-/// rules stored before `/0` stopped ranking (storage runs this at load).
+/// rules stored before `/0` stopped ranking (storage runs this at load). The
+/// source `any` limits nothing.
 pub fn reject_unscoped(scope: &RuleScope) -> Result<(), String> {
-    if scope.specificity() == 0 && scope.src_net.is_none() && scope.dst_net.is_none() {
+    let any_source = matches!(scope.src_net, None | Some(SrcNet::Any));
+    if scope.specificity() == 0 && any_source && scope.dst_net.is_none() {
         return Err(
             "rule scope constrains nothing, so it would match every process and \
              every destination; scope it to at least one of exe_path, uid, \
@@ -350,9 +364,14 @@ pub fn reject_unscoped(scope: &RuleScope) -> Result<(), String> {
 /// the rest. `reject_unscoped` keeps accepting `/0` because it also runs on
 /// stored rules at load, and those must keep loading. A new one is refused
 /// here, at the wire. Deny and Reject stay accepted: refusing a whole address
-/// family opens nothing.
+/// family opens nothing. The source `local` ranks as nothing too, but it
+/// narrows the rule as much as the network it stands for would.
 fn reject_allow_that_narrows_nothing(rule: &Rule) -> Result<(), String> {
-    if rule.enabled && rule.action == Action::Allow && rule.scope.specificity() == 0 {
+    if rule.enabled
+        && rule.action == Action::Allow
+        && rule.scope.specificity() == 0
+        && rule.scope.src_net != Some(SrcNet::Local)
+    {
         return Err(
             "an Allow scoped only by a /0 network admits a whole address family to or \
              from every program and port; add a narrower network, a port, a protocol, \
@@ -377,7 +396,6 @@ pub fn rule_from_pb(r: &pb::RuleInfo) -> Result<Rule, String> {
     scope.reject_unmatchable_exe()?;
     scope.reject_unmatchable_parent()?;
     scope.reject_inbound_destination_scope()?;
-    scope.reject_unattributable_inbound_scope()?;
     // Never in the future: a timed rule expires at created_at + n, so a
     // client-supplied date in 2100 made "allow for 90s" permanent while every
     // list still showed 90s. A past date is kept, which is what an import
@@ -416,6 +434,7 @@ pub fn rule_from_pb(r: &pb::RuleInfo) -> Result<Rule, String> {
         created_at,
         hit_count: r.hit_count,
     };
+    rule.reject_invalid_inbound()?;
     reject_allow_that_narrows_nothing(&rule)?;
     Ok(rule)
 }
@@ -656,6 +675,78 @@ mod tests {
             ..anyone_in
         };
         assert!(rule_from_pb(&wire(Action::Allow, true, ssh)).is_ok());
+    }
+
+    #[test]
+    fn a_source_in_words_crosses_the_wire_and_any_is_stored_as_0_11_reads_it() {
+        let stored = |action: Action, exe: Option<&str>, uid: Option<u32>, src: &str| {
+            let scope = RuleScope {
+                direction: Some(Direction::Inbound),
+                exe_path: exe.map(Into::into),
+                uid,
+                dst_port: Some(22),
+                ..RuleScope::any()
+            };
+            let mut wire = rule_to_pb(&Rule::new("in", action, scope));
+            wire.scope.as_mut().unwrap().src_net = src.into();
+            let rule = rule_from_pb(&wire)?;
+            let echoed = rule_from_pb(&rule_to_pb(&rule))?;
+            assert_eq!(echoed.scope, rule.scope, "a client sends it back unchanged");
+            Ok::<_, String>(rule.scope.src_net)
+        };
+        let x = Some("/usr/bin/x");
+        use Action::{Allow, Deny};
+        assert_eq!(
+            stored(Allow, x, Some(1000), "local"),
+            Ok(Some(SrcNet::Local))
+        );
+        assert_eq!(stored(Allow, x, Some(1000), "any"), Ok(Some(SrcNet::Any)));
+        assert_eq!(
+            stored(Allow, None, Some(1000), "any"),
+            Ok(Some(SrcNet::Any))
+        );
+        assert_eq!(stored(Allow, None, None, "local"), Ok(Some(SrcNet::Local)));
+        assert_eq!(stored(Allow, None, None, "any"), Ok(None));
+        assert_eq!(stored(Deny, None, None, "any"), Ok(None));
+        // The gates of the rule itself run here too.
+        for (exe, uid, src) in [(x, None, "any"), (x, Some(1000), "")] {
+            assert!(stored(Allow, exe, uid, src).is_err(), "{uid:?} {src:?}");
+        }
+        assert!(stored(Deny, None, None, "local").is_err());
+        assert!(stored(Allow, None, None, "lan").is_err());
+    }
+
+    #[test]
+    fn a_whole_network_may_be_let_in_but_not_everybody() {
+        let from = |src: &str, direction: i32| {
+            rule_from_pb(&pb::RuleInfo {
+                enabled: true,
+                action: pb::Action::Allow as i32,
+                duration: pb::Duration::Always as i32,
+                scope: Some(pb::RuleScope {
+                    direction,
+                    has_direction: true,
+                    src_net: src.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let inbound = pb::Direction::Inbound as i32;
+        assert!(from("192.168.0.0/16", inbound).is_ok());
+        assert!(from("local", inbound).is_ok());
+        assert!(from("any", inbound).unwrap_err().contains("nothing"));
+        for word in ["local", "any"] {
+            let e = from(word, pb::Direction::Outbound as i32).unwrap_err();
+            assert!(e.contains("nothing") || e.contains("inbound"), "{e}");
+        }
+        // Written by hand into the database, past the wire.
+        let everybody = RuleScope {
+            direction: Some(Direction::Inbound),
+            src_net: Some(SrcNet::Any),
+            ..RuleScope::any()
+        };
+        assert!(reject_unscoped(&everybody).is_err());
     }
 
     #[test]

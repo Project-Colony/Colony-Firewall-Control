@@ -31,13 +31,16 @@ pub struct AddArgs {
     /// Inbound rules are how you authorise traffic *into* this machine:
     /// nothing gets in without one. Note that inbound, `--dst-port` is the
     /// port on THIS host and `--src-net` is the peer - `--dst-net` is refused,
-    /// because inbound the destination is you.
+    /// because inbound the destination is you. With `--exe`, an inbound rule
+    /// also needs `--uid`, and to allow, `--src-net`.
     #[arg(long, value_enum)]
     pub direction: Option<DirectionArg>,
 
     /// Match flows whose source IP falls in this CIDR.
     ///
-    /// The inbound counterpart of --dst-net: "who may reach us".
+    /// The inbound counterpart of --dst-net: "who may reach us". Inbound it
+    /// also takes two words: `local`, the network this machine is on when the
+    /// packet arrives (to allow only), and `any`, the internet included.
     #[arg(long = "src-net")]
     pub src_net: Option<String>,
 
@@ -178,8 +181,8 @@ pub async fn add(client: &mut Client, args: AddArgs, format: OutputFormat) -> Cl
             .with_context(|| format!("--dst-net {net} is not a valid CIDR"))?;
     }
     if let Some(net) = &args.src_net {
-        net.parse::<ipnet::IpNet>()
-            .with_context(|| format!("--src-net {net} is not a valid CIDR"))?;
+        net.parse::<cfc_core::SrcNet>()
+            .with_context(|| format!("--src-net {net} is not a valid CIDR, `local` or `any`"))?;
     }
     // Caught here as well as at the daemon, so the message can name the flag
     // the user typed rather than the wire field.
@@ -192,20 +195,22 @@ pub async fn add(client: &mut Client, args: AddArgs, format: OutputFormat) -> Cl
             )
             .into());
         }
-        // Same class of trap, different predicate: inbound flows are never
-        // attributed to a program (the daemon's resolver refuses to try), so
-        // a program-scoped inbound rule lists, ranks, and never fires - and
-        // an allow that silently admits nothing invites its author to widen
-        // it. The daemon refuses this too; caught here so the message can
-        // name the flags.
-        if args.exe.is_some() || args.pin_hash || args.sha256.is_some() {
-            return Err(anyhow::anyhow!(
-                "--exe, --pin-hash and --sha256 cannot be combined with \
-                 --direction in: inbound flows cannot be attributed to a \
-                 program, so the rule would never fire. Scope inbound rules \
-                 with --src-net and --dst-port instead."
-            )
-            .into());
+        // clap lets --pin-hash and --sha256 through only with --exe.
+        if args.exe.is_some() {
+            if args.uid.is_none() {
+                return Err(anyhow::anyhow!(
+                    "--direction in with --exe also needs --uid: say whose copy of the \
+                     program the rule is about"
+                )
+                .into());
+            }
+            if matches!(args.action, ActionArg::Allow) && args.src_net.is_none() {
+                return Err(anyhow::anyhow!(
+                    "--direction in with --exe also needs --src-net to allow: `local` for \
+                     the local network, `any` for anywhere, or a network"
+                )
+                .into());
+            }
         }
     }
 

@@ -1667,6 +1667,34 @@ async fn two_rules_sharing_an_id_are_refused_before_anything_is_applied() {
     server.abort();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inbound_program_rule_names_the_option_that_is_missing() {
+    let socket = socket_path("add-in");
+    let fake = FakeDaemon::default();
+    let calls = fake.calls.clone();
+    let server = serve(socket.clone(), fake).await;
+    let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_cfc")).unwrap();
+    for (more, missing) in [
+        (&[][..], Some("--uid")),
+        (&["--uid", "1000"], Some("--src-net")),
+        (&["--src-net", "local"], Some("--uid")),
+        (&["--uid", "1000", "--src-net", "lan"], Some("--src-net")),
+        (&["--action", "deny"], Some("--uid")),
+        (&["--uid", "1000", "--src-net", "local"], None),
+        (&["--uid", "1000", "--action", "deny"], None),
+    ] {
+        let mut args = vec!["--socket", socket.to_str().unwrap(), "rules", "add"];
+        args.extend(["--direction", "in", "--exe", exe.to_str().unwrap()]);
+        args.extend(more);
+        let out = tokio::task::block_in_place(|| run_cli(&args, Duration::from_secs(5)));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), missing.is_none(), "{more:?}: {err}");
+        assert!(err.contains(missing.unwrap_or_default()), "{more:?}: {err}");
+    }
+    assert_eq!(calls.lock().unwrap().len(), 2, "the two complete rules");
+    server.abort();
+}
+
 #[tokio::test]
 async fn removing_a_bundle_preserves_a_manual_rule_with_the_same_name() {
     let dir = std::env::temp_dir().join(format!("cfc-test-{}", uuid::Uuid::new_v4()));

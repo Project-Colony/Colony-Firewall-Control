@@ -78,6 +78,11 @@ pub struct Process {
     /// [`Provenance`].
     #[serde(default)]
     pub provenance: Provenance,
+    /// The systemd service the process runs in (`"sshd.service"`), known only
+    /// for a program that listens. A user names their own services, so it
+    /// proves nothing about a process of an ordinary user.
+    #[serde(default)]
+    pub service: Option<String>,
 }
 
 /// The placeholder [`Process::unknown`] puts in `exe`, because the field is a
@@ -96,7 +101,7 @@ impl Process {
     /// Callers that match on the executable must check this. "I could not
     /// identify this program" can never satisfy "this program is X" - treating
     /// the placeholder as a comparable path turns one rule into a wildcard
-    /// over everything unattributable, which inbound traffic always is.
+    /// over everything unattributable, which every ping is.
     pub fn exe_is_known(&self) -> bool {
         self.exe.as_os_str() != UNKNOWN_EXE
     }
@@ -115,6 +120,7 @@ impl Process {
             started_at: None,
             package: None,
             provenance: Provenance::Unknown,
+            service: None,
         }
     }
 }
