@@ -57,7 +57,7 @@ use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, trace};
 
@@ -129,11 +129,16 @@ type ImageKey = (u64, u64, u64, i64, i64, i64, i64);
 static SHA_CACHE: LazyLock<Mutex<TtlCache<ImageKey, String>>> =
     LazyLock::new(|| Mutex::new(TtlCache::new(SHA_CACHE_TTL, CACHE_CAP)));
 
-/// Hash budgets of the packet thread: root-owned images, then all others.
-/// Two classes, not one per uid: subordinate uids (`newuidmap`) let one user
-/// own files under 65536 uids, and so take 65536 budgets.
-static HASH_BUDGETS: LazyLock<Mutex<[HashBudget; 2]>> =
-    LazyLock::new(|| Mutex::new([HashBudget::new(Instant::now()); 2]));
+thread_local! {
+    /// Hash budgets of a packet thread: root-owned images, then all others.
+    /// Two classes, not one per uid: subordinate uids (`newuidmap`) let one
+    /// user own files under 65536 uids, and so take 65536 budgets.
+    ///
+    /// One pair per thread: programs that receive connections must not use up
+    /// what the outbound packet worker may hash.
+    static HASH_BUDGETS: Mutex<[HashBudget; 2]> =
+        Mutex::new([HashBudget::new(Instant::now()); 2]);
+}
 
 /// How long [`SocketOwner::resolve`] reuses a resolved identity.
 ///
@@ -148,11 +153,16 @@ static HASH_BUDGETS: LazyLock<Mutex<[HashBudget; 2]>> =
 /// same file through another name (a hard link or a bind mount). An identity
 /// read without a digest because its image had not settled is dropped when
 /// the image does.
+///
+/// One per thread, like [`HASH_BUDGETS`]: an identity one thread read without
+/// a digest, its budget being spent, is not served to another.
 const IDENTITY_MEMO_TTL: Duration = Duration::from_secs(1);
 
-#[allow(clippy::type_complexity)]
-static IDENTITY_MEMO: LazyLock<Mutex<TtlCache<(u32, u64), (ImageKey, Process)>>> =
-    LazyLock::new(|| Mutex::new(TtlCache::new(IDENTITY_MEMO_TTL, 256)));
+thread_local! {
+    #[allow(clippy::type_complexity)]
+    static IDENTITY_MEMO: Mutex<TtlCache<(u32, u64), (ImageKey, Process)>> =
+        Mutex::new(TtlCache::new(IDENTITY_MEMO_TTL, 256));
+}
 
 /// Build a full Process record for `pid` from /proc/{pid}, with credentials
 /// from the kernel exec table once /proc/{pid}/status is gone.
@@ -260,7 +270,7 @@ impl SocketOwner {
         let current = fs::metadata(format!("/proc/{}/exe", self.pid))
             .ok()
             .map(|m| image_key(&m));
-        let memo = IDENTITY_MEMO.lock().get(&generation, now);
+        let memo = IDENTITY_MEMO.with(|memo| memo.lock().get(&generation, now));
         if let Some((key, process)) = memo {
             if current == Some(key) {
                 return (process, Some(key));
@@ -279,9 +289,10 @@ impl SocketOwner {
                 } else {
                     now
                 };
-                IDENTITY_MEMO
-                    .lock()
-                    .insert(generation, (key, process.clone()), read_at);
+                IDENTITY_MEMO.with(|memo| {
+                    memo.lock()
+                        .insert(generation, (key, process.clone()), read_at)
+                });
                 (process, Some(key))
             }
             Ok((process, None)) => (process, None),
@@ -298,6 +309,184 @@ impl SocketOwner {
             fd: -1,
         }
     }
+}
+
+/// What a process runs: the path the kernel gives for its image, and the
+/// image. Two processes with the same pair run the same bytes under the same
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Program {
+    path: Option<Arc<Path>>,
+    image: Option<ImageKey>,
+}
+
+/// A process at one moment, read once for all the sockets it holds.
+#[derive(Debug, Clone)]
+pub struct Running {
+    pid: u32,
+    starttime: u64,
+    program: Program,
+    is_remote: bool,
+}
+
+impl Running {
+    /// `process` is the directory of `pid` in /proc. `None` when it is gone.
+    /// `remote` keeps the answers of [`is_remote_mount`] by mount id.
+    pub fn read(process: &Path, pid: u32, remote: &mut HashMap<u64, bool>) -> Option<Self> {
+        let starttime = starttime_in(process)?;
+        let exe = process.join("exe");
+        let path = fs::read_link(&exe).ok().map(Arc::from);
+        let (image, mount) = stat_in_memory(&exe).unzip();
+        let is_remote = mount.zip(image).is_some_and(|(mount, image)| {
+            *remote
+                .entry(mount)
+                .or_insert_with(|| is_remote_mount(process, mount, image.0))
+        });
+        Some(Self {
+            pid,
+            starttime,
+            program: Program { path, image },
+            is_remote,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Whether the image may be on a filesystem that a server or another
+    /// process answers for. To open such a file can take for ever.
+    pub fn is_remote(&self) -> bool {
+        self.is_remote
+    }
+
+    pub fn runs_image_of(&self, other: &Self) -> bool {
+        self.program.image.is_some() && self.program.image == other.program.image
+    }
+
+    /// The process as the holder of the socket `inode` on its descriptor `fd`.
+    pub fn holding(&self, fd: i32, inode: u64) -> Holder {
+        let owner = SocketOwner {
+            pid: self.pid,
+            starttime: self.starttime,
+            inode,
+            fd,
+        };
+        Holder {
+            owner,
+            program: self.program.clone(),
+        }
+    }
+}
+
+/// A process that holds a socket, and what it ran when it was found. One of
+/// several, unlike a [`SocketOwner`] on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    owner: SocketOwner,
+    program: Program,
+}
+
+impl Holder {
+    /// The pid and the start time, which tell the process from a later one
+    /// with the same pid.
+    pub fn generation(&self) -> (u32, u64) {
+        (self.owner.pid, self.owner.starttime)
+    }
+
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    /// Whether the process still holds the socket, whatever it runs by now.
+    pub fn still_holds(&self) -> bool {
+        let SocketOwner { pid, fd, inode, .. } = self.owner;
+        fd_points_at_socket(pid, fd, inode) && self.owner.is_same_process()
+    }
+
+    /// Whether the process still holds the socket and runs the same image.
+    /// The start time is read last: it says whose the rest was.
+    ///
+    /// Asks no server, so the packet thread may call it. The path comes
+    /// first: another one is an answer without a look at the file.
+    pub fn is_unchanged(&self) -> bool {
+        let SocketOwner { pid, fd, inode, .. } = self.owner;
+        let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+        fd_points_at_socket(pid, fd, inode)
+            && fs::read_link(&exe).ok().as_deref() == self.program.path.as_deref()
+            && stat_in_memory(&exe).map(|(image, _)| image) == self.program.image
+            && self.owner.is_same_process()
+    }
+
+    /// See [`SocketOwner::resolve`].
+    pub fn resolve(&self) -> (Process, Option<Unsettled>) {
+        self.owner.resolve()
+    }
+}
+
+/// The key of the file at `path` and the id of the mount it is on, from what
+/// the kernel has in memory: an ordinary stat of a file on NFS asks the
+/// server, and waits for ever when that is gone. The kernel has the inode of
+/// an image that runs.
+fn stat_in_memory(path: &Path) -> Option<(ImageKey, u64)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: all zeroes is a valid statx.
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is terminated and `stat` is writable.
+    let done = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_STATX_DONT_SYNC,
+            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
+            &mut stat,
+        )
+    };
+    if done != 0 {
+        return None;
+    }
+    let key = (
+        libc::makedev(stat.stx_dev_major, stat.stx_dev_minor),
+        stat.stx_ino,
+        stat.stx_size,
+        stat.stx_mtime.tv_sec,
+        i64::from(stat.stx_mtime.tv_nsec),
+        stat.stx_ctime.tv_sec,
+        i64::from(stat.stx_ctime.tv_nsec),
+    );
+    Some((key, stat.stx_mnt_id))
+}
+
+/// Whether the mount `id`, seen from the process whose directory in /proc is
+/// `process`, is of a filesystem that a server or another process answers
+/// for. `dev` is the device of a file on it.
+///
+/// A mount in neither table was detached, as administrators do to a dead
+/// NFS, or is hidden from a process that called chroot. Only a file on a
+/// block device is then taken for local.
+fn is_remote_mount(process: &Path, id: u64, dev: u64) -> bool {
+    let host = Path::new(cfc_core::exe_path::HOST_MOUNTINFO);
+    [process.join("mountinfo").as_path(), host]
+        .iter()
+        .find_map(|table| is_remote_in(&String::from_utf8_lossy(&fs::read(table).ok()?), id))
+        .unwrap_or(libc::major(dev) == 0)
+}
+
+/// [`is_remote_mount`] by the text of one `mountinfo`. `None` when it has no
+/// such mount.
+fn is_remote_in(mountinfo: &str, id: u64) -> Option<bool> {
+    let id = id.to_string();
+    let line = mountinfo
+        .lines()
+        .find(|line| line.split(' ').next() == Some(&id))?;
+    let kind = line.split_once(" - ")?.1.split(' ').next()?;
+    let is_fuse = kind == "fuse" || kind == "fuseblk" || kind.starts_with("fuse.");
+    let is_network = matches!(
+        kind,
+        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "afs" | "lustre" | "gfs2" | "ocfs2"
+    );
+    Some(is_fuse || is_network)
 }
 
 /// The table is a parameter rather than a reach into
@@ -475,7 +664,7 @@ pub(crate) fn live_ids(p: &ProcFsProcess) -> Option<(Option<u32>, u32, u32, u32)
 
 /// [`live_ids`] from the text of a status file. The `Uid:` line lists the
 /// real, effective, saved and filesystem uids, in that order.
-fn status_ids(status: &str) -> Option<(Option<u32>, u32, u32, u32)> {
+pub(crate) fn status_ids(status: &str) -> Option<(Option<u32>, u32, u32, u32)> {
     let field = |name: &str, nth: usize| {
         status
             .lines()
@@ -823,8 +1012,15 @@ fn udp_inodes_from_tables(
     uid: Option<u32>,
     deadline: Instant,
 ) -> Option<Vec<u64>> {
-    // Each `None` below leaves the flow unattributed; it is then prompted
-    // with the identity shown as unknown. Named, so the journal says which.
+    // `None` leaves the flow unattributed; it is then prompted with the
+    // identity shown as unknown.
+    let inodes = udp_candidates(&table_entries(tables, deadline)?, port, uid);
+    (!inodes.is_empty()).then_some(inodes)
+}
+
+/// Every row of `tables`, or `None` when one could not be read in time.
+fn table_entries(tables: &[&str], deadline: Instant) -> Option<Vec<TableEntry>> {
+    // Named, so the journal says why.
     let expired = || {
         debug!("attribution budget expired");
         None
@@ -847,8 +1043,53 @@ fn udp_inodes_from_tables(
     if Instant::now() > deadline {
         return expired();
     }
-    let inodes = udp_candidates(&entries, port, uid);
-    (!inodes.is_empty()).then_some(inodes)
+    Some(entries)
+}
+
+/// The uid of the socket that receives an inbound packet, read from the
+/// /proc/net tables for when sock_diag cannot say. The rules then still know
+/// that a refusal about another user is not about this packet.
+///
+/// `None` when no socket fits or sockets of several users do: the tables say
+/// neither which one the kernel would choose nor which are IPv6 only.
+///
+/// shortcut: reads the whole tables, 2.4 ms on a desktop, at each call; keep
+/// them for a second if a kernel without sock_diag has to stand a flood.
+pub fn receiver_uid(
+    protocol: Protocol,
+    local: (IpAddr, u16),
+    remote: (IpAddr, u16),
+) -> Option<u32> {
+    let tables: &[&str] = match (protocol, local.0.to_canonical()) {
+        (Protocol::Tcp, IpAddr::V4(_)) => &["/proc/net/tcp", "/proc/net/tcp6"],
+        (Protocol::Tcp, IpAddr::V6(_)) => &["/proc/net/tcp6"],
+        (Protocol::Udp, IpAddr::V4(_)) => &["/proc/net/udp", "/proc/net/udp6"],
+        (Protocol::Udp, IpAddr::V6(_)) => &["/proc/net/udp6"],
+        _ => return None,
+    };
+    let entries = table_entries(tables, Instant::now() + RESOLVE_BUDGET)?;
+    receiver_uid_in(&entries, protocol, local, remote)
+}
+
+fn receiver_uid_in(
+    entries: &[TableEntry],
+    protocol: Protocol,
+    local: (IpAddr, u16),
+    remote: (IpAddr, u16),
+) -> Option<u32> {
+    let mut uids = entries
+        .iter()
+        .filter(|e| {
+            let here =
+                endpoint_eq(e.local, local) || endpoint_is_any(e.local) && e.local.1 == local.1;
+            here && match protocol {
+                Protocol::Tcp => e.state == 0x0A, // TCP_LISTEN
+                _ => endpoint_is_zero(e.remote) || endpoint_eq(e.remote, remote),
+            }
+        })
+        .map(|e| e.uid);
+    let uid = uids.next()?;
+    uids.all(|other| other == uid).then_some(uid)
 }
 
 /// One parsed row of a /proc/net table.
@@ -912,8 +1153,12 @@ fn endpoint_eq(a: (IpAddr, u16), b: (IpAddr, u16)) -> bool {
     a.1 == b.1 && a.0.to_canonical() == b.0.to_canonical()
 }
 
+fn endpoint_is_any(a: (IpAddr, u16)) -> bool {
+    a.0.to_canonical().is_unspecified()
+}
+
 fn endpoint_is_zero(a: (IpAddr, u16)) -> bool {
-    a.1 == 0 && a.0.to_canonical().is_unspecified()
+    a.1 == 0 && endpoint_is_any(a)
 }
 
 fn parse_table_line(line: &str) -> Option<TableEntry> {
@@ -1099,7 +1344,12 @@ fn fd_points_at_socket(pid: u32, fd: i32, inode: u64) -> bool {
 /// strict read answered `None` - "no process" - for every live process whose
 /// name is not UTF-8. U+FFFD cannot add a ')' or a field.
 pub(crate) fn read_starttime(pid: u32) -> Option<u64> {
-    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    starttime_in(Path::new(&format!("/proc/{pid}")))
+}
+
+/// [`read_starttime`] of the process whose directory in /proc is `process`.
+fn starttime_in(process: &Path) -> Option<u64> {
+    let stat = fs::read(process.join("stat")).ok()?;
     parse_starttime(&String::from_utf8_lossy(&stat))
 }
 
@@ -1213,7 +1463,9 @@ impl MappedImage {
         let sha256 = if packet_thread && !settled(&meta, SystemTime::now()) {
             trace!("exe changed in the last {DIGEST_SETTLE:?}; not hashed on the packet thread");
             None
-        } else if packet_thread && !hash_admitted(&meta, &HASH_BUDGETS, Instant::now()) {
+        } else if packet_thread
+            && !HASH_BUDGETS.with(|budgets| hash_admitted(&meta, budgets, Instant::now()))
+        {
             trace!("hash budget of the exe's owner spent; not hashed on the packet thread");
             None
         } else {
@@ -1692,21 +1944,21 @@ mod tests {
         // fills the caches under it, and on a busy machine that alone can take
         // longer than the memo lasts.
         owner.resolve();
-        IDENTITY_MEMO.lock().remove(&generation);
+        let memo = |value, read_at| {
+            IDENTITY_MEMO.with(|memo| memo.lock().insert(generation, value, read_at));
+        };
+        IDENTITY_MEMO.with(|memo| memo.lock().remove(&generation));
         let first = owner.resolve().0;
         assert!(first.exe_is_known());
         let (key, _) = IDENTITY_MEMO
-            .lock()
-            .get(&generation, Instant::now())
+            .with(|memo| memo.lock().get(&generation, Instant::now()))
             .expect("a resolved identity is memoized");
 
         // Mark the memo so a hit is visible.
         let mut marked = first.clone();
         marked.cmdline = vec!["memoized".into()];
         let now = Instant::now();
-        IDENTITY_MEMO
-            .lock()
-            .insert(generation, (key, marked.clone()), now);
+        memo((key, marked.clone()), now);
         assert_eq!(
             owner.resolve().0.cmdline,
             marked.cmdline,
@@ -1716,9 +1968,7 @@ mod tests {
         // Another image key, as after an exec at the same pid: read again.
         let mut other = key;
         other.1 ^= 1;
-        IDENTITY_MEMO
-            .lock()
-            .insert(generation, (other, marked.clone()), Instant::now());
+        memo((other, marked.clone()), Instant::now());
         assert_ne!(
             owner.resolve().0.cmdline,
             marked.cmdline,
@@ -1726,8 +1976,7 @@ mod tests {
         );
 
         // An entry older than the memo's lifetime is read again too.
-        IDENTITY_MEMO.lock().insert(
-            generation,
+        memo(
             (key, marked.clone()),
             Instant::now() - IDENTITY_MEMO_TTL - Duration::from_millis(1),
         );
@@ -1738,9 +1987,7 @@ mod tests {
         );
 
         // A reused identity still needs the descriptor.
-        IDENTITY_MEMO
-            .lock()
-            .insert(generation, (key, marked), Instant::now());
+        memo((key, marked), Instant::now());
         drop(socket);
         assert!(!owner.resolve().0.exe_is_known());
     }
@@ -2082,6 +2329,152 @@ mod tests {
             udp_inodes_from_tables(&tables, 9001, Some(1000), deadline),
             None
         );
+    }
+
+    #[test]
+    fn the_receiver_uid_is_given_only_when_one_user_can_receive() {
+        let entry = |local, remote, state, uid| TableEntry {
+            local,
+            remote,
+            state,
+            inode: 1,
+            uid,
+        };
+        let any = v4(0, 0, 0, 0, 0);
+        let to = v4(10, 0, 0, 1, 22);
+        let from = v4(10, 0, 0, 2, 40000);
+        let ssh = entry(v4(0, 0, 0, 0, 22), any, 0x0A, 0);
+        let tcp = |entries: &[_]| receiver_uid_in(entries, Protocol::Tcp, to, from);
+
+        // A connection of another user, a listener on another address and one
+        // on another port say nothing.
+        let others = [
+            entry(to, from, 0x01, 1000),
+            entry(v4(127, 0, 0, 1, 22), any, 0x0A, 1000),
+            entry(v4(0, 0, 0, 0, 2222), any, 0x0A, 1000),
+        ];
+        assert_eq!(tcp(&others), None);
+        assert_eq!(tcp(&[&others[..], &[ssh]].concat()), Some(0));
+
+        // A dual-stack listener counts for IPv4, whoever it belongs to.
+        let six = |uid| {
+            let any = (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 22);
+            entry(any, (any.0, 0), 0x0A, uid)
+        };
+        assert_eq!(tcp(&[six(0)]), Some(0));
+        assert_eq!(tcp(&[ssh, six(0)]), Some(0));
+        assert_eq!(tcp(&[ssh, six(1000)]), None);
+
+        // A connected UDP socket receives from its peer only.
+        let udp = |entries: &[_]| receiver_uid_in(entries, Protocol::Udp, to, from);
+        assert_eq!(udp(&[entry(to, any, 0x07, 5)]), Some(5));
+        assert_eq!(udp(&[entry(to, from, 0x01, 5)]), Some(5));
+        let elsewhere = v4(10, 0, 0, 3, 40000);
+        assert_eq!(udp(&[entry(to, elsewhere, 0x01, 5)]), None);
+    }
+
+    #[test]
+    fn the_tables_name_the_user_of_a_real_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap();
+        let from = v4(127, 0, 0, 1, 40000);
+        let uid = receiver_uid(Protocol::Tcp, (local.ip(), local.port()), from);
+        // SAFETY: getuid has no preconditions.
+        assert_eq!(uid, Some(unsafe { libc::getuid() }));
+        assert_eq!(receiver_uid(Protocol::Icmp, from, from), None);
+    }
+
+    /// This process, as a pass reads it.
+    fn running() -> Running {
+        let me = std::process::id();
+        let process = PathBuf::from(format!("/proc/{me}"));
+        Running::read(&process, me, &mut HashMap::new()).unwrap()
+    }
+
+    #[test]
+    fn a_holder_changes_when_it_closes_the_socket_or_execs() {
+        use std::os::fd::AsRawFd as _;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = socket.as_raw_fd();
+        let inode = fs::metadata(format!("/proc/self/fd/{fd}")).unwrap().ino();
+        let running = running();
+        let holder = running.holding(fd, inode);
+        assert_eq!(holder.generation().0, std::process::id());
+        assert!(holder.is_unchanged());
+        let ran = |change: &dyn Fn(&mut Program)| {
+            let mut other = holder.clone();
+            change(&mut other.program);
+            other
+        };
+        let other_path = ran(&|p| p.path = Some(Path::new("/bin/other").into()));
+        assert!(!other_path.is_unchanged());
+        // Replaced under the same name.
+        let other_file = ran(&|p| p.image.as_mut().unwrap().1 ^= 1);
+        assert!(!other_file.is_unchanged() && other_file.still_holds());
+        let mut recycled = holder.clone();
+        recycled.owner.starttime += 1;
+        assert!(!recycled.is_unchanged(), "another process, same pid");
+        assert!(!recycled.still_holds());
+        drop(socket);
+        assert!(!holder.is_unchanged() && !holder.still_holds());
+        let gone = Path::new("/proc/4294967295");
+        assert!(Running::read(gone, u32::MAX, &mut HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn processes_are_compared_by_an_image_that_could_be_read() {
+        let me = running();
+        assert!(me.runs_image_of(&running()));
+        let mut unread = me.clone();
+        unread.program.image = None;
+        assert!(!unread.runs_image_of(&me));
+        assert!(!unread.runs_image_of(&unread), "two unknown images");
+    }
+
+    #[test]
+    fn a_stat_in_memory_gives_the_key_of_an_ordinary_one() {
+        let exe = Path::new("/proc/self/exe");
+        let (key, mount) = stat_in_memory(exe).unwrap();
+        assert_eq!(key, image_key(&fs::metadata(exe).unwrap()));
+        assert_ne!(mount, 0, "this kernel gives mount ids");
+        assert!(!running().is_remote(), "the tests are built on a disk");
+        assert_eq!(stat_in_memory(Path::new("/proc/self/none")), None);
+    }
+
+    #[test]
+    fn an_image_that_somebody_else_answers_for_is_told_by_its_mount() {
+        let table = "\
+33 2 0:30 /@ / rw,relatime shared:1 - btrfs /dev/nvme1n1p2 rw,ssd
+92 33 0:70 / /home rw,nosuid shared:52 - nfs4 server:/home rw,hard
+93 33 0:71 / /mnt/a\\040- rw,nosuid shared:53 master:1 - fuse.sshfs u@h: rw,user_id=1000
+94 33 8:17 / /media rw,nosuid - fuseblk /dev/sdb1 rw
+95 33 0:72 / /share rw - cifs //server/share rw
+96 33 0:40 / /sys/fs/fuse/connections rw - fusectl fusectl rw
+9 33 0:9 / /srv rw - overlay overlay rw
+";
+        for (id, remote) in [
+            (33, Some(false)),
+            (92, Some(true)),
+            (93, Some(true)),
+            (94, Some(true)),
+            (95, Some(true)),
+            (96, Some(false)),
+            (9, Some(false)),
+            (3, None),
+        ] {
+            assert_eq!(is_remote_in(table, id), remote, "mount {id}");
+        }
+
+        let process = tempfile::tempdir().unwrap();
+        fs::write(process.path().join("mountinfo"), table).unwrap();
+        let (disk, no_disk) = (libc::makedev(8, 1), libc::makedev(0, 70));
+        let is_remote = |id, dev| is_remote_mount(process.path(), id, dev);
+        assert!(is_remote(92, no_disk) && is_remote(94, disk));
+        assert!(!is_remote(33, no_disk));
+        // Detached: only what is on a disk is known to be here.
+        const DETACHED: u64 = u64::MAX;
+        assert!(is_remote(DETACHED, no_disk));
+        assert!(!is_remote(DETACHED, disk));
     }
 
     #[test]

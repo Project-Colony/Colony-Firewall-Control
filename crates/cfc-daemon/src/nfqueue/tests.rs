@@ -1644,6 +1644,10 @@ impl PacketMessage for FakeMsg {
         self.outdev
     }
 
+    fn indev(&self) -> u32 {
+        0
+    }
+
     fn hook(&self) -> u8 {
         self.hook
     }
