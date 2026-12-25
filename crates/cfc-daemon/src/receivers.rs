@@ -8,6 +8,7 @@
 //! worker keeps the packet meanwhile and looks again on its beat.
 //!
 //! Nothing calls [`Receivers`] yet: the inbound packet worker will.
+//! `crate::ssh_ports` reads a [`Scan`] directly.
 //!
 //! What this cannot see: a listener kept only in the queue of an AF_UNIX
 //! socket or in an io_uring file table has no descriptor. A socket of an
@@ -376,6 +377,12 @@ impl Scan {
     /// Whether every process of `uid` was read in full.
     pub(crate) fn is_complete_for(&self, uid: u32) -> bool {
         !self.cut.contains(&uid)
+    }
+
+    /// The pids that hold `socket`.
+    pub(crate) fn pids(&self, socket: &LocalSocket) -> impl Iterator<Item = u32> + '_ {
+        let held = self.held.get(&socket.info.inode);
+        held.into_iter().flatten().map(|(pid, _)| *pid)
     }
 
     /// The unit `socket` was created in.
