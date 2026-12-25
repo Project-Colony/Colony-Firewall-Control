@@ -99,7 +99,8 @@ down too. Two things can still cut you off:
   guard (see above) refuses that start when no inbound Allow rule could admit
   an established session, but the unit stays enabled and loads at the next
   boot, the guard does not check the rule's source network, and no rule
-  admits anything while the daemon is down.
+  admits anything while the daemon is down. A rule that names a program or a
+  user does not count for the guard, whatever its port.
 - **Outbound lookups your login makes.** `sshd` and its PAM and NSS stack
   can open new outbound flows while you log in: reverse DNS with
   `UseDNS yes`, an LDAP, Kerberos, SSSD or RADIUS server. They are root

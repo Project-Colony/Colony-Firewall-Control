@@ -17,8 +17,10 @@
 # Conservative and deliberately dumb: for every established inbound connection
 # on a port this host listens on, is there an enabled inbound Allow rule that
 # could plausibly admit it - one scoped to that port, or to no port at all?
-# It does not evaluate precedence, source networks, or executables. A rule that
-# exists but would not actually match still satisfies this check.
+# A rule that names a program or a user does not count: it opens that program,
+# and nothing here says that the session belongs to it. The check does not
+# evaluate precedence or source networks. A rule that exists but would not
+# actually match still satisfies it.
 #
 # So it is a seatbelt, not a proof. It catches "you forgot entirely", which is
 # the way people actually get locked out. It will not catch "your rule has the
@@ -95,8 +97,9 @@ try:
                 settings = tomllib.load(source)
         database = settings.get("storage", {}).get("path", "/var/lib/colony-firewall/rules.db")
     with sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True) as connection:
-        rules = [json.loads(row[0]) for row in connection.execute(
-            "SELECT data FROM rules WHERE enabled = 1")]
+        # Not the `enabled` column: the daemon writes 0 there for a rule that
+        # 0.11 cannot apply. The rule itself says whether it is enabled.
+        rules = [json.loads(row[0]) for row in connection.execute("SELECT data FROM rules")]
 except (ImportError, OSError, ValueError, sqlite3.Error) as error:
     print(f"inbound-lockout-guard: cannot read saved inbound rules: {error}", file=sys.stderr)
     refuse()
@@ -120,6 +123,8 @@ for r in rules:
     scope = r.get("scope") or {}
     if str(scope.get("direction", "")).lower() not in ("in", "inbound"):
         continue
+    if any(scope.get(owner) is not None for owner in ("exe_path", "exe_sha256", "uid")):
+        continue
     port = scope.get("dst_port")
     if port is None:
         any_port = True
@@ -136,7 +141,7 @@ if at_risk:
     print("inbound-lockout-guard: REFUSING to load the inbound chain.", file=sys.stderr)
     print("", file=sys.stderr)
     print("These connections are established right now, and no inbound Allow rule", file=sys.stderr)
-    print("mentions their port:", file=sys.stderr)
+    print("opens their port (one that names a program or a user does not count):", file=sys.stderr)
     print("\n".join(sorted(set(at_risk))), file=sys.stderr)
     print("", file=sys.stderr)
     print("They survive today only because the chain accepts established flows.", file=sys.stderr)

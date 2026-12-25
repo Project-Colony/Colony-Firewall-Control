@@ -134,6 +134,25 @@ with tempfile.TemporaryDirectory(prefix="cfc-startup-check-") as directory:
 
     allowed = guard()
     assert allowed.returncode == 0, allowed.stderr
+
+    def with_scope(enabled, **scope):
+        with sqlite3.connect(db) as connection:
+            connection.execute("UPDATE rules SET enabled = ?, data = ?", (enabled, json.dumps({
+                "action": "Allow", "duration": "Always", "enabled": True,
+                "scope": {"direction": "Inbound", **scope},
+            })))
+        return guard()
+
+    # A rule for one program or one user does not let the next SSH session in,
+    # even when it names no port.
+    for owner in ({"exe_path": "/usr/bin/syncthing", "uid": 1000, "src_net": "local"},
+                  {"exe_sha256": "ab" * 32, "uid": 1000, "src_net": "any"},
+                  {"uid": 1000, "dst_port": 22}):
+        assert with_scope(1, **owner).returncode != 0, f"{owner} cannot vouch for SSH"
+    # The daemon writes 0 in the column for the guard of 0.11, which cannot
+    # apply `local`. This version can, and reads the rule itself.
+    vouched = with_scope(0, dst_port=22, src_net="local", exe_path=None, exe_sha256=None, uid=None)
+    assert vouched.returncode == 0, vouched.stderr
     environment["CFC_CONFIG"] = "/no/config"
     environment["CFC_RULES_DB"] = str(db)
     assert guard().returncode == 0, "Explicit database path must work without TOML parsing"

@@ -66,6 +66,22 @@ pub struct EventFilter {
     pub uid: Option<u32>,
 }
 
+/// What the `enabled` column of a rule holds. This daemon never reads it: the
+/// JSON says whether the rule is enabled. Its one reader is the lockout guard
+/// of 0.11, which runs on this file after a downgrade and takes an enabled
+/// inbound Allow as proof that SSH stays reachable. So the column says 0 for
+/// the rules 0.11 drops: an inbound one that names a program or a uid, and one
+/// whose source is a word.
+fn enabled_for_0_11(rule: &Rule) -> bool {
+    let scope = &rule.scope;
+    let inbound = scope.direction == Some(cfc_core::Direction::Inbound);
+    let word = matches!(
+        scope.src_net,
+        Some(cfc_core::SrcNet::Local | cfc_core::SrcNet::Any)
+    );
+    rule.enabled && !word && !(inbound && scope.names_owner())
+}
+
 /// Drops an unsupported legacy protocol only from restrictive rules.
 /// Legacy Allows keep their predicate and are quarantined for explicit review.
 ///
@@ -479,7 +495,7 @@ impl RuleStore {
         self.conn.lock().execute(
             "INSERT INTO rules(id, enabled, data) VALUES(?1, ?2, ?3) \
              ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, data = excluded.data",
-            rusqlite::params![rule.id.to_string(), rule.enabled as i64, json],
+            rusqlite::params![rule.id.to_string(), enabled_for_0_11(rule), json],
         )?;
         self.settle_owed_hits([&rule.id]);
         Ok(())
@@ -515,7 +531,7 @@ impl RuleStore {
         for (rule, json) in serialized {
             tx.execute(
                 "INSERT INTO rules(id, enabled, data) VALUES(?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, data = excluded.data",
-                rusqlite::params![rule.id.to_string(), rule.enabled as i64, json],
+                rusqlite::params![rule.id.to_string(), enabled_for_0_11(rule), json],
             )?;
         }
         tx.commit()?;
@@ -1672,6 +1688,98 @@ mod tests {
         let seen = store.query_events(10, 0, EventFilter::default()).unwrap();
         let directions: Vec<_> = seen.iter().map(|e| e.direction.as_deref()).collect();
         assert_eq!(directions, [Some("in"), None]);
+    }
+
+    /// The lockout guard of 0.11 reads this file after a downgrade and takes
+    /// the word of every row whose column says enabled.
+    #[test]
+    fn a_rule_0_11_cannot_apply_is_off_in_the_column_its_guard_reads() {
+        use cfc_core::{Direction, SrcNet};
+        let inbound = RuleScope {
+            direction: Some(Direction::Inbound),
+            ..RuleScope::any()
+        };
+        let port = RuleScope {
+            dst_port: Some(22),
+            ..inbound.clone()
+        };
+        let program = RuleScope {
+            exe_path: Some("/usr/bin/x".into()),
+            uid: Some(1000),
+            src_net: Some("10.0.0.0/8".parse().unwrap()),
+            ..inbound.clone()
+        };
+        let cases = [
+            ("program", program.clone(), 0),
+            (
+                "digest",
+                RuleScope {
+                    exe_sha256: Some("ab".repeat(32)),
+                    ..inbound.clone()
+                },
+                0,
+            ),
+            (
+                "user",
+                RuleScope {
+                    uid: Some(1000),
+                    ..port.clone()
+                },
+                0,
+            ),
+            (
+                "local",
+                RuleScope {
+                    src_net: Some(SrcNet::Local),
+                    ..port.clone()
+                },
+                0,
+            ),
+            (
+                "any",
+                RuleScope {
+                    src_net: Some(SrcNet::Any),
+                    ..port.clone()
+                },
+                0,
+            ),
+            ("port", port, 1),
+            (
+                "outbound",
+                RuleScope {
+                    direction: None,
+                    ..program
+                },
+                1,
+            ),
+        ];
+        let rules: Vec<Rule> = cases
+            .iter()
+            .map(|(name, scope, _)| Rule::new(*name, Action::Allow, scope.clone()))
+            .collect();
+        let one_by_one = RuleStore::open_in_memory().unwrap();
+        for rule in &rules {
+            one_by_one.upsert(rule).unwrap();
+        }
+        let imported = RuleStore::open_in_memory().unwrap();
+        imported.apply_rules(&rules, true).unwrap();
+        for store in [one_by_one, imported] {
+            for (rule, (name, _, column)) in rules.iter().zip(&cases) {
+                let (enabled, data): (i64, String) = store
+                    .conn
+                    .lock()
+                    .query_row(
+                        "SELECT enabled, data FROM rules WHERE id = ?1",
+                        [rule.id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(enabled, *column, "{name}");
+                assert_eq!(serde_json::from_str::<Rule>(&data).unwrap(), *rule);
+            }
+            // This daemon goes by the rule, not by the column.
+            assert!(store.snapshot().unwrap().rules.iter().all(|r| r.enabled));
+        }
     }
 
     #[test]
