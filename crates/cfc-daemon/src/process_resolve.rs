@@ -145,7 +145,9 @@ static HASH_BUDGETS: LazyLock<Mutex<[HashBudget; 2]>> =
 /// for this long is what changes without a change of image: credentials
 /// after a setuid(), arguments, working directory, the mount namespace, the
 /// package database, and the exe path and arguments after an exec of the
-/// same file through another name (a hard link or a bind mount).
+/// same file through another name (a hard link or a bind mount). An identity
+/// read without a digest because its image had not settled is dropped when
+/// the image does.
 const IDENTITY_MEMO_TTL: Duration = Duration::from_secs(1);
 
 #[allow(clippy::type_complexity)]
@@ -177,6 +179,39 @@ pub struct SocketOwner {
     fd: i32,
 }
 
+/// The image of a process that has no digest yet, because the file changed
+/// less than [`DIGEST_SETTLE`] ago and the packet thread does not hash it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unsettled {
+    image: ImageKey,
+    /// How long until the image can have a digest, at most [`DIGEST_SETTLE`].
+    pub left: Duration,
+}
+
+impl Unsettled {
+    /// `None` when time alone brings `image` no digest: it is settled, too
+    /// large, or changed in the future (the clock was set back).
+    fn of(image: &ImageKey, now: SystemTime) -> Option<Self> {
+        if image.2 > SHA256_MAX_LEN {
+            return None;
+        }
+        let age = now.duration_since(changed_at(image)?).ok()?;
+        let left = DIGEST_SETTLE.checked_sub(age).filter(|d| !d.is_zero())?;
+        Some(Self {
+            image: *image,
+            left,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(left: Duration) -> Self {
+        Self {
+            image: ImageKey::default(),
+            left,
+        }
+    }
+}
+
 impl SocketOwner {
     pub fn pid(&self) -> u32 {
         self.pid
@@ -185,15 +220,34 @@ impl SocketOwner {
     /// The process holding the socket, from [`IDENTITY_MEMO`] when it still
     /// maps the same image, else read in full. A pid recycled at any point
     /// fails the start time check after the descriptor check.
-    pub fn resolve(&self) -> Process {
+    ///
+    /// With an [`Unsettled`] when it has no digest and will have one soon.
+    pub fn resolve(&self) -> (Process, Option<Unsettled>) {
+        let (process, image) = self.identify();
+        let unsettled = image
+            .filter(|_| process.sha256.is_none())
+            .and_then(|image| Unsettled::of(&image, SystemTime::now()));
+        (process, unsettled)
+    }
+
+    /// [`Self::resolve`] for an image that was unsettled: the process, if it
+    /// still holds the socket and still maps that image, unchanged since.
+    /// Otherwise what it is now says nothing about who sent the packet.
+    pub fn resolve_same(&self, was: &Unsettled) -> Option<Process> {
+        let (process, image) = self.identify();
+        (image == Some(was.image)).then_some(process)
+    }
+
+    /// The process, and the key of its image when it has an identity.
+    fn identify(&self) -> (Process, Option<ImageKey>) {
         let generation = (self.pid, self.starttime);
         let now = Instant::now();
         let current = fs::metadata(format!("/proc/{}/exe", self.pid))
             .ok()
             .map(|m| image_key(&m));
         let memo = IDENTITY_MEMO.lock().get(&generation, now);
-        let process = match memo {
-            Some((key, process)) if current == Some(key) => process,
+        let (process, image) = match memo {
+            Some((key, process)) if current == Some(key) => (process, Some(key)),
             _ => match resolve_keyed(
                 self.pid,
                 Some(self.starttime),
@@ -201,21 +255,27 @@ impl SocketOwner {
                 crate::ebpf::proc_table::global(),
             ) {
                 Ok((process, Some(key))) => {
+                    // Dated to expire by the time the image settles, or the
+                    // digest would come up to a second late.
+                    let read_at = Unsettled::of(&key, SystemTime::now())
+                        .filter(|_| process.sha256.is_none())
+                        .and_then(|u| now.checked_sub(IDENTITY_MEMO_TTL.saturating_sub(u.left)))
+                        .unwrap_or(now);
                     IDENTITY_MEMO
                         .lock()
-                        .insert(generation, (key, process.clone()), now);
-                    process
+                        .insert(generation, (key, process.clone()), read_at);
+                    (process, Some(key))
                 }
-                Ok((process, None)) => process,
-                Err(_) => Process::unknown(self.pid),
+                Ok((process, None)) => (process, None),
+                Err(_) => (Process::unknown(self.pid), None),
             },
         };
         if fd_points_at_socket(self.pid, self.fd, self.inode)
             && read_starttime(self.pid) == Some(self.starttime)
         {
-            process
+            (process, image)
         } else {
-            Process::unknown(self.pid)
+            (Process::unknown(self.pid), None)
         }
     }
 
@@ -1249,18 +1309,19 @@ fn image_key(meta: &fs::Metadata) -> ImageKey {
     )
 }
 
+/// The ctime in `image`, `None` before 1970.
+fn changed_at(image: &ImageKey) -> Option<SystemTime> {
+    let secs = u64::try_from(image.5).ok()?;
+    let nanos = u32::try_from(image.6).ok()?;
+    UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+}
+
 /// Whether `meta`'s ctime is at least [`DIGEST_SETTLE`] before `now`. A
 /// ctime in the future (clock stepped back) is not settled.
 fn settled(meta: &fs::Metadata, now: SystemTime) -> bool {
-    let (Ok(secs), Ok(nanos)) = (
-        u64::try_from(meta.ctime()),
-        u32::try_from(meta.ctime_nsec()),
-    ) else {
-        return false;
-    };
-    let ctime = UNIX_EPOCH + Duration::new(secs, nanos);
-    now.duration_since(ctime)
-        .is_ok_and(|age| age >= DIGEST_SETTLE)
+    changed_at(&image_key(meta))
+        .and_then(|ctime| now.duration_since(ctime).ok())
+        .is_some_and(|age| age >= DIGEST_SETTLE)
 }
 
 /// Whether the packet thread may hash the image `meta` describes. A cached
@@ -1574,7 +1635,7 @@ mod tests {
         let budget = || Instant::now() + Duration::from_secs(2);
         let owner = pid_owning_inode(inode, Some(pid), budget()).unwrap();
         assert_eq!(owner.pid(), pid);
-        assert_ne!(owner.resolve().exe.to_str(), Some(cfc_core::UNKNOWN_EXE));
+        assert_ne!(owner.resolve().0.exe.to_str(), Some(cfc_core::UNKNOWN_EXE));
         assert_eq!(pid_owning_inode(u64::MAX, Some(pid), budget()), None);
         // A dead hint must not mask the descriptor's current holder.
         assert_eq!(
@@ -1592,12 +1653,12 @@ mod tests {
             ..owner
         };
         assert_eq!(
-            changed_generation.resolve().exe.to_str(),
+            changed_generation.resolve().0.exe.to_str(),
             Some(cfc_core::UNKNOWN_EXE)
         );
         // A closed descriptor cannot authorize a subsequently read image.
         drop(socket);
-        assert_eq!(owner.resolve().exe.to_str(), Some(cfc_core::UNKNOWN_EXE));
+        assert_eq!(owner.resolve().0.exe.to_str(), Some(cfc_core::UNKNOWN_EXE));
     }
 
     #[test]
@@ -1621,7 +1682,7 @@ mod tests {
         // longer than the memo lasts.
         owner.resolve();
         IDENTITY_MEMO.lock().remove(&generation);
-        let first = owner.resolve();
+        let first = owner.resolve().0;
         assert!(first.exe_is_known());
         let (key, _) = IDENTITY_MEMO
             .lock()
@@ -1636,7 +1697,7 @@ mod tests {
             .lock()
             .insert(generation, (key, marked.clone()), now);
         assert_eq!(
-            owner.resolve().cmdline,
+            owner.resolve().0.cmdline,
             marked.cmdline,
             "same image: reused"
         );
@@ -1647,7 +1708,11 @@ mod tests {
         IDENTITY_MEMO
             .lock()
             .insert(generation, (other, marked.clone()), Instant::now());
-        assert_ne!(owner.resolve().cmdline, marked.cmdline, "exec: not reused");
+        assert_ne!(
+            owner.resolve().0.cmdline,
+            marked.cmdline,
+            "exec: not reused"
+        );
 
         // An entry older than the memo's lifetime is read again too.
         IDENTITY_MEMO.lock().insert(
@@ -1656,7 +1721,7 @@ mod tests {
             Instant::now() - IDENTITY_MEMO_TTL - Duration::from_millis(1),
         );
         assert_ne!(
-            owner.resolve().cmdline,
+            owner.resolve().0.cmdline,
             marked.cmdline,
             "expired: not reused"
         );
@@ -1666,7 +1731,7 @@ mod tests {
             .lock()
             .insert(generation, (key, marked), Instant::now());
         drop(socket);
-        assert!(!owner.resolve().exe_is_known());
+        assert!(!owner.resolve().0.exe_is_known());
     }
 
     const HEADER: &str =
@@ -2202,6 +2267,98 @@ mod tests {
             Some("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"),
             "off the packet thread it is"
         );
+    }
+
+    #[test]
+    fn an_image_is_unsettled_only_while_waiting_brings_it_a_digest() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let image: ImageKey = (1, 2, 3, 0, 0, 1_699_999_999, 500_000_000);
+        let left = |image: ImageKey, now| Unsettled::of(&image, now).map(|u| u.left);
+        assert_eq!(left(image, now), Some(Duration::from_millis(1_500)));
+        assert_eq!(left(image, now + Duration::from_millis(1_500)), None);
+        let set_back = now - Duration::from_secs(1);
+        assert_eq!(left(image, set_back), None, "changed in the future");
+        let large = (1, 2, SHA256_MAX_LEN + 1, 0, 0, image.5, image.6);
+        assert_eq!(left(large, now), None, "never hashed");
+    }
+
+    /// A copy of a program, started at once and connecting: `cp curl mine;
+    /// ./mine`. The packet thread learns that it has to wait, and how long.
+    #[test]
+    fn a_file_just_copied_has_a_digest_once_it_has_settled() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixDatagram;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mine");
+        fs::copy("/bin/sh", &path).unwrap();
+        let (socket, _peer) = UnixDatagram::pair().unwrap();
+        let inode = fs::metadata(format!("/proc/self/fd/{}", {
+            use std::os::fd::AsRawFd as _;
+            socket.as_raw_fd()
+        }))
+        .unwrap()
+        .ino();
+        let socket = std::os::fd::OwnedFd::from(socket);
+        // Another test thread's fork() can briefly hold the copy open for
+        // writing.
+        let mut child = (0..20)
+            .find_map(|_| {
+                match std::process::Command::new(&path)
+                    .args(SH_WAITS)
+                    .stdin(socket.try_clone().unwrap())
+                    .spawn()
+                {
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        None
+                    }
+                    other => Some(other),
+                }
+            })
+            .unwrap()
+            .unwrap();
+        let link = format!("/proc/{}/exe", child.id());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_link(&link).unwrap() != path && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let (fresh, unsettled, early, later, memoized, touched) = std::thread::scope(|s| {
+            s.spawn(|| {
+                crate::provenance::mark_datapath_thread();
+                // On a machine too busy to get here within 2 s, the file is
+                // changed again.
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                let budget = Instant::now() + Duration::from_secs(2);
+                let owner = pid_owning_inode(inode, Some(child.id()), budget).unwrap();
+                let (fresh, unsettled) = owner.resolve();
+                let was = unsettled.expect("changed less than 2 s ago");
+                // Its next packet, read again half a second before the end.
+                std::thread::sleep(was.left.saturating_sub(Duration::from_millis(500)));
+                let early = owner.resolve_same(&was);
+                std::thread::sleep(was.left.min(Duration::from_millis(500)));
+                let later = owner.resolve_same(&was);
+                let memoized = owner.resolve();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                (fresh, was, early, later, memoized, owner.resolve_same(&was))
+            })
+            .join()
+            .unwrap()
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(
+            (fresh.exe.as_path(), &fresh.sha256),
+            (path.as_path(), &None)
+        );
+        assert!(unsettled.left <= DIGEST_SETTLE);
+        assert_eq!(early.unwrap().sha256, None);
+        let later = later.expect("the same image");
+        assert_eq!(later.sha256, sha256_file(&path, SHA256_MAX_LEN));
+        assert!(later.sha256.is_some());
+        assert_eq!(memoized, (later, None));
+        assert_eq!(touched, None, "changed since");
     }
 
     #[test]

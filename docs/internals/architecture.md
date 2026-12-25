@@ -245,7 +245,7 @@ uid and the same origin, which is one of three.
   identity a path-only Allow for it uses. Every process running the image
   shares the prompt.
 - `Process`: a known path whose image has no such identity (over 64 MiB on a
-  path its user can write, or just changed and not hashed yet). The pid and
+  path its user can write, or changing again and again). The pid and
   start time are part of the key, so each process gets its own prompt.
 - `Unknown`: no executable, or a process whose start time could not be read.
   The destination address, port and protocol stand in for the program.
@@ -521,8 +521,20 @@ whose ctime changed in the last 2 s is not hashed at all, and a settled image
 with no cached digest is charged to a byte budget for its owner class
 (root-owned images, or all others): 32 MiB/s, up to 256 MiB at once, at least
 1 MiB per hash. While a budget is spent, or the image is unsettled, the
-process has no digest for that flow: rules pinned to a digest prompt,
+process has no digest for that flow: rules pinned to a digest cannot decide,
 provenance reads unknown, and a prompt Allow cannot be bound to a hash.
+
+A flow no rule decides, from a program whose image is unsettled, is therefore
+held until the 2 s are over (`Worker::hold`). The program is then read again,
+and the rules decide or the prompt opens with its digest. Without the wait, a
+program just built, copied or updated was asked about as an unidentified
+process, and its retransmit a second later was asked about again as an
+identified one, or let through by a rule after a "block for now". A flow waits
+once: if the image changed meanwhile, or the process ended or runs another
+image, the prompt shows the program as it was first seen, and its other
+connections join that prompt without waiting. Held packets count against the
+caps on parked packets, and a retransmit replaces the copy held.
+
 This remains a read-time snapshot: an exec after the final check can change
 the process before the queued packet receives its verdict.
 
