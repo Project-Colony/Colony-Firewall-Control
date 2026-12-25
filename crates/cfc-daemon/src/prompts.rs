@@ -464,8 +464,9 @@ impl PromptRouter {
         &self.inner.blocked
     }
 
-    /// Starts the task that files refused programs, and returns the packet
-    /// worker's end of it. Needs a running tokio runtime.
+    /// Starts a task that files refused programs, and returns the end of one
+    /// packet worker: each needs a task of its own. Needs a running tokio
+    /// runtime.
     pub fn spawn_blocked_list(&self) -> BlockedSink {
         let (sink, reports) = BlockedSink::channel();
         tokio::spawn(blocked::run(reports, self.inner.blocked.clone()));

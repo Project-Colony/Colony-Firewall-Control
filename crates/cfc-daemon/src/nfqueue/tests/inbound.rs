@@ -1402,6 +1402,68 @@ async fn outgoing_questions_are_asked_while_every_inbound_cap_is_full() {
     assert_eq!(gate.accepted(), [1000]);
 }
 
+// ---- What is recorded ----
+
+/// The two budgets of incoming connections, and that of outgoing refusals,
+/// take nothing from each other.
+#[test]
+fn a_scan_hides_neither_who_got_in_nor_what_was_refused_here() {
+    use Action::{Allow, Deny, Reject};
+    let t0 = Instant::now();
+    let mut log = RefusalLog::new(t0);
+    let refused = (0..1000).filter(|n| {
+        let action = if n % 2 == 0 { Deny } else { Reject };
+        log.admit_incoming(action, t0)
+    });
+    assert_eq!(refused.count(), 20);
+    let allowed = (0..300).filter(|_| log.admit_incoming(Allow, t0));
+    assert_eq!(allowed.count(), 200);
+    assert!(log.admit(t0), "outgoing refusals have their own");
+    let left = LeftOut {
+        outgoing: 0,
+        incoming_refused: 980,
+        incoming_allowed: 100,
+    };
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW), left);
+    let later = t0 + REFUSAL_LOG_WINDOW;
+    assert!(log.admit_incoming(Deny, later) && log.admit_incoming(Allow, later));
+}
+
+/// Whatever other machines send, the queues that outgoing connections share
+/// stay almost empty, on both workers, and every packet is still counted.
+#[test]
+fn a_flood_leaves_room_in_the_event_queue_and_the_live_feed() {
+    let rules = || vec![port_rule(Action::Allow, 22), port_rule(Action::Deny, 23)];
+    let started = Instant::now();
+    let gate = Gate::new(rules(), dp_deny());
+    let (first, _) = first_queue(rules(), dp_deny());
+    for mut h in [gate.h, first] {
+        let (observed_tx, mut feed) = broadcast::channel(4096);
+        h.worker().observed_tx = observed_tx;
+        for n in 0..600u16 {
+            for (id, port) in [(0, 22), (1, 23)] {
+                let packet = incoming(2 * u32::from(n) + id, call(STRANGER, n, port));
+                h.worker().handle_message(packet).unwrap();
+            }
+        }
+        let windows = started.elapsed().as_secs() as usize + 2;
+        let refusals = h.audited().len();
+        assert!((20..=20 * windows).contains(&refusals), "{refusals} rows");
+        let mut live = [0, 0];
+        while let Ok(obs) = feed.try_recv() {
+            live[usize::from(obs.verdict.action == Action::Allow)] += 1;
+        }
+        assert_eq!(live[0], refusals, "one row for each entry");
+        assert!(
+            (200..=200 * windows).contains(&live[1]),
+            "{} let in",
+            live[1]
+        );
+        assert_eq!(h.stats.connections_denied(), 600);
+        assert_eq!(h.stats.connections_allowed(), 600);
+    }
+}
+
 // ---- The kernel queue ----
 
 /// A reload of some firewall has flushed the packet while its question was

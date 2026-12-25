@@ -1109,11 +1109,11 @@ fn refusal_lines_are_budgeted_and_the_rest_counted() {
         .count();
     assert_eq!(admitted, REFUSAL_LINES_PER_WINDOW as usize);
     // Still inside the window: nothing is summarised yet.
-    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW / 2), 0);
-    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW), 30);
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW / 2), LeftOut::default());
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW).outgoing, 30);
     // A new window has a fresh budget, and an empty one says nothing.
     assert!(log.admit(t0 + REFUSAL_LOG_WINDOW));
-    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW * 3), 0);
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW * 3), LeftOut::default());
 }
 
 /// Every refusal still gets its audit row when the journal budget is

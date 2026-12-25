@@ -328,12 +328,13 @@ macro_rules! refusal_line {
     };
 }
 
-/// "connection blocked" lines written at info per [`REFUSAL_LOG_WINDOW`].
+/// "connection blocked" lines written at info per [`REFUSAL_LOG_WINDOW`], for
+/// outgoing connections.
 ///
 /// Each line is a synchronous write to journald from a datapath thread, and a
-/// remote scan against the inbound chain or a local loop against a Deny rule
-/// chooses how many there are. Past the budget a refusal is logged at debug
-/// and counted, and one summary line per window says how many. 20 a second is about 600 per 30 s, far under journald's
+/// local loop against a Deny rule chooses how many there are. Past the budget
+/// a refusal is logged at debug and counted, and one summary line per window
+/// says how many. 20 a second is about 600 per 30 s, far under journald's
 /// default per-unit limit of 10000, so a flood can no longer push the
 /// control-plane audit lines ("rule upserted", "authorized") out of the
 /// journal. Every refusal is still queued for the event log; rows a full
@@ -342,53 +343,125 @@ macro_rules! refusal_line {
 const REFUSAL_LINES_PER_WINDOW: u32 = 20;
 const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(1);
 
-/// The worker's budget for "connection blocked" lines; see
-/// [`REFUSAL_LINES_PER_WINDOW`]. Owned by the worker thread, so no lock.
+/// Refused incoming connections recorded per [`REFUSAL_LOG_WINDOW`], each with
+/// its journal line, its event row and its entry in the live feed. Other
+/// machines choose how many there are, and the event log and the live feed are
+/// shared with outgoing connections. Past the budget one is only counted.
+const INCOMING_REFUSED_PER_WINDOW: u32 = 20;
+
+/// The same for incoming connections that were let in. Never shared with the
+/// refused ones, so that a scan cannot hide who got in.
+const INCOMING_ALLOWED_PER_WINDOW: u32 = 200;
+
+/// Records of one kind in the current window.
+#[derive(Debug)]
+struct Budget {
+    per_window: u32,
+    used: u32,
+    left_out: u64,
+}
+
+impl Budget {
+    fn new(per_window: u32) -> Self {
+        Self {
+            per_window,
+            used: 0,
+            left_out: 0,
+        }
+    }
+
+    fn admit(&mut self) -> bool {
+        let fits = self.used < self.per_window;
+        if fits {
+            self.used += 1;
+        } else {
+            self.left_out += 1;
+        }
+        fits
+    }
+
+    /// Starts a new window. Returns how many the last one left out.
+    fn renew(&mut self) -> u64 {
+        self.used = 0;
+        std::mem::take(&mut self.left_out)
+    }
+}
+
+/// What one window left out.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LeftOut {
+    outgoing: u64,
+    incoming_refused: u64,
+    incoming_allowed: u64,
+}
+
+/// The worker's budgets for what it writes about connections; see
+/// [`REFUSAL_LINES_PER_WINDOW`] and [`INCOMING_REFUSED_PER_WINDOW`]. Owned by
+/// the worker thread, so no lock.
 #[derive(Debug)]
 struct RefusalLog {
     window_start: Instant,
-    logged: u32,
-    suppressed: u64,
+    outgoing: Budget,
+    incoming_refused: Budget,
+    incoming_allowed: Budget,
 }
 
 impl RefusalLog {
     fn new(now: Instant) -> Self {
         Self {
             window_start: now,
-            logged: 0,
-            suppressed: 0,
+            outgoing: Budget::new(REFUSAL_LINES_PER_WINDOW),
+            incoming_refused: Budget::new(INCOMING_REFUSED_PER_WINDOW),
+            incoming_allowed: Budget::new(INCOMING_ALLOWED_PER_WINDOW),
         }
     }
 
-    /// Whether this refusal gets its own info line.
+    /// Whether this refusal of an outgoing connection gets its own info line.
     fn admit(&mut self, now: Instant) -> bool {
         self.roll(now);
-        if self.logged < REFUSAL_LINES_PER_WINDOW {
-            self.logged += 1;
-            true
-        } else {
-            self.suppressed += 1;
-            false
+        self.outgoing.admit()
+    }
+
+    /// Whether this incoming connection is recorded at all.
+    fn admit_incoming(&mut self, action: Action, now: Instant) -> bool {
+        self.roll(now);
+        match action {
+            Action::Allow => self.incoming_allowed.admit(),
+            Action::Deny | Action::Reject => self.incoming_refused.admit(),
         }
     }
 
-    /// Closes the window once it has run its length, writing the summary
-    /// line if anything was held back. Returns how many were. Called on
-    /// every loop turn too, so the summary comes out when a flood stops.
-    fn roll(&mut self, now: Instant) -> u64 {
+    /// Closes the window once it has run its length, writing a summary line
+    /// for each direction if anything was held back. Returns how many were.
+    /// Called on every loop turn too, so the summary comes out when a flood
+    /// stops.
+    fn roll(&mut self, now: Instant) -> LeftOut {
         if now.saturating_duration_since(self.window_start) < REFUSAL_LOG_WINDOW {
-            return 0;
-        }
-        let suppressed = std::mem::take(&mut self.suppressed);
-        if suppressed > 0 {
-            info!(
-                suppressed,
-                "connection blocked: {suppressed} more refused packets were counted but not logged one by one (journal budget); each was queued for the event log, and rows the queue could not take are reported as \"events were not persisted\""
-            );
+            return LeftOut::default();
         }
         self.window_start = now;
-        self.logged = 0;
-        suppressed
+        let left = LeftOut {
+            outgoing: self.outgoing.renew(),
+            incoming_refused: self.incoming_refused.renew(),
+            incoming_allowed: self.incoming_allowed.renew(),
+        };
+        if left.outgoing > 0 {
+            info!(
+                suppressed = left.outgoing,
+                "connection blocked: {} more refused packets were counted but not logged one by one (journal budget); each was queued for the event log, and rows the queue could not take are reported as \"events were not persisted\"",
+                left.outgoing
+            );
+        }
+        if left.incoming_refused + left.incoming_allowed > 0 {
+            info!(
+                refused = left.incoming_refused,
+                allowed = left.incoming_allowed,
+                "incoming connections: {} more refused and {} more allowed packets were counted, with no line here, in the event log or in the live feed",
+                left.incoming_refused,
+                left.incoming_allowed
+            );
+        }
+        left
     }
 }
 
@@ -512,10 +585,14 @@ impl Activity {
     }
 }
 
-/// A worker's ends of the channels to the prompt router.
+/// A worker's ends of the channels to the prompt router. Each worker has its
+/// own, so that a flood of incoming connections fills none that outgoing ones
+/// need.
 pub struct RouterEnds {
     pub prompts: PromptTx,
     pub verdicts: VerdictRx,
+    /// Where refusals no rule decided are reported.
+    pub blocked: BlockedSink,
 }
 
 impl NfqHandles {
@@ -619,7 +696,6 @@ pub fn spawn(
     events: EventSink,
     dns_cache: DnsCache,
     census: Arc<Census>,
-    blocked: BlockedSink,
 ) -> anyhow::Result<NfqHandles> {
     // Interface metadata, rather than destination addresses, includes every
     // local host address routed over lo. A missing index cannot grant access.
@@ -687,7 +763,7 @@ pub fn spawn(
         counted: process_resolve::TtlCache::new(COUNTED_TTL, COUNTED_CAP),
         quiet: QuietTable::default(),
         census: census.clone(),
-        blocked: blocked.clone(),
+        blocked: ends.blocked,
         next_prompt_id: next_prompt_id.clone(),
         verdict_channel_open: true,
         tuning: Tuning::default(),
@@ -1796,22 +1872,28 @@ impl<Q: PacketQueue> Worker<Q> {
     }
 
     /// The second half of [`Self::deliver`], once the packet has its verdict.
+    /// An incoming connection past its budget is counted and nothing else.
     fn record_delivery(&mut self, obs: ObservedConnection) {
-        if obs.verdict.action == Action::Allow {
+        let action = obs.verdict.action;
+        record(&self.stats, action);
+        let incoming = obs.connection.direction == Direction::Inbound;
+        if incoming && !self.refusal_log.admit_incoming(action, Instant::now()) {
+            return;
+        }
+        if action == Action::Allow {
             // An incoming one has our own address there.
-            if obs.connection.direction == Direction::Outbound {
+            if !incoming {
                 self.dns.enqueue(obs.connection.dst_ip);
             }
         } else {
             self.events
                 .push(crate::convert::event_row_from_observed(&obs));
-            if self.refusal_log.admit(Instant::now()) {
+            if incoming || self.refusal_log.admit(Instant::now()) {
                 refusal_line!(info, obs);
             } else {
                 refusal_line!(debug, obs);
             }
         }
-        record(&self.stats, obs.verdict.action);
         let _ = self.observed_tx.send(obs);
     }
 

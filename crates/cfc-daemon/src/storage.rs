@@ -749,18 +749,33 @@ impl RuleStore {
         Ok(out)
     }
 
-    /// Deletes the oldest events beyond `max_rows`, keeping the newest.
-    /// Returns the number deleted.
+    /// Deletes the oldest events beyond `max_rows`, keeping the newest. First
+    /// those about incoming connections beyond a quarter of it: other machines
+    /// choose how many of them there are, and a scan at the recording budget
+    /// would otherwise replace the whole log in 83 minutes. Returns the number
+    /// deleted.
     pub fn prune_events(&self, max_rows: u32) -> anyhow::Result<usize> {
         let conn = self.conn.lock();
-        let n = conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        let incoming = tx.execute(
+            "DELETE FROM events WHERE id IN ( \
+                 SELECT id FROM events WHERE direction = ?2 \
+                 ORDER BY ts_unix_ms DESC, id DESC LIMIT -1 OFFSET ?1 \
+             )",
+            rusqlite::params![
+                max_rows / 4,
+                crate::convert::direction_db_str(cfc_core::Direction::Inbound)
+            ],
+        )?;
+        let oldest = tx.execute(
             "DELETE FROM events WHERE id IN ( \
                  SELECT id FROM events ORDER BY ts_unix_ms DESC, id DESC \
                  LIMIT -1 OFFSET ?1 \
              )",
             rusqlite::params![max_rows],
         )?;
-        Ok(n)
+        tx.commit()?;
+        Ok(incoming + oldest)
     }
 }
 
@@ -2240,6 +2255,37 @@ mod tests {
 
         // Pruning below the cap is a no-op.
         assert_eq!(store.prune_events(10).unwrap(), 0);
+    }
+
+    #[test]
+    fn incoming_events_take_a_quarter_of_the_log_at_most() {
+        let store = RuleStore::open_in_memory().unwrap();
+        let event = |at, direction: Option<&str>| EventRow {
+            direction: direction.map(str::to_string),
+            ..sample_event(at, "/usr/bin/curl", "Deny")
+        };
+        // Six old ones of ours, one of them from before the column, and a
+        // flood after them.
+        let mut batch: Vec<EventRow> = (1..=5).map(|at| event(at, Some("out"))).collect();
+        batch.push(event(6, None));
+        batch.extend((100..150).map(|at| event(at, Some("in"))));
+        store.insert_events(&batch).unwrap();
+        assert_eq!(store.prune_events(8).unwrap(), 48);
+        let left = store.query_events(100, 0, EventFilter::default()).unwrap();
+        let times: Vec<i64> = left.iter().map(|e| e.ts_unix_ms).collect();
+        assert_eq!(times, [149, 148, 6, 5, 4, 3, 2, 1]);
+        // Outgoing ones may fill the rest, and the log as a whole is capped.
+        store
+            .insert_events(
+                &(200..210)
+                    .map(|at| event(at, Some("out")))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        store.prune_events(8).unwrap();
+        let left = store.query_events(100, 0, EventFilter::default()).unwrap();
+        assert_eq!(left.len(), 8);
+        assert_eq!(left[7].ts_unix_ms, 202);
     }
 
     #[test]

@@ -148,7 +148,8 @@ async fn run() -> anyhow::Result<()> {
     let router = prompts::PromptRouter::new(policy.clone(), stats.clone(), workers);
     let inbound_prompt_tx = router.spawn_inbound_pump();
     let census = router.census();
-    let blocked = router.spawn_blocked_list();
+    let outbound_blocked = router.spawn_blocked_list();
+    let inbound_blocked = router.spawn_blocked_list();
 
     // Every verdict is persisted by the bounded async event pipeline: the
     // worker queues its refusals into `events` after the verdict, and Allow
@@ -184,10 +185,12 @@ async fn run() -> anyhow::Result<()> {
             nfqueue::RouterEnds {
                 prompts: prompt_tx,
                 verdicts: outbound_rx,
+                blocked: outbound_blocked,
             },
             nfqueue::RouterEnds {
                 prompts: inbound_prompt_tx,
                 verdicts: inbound_rx,
+                blocked: inbound_blocked,
             },
             observed_tx.clone(),
             stats.clone(),
@@ -197,7 +200,6 @@ async fn run() -> anyhow::Result<()> {
             // (see below) so the handle has to outlive this call.
             dns_cache.clone(),
             census,
-            blocked,
         )
         .context("starting NFQUEUE workers")?
     };
