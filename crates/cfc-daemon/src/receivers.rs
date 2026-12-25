@@ -554,6 +554,13 @@ impl Scan {
         held.into_iter().flatten().map(|(pid, _)| *pid)
     }
 
+    /// Whether the service manager holds `socket` for a service it has not
+    /// started.
+    pub(crate) fn is_waiting(&self, socket: &LocalSocket) -> bool {
+        let mut pids = self.pids(socket).peekable();
+        pids.peek().is_some() && pids.all(|pid| self.is_manager(pid))
+    }
+
     /// The unit `socket` was created in.
     pub(crate) fn unit(&self, socket: &LocalSocket) -> Option<&Unit> {
         let units = self.units.get_or_init(|| {
@@ -813,7 +820,7 @@ impl Scan {
 /// The real uid of a process. Not the effective one: a user can start a
 /// setuid program with a full descriptor table, which would then be read on
 /// root's time.
-fn real_uid(process: &Path) -> io::Result<u32> {
+pub(crate) fn real_uid(process: &Path) -> io::Result<u32> {
     let status = fs::read(process.join("status"))?;
     status_ids(&String::from_utf8_lossy(&status))
         .map(|(_, uid, _, _)| uid)
@@ -897,9 +904,24 @@ fn unit_at(path: &Path) -> Option<Unit> {
     // Pid 1's own cgroup, where it creates sockets on systems without BPF
     // firewalling: it says nothing about the service.
     (is_unit && name != "init.scope").then(|| Unit {
-        system: slices == ["system.slice"],
+        system: match slices.as_slice() {
+            [system] => system == "system.slice",
+            [system, own] => system == "system.slice" && *own == slice_of_instances(&name),
+            _ => false,
+        },
         name: name.into_owned(),
     })
+}
+
+/// The slice below `system.slice` where systemd puts the instances of a
+/// template: `system-tinyssh.slice` for `tinyssh@22.socket`. Empty for a unit
+/// that is no instance.
+fn slice_of_instances(unit: &str) -> String {
+    let Some((template, _)) = unit.split_once('@') else {
+        return String::new();
+    };
+    let template = template.replace('\\', "\\x5c").replace('-', "\\x2d");
+    format!("system-{template}.slice")
 }
 
 #[cfg(test)]
@@ -1111,6 +1133,23 @@ mod tests {
         assert_eq!(
             unit("system.slice/system-x.slice/sshd.service"),
             other("sshd.service")
+        );
+        // Instances of a template have a slice of their own.
+        assert_eq!(
+            unit("system.slice/system-tinyssh.slice/tinyssh@22.socket"),
+            system("tinyssh@22.socket")
+        );
+        assert_eq!(
+            unit("system.slice/system-a\\x2db.slice/a-b@1.service"),
+            system("a-b@1.service")
+        );
+        assert_eq!(
+            unit("system.slice/system-x.slice/tinyssh@22.socket"),
+            other("tinyssh@22.socket")
+        );
+        assert_eq!(
+            unit("user.slice/system-tinyssh.slice/tinyssh@22.socket"),
+            other("tinyssh@22.socket")
         );
         assert_eq!(unit("docker/1f/system.slice/sshd.service"), None);
         assert_eq!(unit("init.scope"), None);
@@ -1392,11 +1431,14 @@ mod tests {
         // could hold it as well.
         let mut scan = made_up(vec![socket], &[(socket.info.inode, vec![(system, 1)])]);
         scan.manager = running(system);
+        assert!(scan.is_waiting(&socket));
         scan.cut.insert(33);
         let who = describe(&scan, &socket).who;
         assert_eq!(who, Who::Unidentified(Why::Incomplete));
         scan.held.insert(socket.info.inode, vec![(system, 1), mine]);
         scan.running.extend(running(me).map(|r| (me, r)));
+        assert!(!scan.is_waiting(&socket));
+        assert!(!scan.is_waiting(&listener_of(0, 1)), "nobody holds it");
     }
 
     /// To open such a file can block the helper for ever.

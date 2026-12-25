@@ -11,7 +11,7 @@
 
 use crate::official::sealed_identity;
 use crate::process_resolve::DELETED_SUFFIX;
-use crate::receivers::{Scan, Unit};
+use crate::receivers::{real_uid, Scan, Unit};
 use anyhow::Context as _;
 use cfc_core::Protocol;
 use std::collections::BTreeSet;
@@ -19,21 +19,14 @@ use std::fs;
 use std::io::read_to_string;
 use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// The units that start an SSH server on the distributions we know. Exact
-/// names: `ssh*` also takes `sshguard.service` and `ssh-tunnel.service`.
-const UNITS: [&str; 8] = [
-    "ssh.service",
-    "ssh.socket",
-    "sshd.service",
-    "sshd.socket",
-    "dropbear.service",
-    "dropbear.socket",
-    "tinyssh.service",
-    "tinyssh.socket",
-];
+/// The names of the units that start an SSH server on the distributions we
+/// know, for a service, a socket and the templates of both. Exact: `ssh*`
+/// also takes `sshguard.service` and `ssh-tunnel.service`.
+const UNITS: [&str; 4] = ["ssh", "sshd", "dropbear", "tinyssh"];
 
 /// The file names of the servers.
 const SERVERS: [&str; 3] = ["sshd", "dropbear", "tinysshd"];
@@ -73,9 +66,10 @@ pub fn find() -> anyhow::Result<SshPorts> {
                 0 => scan.pids(s).filter_map(server).collect(),
                 _ => Vec::new(),
             },
+            is_waiting: scan.is_waiting(s),
         })
         .collect();
-    Ok(ssh_ports(&units, &listeners))
+    ssh_ports(&units, &listeners, starts_ssh)
 }
 
 /// A TCP listener and what `ssh_ports` needs to know about it.
@@ -84,11 +78,15 @@ struct Listener {
     local: (IpAddr, u16),
     unit: Option<Unit>,
     servers: Vec<Server>,
+    /// Held by the service manager alone.
+    is_waiting: bool,
 }
 
 /// A process that holds a listener and is named like an SSH server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Server {
+    /// Its real uid.
+    uid: u32,
     /// It runs the file its path names on the host, which only root can
     /// change.
     is_sealed: bool,
@@ -100,7 +98,14 @@ struct Server {
 /// a port of his choice, and that port would be opened to everybody. What
 /// root runs under that name without fitting either test may be the real
 /// server, from a container or a folder of its own: in use, port unknown.
-fn ssh_ports(enabled_units: &[String], listeners: &[Listener]) -> SshPorts {
+///
+/// `starts_ssh` tells whether the service behind a socket unit is a server.
+/// It is asked only about sockets that wait for their first connection.
+fn ssh_ports(
+    enabled_units: &[String],
+    listeners: &[Listener],
+    starts_ssh: impl Fn(Option<&Unit>) -> anyhow::Result<bool>,
+) -> anyhow::Result<SshPorts> {
     let mut found = SshPorts::default();
     for listener in listeners {
         let (ip, port) = listener.local;
@@ -108,10 +113,15 @@ fn ssh_ports(enabled_units: &[String], listeners: &[Listener]) -> SshPorts {
             continue;
         }
         let unit = listener.unit.as_ref();
-        let in_unit = unit.is_some_and(|u| u.system && UNITS.contains(&u.name.as_str()));
-        if in_unit || listener.servers.iter().any(|s| s.is_sealed) {
+        // Before OpenSSH 9.8 the process of a session runs `sshd` too, and
+        // listens for `ssh -R` and X11. That port is no way in, and somebody
+        // else's program can have it next.
+        let in_session = unit.is_some_and(|u| is_session(&u.name));
+        let in_unit = unit.is_some_and(|u| u.system && is_ssh_unit(&u.name));
+        let by_server = listener.servers.iter().any(|s| s.uid == 0 && s.is_sealed);
+        if !in_session && (in_unit || by_server) {
             found.ports.insert(port);
-        } else if !listener.servers.is_empty() {
+        } else if !listener.servers.is_empty() || listener.is_waiting && starts_ssh(unit)? {
             found.unknown = true;
         }
     }
@@ -119,18 +129,76 @@ fn ssh_ports(enabled_units: &[String], listeners: &[Listener]) -> SshPorts {
     if found.ports.is_empty() && !enabled_units.is_empty() {
         found.unknown = true;
     }
-    found
+    Ok(found)
+}
+
+/// Whether `unit` is one of [`UNITS`]: `sshd.service`, the template
+/// `tinyssh@.socket` or its instance `tinyssh@22.socket`.
+fn is_ssh_unit(unit: &str) -> bool {
+    let Some((name, "service" | "socket")) = unit.rsplit_once('.') else {
+        return false;
+    };
+    UNITS.contains(&name.split('@').next().unwrap_or_default())
+}
+
+/// Whether `unit` holds the processes of one login: a session of logind, or
+/// the instance of `sshd@.service` that a socket started for it.
+fn is_session(unit: &str) -> bool {
+    unit.starts_with("session-") && unit.ends_with(".scope")
+        || is_ssh_unit(unit) && unit.contains('@') && unit.ends_with(".service")
+}
+
+/// Whether the service that the socket unit `unit` starts runs an SSH
+/// server, whatever the names of the two. True as well when that cannot be
+/// read: a port nobody knows about must not be closed without a word.
+fn starts_ssh(unit: Option<&Unit>) -> anyhow::Result<bool> {
+    let Some(socket) = unit.filter(|u| u.system && u.name.ends_with(".socket")) else {
+        return Ok(true);
+    };
+    let (_, triggers, _) = systemctl(&["show", "--property=Triggers", "--", &socket.name])?;
+    let service = started_by(&socket.name, &triggers);
+    let (_, command, _) = systemctl(&["show", "--property=ExecStart", "--", &service])?;
+    Ok(names_server(&command))
+}
+
+/// The service that `socket` starts, from the answer of `systemctl show`.
+/// With `Accept=yes` it triggers none: each connection gets an instance of
+/// the template with the socket's name. Any instance has its command.
+fn started_by(socket: &str, triggers: &str) -> String {
+    let triggered = triggers
+        .lines()
+        .filter_map(|line| line.strip_prefix("Triggers="))
+        .flat_map(str::split_whitespace)
+        .find(|unit| unit.ends_with(".service"));
+    triggered.map(str::to_string).unwrap_or_else(|| {
+        let name = socket.strip_suffix(".socket").unwrap_or(socket);
+        let name = name.split('@').next().unwrap_or_default();
+        format!("{name}@0.service")
+    })
+}
+
+/// Whether `command`, the `ExecStart` of `systemctl show`, has the path of a
+/// server anywhere, or no command at all.
+fn names_server(command: &str) -> bool {
+    let ends_word = |c: char| c.is_whitespace() || "=;'\"".contains(c);
+    !command.contains("path=")
+        || command
+            .split(ends_word)
+            .filter_map(|word| Path::new(word).file_name()?.to_str())
+            .any(is_server_name)
 }
 
 /// `pid` as an SSH server, if its file is named like one.
 fn server(pid: u32) -> Option<Server> {
-    let link = format!("/proc/{pid}/exe");
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    let link = process.join("exe");
     let path = fs::read_link(&link).ok()?;
     if !is_server_name(path.file_name()?.to_str()?) {
         return None;
     }
     let image = fs::metadata(&link).ok()?;
     Some(Server {
+        uid: real_uid(&process).ok()?,
         is_sealed: sealed_identity(&path) == Some((image.dev(), image.ino())),
     })
 }
@@ -142,10 +210,23 @@ fn is_server_name(file: &str) -> bool {
 
 /// The SSH units that are enabled.
 fn enabled_units() -> anyhow::Result<Vec<String>> {
+    // The instances of a template can have a file of their own.
+    let patterns: Vec<String> = UNITS
+        .iter()
+        .flat_map(|name| ["", "@*"].map(|instance| format!("{name}{instance}")))
+        .flat_map(|name| ["service", "socket"].map(|kind| format!("{name}.{kind}")))
+        .collect();
+    let mut args = vec!["list-unit-files", "--"];
+    args.extend(patterns.iter().map(String::as_str));
+    let (code, stdout, stderr) = systemctl(&args)?;
+    parse_unit_files(code, &stdout, &stderr)
+}
+
+/// The exit code of systemctl, its output and its errors.
+fn systemctl(args: &[&str]) -> anyhow::Result<(Option<i32>, String, String)> {
     let mut child = Command::new(SYSTEMCTL)
         .args(["--no-ask-password", "--no-pager", "--no-legend", "--plain"])
-        .arg("list-unit-files")
-        .args(UNITS)
+        .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -155,10 +236,10 @@ fn enabled_units() -> anyhow::Result<Vec<String>> {
     let status = crate::provenance::wait_with_deadline(&mut child, SYSTEMCTL_TIMEOUT)
         .context("waiting for systemctl")?
         .with_context(|| format!("systemctl did not answer within {SYSTEMCTL_TIMEOUT:?}"))?;
-    // Read after the wait: eight lines fit in a pipe.
+    // Read after the wait: a few lines fit in a pipe.
     let stdout = read_to_string(child.stdout.take().context("no output")?)?;
     let stderr = read_to_string(child.stderr.take().context("no error output")?)?;
-    parse_unit_files(status.code(), &stdout, &stderr)
+    Ok((status.code(), stdout, stderr))
 }
 
 /// The enabled units in the answer of `systemctl list-unit-files`, whose
@@ -174,8 +255,13 @@ fn parse_unit_files(code: Option<i32>, stdout: &str, stderr: &str) -> anyhow::Re
     let enabled = |line: &str| {
         let mut fields = line.split_whitespace();
         let (name, state) = (fields.next()?, fields.next()?);
-        let counts = matches!(state, "enabled" | "enabled-runtime" | "linked");
-        (counts && UNITS.contains(&name)).then(|| name.to_string())
+        let counts = match state {
+            "enabled" | "enabled-runtime" | "linked" => true,
+            // What a template is called when one of its instances is enabled.
+            "indirect" => name.contains('@'),
+            _ => false,
+        };
+        (counts && is_ssh_unit(name)).then(|| name.to_string())
     };
     Ok(stdout.lines().filter_map(enabled).collect())
 }
@@ -184,8 +270,14 @@ fn parse_unit_files(code: Option<i32>, stdout: &str, stderr: &str) -> anyhow::Re
 mod tests {
     use super::*;
 
-    const SEALED: Server = Server { is_sealed: true };
-    const LOOSE: Server = Server { is_sealed: false };
+    const SEALED: Server = Server {
+        uid: 0,
+        is_sealed: true,
+    };
+    const LOOSE: Server = Server {
+        uid: 0,
+        is_sealed: false,
+    };
 
     fn listener(uid: u32, local: &str, unit: Option<(&str, bool)>, servers: &[Server]) -> Listener {
         let local: std::net::SocketAddr = local.parse().unwrap();
@@ -197,12 +289,25 @@ mod tests {
                 system,
             }),
             servers: servers.to_vec(),
+            is_waiting: false,
+        }
+    }
+
+    /// A socket of root that the service manager holds for `unit`.
+    fn waiting(local: &str, unit: &str) -> Listener {
+        Listener {
+            is_waiting: true,
+            ..listener(0, local, Some((unit, true)), &[])
         }
     }
 
     fn ports(units: &[&str], listeners: &[Listener]) -> (Vec<u16>, bool) {
         let units: Vec<String> = units.iter().map(|u| u.to_string()).collect();
-        let found = ssh_ports(&units, listeners);
+        // What systemctl would say of the service behind a socket.
+        let found = ssh_ports(&units, listeners, |unit| {
+            Ok(unit.is_none_or(|u| u.name == "remote.socket"))
+        })
+        .unwrap();
         (found.ports.into_iter().collect(), found.unknown)
     }
 
@@ -229,13 +334,94 @@ mod tests {
         let old = [listener(0, "0.0.0.0:22", SERVICE, &[LOOSE])];
         assert_eq!(ports(&enabled, &old), (vec![22], false));
         // Held by systemd until somebody connects.
-        let socket = [listener(
-            0,
-            "192.168.50.1:2222",
-            Some(("ssh.socket", true)),
-            &[],
-        )];
+        let socket = [waiting("192.168.50.1:2222", "ssh.socket")];
         assert_eq!(ports(&["ssh.socket"], &socket), (vec![2222], false));
+        // How Arch starts tinyssh, on the port of the instance's name.
+        let instance = [waiting("[::]:22", "tinyssh@22.socket")];
+        assert_eq!(ports(&["tinyssh@.socket"], &instance), (vec![22], false));
+        assert_eq!(ports(&[], &instance), (vec![22], false), "started by hand");
+    }
+
+    #[test]
+    fn a_socket_unit_with_another_name_is_judged_by_what_it_starts() {
+        let known = || waiting("0.0.0.0:22", "sshd.socket");
+        let other = waiting("0.0.0.0:2222", "remote.socket");
+        assert_eq!(ports(&[], &[known(), other]), (vec![22], true));
+        let web = waiting("0.0.0.0:9090", "cockpit.socket");
+        assert_eq!(ports(&[], &[known(), web]), (vec![22], false));
+        let inside = waiting("127.0.0.1:2222", "remote.socket");
+        assert_eq!(ports(&[], &[inside]), (vec![], false));
+        // Without BPF, systemd creates sockets outside the unit's cgroup.
+        let mut nameless = waiting("0.0.0.0:2222", "");
+        nameless.unit = None;
+        assert_eq!(ports(&[], &[nameless]), (vec![], true));
+        // systemctl did not answer.
+        let asked = [waiting("0.0.0.0:2222", "remote.socket")];
+        assert!(ssh_ports(&[], &asked, |_| anyhow::bail!("timeout")).is_err());
+    }
+
+    #[test]
+    fn the_command_behind_a_socket_is_found() {
+        // Accept=no, then Accept=yes.
+        assert_eq!(started_by("a.socket", "Triggers=b.service\n"), "b.service");
+        assert_eq!(started_by("a.socket", "Triggers=\n"), "a@0.service");
+        assert_eq!(started_by("a@22.socket", ""), "a@0.service");
+        let runs = |command: &str| {
+            names_server(&format!(
+                "ExecStart={{ path={command} ; ignore_errors=yes ; start_time=[n/a] ; \
+                 pid=0 ; status=0/0 }}\n"
+            ))
+        };
+        assert!(runs("/usr/bin/sshd ; argv[]=/usr/bin/sshd -i"));
+        assert!(runs(
+            "/usr/bin/tinysshd ; argv[]=/usr/bin/tinysshd -l /etc/tinyssh"
+        ));
+        assert!(runs(
+            "/bin/sh ; argv[]=/bin/sh -c \"exec /usr/sbin/dropbear\""
+        ));
+        assert!(!runs(
+            "/usr/lib/cockpit/cockpit-tls ; argv[]=/usr/lib/cockpit/cockpit-tls"
+        ));
+        assert!(!runs(
+            "/usr/bin/sshguard ; argv[]=/usr/bin/sshguard --sshd-log"
+        ));
+        assert!(names_server("ExecStart=\n"), "no such unit");
+        assert!(names_server(""));
+        // Only system units are asked about: this one does not run systemctl.
+        let of_user = Unit {
+            name: "user@0.service".into(),
+            system: false,
+        };
+        assert!(starts_ssh(Some(&of_user)).unwrap() && starts_ssh(None).unwrap());
+    }
+
+    /// `ssh -R '*:8080:localhost:3000' root@server`, before OpenSSH 9.8.
+    #[test]
+    fn a_port_opened_by_a_session_is_not_a_port_of_ssh() {
+        let known = || listener(0, "0.0.0.0:22", SERVICE, &[SEALED]);
+        for session in [
+            "session-3.scope",
+            "sshd@0-10.0.0.1:22-10.0.0.2:50000.service",
+        ] {
+            let system = session.ends_with(".service");
+            let tunnel = listener(0, "0.0.0.0:8080", Some((session, system)), &[SEALED]);
+            // An sshd started by hand from a root shell looks the same.
+            assert_eq!(
+                ports(&[], &[known(), tunnel]),
+                (vec![22], true),
+                "{session}"
+            );
+        }
+        // Since 9.8 that process has another name.
+        let newer = listener(0, "0.0.0.0:8080", Some(("session-3.scope", false)), &[]);
+        assert_eq!(ports(&[], &[known(), newer]), (vec![22], false));
+        // A socket of root that a unit lends to a service of a user.
+        let user = Server {
+            uid: 1000,
+            is_sealed: true,
+        };
+        let lent = listener(0, "0.0.0.0:8080", Some(("web.socket", true)), &[user]);
+        assert_eq!(ports(&[], &[known(), lent]), (vec![22], true));
     }
 
     #[test]
@@ -276,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn only_enabled_units_with_the_exact_names_count() {
+    fn only_enabled_units_with_the_known_names_count() {
         let listed = "\
 ssh.socket            enabled         enabled
 sshd.service          alias           -
@@ -284,12 +470,24 @@ ssh.service           disabled        enabled
 dropbear.service      linked          disabled
 tinyssh.socket        enabled-runtime disabled
 sshguard.service      enabled         disabled
-sshd@.service         enabled         disabled
+ssh-tunnel@.service   indirect        disabled
+sshd-vsock.socket     enabled         disabled
+sshd@.service         static          -
+tinyssh@.socket       indirect        disabled
+sshd@2222.service     enabled         disabled
+sshd.socket           indirect        disabled
+ssh.timer             enabled         disabled
 broken
 ";
         assert_eq!(
             parse_unit_files(Some(0), listed, "").unwrap(),
-            ["ssh.socket", "dropbear.service", "tinyssh.socket"]
+            [
+                "ssh.socket",
+                "dropbear.service",
+                "tinyssh.socket",
+                "tinyssh@.socket",
+                "sshd@2222.service"
+            ]
         );
         let none = parse_unit_files(Some(1), "", "").unwrap();
         assert!(none.is_empty(), "no such unit");
@@ -308,6 +506,7 @@ broken
             assert!(!is_server_name(name), "{name}");
         }
         assert_eq!(server(std::process::id()), None);
+        assert!(!is_ssh_unit("sshd") && !is_ssh_unit("") && !is_ssh_unit("@.socket"));
     }
 
     /// A user's own `sshd`, running for real.
@@ -341,11 +540,16 @@ broken
         }
         let _ = child.kill();
         let _ = child.wait();
-        assert_eq!(found, Some(LOOSE));
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        assert_eq!(found, Some(Server { uid, ..LOOSE }));
     }
 
     /// Runs systemctl and needs root for the descriptors of sshd. In a VM
-    /// with sshd on port 22: `<test binary> --ignored the_port_of_a_real_sshd`
+    /// with sshd on port 22: `<test binary> --ignored the_port_of_a_real_sshd`.
+    /// Again with tinyssh@22.socket in its place, and with a socket unit of
+    /// another name that starts `sshd -i` on 2222 beside it, which makes
+    /// `unknown` true.
     #[test]
     #[ignore = "needs root, systemd and sshd: run it in a VM"]
     fn the_port_of_a_real_sshd_is_found() {
