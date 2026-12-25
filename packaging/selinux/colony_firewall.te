@@ -24,8 +24,9 @@ policy_module(colony_firewall, 0.4.0)
 #   * reads the manifest of each confined application tree, under
 #     /run/colony-firewall-apps, to know which peers the tree may reach;
 #   * runs rpm(8) once per package-database generation, for provenance;
-#   * runs nft(8) once at start, to flush a legacy Fast Allow set, and once a
-#     minute, to ask whether the filtering table is loaded;
+#   * runs nft(8) at start, to flush a legacy Fast Allow set, once a minute, to
+#     ask whether the filtering tables are loaded, and to write the chain that
+#     judges new inbound connections;
 #   * serves a unix socket under /run/colony-firewall to the CLI, tray and GUI,
 #     and checks that a non-root client is the installed app or tray: it stats
 #     the client's image and every executable file it mapped, and asks
@@ -195,17 +196,19 @@ optional_policy(`
 # check on the same file rather than the only one.
 libs_read_lib_files(colony_firewalld_t)
 
-# nft(8), for two things. Once at start, `flush set` empties the legacy
+# nft(8), for three things. Once at start, `flush set` empties the legacy
 # fast_allow set: Fast Allow was removed, and a 0.4-0.6 daemon that crashed
 # while armed can have left its mark accepted there. Once a minute, `list
-# table` tells `cfc status` whether the filtering table is loaded. Executed in
-# this domain like rpm below rather than transitioning to iptables_t, which may
-# rewrite the whole ruleset. nft then opens a netlink_netfilter socket, already
-# allowed in the filtering group above: it is the socket class NFQUEUE itself
-# lives on.
+# table` tells `cfc status` whether the filtering table is loaded. And with
+# inbound filtering on, `nft -f -` replaces the chain that judges new inbound
+# connections, with a text from a pipe of this domain. Executed in this domain
+# like rpm below rather than transitioning to iptables_t, which may rewrite the
+# whole ruleset. nft then opens a netlink_netfilter socket, already allowed in
+# the filtering group above: it is the socket class NFQUEUE itself lives on.
 #
-# A denial costs the flush (an error in the journal at start) and the probe
-# (`enforcing` keeps its previous answer); filtering itself is unaffected.
+# A denial costs the flush (an error in the journal at start), the probe
+# (`enforcing` keeps its previous answer) and the inbound chain, which then
+# stays as the shipped file has it.
 #
 # Fedora labels /usr/bin/nft iptables_exec_t (RHEL: /usr/sbin/nft); the same
 # type covers both spellings, and the daemon tries both paths.
