@@ -1163,6 +1163,7 @@ impl<Q: PacketQueue> Worker<Q> {
         // `shown` answers the shown flow, `others` the rest. Without one, a
         // packet no rule decides is asked about again.
         let mut report = None;
+        let mut quiet_processes = Vec::new();
         let (shown, others) = match outcome {
             PromptOutcome::AnswerShown(answer) | PromptOutcome::ReleaseShown(answer) => {
                 self.answered(&program);
@@ -1178,7 +1179,7 @@ impl<Q: PacketQueue> Worker<Q> {
                 if quiet {
                     let until = self.start_quiet(&program, verdict, Cause::ForNow);
                     if self.inbound.is_some() {
-                        self.quiet_until_restart(&program, &pending.packets);
+                        quiet_processes = self.quiet_until_restart(&program, &pending.packets);
                     }
                     report = Some((BlockedReason::ForNow, until));
                 }
@@ -1206,7 +1207,7 @@ impl<Q: PacketQueue> Worker<Q> {
             }
         };
 
-        let mut refused: Option<Refused> = None;
+        let mut refused: Vec<Refused> = Vec::new();
         let mut counted = HashSet::new();
         let mut ask_again = Vec::new();
         for packet in pending.packets {
@@ -1218,22 +1219,19 @@ impl<Q: PacketQueue> Worker<Q> {
                     undecided,
                     by_answer,
                 } => {
-                    // One report for the whole prompt, counting connections.
+                    // One report for each entry of the blocked list, which is
+                    // one for the whole prompt in most cases, counting
+                    // connections.
                     if let (true, Some((reason, until))) = (by_answer, report) {
                         if counted.insert(socket_tuple(&packet.connection)) {
                             let (process, conn) =
                                 (packet.process.clone(), packet.connection.clone());
-                            match &mut refused {
+                            match refused.iter_mut().find(|r| r.covers(&conn)) {
                                 Some(refused) => refused.and(process, conn),
-                                None => {
-                                    refused = Some(Refused::new(
-                                        program.clone(),
-                                        process,
-                                        conn,
-                                        reason,
-                                        until,
-                                    ));
-                                }
+                                None => refused.push(
+                                    Refused::new(program.clone(), process, conn, reason, until)
+                                        .until_these_end(quiet_processes.clone()),
+                                ),
                             }
                         }
                     }
@@ -1245,7 +1243,7 @@ impl<Q: PacketQueue> Worker<Q> {
                 } => ask_again.push((packet, fallback, undecided)),
             }
         }
-        if let Some(refused) = refused {
+        for refused in refused {
             self.blocked.push(refused);
         }
         // Last, so the old prompt no longer counts against the caps. The
@@ -1733,12 +1731,19 @@ impl<Q: PacketQueue> Worker<Q> {
                         Cause::ForNow => BlockedReason::ForNow,
                         Cause::Unanswered => BlockedReason::Unanswered,
                     };
-                    self.blocked.push(Refused::new(
+                    let holders = packet
+                        .receiver
+                        .as_ref()
+                        .filter(|_| reason == BlockedReason::ForNow);
+                    let refused = Refused::new(
                         program,
                         packet.process.clone(),
                         packet.connection.clone(),
                         reason,
                         quiet.until_unix_ms,
+                    );
+                    self.blocked.push(refused.until_these_end(
+                        holders.map(|h| h.processes().collect()).unwrap_or_default(),
                     ));
                     return self.deliver_unparked(packet, quiet.verdict, undecided);
                 }

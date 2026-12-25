@@ -195,9 +195,26 @@ impl Engine {
     /// Whether an inbound Allow for this program would let the connection in
     /// from another address. See [`RuleSet::admits_other_peers`].
     pub fn admits_other_peers(&self, conn: &Connection, proc: &Process) -> bool {
+        self.admits_others(conn, proc, |rule| rule.scope.names_program())
+    }
+
+    /// The same for an inbound Allow that opens the port by its number,
+    /// whatever program listens there.
+    pub fn opens_port_to_others(&self, conn: &Connection) -> bool {
+        self.admits_others(conn, &Process::unknown(0), |rule| {
+            rule.scope.dst_port.is_some() && !rule.scope.names_owner()
+        })
+    }
+
+    fn admits_others(
+        &self,
+        conn: &Connection,
+        proc: &Process,
+        considered: impl Fn(&Rule) -> bool,
+    ) -> bool {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let rules = self.inner.rules.read();
-        rules.admits_other_peers(conn, proc, now_unix_ms)
+        rules.admits_other_peers(conn, proc, now_unix_ms, considered)
     }
 
     /// [`Self::peek`] among the rules `considered` keeps. See

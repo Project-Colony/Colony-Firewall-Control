@@ -6,15 +6,25 @@
 //! only, and only for programs that can be named: an unknown process has no
 //! path to write a rule about, and a confined application answers to its
 //! manifest, never to a prompt.
+//!
+//! Incoming connections have entries of their own, which take no room from
+//! the others. What only a rule about the port can let in (a service of the
+//! system, a socket of the kernel, a program that could not be identified) is
+//! listed by port, so the answer opens the port on screen and no other. A
+//! person sees their own programs and those services, never what another
+//! person runs.
 
 use crate::convert;
 use crate::decision::{Decision, Engine};
+use crate::local_net;
 use crate::prompts::{compute_binding, PromptBinding};
-use crate::question::{Origin, ProgramKey, Target};
-use cfc_core::{Connection, Process, VerdictSource};
+use crate::question::{is_person, Origin, ProgramKey, Target};
+use crate::quiet::still_runs;
+use cfc_core::{Connection, Direction, Process, Protocol, VerdictSource};
 use cfc_proto::v1 as pb;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -23,10 +33,28 @@ use uuid::Uuid;
 const MAX_ENTRIES: usize = 256;
 const MAX_ENTRIES_PER_UID: usize = MAX_ENTRIES / 4;
 
+/// Entries about incoming connections, over and above [`MAX_ENTRIES`]. Other
+/// machines decide how many there are. No uid has a share of its own here:
+/// the services of a server are all listed under none.
+const MAX_INBOUND: usize = MAX_ENTRIES / 4;
+
 /// Reports waiting for the list. The worker sends one per question that ends
 /// refused (at most `nfqueue::MAX_PARKED_PROMPTS` at once) and one per packet
 /// refused during a quiet period.
 const SINK_DEPTH: usize = 1024;
+
+/// What an entry is filed under: the program, and the port as well when only a
+/// rule about that port can let somebody reach it.
+type Key = (ProgramKey, Option<(Protocol, u16)>);
+
+/// For incoming connections, by the key of the quiet period: a program built
+/// again or started again finds its entry.
+fn filed_under(program: &ProgramKey, conn: &Connection) -> Key {
+    let by_port =
+        program.direction == Direction::Inbound && matches!(program.origin, Origin::Process { .. });
+    let port = by_port.then_some((conn.protocol, conn.dst_port));
+    (program.quiet_key().into_owned(), port)
+}
 
 /// Connections of one program the worker just refused.
 #[derive(Debug)]
@@ -40,6 +68,8 @@ pub struct Refused {
     reason: pb::BlockedReason,
     /// 0 when no quiet period runs.
     quiet_until_unix_ms: i64,
+    /// See [`Self::until_these_end`].
+    quiet_processes: Vec<(u32, u64)>,
 }
 
 impl Refused {
@@ -58,7 +88,24 @@ impl Refused {
             count: 1,
             reason,
             quiet_until_unix_ms,
+            quiet_processes: Vec::new(),
         }
+    }
+
+    /// The quiet period also lasts while one of these processes runs, given
+    /// by pid and start time. See [`crate::quiet::QuietTable::outlast`].
+    pub fn until_these_end(mut self, processes: Vec<(u32, u64)>) -> Self {
+        self.quiet_processes = processes;
+        self
+    }
+
+    /// Whether `connection`, refused with this one, belongs to the same entry.
+    pub fn covers(&self, connection: &Connection) -> bool {
+        filed_under(&self.program, connection) == self.key()
+    }
+
+    fn key(&self) -> Key {
+        filed_under(&self.program, &self.connection)
     }
 
     /// What it will be filed under, and why.
@@ -110,32 +157,88 @@ pub struct Entry {
     last_unix_ms: i64,
     reason: pb::BlockedReason,
     quiet_until_unix_ms: i64,
+    quiet_processes: Vec<(u32, u64)>,
 }
 
 impl Entry {
-    /// Whether only a refusal can be stored for this program.
+    fn key(&self) -> Key {
+        filed_under(&self.program, &self.connection)
+    }
+
+    /// Whether no Allow can name this program. An incoming connection can
+    /// still be let in by a rule about the port.
     pub fn cannot_allow(&self) -> bool {
-        matches!(self.program.origin, Origin::Process { .. }) || self.binding.cannot_allow()
+        matches!(
+            self.program.origin,
+            Origin::Process { .. } | Origin::Port { .. }
+        ) || self.binding.cannot_allow()
+    }
+
+    /// The protocol and port of the last connection. An entry whose answer is
+    /// about the port has only this one.
+    pub fn port(&self) -> (Protocol, u16) {
+        (self.connection.protocol, self.connection.dst_port)
     }
 
     /// Whether a rule decides the program's last connection now.
     pub fn is_decided(&self, engine: &Engine) -> bool {
-        matches!(
-            engine.peek(&self.connection, &self.process),
-            Decision::Resolved(verdict) if matches!(verdict.source, VerdictSource::Rule(_))
-        )
+        let by_rule = |decision| {
+            matches!(
+                decision,
+                Decision::Resolved(verdict) if matches!(verdict.source, VerdictSource::Rule(_))
+            )
+        };
+        by_rule(engine.peek(&self.connection, &self.process))
+            // Next to a rule about some program, one about the port cannot
+            // decide for a program nobody could name. It has settled the
+            // entry all the same.
+            || matches!(self.program.origin, Origin::Port { .. })
+                && by_rule(engine.peek_among(&self.connection, &self.process, |rule| {
+                    !rule.scope.names_program()
+                }))
     }
 
-    fn to_pb(&self, now_unix_ms: i64) -> pb::BlockedProgram {
+    /// Why it was refused, as the rules are now. A rule that opens the port
+    /// to some machines has an answer for this one too.
+    fn reason(&self, engine: &Engine) -> pb::BlockedReason {
+        match self.reason {
+            pb::BlockedReason::NeverAsked if engine.opens_port_to_others(&self.connection) => {
+                pb::BlockedReason::OutsideRule
+            }
+            reason => reason,
+        }
+    }
+
+    /// Whether an entry about incoming connections probably needs the user.
+    /// It does not when a rule already says who may connect and only machines
+    /// far away were refused, nor for a UDP port of `temporary`, which is
+    /// usually what a call or a web page has left behind.
+    fn needs_user(&self, engine: &Engine, temporary: &RangeInclusive<u16>) -> bool {
+        let outside_rule = self.reason(engine) == pb::BlockedReason::OutsideRule;
+        self.targets.iter().any(|peer| {
+            let leftover = peer.protocol == Protocol::Udp && temporary.contains(&peer.port);
+            !leftover && (!outside_rule || local_net::is_nearby(peer.ip))
+        })
+    }
+
+    fn to_pb(&self, now_unix_ms: i64, viewer: Viewer, engine: &Engine) -> pb::BlockedProgram {
+        let inbound = self.program.direction == Direction::Inbound;
+        let (process, owner) = if inbound {
+            let owner = viewer.owner_of(self.process.uid, self.process.exe_is_known());
+            (viewer.show(&self.process, owner), owner)
+        } else {
+            let process = convert::process_to_pb(&self.process);
+            (process, pb::ListenerOwner::Unspecified)
+        };
         pb::BlockedProgram {
             id: self.id.to_string(),
-            process: Some(convert::process_to_pb(&self.process)),
+            process: Some(process),
             direction: convert::direction_to_pb(self.connection.direction) as i32,
             refused: self.refused,
             first_unix_ms: self.first_unix_ms,
             last_unix_ms: self.last_unix_ms,
             targets: self.targets.iter().map(Target::to_pb).collect(),
-            reason: self.reason as i32,
+            reason: self.reason(engine) as i32,
             quiet_until_unix_ms: if self.quiet_until_unix_ms > now_unix_ms {
                 self.quiet_until_unix_ms
             } else {
@@ -143,8 +246,8 @@ impl Entry {
             },
             cannot_allow_program: self.cannot_allow(),
             path_sealed: self.binding.exe.is_some() && !self.binding.hash_expected,
-            // For inbound entries, and there are none yet.
-            owner: pb::ListenerOwner::Unspecified as i32,
+            owner: owner as i32,
+            // Filled in by `BlockedPrograms::list`.
             quiet_until_restart: false,
         }
     }
@@ -163,14 +266,56 @@ impl Viewer {
     fn may_see(self, program: &ProgramKey) -> bool {
         match self {
             Self::All => true,
-            Self::Uid(uid) => program.uid == Some(uid),
+            Self::Uid(uid) => {
+                let of_the_system =
+                    program.uid.is_none() && matches!(program.origin, Origin::Port { .. });
+                program.uid == Some(uid) || of_the_system
+            }
+        }
+    }
+
+    /// Who runs what receives incoming connections on a socket of `uid`, as
+    /// this viewer sees it. `known`: a program was found for the socket.
+    pub fn owner_of(self, uid: Option<u32>, known: bool) -> pb::ListenerOwner {
+        let own = |uid| matches!(self, Self::Uid(viewer) if viewer == uid);
+        match uid {
+            Some(uid) if is_person(uid) && !own(uid) => pb::ListenerOwner::OtherUser,
+            Some(uid) if known && is_person(uid) => pb::ListenerOwner::Self_,
+            Some(_) if known => pb::ListenerOwner::System,
+            _ => pb::ListenerOwner::None,
+        }
+    }
+
+    /// What this viewer is told about a program that receives incoming
+    /// connections. Root and its owner see all of it. Of a service everybody
+    /// may know which program it is, and of another person's program only
+    /// whose it is, as `/proc/net/tcp` shows it.
+    pub fn show(self, process: &Process, owner: pb::ListenerOwner) -> pb::ProcessInfo {
+        let full = convert::process_to_pb(process);
+        let theirs = matches!(self, Self::Uid(uid) if process.uid == Some(uid));
+        if matches!(self, Self::All) || theirs {
+            return full;
+        }
+        match owner {
+            pb::ListenerOwner::System | pb::ListenerOwner::None => pb::ProcessInfo {
+                exe: full.exe,
+                uid: full.uid,
+                service: full.service,
+                package: full.package,
+                ..Default::default()
+            },
+            _ => pb::ProcessInfo {
+                exe: cfc_core::UNKNOWN_EXE.into(),
+                uid: full.uid,
+                ..Default::default()
+            },
         }
     }
 }
 
 #[derive(Debug, Default)]
 pub struct BlockedPrograms {
-    entries: Mutex<HashMap<ProgramKey, Entry>>,
+    entries: Mutex<HashMap<Key, Entry>>,
 }
 
 impl BlockedPrograms {
@@ -179,19 +324,22 @@ impl BlockedPrograms {
     fn record(&self, refused: Refused, binding: Option<PromptBinding>) {
         let mut entries = self.entries.lock();
         let last_unix_ms = refused.connection.timestamp.timestamp_millis();
-        if let Some(entry) = entries.get_mut(&refused.program) {
+        let key = refused.key();
+        if let Some(entry) = entries.get_mut(&key) {
             for target in refused.targets.into_iter().rev() {
                 target.remember(&mut entry.targets);
             }
+            entry.program = refused.program;
             entry.process = refused.process;
             entry.connection = refused.connection;
             entry.refused = entry.refused.saturating_add(refused.count);
             entry.last_unix_ms = last_unix_ms;
             entry.reason = refused.reason;
             entry.quiet_until_unix_ms = refused.quiet_until_unix_ms;
+            entry.quiet_processes = refused.quiet_processes;
             return;
         }
-        make_room(&mut entries, refused.program.uid);
+        make_room(&mut entries, &refused.program);
         // Without a judgment of the path, the strict one: bound to a digest.
         let binding = binding.unwrap_or_else(|| PromptBinding {
             exe: Some(refused.process.exe.clone()),
@@ -199,7 +347,7 @@ impl BlockedPrograms {
             sha256: refused.process.sha256.clone(),
         });
         entries.insert(
-            refused.program.clone(),
+            key,
             Entry {
                 id: Uuid::new_v4(),
                 program: refused.program,
@@ -212,37 +360,65 @@ impl BlockedPrograms {
                 last_unix_ms,
                 reason: refused.reason,
                 quiet_until_unix_ms: refused.quiet_until_unix_ms,
+                quiet_processes: refused.quiet_processes,
             },
         );
     }
 
-    fn knows(&self, program: &ProgramKey) -> bool {
-        self.entries.lock().contains_key(program)
+    fn knows(&self, refused: &Refused) -> bool {
+        self.entries.lock().contains_key(&refused.key())
     }
 
-    /// What `viewer` may see, last refused first. Drops every entry whose
+    /// What `viewer` may see, last refused first, with the entries about
+    /// incoming connections when `inbound` is set. Drops every entry whose
     /// last connection a rule decides now.
-    pub fn list(&self, viewer: Viewer, engine: &Engine) -> Vec<pb::BlockedProgram> {
+    pub fn list(&self, viewer: Viewer, engine: &Engine, inbound: bool) -> Vec<pb::BlockedProgram> {
         let now = chrono::Utc::now().timestamp_millis();
-        let mut entries = self.entries.lock();
-        drop_decided(&mut entries, engine);
-        let mut seen: Vec<_> = entries
-            .values()
-            .filter(|e| viewer.may_see(&e.program))
-            .map(|e| e.to_pb(now))
-            .collect();
+        let mut seen: Vec<_> = {
+            let mut entries = self.entries.lock();
+            drop_decided(&mut entries, engine);
+            entries
+                .values()
+                .filter(|e| viewer.may_see(&e.program))
+                .filter(|e| inbound || e.program.direction == Direction::Outbound)
+                .map(|e| (e.to_pb(now, viewer, engine), e.quiet_processes.clone()))
+                .collect()
+        };
+        // Reads /proc, so without the lock.
+        for (entry, processes) in &mut seen {
+            entry.quiet_until_restart = processes.iter().any(still_runs);
+        }
+        let mut seen: Vec<_> = seen.into_iter().map(|(entry, _)| entry).collect();
         seen.sort_by_key(|e| std::cmp::Reverse(e.last_unix_ms));
         seen
     }
 
-    /// How many entries [`Self::list`] would return.
+    /// How many entries about outgoing connections [`Self::list`] would
+    /// return.
     pub fn count(&self, viewer: Viewer, engine: &Engine) -> usize {
+        self.count_of(viewer, engine, |e| {
+            e.program.direction == Direction::Outbound
+        })
+    }
+
+    /// How many entries about incoming connections probably need the user.
+    /// `temporary` is [`local_net::temporary_ports`].
+    pub fn count_inbound(
+        &self,
+        viewer: Viewer,
+        engine: &Engine,
+        temporary: &RangeInclusive<u16>,
+    ) -> usize {
+        self.count_of(viewer, engine, |e| {
+            e.program.direction == Direction::Inbound && e.needs_user(engine, temporary)
+        })
+    }
+
+    fn count_of(&self, viewer: Viewer, engine: &Engine, counts: impl Fn(&Entry) -> bool) -> usize {
         let mut entries = self.entries.lock();
         drop_decided(&mut entries, engine);
-        entries
-            .values()
-            .filter(|e| viewer.may_see(&e.program))
-            .count()
+        let seen = entries.values().filter(|e| viewer.may_see(&e.program));
+        seen.filter(|e| counts(e)).count()
     }
 
     /// Takes the entry `id` out, to settle it. `None` when there is no such
@@ -251,74 +427,86 @@ impl BlockedPrograms {
     pub fn take(&self, id: Uuid, viewer: Viewer, engine: &Engine) -> Option<Entry> {
         let mut entries = self.entries.lock();
         drop_decided(&mut entries, engine);
-        let program = entries
+        let key = entries
             .values()
             .find(|e| e.id == id && viewer.may_see(&e.program))
-            .map(|e| e.program.clone())?;
-        entries.remove(&program)
+            .map(Entry::key)?;
+        entries.remove(&key)
     }
 
     /// Puts back an entry that could not be settled, under the id the client
     /// knows. What was refused meanwhile is added to it.
     pub fn put_back(&self, mut entry: Entry) {
         let mut entries = self.entries.lock();
-        if let Some(newer) = entries.remove(&entry.program) {
+        let key = entry.key();
+        if let Some(newer) = entries.remove(&key) {
             entry.refused = entry.refused.saturating_add(newer.refused);
+            entry.program = newer.program;
             entry.process = newer.process;
             entry.connection = newer.connection;
             entry.targets = newer.targets;
             entry.last_unix_ms = newer.last_unix_ms;
             entry.reason = newer.reason;
             entry.quiet_until_unix_ms = newer.quiet_until_unix_ms;
+            entry.quiet_processes = newer.quiet_processes;
         } else {
-            make_room(&mut entries, entry.program.uid);
+            make_room(&mut entries, &entry.program);
         }
-        entries.insert(entry.program.clone(), entry);
+        entries.insert(key, entry);
     }
 
     /// Somebody answered a question about `program` after it timed out, so it
     /// is asked about at its next connection. "Block for now" stands.
     pub fn answered_late(&self, program: &ProgramKey) {
-        if let Some(entry) = self.entries.lock().get_mut(program) {
-            if entry.reason != pb::BlockedReason::ForNow {
+        for entry in self.entries.lock().values_mut() {
+            if entry.program == *program && entry.reason != pb::BlockedReason::ForNow {
                 entry.quiet_until_unix_ms = 0;
             }
         }
     }
 }
 
-/// Makes room for one more program of `uid` by dropping the one refused
-/// longest ago: of `uid` itself at its share, else, when the list is full, of
-/// the uid that lists the most. Entries do not expire, so without the second
-/// part a few uids could fill the list and hide everyone else's programs for
-/// good. A program pushed out comes back at its next refusal.
-fn make_room(entries: &mut HashMap<ProgramKey, Entry>, uid: Option<u32>) {
+/// Makes room for one more entry about `program` by dropping the one refused
+/// longest ago: of its uid at that uid's share, else, when the list is full,
+/// of the uid that lists the most. Entries do not expire, so without the
+/// second part a few uids could fill the list and hide everyone else's
+/// programs for good. A program pushed out comes back at its next refusal.
+///
+/// Each direction has its own room.
+fn make_room(entries: &mut HashMap<Key, Entry>, program: &ProgramKey) {
+    let ProgramKey { direction, uid, .. } = *program;
+    let (cap, share) = match direction {
+        Direction::Outbound => (MAX_ENTRIES, MAX_ENTRIES_PER_UID),
+        Direction::Inbound => (MAX_INBOUND, MAX_INBOUND),
+    };
+    let same_way = |((key, _), _): &(&Key, &Entry)| key.direction == direction;
     let mut listed: HashMap<Option<u32>, usize> = HashMap::new();
-    for key in entries.keys() {
+    for ((key, _), _) in entries.iter().filter(same_way) {
         *listed.entry(key.uid).or_default() += 1;
     }
-    let at_share = listed.get(&uid).is_some_and(|n| *n >= MAX_ENTRIES_PER_UID);
-    if entries.len() < MAX_ENTRIES && !at_share {
+    let at_share = listed.get(&uid).is_some_and(|n| *n >= share);
+    if listed.values().sum::<usize>() < cap && !at_share {
         return;
     }
     let most = listed.values().max().copied();
     let oldest = entries
         .iter()
-        .filter(|(k, _)| {
+        .filter(same_way)
+        .filter(|((key, _), _)| {
             if at_share {
-                k.uid == uid
+                key.uid == uid
             } else {
-                listed.get(&k.uid).copied() == most
+                listed.get(&key.uid).copied() == most
             }
         })
         .min_by_key(|(_, e)| e.last_unix_ms)
-        .map(|(k, _)| k.clone());
+        .map(|(key, _)| key.clone());
     if let Some(key) = oldest {
         entries.remove(&key);
     }
 }
 
-fn drop_decided(entries: &mut HashMap<ProgramKey, Entry>, engine: &Engine) {
+fn drop_decided(entries: &mut HashMap<Key, Entry>, engine: &Engine) {
     entries.retain(|_, entry| !entry.is_decided(engine));
 }
 
@@ -326,7 +514,7 @@ fn drop_decided(entries: &mut HashMap<ProgramKey, Entry>, engine: &Engine) {
 /// belongs neither on the packet thread nor on an async worker.
 pub async fn run(mut reports: mpsc::Receiver<Refused>, list: Arc<BlockedPrograms>) {
     while let Some(refused) = reports.recv().await {
-        let binding = if list.knows(&refused.program) {
+        let binding = if list.knows(&refused) {
             None
         } else {
             let process = refused.process.clone();
@@ -342,7 +530,7 @@ pub async fn run(mut reports: mpsc::Receiver<Refused>, list: Arc<BlockedPrograms
 pub(crate) mod tests {
     use super::*;
     use crate::question::FlowKey;
-    use cfc_core::{Action, Direction, Protocol, Rule, RuleScope, RuleSet};
+    use cfc_core::{Action, Rule, RuleScope, RuleSet};
     use std::net::{IpAddr, Ipv4Addr};
 
     pub(crate) fn connection(last_octet: u8, at_ms: i64) -> Connection {
@@ -408,9 +596,9 @@ pub(crate) mod tests {
             first.and(tool(1000, 1), connection(octet, 10 + i64::from(octet)));
         }
         list.file(first);
-        let id = list.list(Viewer::All, &engine(vec![]))[0].id.clone();
+        let id = list.list(Viewer::All, &engine(vec![]), true)[0].id.clone();
         list.file(refused(tool(1000, 1), connection(6, 50)));
-        let seen = list.list(Viewer::Uid(1000), &engine(vec![]));
+        let seen = list.list(Viewer::Uid(1000), &engine(vec![]), true);
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].id, id, "the id outlives new refusals");
         assert_eq!(seen[0].refused, 8);
@@ -428,7 +616,10 @@ pub(crate) mod tests {
         assert_eq!(list.count(Viewer::All, &none), 2);
         assert_eq!(list.count(Viewer::Uid(1000), &none), 1);
         assert_eq!(list.count(Viewer::Uid(1002), &none), 0);
-        let theirs: Uuid = list.list(Viewer::Uid(1001), &none)[0].id.parse().unwrap();
+        let theirs: Uuid = list.list(Viewer::Uid(1001), &none, true)[0]
+            .id
+            .parse()
+            .unwrap();
         assert!(list.take(theirs, Viewer::Uid(1000), &none).is_none());
         assert!(list.take(Uuid::new_v4(), Viewer::All, &none).is_none());
         let entry = list
@@ -442,7 +633,7 @@ pub(crate) mod tests {
         // Refused again while it was being settled, then put back.
         list.file(refused(tool(1001, 1), connection(2, 9)));
         list.put_back(entry);
-        let seen = list.list(Viewer::Uid(1001), &none);
+        let seen = list.list(Viewer::Uid(1001), &none, true);
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].id, theirs.to_string());
         assert_eq!((seen[0].refused, seen[0].last_unix_ms), (2, 9));
@@ -457,7 +648,7 @@ pub(crate) mod tests {
         scope.exe_path = Some("/home/u/bin/1".into());
         let undecided = engine(vec![]);
         let engine = engine(vec![Rule::new("block it", Action::Deny, scope)]);
-        let listed = list.list(Viewer::All, &undecided);
+        let listed = list.list(Viewer::All, &undecided, true);
         let decided = listed
             .iter()
             .find(|e| e.process.as_ref().unwrap().exe == "/home/u/bin/1")
@@ -466,7 +657,7 @@ pub(crate) mod tests {
         assert!(list.take(id, Viewer::All, &engine).is_none(), "a stale row");
         assert_eq!(list.count(Viewer::All, &engine), 1);
         assert_eq!(
-            list.list(Viewer::All, &engine)[0]
+            list.list(Viewer::All, &engine, true)[0]
                 .process
                 .as_ref()
                 .unwrap()
@@ -487,7 +678,7 @@ pub(crate) mod tests {
             let program = report.program.clone();
             list.file(report);
             list.answered_late(&program);
-            let entry = &list.list(Viewer::All, &none)[0];
+            let entry = &list.list(Viewer::All, &none, true)[0];
             assert_eq!(entry.quiet_until_unix_ms, left, "{reason:?}");
         }
     }
@@ -503,7 +694,7 @@ pub(crate) mod tests {
         }
         assert_eq!(list.count(Viewer::All, &none), MAX_ENTRIES);
         list.file(refused(tool(0, 9999), connection(1, 9999)));
-        let mine = list.list(Viewer::Uid(0), &none);
+        let mine = list.list(Viewer::Uid(0), &none, true);
         assert_eq!(mine.len(), MAX_ENTRIES_PER_UID);
         assert!(mine[0].process.as_ref().unwrap().exe.ends_with("/9999"));
         assert_eq!(mine.last().unwrap().first_unix_ms, 1, "the oldest went");
@@ -539,9 +730,278 @@ pub(crate) mod tests {
             let at_ms = 10 - name as i64;
             list.record(refused(tool(1000, name), connection(1, at_ms)), binding);
         }
-        let sealed = list.list(Viewer::All, &engine(vec![]));
+        let sealed = list.list(Viewer::All, &engine(vec![]), true);
         let sealed: Vec<bool> = sealed.iter().map(|p| p.path_sealed).collect();
         assert_eq!(sealed, [true, false, false, false]);
+    }
+
+    // -- incoming connections ------------------------------------------------
+
+    /// A connection from `src` to our `port`, on a socket of `uid`.
+    pub(crate) fn call(src: &str, protocol: Protocol, port: u16, uid: Option<u32>) -> Connection {
+        let here = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let src = src.parse().unwrap();
+        let mut conn = Connection::new(protocol, Direction::Inbound, src, 40_000, here, port);
+        conn.uid = uid;
+        conn
+    }
+
+    /// The same, refused with nobody asked. `program`: a rule can name it.
+    pub(crate) fn unasked(process: Process, conn: Connection, program: bool) -> Refused {
+        let key = match program {
+            true => FlowKey::for_flow(&conn, &process).program,
+            false => ProgramKey::of_port(&conn),
+        };
+        Refused::new(key, process, conn, pb::BlockedReason::NeverAsked, 0)
+    }
+
+    pub(crate) fn service(name: &str) -> Process {
+        Process {
+            service: Some(format!("{name}.service")),
+            package: Some(format!("{name} 1-1")),
+            cmdline: vec![name.into(), "--secret".into()],
+            cwd: Some("/var/lib".into()),
+            ..tool(0, 7)
+        }
+    }
+
+    const LAN: &str = "192.168.1.20";
+    const STRANGER: &str = "203.0.113.9";
+
+    fn incoming_rule(action: Action, change: impl FnOnce(&mut RuleScope)) -> Rule {
+        let mut scope = RuleScope {
+            direction: Some(Direction::Inbound),
+            ..RuleScope::any()
+        };
+        change(&mut scope);
+        Rule::new("in", action, scope)
+    }
+
+    fn exes(seen: &[pb::BlockedProgram]) -> Vec<&str> {
+        let mut exes: Vec<&str> = seen
+            .iter()
+            .map(|e| e.process.as_ref().unwrap().exe.as_str())
+            .collect();
+        exes.sort_unstable();
+        exes
+    }
+
+    #[test]
+    fn incoming_entries_take_no_room_from_the_others() {
+        let list = BlockedPrograms::default();
+        let none = engine(vec![]);
+        let inbound = |seen: Vec<pb::BlockedProgram>| {
+            let inbound = |e: &&pb::BlockedProgram| e.direction == pb::Direction::Inbound as i32;
+            seen.iter().filter(inbound).count()
+        };
+        list.file(refused(tool(1000, 1), connection(1, 1)));
+        let at = |mut conn: Connection, ms: i64| {
+            conn.timestamp = chrono::DateTime::from_timestamp_millis(ms).unwrap();
+            conn
+        };
+        for port in 1..=300 {
+            let conn = call(STRANGER, Protocol::Tcp, port, Some(0));
+            list.file(unasked(service("x"), at(conn, port.into()), false));
+        }
+        let all = list.list(Viewer::All, &none, true);
+        assert_eq!(all.len(), MAX_INBOUND + 1);
+        assert_eq!(MAX_INBOUND * 4, MAX_ENTRIES);
+        assert_eq!(all[0].targets[0].port, 300, "the latest are kept");
+        // A user with many programs does not push the services out.
+        for name in 0..100 {
+            let conn = call(LAN, Protocol::Tcp, 8000, Some(1000));
+            let conn = at(conn, 1000 + name as i64);
+            list.file(unasked(tool(1000, name), conn, true));
+        }
+        let mine = list.list(Viewer::Uid(1000), &none, true);
+        assert_eq!(inbound(mine), MAX_INBOUND);
+        let services = list.list(Viewer::Uid(1001), &none, true).len();
+        assert!((MAX_INBOUND / 2 - 1..=MAX_INBOUND / 2 + 1).contains(&services));
+        // Outgoing ones fill their own room, and leave these alone.
+        for uid in 0..4 {
+            for name in 0..MAX_ENTRIES_PER_UID {
+                list.file(refused(tool(uid, name), connection(1, 1)));
+            }
+        }
+        let all = list.list(Viewer::All, &none, true);
+        assert_eq!(all.len(), MAX_INBOUND + MAX_ENTRIES);
+        assert_eq!(inbound(all), MAX_INBOUND);
+        assert_eq!(list.count(Viewer::All, &none), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn a_person_sees_their_programs_and_the_services_and_nothing_of_others() {
+        use pb::ListenerOwner::{None as Nobody, OtherUser, Self_, System};
+        let list = BlockedPrograms::default();
+        let none = engine(vec![]);
+        let port = |port, uid| call(LAN, Protocol::Tcp, port, uid);
+        let nobody = |uid| Process {
+            uid,
+            ..Process::unknown(0)
+        };
+        list.file(refused(tool(1000, 9), connection(1, 1)));
+        list.file(unasked(tool(1000, 1), port(8001, Some(1000)), true));
+        list.file(unasked(tool(1001, 2), port(8002, Some(1001)), true));
+        // A socket several programs of the other user hold, and one whose
+        // program could not be told.
+        list.file(unasked(tool(1001, 3), port(8003, Some(1001)), false));
+        list.file(unasked(nobody(Some(1001)), port(8004, Some(1001)), false));
+        list.file(unasked(service("smbd"), port(445, Some(0)), false));
+        list.file(unasked(nobody(Some(0)), port(51820, Some(0)), false));
+        list.file(unasked(nobody(None), port(9999, None), false));
+
+        let owners = |viewer| {
+            let mut seen: Vec<_> = list
+                .list(viewer, &none, true)
+                .into_iter()
+                .filter(|e| e.direction == pb::Direction::Inbound as i32)
+                .map(|e| (e.targets[0].port, e.owner()))
+                .collect();
+            seen.sort_unstable_by_key(|(port, _)| *port);
+            seen
+        };
+        let of_the_system = [(445, System), (9999, Nobody), (51820, Nobody)];
+        assert_eq!(
+            owners(Viewer::Uid(1000)),
+            [
+                of_the_system[0],
+                (8001, Self_),
+                of_the_system[1],
+                of_the_system[2]
+            ]
+        );
+        assert_eq!(owners(Viewer::Uid(1002)), of_the_system);
+        let others = owners(Viewer::All);
+        assert_eq!(others.len(), 7);
+        assert_eq!(
+            others[1..5],
+            [8001, 8002, 8003, 8004].map(|p| (p, OtherUser))
+        );
+
+        // A service by name and program, without what only root may read.
+        let seen = list.list(Viewer::Uid(1000), &none, true);
+        let smbd = seen.iter().find(|e| e.targets[0].port == 445).unwrap();
+        let shown = pb::ProcessInfo {
+            exe: "/home/u/bin/7".into(),
+            uid: Some(0),
+            service: "smbd.service".into(),
+            package: "smbd 1-1".into(),
+            ..Default::default()
+        };
+        assert_eq!(smbd.process, Some(shown));
+        assert!(smbd.cannot_allow_program, "only its port");
+        let mine = seen.iter().find(|e| e.owner() == Self_).unwrap();
+        assert_eq!(mine.process.as_ref().unwrap().pid, 77);
+        let root = list.list(Viewer::All, &none, true);
+        let smbd = root.iter().find(|e| e.targets[0].port == 445).unwrap();
+        assert_eq!(smbd.process.as_ref().unwrap().cmdline, ["smbd", "--secret"]);
+
+        // A client that does not ask for them is sent none, and none counts.
+        let old = list.list(Viewer::All, &none, false);
+        assert_eq!(exes(&old), ["/home/u/bin/9"]);
+        assert_eq!(list.count(Viewer::All, &none), 1);
+        // Another person's entry cannot be settled either.
+        let theirs = root.iter().find(|e| e.targets[0].port == 8003).unwrap();
+        let id = theirs.id.parse().unwrap();
+        assert!(list.take(id, Viewer::Uid(1000), &none).is_none());
+        assert!(list.take(id, Viewer::Uid(1001), &none).is_some());
+    }
+
+    /// Over 64 MiB where its user can change it: only a rule about the port
+    /// can let anybody reach it, and the click must open the port on screen.
+    #[test]
+    fn a_program_that_cannot_be_allowed_has_an_entry_for_each_port() {
+        let list = BlockedPrograms::default();
+        let none = engine(vec![]);
+        let game = |pid| Process {
+            pid,
+            sha256: None,
+            ..tool(1000, 1)
+        };
+        let to = |port| call(STRANGER, Protocol::Tcp, port, Some(1000));
+        let first = unasked(game(1), to(7777), true);
+        assert!(first.covers(&to(7777)) && !first.covers(&to(7778)));
+        list.file(first);
+        list.file(unasked(game(1), to(7778), true));
+        // Started again.
+        list.file(unasked(game(2), to(7777), true));
+        let seen = list.list(Viewer::Uid(1000), &none, true);
+        assert_eq!(seen.len(), 2);
+        for entry in &seen {
+            assert!(entry.cannot_allow_program);
+            assert_eq!(entry.targets.len(), 1);
+            let taken = list.take(entry.id.parse().unwrap(), Viewer::All, &none);
+            let taken = taken.unwrap();
+            assert_eq!(u32::from(taken.port().1), entry.targets[0].port);
+            let refused = if taken.port().1 == 7777 { 2 } else { 1 };
+            assert_eq!(entry.refused, refused);
+            list.put_back(taken);
+        }
+        assert_eq!(list.list(Viewer::Uid(1000), &none, true).len(), 2);
+    }
+
+    #[test]
+    fn a_rule_about_the_port_settles_its_entry_beside_one_about_a_program() {
+        let list = BlockedPrograms::default();
+        let unknown = call(LAN, Protocol::Udp, 51820, None);
+        list.file(unasked(Process::unknown(0), unknown, false));
+        let block = incoming_rule(Action::Deny, |scope| {
+            scope.exe_path = Some("/usr/bin/x".into());
+            scope.uid = Some(1000);
+        });
+        let open = incoming_rule(Action::Allow, |scope| scope.dst_port = Some(51820));
+        let blocked_only = engine(vec![block.clone()]);
+        assert_eq!(list.list(Viewer::All, &blocked_only, true).len(), 1);
+        let settled = engine(vec![block, open]);
+        assert!(list.list(Viewer::All, &settled, true).is_empty());
+    }
+
+    #[test]
+    fn what_probably_needs_the_user_is_counted() {
+        use pb::BlockedReason::{ForNow, NeverAsked, OutsideRule};
+        let count = |src, protocol, port, reason, rules| {
+            let list = BlockedPrograms::default();
+            let mut report = unasked(service("x"), call(src, protocol, port, Some(0)), false);
+            report.reason = reason;
+            list.file(report);
+            let engine = engine(rules);
+            let counted = list.count_inbound(Viewer::Uid(1000), &engine, &(32768..=60999));
+            let shown = list.list(Viewer::Uid(1000), &engine, true)[0].reason();
+            assert_eq!(list.count(Viewer::All, &engine), 0);
+            (counted, shown)
+        };
+        let (tcp, udp) = (Protocol::Tcp, Protocol::Udp);
+        assert_eq!(count(STRANGER, tcp, 445, NeverAsked, vec![]).0, 1);
+        assert_eq!(count(STRANGER, tcp, 40_000, NeverAsked, vec![]).0, 1);
+        assert_eq!(count(LAN, udp, 40_000, NeverAsked, vec![]).0, 0, "a call");
+        assert_eq!(count(LAN, udp, 5353, NeverAsked, vec![]).0, 1);
+        assert_eq!(count(STRANGER, tcp, 8000, ForNow, vec![]).0, 1);
+        for (src, counted) in [
+            (STRANGER, 0),
+            ("2001:db8::1", 0),
+            (LAN, 1),
+            ("10.1.2.3", 1),
+            ("fd00::1", 1),
+            ("fe80::1", 1),
+            ("100.64.0.1", 1),
+            ("100.128.0.1", 0),
+        ] {
+            let seen = count(src, tcp, 8000, OutsideRule, vec![]);
+            assert_eq!(seen, (counted, OutsideRule), "{src}");
+        }
+        // "Local network" for a service is a rule about its port. Strangers
+        // who still knock need nobody, whatever the worker called them.
+        let local = || {
+            incoming_rule(Action::Allow, |scope| {
+                scope.protocol = Some(Protocol::Tcp);
+                scope.dst_port = Some(445);
+                scope.src_net = Some(cfc_core::SrcNet::Local);
+            })
+        };
+        let seen = count(STRANGER, tcp, 445, NeverAsked, vec![local()]);
+        assert_eq!(seen, (0, OutsideRule));
+        let elsewhere = count(STRANGER, tcp, 139, NeverAsked, vec![local()]);
+        assert_eq!(elsewhere, (1, NeverAsked));
     }
 
     #[test]

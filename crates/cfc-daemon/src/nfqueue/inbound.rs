@@ -803,7 +803,7 @@ impl<Q: PacketQueue> Worker<Q> {
     }
 
     /// Refuses a packet nobody is asked about, and reports it for the blocked
-    /// list: under its program when a rule could name that, else by port.
+    /// list: under its program when that is known, else by port.
     pub(super) fn refuse_unasked(
         &mut self,
         packet: ParkedPacket<Q::Msg>,
@@ -981,16 +981,17 @@ impl<Q: PacketQueue> Worker<Q> {
     }
 
     /// Makes the quiet period of "not now" last for as long as a process that
-    /// held the socket at this moment.
+    /// held the socket at this moment. Returns those processes.
     pub(super) fn quiet_until_restart(
         &mut self,
         program: &ProgramKey,
         packets: &[ParkedPacket<Q::Msg>],
-    ) {
+    ) -> Vec<(u32, u64)> {
         let receivers = packets.iter().filter_map(|packet| packet.receiver.as_ref());
         let mut processes: Vec<_> = receivers.flat_map(|r| r.processes()).collect();
         processes.sort_unstable();
         processes.dedup();
-        self.quiet.outlast(program, processes);
+        self.quiet.outlast(program, processes.clone());
+        processes
     }
 }

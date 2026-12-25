@@ -51,6 +51,11 @@ struct Entry {
     processes: Vec<(u32, u64)>,
 }
 
+/// Whether the process with this pid and start time has not ended.
+pub fn still_runs((pid, start): &(u32, u64)) -> bool {
+    read_starttime(*pid) == Some(*start)
+}
+
 /// Owned by the packet worker, so no lock. Keyed by
 /// [`ProgramKey::quiet_key`].
 #[derive(Debug, Default)]
@@ -167,8 +172,7 @@ impl QuietTable {
             return Some(*quiet);
         }
         // One that runs is enough. Those before it have ended for good.
-        let runs = |(pid, start): &(u32, u64)| read_starttime(*pid) == Some(*start);
-        let first = processes.iter().position(runs);
+        let first = processes.iter().position(still_runs);
         processes.drain(..first.unwrap_or(processes.len()));
         first.map(|_| *quiet)
     }

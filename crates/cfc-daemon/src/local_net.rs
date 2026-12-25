@@ -67,6 +67,15 @@ fn holds(interfaces: &[Interface], ip: IpAddr) -> bool {
     addresses.any(|net| net.addr() == ip)
 }
 
+/// Whether `ip` can only be a machine nearby, whatever network it is on: a
+/// private or link-local address, or one of the provider's own network
+/// (100.64.0.0/10), which Tailscale uses too. The address on a packet can be
+/// forged, so this is for display.
+pub fn is_nearby(ip: IpAddr) -> bool {
+    const SHARED: IpNet = v4([100, 64, 0, 0], 10);
+    is_link_local(ip) || is_private(&ip.into()) || SHARED.contains(&ip)
+}
+
 /// Whether `ip` is the broadcast address of a network this computer is on.
 pub fn is_broadcast(ip: IpAddr) -> bool {
     is_broadcast_on(&interfaces(), ip)

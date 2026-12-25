@@ -2455,7 +2455,10 @@ async fn an_incoming_entry_of_the_blocked_list_is_not_settled_as_an_outgoing_one
         cfc_proto::v1::BlockedReason::OutsideRule,
         0,
     ));
-    let id = svc.router.blocked().list(Viewer::Uid(1000), &svc.engine)[0]
+    let id = svc
+        .router
+        .blocked()
+        .list(Viewer::Uid(1000), &svc.engine, true)[0]
         .id
         .clone();
     for action in [Allow, Deny] {
@@ -2463,7 +2466,10 @@ async fn an_incoming_entry_of_the_blocked_list_is_not_settled_as_an_outgoing_one
         assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     }
     assert_eq!(svc.engine.rule_count(), 0);
-    let still = svc.router.blocked().list(Viewer::Uid(1000), &svc.engine);
+    let still = svc
+        .router
+        .blocked()
+        .list(Viewer::Uid(1000), &svc.engine, true);
     assert_eq!(still[0].id, id);
 }
 
@@ -2501,7 +2507,7 @@ fn block(svc: &FirewallService, process: cfc_core::Process, sealed_then: bool) -
     let listed = svc
         .router
         .blocked()
-        .list(Viewer::Uid(uid.unwrap()), &svc.engine);
+        .list(Viewer::Uid(uid.unwrap()), &svc.engine, true);
     listed
         .into_iter()
         .find(|e| e.process.as_ref().unwrap().exe == process.exe.to_str().unwrap())
@@ -2707,7 +2713,7 @@ async fn a_blocked_program_is_judged_again_when_it_is_allowed() {
     // One process without a digest: nothing to pin an Allow to.
     let svc = service(true);
     let id = block(&svc, own_program(&dir, None), false);
-    let entry = &svc.router.blocked().list(Viewer::All, &svc.engine)[0];
+    let entry = &svc.router.blocked().list(Viewer::All, &svc.engine, true)[0];
     assert!(entry.cannot_allow_program);
     let status = decide(&svc, OFFICIAL, &id, Allow).await.unwrap_err();
     refused(status, "could not be identified");

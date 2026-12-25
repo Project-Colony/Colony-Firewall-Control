@@ -3422,7 +3422,7 @@ fn refusals_no_rule_decided_are_reported_for_the_blocked_list() {
             list.file(refused);
             reports += 1;
         }
-        let mut seen = list.list(crate::blocked::Viewer::All, &engine);
+        let mut seen = list.list(crate::blocked::Viewer::All, &engine, true);
         (reports, seen.pop())
     };
     let req = restore_session(&mut h, 7);

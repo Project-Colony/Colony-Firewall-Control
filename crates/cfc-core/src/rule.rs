@@ -783,19 +783,20 @@ impl RuleSet {
         }
     }
 
-    /// Whether an inbound Allow names the program `proc` and would let this
-    /// connection in from another address: only the source the rule asks for
-    /// keeps the peer out.
+    /// Whether an inbound Allow among the rules `considered` keeps would let
+    /// this connection to `proc` in from another address: only the source the
+    /// rule asks for keeps the peer out.
     pub fn admits_other_peers(
         &self,
         conn: &crate::Connection,
         proc: &crate::Process,
         now_unix_ms: i64,
+        considered: impl Fn(&Rule) -> bool,
     ) -> bool {
         self.rules
             .iter()
-            .filter(|r| r.enabled && !r.is_expired(now_unix_ms))
-            .filter(|r| r.action == Action::Allow && r.scope.names_program())
+            .filter(|r| r.enabled && !r.is_expired(now_unix_ms) && considered(r))
+            .filter(|r| r.action == Action::Allow)
             .filter(|r| r.scope.direction == Some(crate::Direction::Inbound))
             .any(|r| {
                 let anywhere = RuleScope {
@@ -2862,7 +2863,9 @@ mod inbound_tests {
         let x = process(Some(X), Some(1000));
         let elsewhere = |rules: &[Rule], src: &str, proc: &Process| {
             let rules = rules.to_vec();
-            RuleSet { rules }.admits_other_peers(&inbound(Protocol::Tcp, src, 8000), proc, 0)
+            RuleSet { rules }.admits_other_peers(&inbound(Protocol::Tcp, src, 8000), proc, 0, |r| {
+                r.scope.names_program()
+            })
         };
         let local = program(Allow, X, Some(1000), Some("local"));
         let net = program(Allow, X, Some(1000), Some("10.0.0.0/8"));

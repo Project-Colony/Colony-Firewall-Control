@@ -1389,8 +1389,10 @@ impl Firewall for FirewallService {
         let peer = self
             .authorize(&req, "ListBlockedPrograms", Access::ReadOnly)
             .await?;
+        let (viewer, inbound) = (self.viewer(peer), req.get_ref().inbound);
+        let blocked = self.router.blocked();
         Ok(Response::new(ListBlockedProgramsResponse {
-            programs: self.router.blocked().list(self.viewer(peer), &self.engine),
+            programs: blocked.list(viewer, &self.engine, inbound),
         }))
     }
 

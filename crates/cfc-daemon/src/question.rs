@@ -43,12 +43,13 @@ pub struct ProgramKey {
 
 impl ProgramKey {
     /// The key of what a refused incoming connection reached when only a rule
-    /// about its port could let it in. The same for every user, so a port has
-    /// one entry in the blocked list.
+    /// about its port could let it in. The same for every service, so a port
+    /// has one entry in the blocked list. What belongs to a person keeps its
+    /// uid: nobody else is told about it.
     pub fn of_port(conn: &Connection) -> Self {
         Self {
             direction: Direction::Inbound,
-            uid: None,
+            uid: conn.uid.filter(|uid| is_person(*uid)),
             origin: Origin::Port {
                 protocol: conn.protocol,
                 port: conn.dst_port,
@@ -192,9 +193,9 @@ fn is_known_image(proc: &Process) -> bool {
 /// which of our ports.
 #[derive(Debug, Clone)]
 pub struct Target {
-    ip: IpAddr,
-    port: u16,
-    protocol: Protocol,
+    pub(crate) ip: IpAddr,
+    pub(crate) port: u16,
+    pub(crate) protocol: Protocol,
     host: Option<String>,
     host_verified: bool,
     peer_is_local: bool,

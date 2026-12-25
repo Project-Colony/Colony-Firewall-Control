@@ -321,10 +321,11 @@ impl Gate {
     }
 }
 
-fn by_port(protocol: Protocol, port: u16) -> ProgramKey {
+/// `person`: whose it is, when it is no service.
+fn by_port(person: Option<u32>, protocol: Protocol, port: u16) -> ProgramKey {
     ProgramKey {
         direction: Direction::Inbound,
-        uid: None,
+        uid: person,
         origin: Origin::Port { protocol, port },
     }
 }
@@ -639,7 +640,10 @@ fn a_search_that_takes_too_long_refuses() {
     gate.assert_not_asked();
     assert_eq!(
         gate.reported(),
-        [(by_port(Protocol::Tcp, PORT), BlockedReason::NeverAsked)]
+        [(
+            by_port(Some(1000), Protocol::Tcp, PORT),
+            BlockedReason::NeverAsked
+        )]
     );
     assert_eq!(gate.audited()[0].uid, Some(1000));
 }
@@ -721,7 +725,8 @@ fn every_program_that_holds_the_socket_must_be_allowed() {
         (gate.accepted().len(), gate.reported())
     };
     assert_eq!(judged(vec![allow(SERVER), allow(HELPER)], both()).0, 1);
-    let unasked = vec![(by_port(Protocol::Tcp, PORT), BlockedReason::NeverAsked)];
+    let listed = by_port(Some(1000), Protocol::Tcp, PORT);
+    let unasked = vec![(listed, BlockedReason::NeverAsked)];
     // One is refused by a rule, one is not decided, one cannot be told.
     assert_eq!(
         judged(vec![allow(SERVER), block(HELPER)], both()),
@@ -759,9 +764,13 @@ fn services_and_sockets_without_a_program_are_never_asked_about() {
         gate.receive(1, call(LAN, 1, PORT));
         assert_eq!(gate.dropped(), [1], "{uid} {who:?}");
         gate.assert_not_asked();
+        let person = (uid == 1000).then_some(uid);
         assert_eq!(
             gate.reported(),
-            [(by_port(Protocol::Tcp, PORT), BlockedReason::NeverAsked)]
+            [(
+                by_port(person, Protocol::Tcp, PORT),
+                BlockedReason::NeverAsked
+            )]
         );
         // The rule the list would store.
         let open = port_rule(Action::Allow, PORT);
@@ -824,7 +833,7 @@ fn a_kernel_that_does_not_answer_leaves_the_rules_about_ports() {
     gate.receive(1, call(LAN, 1, PORT));
     assert_eq!(gate.dropped(), [1]);
     gate.assert_not_asked();
-    assert_eq!(gate.reported()[0].0, by_port(Protocol::Tcp, PORT));
+    assert_eq!(gate.reported()[0].0, by_port(None, Protocol::Tcp, PORT));
 
     let rules = vec![
         port_rule(Action::Allow, 22),
@@ -1035,7 +1044,7 @@ fn a_refused_request_for_an_address_is_listed_under_its_port() {
     assert_eq!(seen.process.exe, PathBuf::from("/usr/bin/dnsmasq"));
     assert_eq!(
         gate.reported(),
-        [(by_port(Protocol::Udp, 67), BlockedReason::NeverAsked)]
+        [(by_port(None, Protocol::Udp, 67), BlockedReason::NeverAsked)]
     );
     // Nobody listens: nothing to say.
     let mut gate = Gate::new(vec![], dp_deny());
@@ -1284,14 +1293,27 @@ fn not_now_lasts_until_the_program_is_started_again() {
         // The time is over and the server still runs. A file built again is
         // the same program here.
         gate.worker().quiet.expire_all();
-        serve(&gate, "bb", vec![]);
+        serve(&gate, "bb", vec![server.holder()]);
         gate.receive(3, call(LAN, 3, PORT));
         assert_eq!(gate.dropped(), [1, 2, 3]);
         gate.assert_not_asked();
-        let reasons: Vec<_> = gate.reported().into_iter().map(|r| r.1).collect();
-        assert_eq!(reasons, [BlockedReason::ForNow; 2]);
+        let list = crate::blocked::BlockedPrograms::default();
+        while let Ok(refused) = gate.blocked_rx.try_recv() {
+            assert_eq!(refused.for_test().1, BlockedReason::ForNow);
+            list.file(refused);
+        }
+        let engine = gate.worker().engine.clone();
+        let listed = || {
+            let viewer = crate::blocked::Viewer::Uid(1000);
+            let mut seen = list.list(viewer, &engine, true);
+            assert_eq!(seen.len(), 1, "one entry for one program");
+            seen.remove(0)
+        };
+        assert_eq!(listed().refused, 3);
+        assert!(listed().quiet_until_restart);
 
         drop(server);
+        assert!(!listed().quiet_until_restart, "it will be asked about");
         gate.receive(4, call(LAN, 4, PORT));
         gate.only_prompt();
     }
