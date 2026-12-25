@@ -159,6 +159,17 @@ impl RuleEditor {
         }
     }
 
+    /// The source a save stores. The daemon takes `local` on an Allow only,
+    /// and the form has no field to change it, so a refusal made from such an
+    /// Allow covers every peer.
+    pub fn saved_src_net(&self) -> String {
+        if self.action != proto::Action::Allow && self.carried_scope.src_net == "local" {
+            String::new()
+        } else {
+            self.carried_scope.src_net.clone()
+        }
+    }
+
     pub fn from_existing(rule: &proto::RuleInfo) -> Self {
         let scope = rule.scope.as_ref();
         let protocol = scope
@@ -448,6 +459,7 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
     let scope = proto::RuleScope {
         exe_sha256: ed.saved_digest(&exe),
         exe_path: exe,
+        src_net: ed.saved_src_net(),
         dst_host: ed.dst_host.trim().to_string(),
         dst_net: dst_net.to_string(),
         dst_port: dst_port.map(u32::from).unwrap_or(0),
@@ -779,6 +791,35 @@ pub(crate) mod tests {
         assert_eq!(scope.exe_sha256, orig.exe_sha256);
         assert_eq!(scope.parent_exe, orig.parent_exe);
         assert_eq!(scope.dst_port, 8443, "the intended edit still applies");
+    }
+
+    /// The daemon takes `local` on an Allow only, and the form has no field to
+    /// change it.
+    #[test]
+    fn an_allow_from_local_can_be_turned_into_a_refusal_of_every_peer() {
+        let mut rule = existing_rule();
+        rule.action = proto::Action::Allow as i32;
+        let scope = rule.scope.as_mut().unwrap();
+        scope.direction = proto::Direction::Inbound as i32;
+        scope.has_direction = true;
+        scope.uid = 1000;
+        scope.has_uid = true;
+        scope.src_net = "local".into();
+        let mut ed = RuleEditor::from_existing(&rule);
+        let saved = |ed: &RuleEditor| build_rule_from_editor(ed).unwrap().scope.unwrap();
+        assert_eq!(saved(&ed).src_net, "local");
+        for refusal in [proto::Action::Deny, proto::Action::Reject] {
+            ed.action = refusal;
+            let scope = saved(&ed);
+            assert_eq!(scope.src_net, "");
+            assert!(scope.has_uid && scope.has_direction, "nothing else goes");
+        }
+        // A network is kept, and so is `local` when the user changes back.
+        ed.carried_scope.src_net = "10.0.0.0/8".into();
+        assert_eq!(saved(&ed).src_net, "10.0.0.0/8");
+        ed.carried_scope.src_net = "local".into();
+        ed.action = proto::Action::Allow;
+        assert_eq!(saved(&ed).src_net, "local");
     }
 
     #[test]

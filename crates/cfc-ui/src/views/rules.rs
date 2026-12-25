@@ -585,6 +585,7 @@ fn editor_view<'a>(
     // read the visible fields as the whole rule.
     let kept = proto::RuleScope {
         exe_sha256: ed.saved_digest(&ed.exe),
+        src_net: ed.saved_src_net(),
         ..ed.carried_scope.clone()
     };
     let carried: Element<'_, Message> = if hidden_scope_is_set(&kept) {
