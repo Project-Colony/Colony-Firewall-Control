@@ -450,7 +450,7 @@ impl RuleScope {
 
     /// A legacy hostname rule never definitely matches: no lookup can
     /// establish the name. A scope does not know the action of its rule: what
-    /// a refusal leaves alone is in `Rule::covers`.
+    /// a refusal leaves alone is in [`RuleSet::lookup`].
     pub fn matches(&self, conn: &crate::Connection, proc: &crate::Process) -> bool {
         self.matches_process(proc) && self.dst_host.is_none() && self.matches_known_connection(conn)
     }
@@ -604,20 +604,6 @@ impl Rule {
         Err(problem.into())
     }
 
-    /// The connection half of a match: the scope's, less what a refusal that
-    /// names a program or a uid leaves alone.
-    ///
-    /// Every program that listens gets its own copy of a multicast or
-    /// broadcast packet, and refusing it for one refuses it for all: "block
-    /// X" would stop every `.local` name.
-    fn covers(&self, conn: &crate::Connection) -> bool {
-        let for_others_too = conn.direction == crate::Direction::Inbound
-            && self.action != Action::Allow
-            && self.scope.names_owner()
-            && conn.is_to_many();
-        !for_others_too && self.scope.matches_known_connection(conn)
-    }
-
     /// True when this is an Allow scoped to an executable path alone, and
     /// `proc` reports that path without it being confirmed to name the
     /// running image (see [`crate::Process::exe_confirmed`]).
@@ -730,11 +716,51 @@ impl RuleSet {
     /// past and remembered. The definite winner then answers only if every
     /// way those rules could resolve gives the same action; otherwise the
     /// answer is [`Match::Undecidable`]. See [`Match`].
+    ///
+    /// An inbound packet sent to a multicast or broadcast address goes to
+    /// every program that listens, each with its own copy, and refusing it for
+    /// one refuses it for all: "block X" would stop every `.local` name. So a
+    /// refusal that names a program or a uid does not refuse such a packet. It
+    /// only means that this process is no reason to let it in, and the rules
+    /// that name neither decide.
     pub fn lookup(
         &self,
         conn: &crate::Connection,
         proc: &crate::Process,
         now_unix_ms: i64,
+    ) -> Match<'_> {
+        let answer = self.walk(conn, proc, now_unix_ms, |_| true);
+        if conn.direction != crate::Direction::Inbound || !conn.is_to_many() {
+            return answer;
+        }
+        let for_everyone = self.walk(conn, proc, now_unix_ms, |r| !r.scope.names_owner());
+        let decided_for_everyone = match answer {
+            Match::Rule(r) => r.action != Action::Allow && r.scope.names_owner(),
+            // Knowing the process would change nothing when those rules let
+            // the packet in, nor when no Allow that names a program or a uid
+            // could be about it.
+            Match::Undecidable(..) => {
+                let own_allow = |r: &Rule| r.action == Action::Allow && r.scope.names_owner();
+                matches!(for_everyone, Match::Rule(r) if r.action == Action::Allow)
+                    || self.walk(conn, proc, now_unix_ms, own_allow) == Match::None
+            }
+            Match::None => false,
+        };
+        if decided_for_everyone {
+            for_everyone
+        } else {
+            answer
+        }
+    }
+
+    /// [`Self::lookup`] among the rules `considered` keeps, before what it
+    /// says about packets sent to many.
+    fn walk(
+        &self,
+        conn: &crate::Connection,
+        proc: &crate::Process,
+        now_unix_ms: i64,
+        considered: impl Fn(&Rule) -> bool,
     ) -> Match<'_> {
         // The rule reported when the outcome is open. A legacy hostname rule
         // takes the slot from an identity one: the caller refuses it rather
@@ -750,7 +776,7 @@ impl RuleSet {
         for rule in self
             .rules
             .iter()
-            .filter(|r| r.enabled && !r.is_expired(now_unix_ms))
+            .filter(|r| r.enabled && !r.is_expired(now_unix_ms) && considered(r))
         {
             // Once a generic Allow is held, only a program rule can change
             // the answer: anything else ranks below it and loses by order.
@@ -761,7 +787,7 @@ impl RuleSet {
             // predicates can exclude it before its process half is ever
             // questioned. Without that order an undecidable rule would abstain
             // for flows it can never be about.
-            if !rule.covers(conn) {
+            if !rule.scope.matches_known_connection(conn) {
                 continue;
             }
             let missing_process =
@@ -2726,6 +2752,57 @@ mod inbound_tests {
         assert_eq!(answer(&[allow_x], &ping, &x), NoRule);
     }
 
+    /// The refusal spares the packet for the sake of the other listeners. The
+    /// blocked program must not let it in through an Allow of its own.
+    #[test]
+    fn a_blocked_program_lets_in_nothing_sent_to_everyone() {
+        use Action::{Allow, Deny};
+        let x = process(Some(X), Some(1000));
+        let y = process(Some(Y), Some(1000));
+        let user = |mut rule: Rule| {
+            rule.scope.exe_path = None;
+            rule
+        };
+        let on_mdns = |mut rule: Rule| {
+            rule.scope.protocol = Some(Protocol::Udp);
+            rule.scope.dst_port = Some(5353);
+            rule
+        };
+        let block_x = program(Deny, X, Some(1000), None);
+        let allow_x = program(Allow, X, Some(1000), Some("any"));
+        let allow_user = user(program(Allow, X, Some(1000), Some("local")));
+        let mdns_rule = port(Allow, Protocol::Udp, 5353, Some("local"));
+        let shut = port(Deny, Protocol::Udp, 5353, None);
+        for dst in ["224.0.0.251", "ff02::fb", "255.255.255.255"] {
+            let many = Connection {
+                dst_ip: dst.parse().unwrap(),
+                ..inbound(Protocol::Udp, LAN, 5353)
+            };
+            let judged = |rules: &[&Rule], proc| {
+                let rules: Vec<Rule> = rules.iter().copied().cloned().collect();
+                answer(&rules, &many, proc)
+            };
+            // An Allow for the program, for its user, and one for its user
+            // that says more than the refusal does.
+            assert_eq!(judged(&[&allow_x, &block_x], &x), NoRule);
+            for older in [&allow_user, &on_mdns(allow_user.clone())] {
+                assert_eq!(judged(&[older, &block_x], &x), NoRule);
+                assert_eq!(judged(&[older, &block_x], &y), Answer::Allow);
+            }
+            // The rules that name nobody still answer, either way.
+            let port_rule = [&allow_x, &block_x, &mdns_rule];
+            assert_eq!(judged(&port_rule, &x), Answer::Allow);
+            assert_eq!(judged(&[&allow_x, &block_x, &shut], &x), Closed);
+            // An exception to the refusal is one here too.
+            let exception = on_mdns(allow_x.clone());
+            assert_eq!(judged(&[&exception, &block_x], &x), Answer::Allow);
+            // Not decided before the program is known.
+            let nobody = process(None, None);
+            assert_eq!(judged(&[&allow_x, &block_x], &nobody), Undecidable);
+            assert_eq!(judged(&port_rule, &nobody), Answer::Allow);
+        }
+    }
+
     /// Random numbers for the test below (splitmix64), the same at each run.
     struct Dice(u64);
 
@@ -2841,6 +2918,24 @@ mod inbound_tests {
                 Match::Rule(r) => Some(r.action == Action::Allow),
                 _ => None,
             };
+            // A rule about a program lets a packet sent to everyone in for
+            // that program only if it lets in one sent to this machine alone.
+            if conn.is_to_many() {
+                let alone = Connection {
+                    dst_broadcast: false,
+                    ..conn.clone()
+                };
+                if let Match::Rule(rule) = set.lookup(&conn, &full, 0) {
+                    if rule.action == Action::Allow && rule.scope.names_owner() {
+                        assert!(
+                            matches!(set.lookup(&alone, &full, 0),
+                                Match::Rule(r) if r.action == Action::Allow),
+                            "set {set_number}: {:#?}\n{conn:?}\n{full:?}",
+                            set.rules
+                        );
+                    }
+                }
+            }
             for (known, count) in partial.iter().zip(&mut answered) {
                 if let Some(early) = open(known) {
                     *count += 1;
