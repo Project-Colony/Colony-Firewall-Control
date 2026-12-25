@@ -240,28 +240,41 @@ fn dump(
     let flags = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
     req[6..8].copy_from_slice(&flags.to_ne_bytes());
     req[20..24].copy_from_slice(&states.to_ne_bytes());
+    dump_messages(libc::NETLINK_SOCK_DIAG, &req, seq, &mut |message| {
+        found.push(parse_socket(message, protocol)?);
+        Ok(())
+    })
+}
+
+/// Sends the dump request `req`, numbered `seq`, and gives every message of
+/// the answer to `each`.
+pub(crate) fn dump_messages(
+    netlink: i32,
+    req: &[u8],
+    seq: u32,
+    each: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     // A socket of its own: an abandoned dump leaves messages behind.
-    let socket = DiagSocket::open()?;
-    socket.send(&req)?;
+    let socket = DiagSocket::open_for(netlink)?;
+    socket.send(req)?;
     // The kernel fills at most 32 KiB per message of a dump.
     let mut buf = vec![0u8; 32 * 1024];
     loop {
         let n = match socket.recv(&mut buf) {
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             n => n?,
         };
-        if parse_dump(&buf[..n], seq, protocol, found)? {
+        if parse_dump(&buf[..n], seq, each)? {
             return Ok(());
         }
     }
 }
 
-/// Reads one buffer of a dump into `found`. True at its end.
+/// Gives the messages in one buffer of a dump to `each`. True at its end.
 fn parse_dump(
     mut buf: &[u8],
     seq: u32,
-    protocol: Protocol,
-    found: &mut Vec<LocalSocket>,
+    each: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
     while !buf.is_empty() {
         let len = message_len(buf).ok_or_else(malformed)?;
@@ -277,7 +290,7 @@ fn parse_dump(
                 None => Err(malformed()),
             };
         }
-        found.push(parse_socket(&buf[..len], protocol)?);
+        each(&buf[..len])?;
         buf = buf.get((len + 3) & !3..).unwrap_or_default();
     }
     Ok(false)
@@ -1067,8 +1080,12 @@ mod tests {
     #[test]
     fn a_dump_ends_on_its_own_result() {
         let read = |buf: &[u8]| {
-            let mut found = Vec::new();
-            parse_dump(buf, 7, Protocol::Udp, &mut found).map(|done| (done, found.len()))
+            let mut found = 0;
+            parse_dump(buf, 7, &mut |_| {
+                found += 1;
+                Ok(())
+            })
+            .map(|done| (done, found))
         };
         let done = libc::NLMSG_DONE as u16;
         let two = [message(7, 5, 9), message(1, 6, 10)].concat();
@@ -1079,9 +1096,10 @@ mod tests {
         let missing = read(&result(done, -libc::ENOENT)).unwrap_err();
         assert_eq!(missing.raw_os_error(), Some(libc::ENOENT));
         assert!(read(&two[..two.len() - 1]).is_err(), "cut short");
-        let mut found = Vec::new();
-        let other = parse_dump(&all, 8, Protocol::Udp, &mut found);
+        let other = parse_dump(&all, 8, &mut |_| Ok(()));
         assert!(other.is_err(), "the answer to another request");
+        let refused = parse_dump(&two, 7, &mut |_| Err(malformed()));
+        assert!(refused.is_err(), "a message nobody could read");
     }
 
     #[test]

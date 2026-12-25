@@ -5,9 +5,12 @@
 //! Nothing calls this yet. The inbound packet worker will ask [`peer`] for
 //! rules about the local network and for the label on a question, the writer
 //! of the kernel rules will ask [`networks`], and switching inbound
-//! filtering on will ask [`tunnel_of`] for each open session.
+//! filtering on will ask [`tunnels`] and, for each open session,
+//! [`tunnel_of`].
 
-use crate::sock_diag::{attribute, first_message, malformed, DiagSocket};
+use crate::sock_diag::{
+    attribute, dump_messages, first_message, listeners, malformed, DiagSocket, LocalSocket,
+};
 use cfc_core::Protocol;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use nix::ifaddrs::InterfaceAddress;
@@ -17,10 +20,18 @@ use parking_lot::Mutex;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::warn;
+
+/// The UDP ports of the VPNs that can carry traffic without an interface that
+/// looks like a tunnel: IPsec in the kernel's policies, and OpenVPN on a tap
+/// that is the port of a bridge.
+const VPN_PORTS: [(u16, &str); 3] = [(500, "IPsec"), (4500, "IPsec"), (1194, "OpenVPN")];
+
+/// The first uid of a person. Below it a service, which may be a VPN.
+const FIRST_PERSON: u32 = 1000;
 
 /// How long the list of interfaces is kept. Read on the packet path.
 const CACHE_TTL: Duration = Duration::from_secs(1);
@@ -53,21 +64,42 @@ pub fn networks() -> Vec<IpNet> {
     networks_of(&interfaces())
 }
 
+/// Every tunnel of this computer, whether or not a session is open through
+/// it: the interfaces [`tunnel_of`] would name, and "IPsec" or "OpenVPN" for
+/// a service that listens on their ports. A server whose only way in is a
+/// VPN has nobody connected at the moment somebody looks.
+///
+/// An error is not "no tunnel".
+pub fn tunnels() -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for interface in read_interfaces()? {
+        match interface.is_tunnel() {
+            Ok(true) => found.push(interface.name),
+            Ok(false) => {}
+            // Containers come and go: removed since it was listed.
+            Err(_) if !interface.dir().exists() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    found.extend(vpn_services(&listeners()?));
+    Ok(found)
+}
+
 /// The tunnel that carries the session between `local`, an address of this
-/// computer, and `remote`: a WireGuard, OpenVPN or other point-to-point or
-/// tap interface that holds the local address or that the answers leave by.
-/// The local address alone misses a session to the office address of a
-/// server that is reached through its WireGuard.
+/// computer, and `remote`: a WireGuard, OpenVPN, IPsec or other tunnel
+/// interface that holds the local address or that the answers leave by. The
+/// local address alone misses a session to the office address of a server
+/// that is reached through its WireGuard.
 ///
 /// An error when that cannot be established, such as `ENETUNREACH` for a
 /// session whose route is gone.
 pub fn tunnel_of(local: IpAddr, remote: IpAddr) -> io::Result<Option<String>> {
     let (local, remote) = (local.to_canonical(), remote.to_canonical());
-    let sys = Path::new(SYS_NET);
-    for interface in read_interfaces()? {
+    let interfaces = read_interfaces()?;
+    for interface in &interfaces {
         let holds_it = interface.addresses.iter().any(|a| a.addr() == local);
-        if holds_it && is_tunnel(&sys.join(&interface.name))? {
-            return Ok(Some(interface.name));
+        if holds_it && interface.is_tunnel()? {
+            return Ok(Some(interface.name.clone()));
         }
     }
     // A link-local peer is on the interface that holds the local address,
@@ -75,10 +107,29 @@ pub fn tunnel_of(local: IpAddr, remote: IpAddr) -> io::Result<Option<String>> {
     if is_link_local(remote) {
         return Ok(None);
     }
-    let back = if_indextoname(route(local, remote)?)?
-        .to_string_lossy()
-        .into_owned();
-    Ok(is_tunnel(&sys.join(&back))?.then_some(back))
+    let index = route(local, remote)?;
+    let name = if_indextoname(index)?.to_string_lossy().into_owned();
+    let is_tunnel = is_tunnel(&Path::new(SYS_NET).join(&name), || has_default_route(index))?;
+    Ok(is_tunnel.then_some(name))
+}
+
+/// The VPNs among `sockets`, each once. Only a service counts: any user can
+/// open port 4500.
+fn vpn_services(sockets: &[LocalSocket]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for (port, name) in VPN_PORTS {
+        let listens = sockets.iter().any(|s| {
+            s.protocol == Protocol::Udp
+                && s.is_open()
+                && s.info.uid < FIRST_PERSON
+                && s.local.1 == port
+                && !s.local.0.to_canonical().is_loopback()
+        });
+        if listens && !found.iter().any(|f| f == name) {
+            found.push(name.into());
+        }
+    }
+    found
 }
 
 /// One interface and what counts as local on it.
@@ -88,11 +139,20 @@ struct Interface {
     name: String,
     /// Its addresses, each with its prefix length.
     addresses: Vec<IpNet>,
-    /// Point-to-point, tun or tap: nothing behind it is local.
+    /// Anything but a card, or what stands for one: nothing behind it is
+    /// local.
     is_virtual: bool,
 }
 
 impl Interface {
+    fn dir(&self) -> PathBuf {
+        Path::new(SYS_NET).join(&self.name)
+    }
+
+    fn is_tunnel(&self) -> io::Result<bool> {
+        is_tunnel(&self.dir(), || has_default_route(self.index))
+    }
+
     /// The subnets that count as local: private ones, and global IPv6 ones
     /// where a private address shows that this is a home or office network
     /// and not the port of a server on the internet.
@@ -249,26 +309,106 @@ fn subnet(entry: &InterfaceAddress) -> Option<IpNet> {
     IpNet::with_netmask(ip(&entry.address)?, ip(&entry.netmask)?).ok()
 }
 
-/// Whether the interface `dir` describes is a tunnel. The tap of a virtual
-/// machine is the port of a bridge, not a tunnel.
-fn is_tunnel(dir: &Path) -> io::Result<bool> {
-    Ok(is_virtual(dir)? && fs::symlink_metadata(dir.join("master")).is_err())
+/// Whether the interface `dir` describes is a tunnel: point-to-point, a tap,
+/// or without a link layer.
+///
+/// The tap of a virtual machine is the port of a bridge and does not count.
+/// `master` alone would not tell: a WireGuard interface has one in a VRF.
+/// Nor does the provider's own link count, PPPoE or mobile broadband, when a
+/// default route leaves by it. Only those two kinds: a WireGuard interface
+/// can carry the default route too, and stays a tunnel.
+fn is_tunnel(dir: &Path, has_default_route: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
+    let looks_like_one = is_point_to_point(dir)? || link_type(dir)? == libc::ARPHRD_NONE;
+    if !looks_like_one || dir.join("brport").try_exists()? {
+        return Ok(false);
+    }
+    let kind = fs::read_to_string(dir.join("uevent"))?;
+    let is_provider = kind
+        .lines()
+        .any(|line| matches!(line, "DEVTYPE=ppp" | "DEVTYPE=wwan"));
+    Ok(!(is_provider && has_default_route()?))
+}
+
+/// Whether the peers behind the interface `dir` describes are out of reach of
+/// "local network". Only an Ethernet link says otherwise, which Wi-Fi,
+/// bridges and virtual Ethernet pairs are to the kernel. A list of tunnel
+/// types would miss some: IPsec interfaces, and GRE or VTI without a fixed
+/// remote address, are not even point-to-point.
+fn is_virtual(dir: &Path) -> io::Result<bool> {
+    Ok(is_point_to_point(dir)? || link_type(dir)? != libc::ARPHRD_ETHER)
 }
 
 /// Whether the interface `dir` describes is point-to-point (WireGuard, tun,
 /// ppp) or a tap, which only its `tun_flags` tells from a network card.
-fn is_virtual(dir: &Path) -> io::Result<bool> {
+fn is_point_to_point(dir: &Path) -> io::Result<bool> {
     let flags = fs::read_to_string(dir.join("flags"))?;
     let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(flags & libc::IFF_POINTOPOINT as u32 != 0 || dir.join("tun_flags").try_exists()?)
 }
 
+/// The `ARPHRD_*` number of the interface `dir` describes.
+fn link_type(dir: &Path) -> io::Result<u16> {
+    fs::read_to_string(dir.join("type"))?
+        .trim()
+        .parse()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// The length of struct nlmsghdr and of struct rtmsg.
+const NLMSG_HDR_LEN: usize = 16;
+const RTMSG_LEN: usize = 12;
+
+/// Whether a default route of the main table leaves by the interface `index`.
+/// Other tables do not count: a VPN client sets one up there.
+fn has_default_route(index: u32) -> io::Result<bool> {
+    let seq = 1u32;
+    // The family stays 0: both.
+    let mut req = [0u8; NLMSG_HDR_LEN + RTMSG_LEN];
+    let len = req.len() as u32;
+    let flags = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
+    req[0..4].copy_from_slice(&len.to_ne_bytes());
+    req[4..6].copy_from_slice(&libc::RTM_GETROUTE.to_ne_bytes());
+    req[6..8].copy_from_slice(&flags.to_ne_bytes());
+    req[8..12].copy_from_slice(&seq.to_ne_bytes());
+    let mut found = false;
+    dump_messages(libc::NETLINK_ROUTE, &req, seq, &mut |message| {
+        let route = first_message(message, libc::RTM_NEWROUTE)?;
+        found |= default_route_leaves_by(route, index).ok_or_else(malformed)?;
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Whether `route`, a struct rtmsg and its attributes, is a default route of
+/// the main table that leaves by the interface `index`. `None` when it is cut
+/// short.
+fn default_route_leaves_by(route: &[u8], index: u32) -> Option<bool> {
+    let attrs = route.get(RTMSG_LEN..)?;
+    // dst_len, table and type.
+    if (route[1], route[4], route[7]) != (0, libc::RT_TABLE_MAIN, libc::RTN_UNICAST) {
+        return Some(false);
+    }
+    let index = index.to_ne_bytes();
+    if attribute(attrs, libc::RTA_OIF).is_some_and(|oif| oif == index) {
+        return Some(true);
+    }
+    // One struct rtnexthop for each of several lines: length, flags, hops
+    // and the interface at 4.
+    let mut hops = attribute(attrs, libc::RTA_MULTIPATH).unwrap_or_default();
+    while !hops.is_empty() {
+        let len = u16::from_ne_bytes(hops.get(..2)?.try_into().ok()?) as usize;
+        if hops.get(4..8)? == index {
+            return Some(true);
+        }
+        hops = hops.get((len.max(8) + 3) & !3..).unwrap_or_default();
+    }
+    Some(false)
+}
+
 /// The interface a packet from `from`, an address of this computer, to `to`
 /// leaves by. Follows policy routing, as the answers of a session do.
 fn route(from: IpAddr, to: IpAddr) -> io::Result<u32> {
-    const NLMSG_HDR_LEN: usize = 16;
-    const RTMSG_LEN: usize = 12;
     let (family, bits) = match (from, to) {
         (IpAddr::V4(_), IpAddr::V4(_)) => (libc::AF_INET as u8, 32),
         (IpAddr::V6(_), IpAddr::V6(_)) => (libc::AF_INET6 as u8, 128),
@@ -474,28 +614,171 @@ mod tests {
         assert_eq!(networks_of(&all), expected);
     }
 
-    #[test]
-    fn a_tunnel_is_point_to_point_or_a_tap_without_a_bridge() {
-        let sys = tempfile::tempdir().unwrap();
-        let make = |name: &str, flags: &str, files: &[&str]| {
-            let dir = sys.path().join(name);
-            fs::create_dir(&dir).unwrap();
-            fs::write(dir.join("flags"), format!("{flags}\n")).unwrap();
-            for file in files {
-                fs::write(dir.join(file), "").unwrap();
-            }
-            (is_virtual(&dir).unwrap(), is_tunnel(&dir).unwrap())
+    /// An interface as /sys describes it: whether its peers are never local,
+    /// and whether it is a tunnel without and with a default route.
+    fn kinds(flags: &str, link: &str, devtype: &str, files: &[&str]) -> (bool, [bool; 2]) {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        fs::write(dir.join("flags"), format!("{flags}\n")).unwrap();
+        fs::write(dir.join("type"), format!("{link}\n")).unwrap();
+        let uevent = match devtype {
+            "" => "INTERFACE=x0\nIFINDEX=7\n".to_string(),
+            kind => format!("DEVTYPE={kind}\nINTERFACE=x0\nIFINDEX=7\n"),
         };
-        assert_eq!(make("enp1s0", "0x1003", &[]), (false, false));
-        assert_eq!(make("wg0", "0x91", &[]), (true, true));
-        assert_eq!(make("tun0", "0x1091", &["tun_flags"]), (true, true));
-        assert_eq!(make("tap0", "0x1003", &["tun_flags"]), (true, true));
-        let port = make("vnet0", "0x1103", &["tun_flags", "master"]);
-        assert_eq!(port, (true, false));
-        assert_eq!(make("eth1", "0x1103", &["master"]), (false, false));
-        fs::write(sys.path().join("wg0/flags"), "?").unwrap();
-        assert!(is_tunnel(&sys.path().join("wg0")).is_err());
-        assert!(is_tunnel(&sys.path().join("gone")).is_err());
+        fs::write(dir.join("uevent"), uevent).unwrap();
+        for file in files {
+            fs::write(dir.join(file), "").unwrap();
+        }
+        let tunnel = [false, true].map(|default| is_tunnel(dir, || Ok(default)).unwrap());
+        (is_virtual(dir).unwrap(), tunnel)
+    }
+
+    /// The flags and types are those a kernel 7.3 gave.
+    #[test]
+    fn a_tunnel_is_told_from_a_card_and_from_the_providers_link() {
+        const TUNNEL: (bool, [bool; 2]) = (true, [true, true]);
+        const CARD: (bool, [bool; 2]) = (false, [false, false]);
+        assert_eq!(kinds("0x1003", "1", "", &[]), CARD);
+        assert_eq!(kinds("0x1003", "1", "wlan", &[]), CARD);
+        assert_eq!(kinds("0x1103", "1", "", &["master", "brport"]), CARD);
+
+        assert_eq!(kinds("0x91", "65534", "wireguard", &[]), TUNNEL);
+        assert_eq!(kinds("0x1091", "65534", "", &["tun_flags"]), TUNNEL);
+        assert_eq!(kinds("0x1003", "1", "", &["tun_flags"]), TUNNEL);
+        // In a VRF, WireGuard has a master and is no port of a bridge.
+        let in_vrf = kinds("0x91", "65534", "wireguard", &["master"]);
+        assert_eq!(in_vrf, TUNNEL);
+        // IPsec: neither point-to-point nor a tap.
+        assert_eq!(kinds("0x81", "65534", "", &[]), TUNNEL);
+        // The tap of a virtual machine.
+        let port = kinds("0x1103", "1", "", &["tun_flags", "master", "brport"]);
+        assert_eq!(port, (true, [false, false]));
+
+        // PPPoE and mobile broadband, unless they are a VPN of their own.
+        let provider = (true, [true, false]);
+        assert_eq!(kinds("0x10d1", "512", "ppp", &[]), provider);
+        assert_eq!(kinds("0x10d1", "65534", "wwan", &[]), provider);
+
+        // GRE without a fixed remote address, and the loopback.
+        assert_eq!(kinds("0x81", "778", "gre", &[]), (true, [false, false]));
+        assert_eq!(kinds("0x9", "772", "", &[]), (true, [false, false]));
+    }
+
+    #[test]
+    fn an_interface_that_cannot_be_read_is_not_taken_for_a_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let both = || {
+            (
+                is_virtual(dir).is_err(),
+                is_tunnel(dir, || Ok(false)).is_err(),
+            )
+        };
+        assert_eq!(both(), (true, true), "no such interface");
+        fs::write(dir.join("flags"), "0x1003").unwrap();
+        assert_eq!(both(), (true, true), "no type");
+        fs::write(dir.join("type"), "one").unwrap();
+        assert_eq!(both(), (true, true));
+        fs::write(dir.join("type"), "1").unwrap();
+        fs::write(dir.join("flags"), "?").unwrap();
+        assert_eq!(both(), (true, true));
+
+        fs::write(dir.join("flags"), "0x10d1").unwrap();
+        fs::write(dir.join("uevent"), "DEVTYPE=ppp\n").unwrap();
+        let unknown = is_tunnel(dir, || Err(io::ErrorKind::TimedOut.into()));
+        assert!(unknown.is_err(), "the routes could not be read");
+    }
+
+    #[test]
+    fn a_vpn_without_an_interface_is_known_by_the_port_it_listens_on() {
+        let socket = |uid, local: &str, state| {
+            let local: std::net::SocketAddr = local.parse().unwrap();
+            LocalSocket {
+                protocol: Protocol::Udp,
+                local: (local.ip(), local.port()),
+                remote: (Ipv4Addr::UNSPECIFIED.into(), 0),
+                v6only: false,
+                info: crate::sock_diag::SockInfo {
+                    inode: 1,
+                    cookie: Some(1),
+                    uid,
+                    state,
+                    device: 0,
+                    cgroup: None,
+                },
+            }
+        };
+        const OPEN: u8 = 7;
+        let ike = [
+            socket(0, "0.0.0.0:500", OPEN),
+            socket(0, "0.0.0.0:4500", OPEN),
+            socket(0, "[::]:4500", OPEN),
+        ];
+        assert_eq!(vpn_services(&ike), ["IPsec"]);
+        let openvpn = socket(976, "192.0.2.1:1194", OPEN);
+        assert_eq!(vpn_services(&[openvpn, ike[1]]), ["IPsec", "OpenVPN"]);
+        let mut tcp = ike[0];
+        tcp.protocol = Protocol::Tcp;
+        let others = [
+            tcp,
+            socket(1000, "0.0.0.0:4500", OPEN),
+            socket(0, "127.0.0.1:500", OPEN),
+            socket(0, "[::1]:500", OPEN),
+            socket(0, "[::ffff:127.0.0.1]:500", OPEN),
+            socket(0, "0.0.0.0:51820", OPEN),
+            // A client, connected to its server.
+            socket(0, "192.0.2.1:4500", 1),
+        ];
+        assert_eq!(vpn_services(&others), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_default_route_of_the_main_table_is_found_on_each_of_its_lines() {
+        let attr = |kind: u16, value: &[u8]| {
+            let mut attr = (4 + value.len() as u16).to_ne_bytes().to_vec();
+            attr.extend(kind.to_ne_bytes());
+            attr.extend(value);
+            attr
+        };
+        let route = |dst_len: u8, table: u8, kind: u8, attrs: &[u8]| {
+            let head = [2, dst_len, 0, 0, table, 3, 0, kind, 0, 0, 0, 0];
+            [&head[..], attrs].concat()
+        };
+        let by_7 = attr(libc::RTA_OIF, &7u32.to_ne_bytes());
+        let main = libc::RT_TABLE_MAIN;
+        let leaves = |route: &[u8]| default_route_leaves_by(route, 7);
+        assert_eq!(leaves(&route(0, main, 1, &by_7)), Some(true));
+        assert_eq!(leaves(&route(1, main, 1, &by_7)), Some(false), "0.0.0.0/1");
+        assert_eq!(leaves(&route(0, 200, 1, &by_7)), Some(false));
+        let unreachable = route(0, main, libc::RTN_UNREACHABLE, &by_7);
+        assert_eq!(leaves(&unreachable), Some(false));
+        assert_eq!(leaves(&route(0, main, 1, &[])), Some(false));
+        let by_8 = attr(libc::RTA_OIF, &8u32.to_ne_bytes());
+        assert_eq!(leaves(&route(0, main, 1, &by_8)), Some(false));
+
+        // Two lines, each with its gateway.
+        let hop = |index: u32| {
+            let gateway = attr(libc::RTA_GATEWAY, &[192, 0, 2, 1]);
+            let mut hop = (8 + gateway.len() as u16).to_ne_bytes().to_vec();
+            hop.extend([0, 0]);
+            hop.extend(index.to_ne_bytes());
+            hop.extend(gateway);
+            hop
+        };
+        let lines = |a, b| {
+            route(
+                0,
+                main,
+                1,
+                &attr(libc::RTA_MULTIPATH, &[hop(a), hop(b)].concat()),
+            )
+        };
+        assert_eq!(leaves(&lines(3, 7)), Some(true));
+        assert_eq!(leaves(&lines(7, 3)), Some(true));
+        assert_eq!(leaves(&lines(3, 4)), Some(false));
+        let cut = attr(libc::RTA_MULTIPATH, &hop(3)[..6]);
+        assert_eq!(leaves(&route(0, main, 1, &cut)), None);
+        assert_eq!(leaves(&[0; 5]), None);
     }
 
     #[test]
@@ -511,6 +794,12 @@ mod tests {
         // As the socket of a dual-stack server names its peer.
         let mapped = Ipv4Addr::LOCALHOST.to_ipv6_mapped().into();
         assert_eq!(tunnel_of(mapped, mapped).unwrap(), None);
+        // Nothing leaves this computer by it.
+        assert!(!has_default_route(lo.index).unwrap());
+        match tunnels() {
+            Ok(tunnels) => assert!(!tunnels.contains(&"lo".to_string())),
+            Err(e) => eprintln!("skipped: sock_diag unavailable here ({e})"),
+        }
     }
 
     #[test]
@@ -552,6 +841,16 @@ mod tests {
         run_ip("addr add 192.168.78.1/24 dev cfc0 label cfc0:1");
         run_ip("route add 172.30.0.0/24 dev cfc1");
         let index = |name: &str| if_nametoindex(name).unwrap();
+        assert!(!has_default_route(index("cfc0")).unwrap());
+        run_ip("route add default via 192.168.77.2 dev cfc0 table 200");
+        assert!(!has_default_route(index("cfc0")).unwrap(), "another table");
+        run_ip("route add default nexthop via 192.168.77.2 nexthop via 10.9.0.2");
+        assert!(has_default_route(index("cfc0")).unwrap());
+        assert!(has_default_route(index("cfc1")).unwrap());
+        run_ip("route del default");
+        run_ip("-6 route add default dev cfc1");
+        assert!(has_default_route(index("cfc1")).unwrap());
+        assert_eq!(tunnels().unwrap(), Vec::<String>::new());
         let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
         let back = |to| route(ip("192.168.77.1"), ip(to)).unwrap();
         assert_eq!(back("192.168.77.2"), index("cfc0"));
@@ -568,12 +867,13 @@ mod tests {
         assert_eq!(from(&all, cfc0.index, "10.9.0.9"), Peer::Outside);
     }
 
-    /// Loads the WireGuard, tun and bridge modules, so in a VM, as root:
-    /// `unshare -nm sh -c 'mount -t sysfs sys /sys && <test binary>
+    /// Loads the WireGuard, tun, bridge, VRF and xfrm modules, so in a VM, as
+    /// root: `unshare -nm sh -c 'mount -t sysfs sys /sys && <test binary>
     /// --ignored a_session_through_wireguard'`
     #[test]
     #[ignore = "needs root and kernel modules: run it in a VM"]
     fn a_session_through_wireguard_to_another_address_is_in_the_tunnel() {
+        let has = |name: &str| tunnels().unwrap().iter().any(|t| t == name);
         for (name, kind, address) in [
             ("cfcoffice", "dummy", "192.168.77.1/24"),
             ("cfcwg", "wireguard", "10.9.0.1/24"),
@@ -590,11 +890,26 @@ mod tests {
         assert_eq!(tunnel("192.168.77.1", "172.30.0.5"), wg);
         assert_eq!(tunnel("192.168.77.1", "192.168.77.2"), None);
 
+        assert!(has("cfcwg") && !has("cfcoffice"));
+        run_ip("link add cfcvrf type vrf table 77");
+        run_ip("link set cfcwg master cfcvrf");
+        assert!(has("cfcwg"), "in a VRF");
+
         run_ip("tuntap add dev cfctap mode tap");
-        let tap = Path::new(SYS_NET).join("cfctap");
-        assert!(is_tunnel(&tap).unwrap());
+        assert!(has("cfctap"));
         run_ip("link add virbr9 type bridge");
         run_ip("link set cfctap master virbr9");
-        assert!(!is_tunnel(&tap).unwrap(), "the port of a virtual machine");
+        assert!(!has("cfctap"), "the port of a virtual machine");
+
+        run_ip("link add cfcxfrm type xfrm dev cfcoffice if_id 9");
+        run_ip("addr add 10.10.0.1/24 dev cfcxfrm");
+        run_ip("link set cfcxfrm up");
+        assert!(has("cfcxfrm"));
+        let all = read_interfaces().unwrap();
+        let xfrm = if_nametoindex("cfcxfrm").unwrap();
+        assert_eq!(from(&all, xfrm, "10.10.0.9"), Peer::Outside);
+        assert_eq!(from(&all, xfrm, "fe80::9"), Peer::Outside);
+        let behind: IpNet = "10.10.0.0/24".parse().unwrap();
+        assert!(!networks_of(&all).contains(&behind));
     }
 }
