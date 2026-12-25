@@ -531,9 +531,16 @@ program just built, copied or updated was asked about as an unidentified
 process, and its retransmit a second later was asked about again as an
 identified one, or let through by a rule after a "block for now". A flow waits
 once: if the image changed meanwhile, or the process ended or runs another
-image, the prompt shows the program as it was first seen, and its other
-connections join that prompt without waiting. Held packets count against the
-caps on parked packets, and a retransmit replaces the copy held.
+image, the prompt shows the program as it was first seen. Its other
+connections join that prompt without waiting while the file is still
+unsettled. One that gets a digest after that belongs to an identified program
+and is asked about separately, also after a "block for now" on the first
+prompt.
+
+Held packets count against the caps on parked packets, and one program has at
+most 64 connections held. A further one is dropped and recorded nowhere, and
+is judged when the program retries. A retransmit replaces the oldest copy held
+and takes over its deadline.
 
 This remains a read-time snapshot: an exec after the final check can change
 the process before the queued packet receives its verdict.

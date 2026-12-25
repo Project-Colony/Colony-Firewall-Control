@@ -1106,15 +1106,20 @@ impl<Q: PacketQueue> Worker<Q> {
         )
     }
 
+    /// The packet leaves through lo, whatever its addresses.
+    fn is_loopback(&self, msg: &Q::Msg) -> bool {
+        msg.hook() == NF_INET_LOCAL_OUT
+            && self.loopback_ifindex != 0
+            && msg.outdev() == self.loopback_ifindex
+    }
+
     fn handle_message(&mut self, msg: Q::Msg) -> anyhow::Result<()> {
         let meta = PacketMeta {
             uid: msg.uid(),
             uid_reported: self.uid_reported,
             gid: msg.gid(),
             direction: direction_for_hook(msg.hook()),
-            loopback: msg.hook() == NF_INET_LOCAL_OUT
-                && self.loopback_ifindex != 0
-                && msg.outdev() == self.loopback_ifindex,
+            loopback: self.is_loopback(&msg),
         };
         let deps = PipelineDeps {
             engine: &self.engine,
@@ -1148,7 +1153,7 @@ impl<Q: PacketQueue> Worker<Q> {
             } => {
                 if let Some((owner, unsettled)) = unsettled {
                     let flow = FlowKey::for_flow(&connection, &process);
-                    if self.can_hold(&flow.program) {
+                    if self.can_hold(&flow.program, &connection) {
                         let packet = ParkedPacket {
                             message: msg,
                             connection,
@@ -1166,8 +1171,11 @@ impl<Q: PacketQueue> Worker<Q> {
     /// Whether to wait for the program's digest before asking about it. Not
     /// when it is being asked about without one already: its file keeps
     /// changing, and waiting has not helped.
-    fn can_hold(&self, program: &ProgramKey) -> bool {
-        !self.pending_programs.contains_key(program) && self.has_packet_room(program.uid)
+    fn can_hold(&self, program: &ProgramKey, connection: &Connection) -> bool {
+        let tuple = socket_tuple(connection);
+        let waits = |held: &SettlingPacket<Q::Msg>| socket_tuple(&held.packet.connection) == tuple;
+        !self.pending_programs.contains_key(program)
+            && (self.has_packet_room(program.uid) || self.settling.iter().any(waits))
     }
 
     /// Keeps a packet until the changed file of its program has settled.
@@ -1178,6 +1186,10 @@ impl<Q: PacketQueue> Worker<Q> {
     /// lasting Allow could be stored, and the retransmit a second later came
     /// from what looked like another program. That one was asked about again
     /// in spite of a "block for now", or let through by the rule.
+    ///
+    /// One program may have as many connections wait here as behind a prompt.
+    /// A further one, like a replaced copy, is dropped without a record: it
+    /// comes back when the program retries, and is judged then.
     fn hold(
         &mut self,
         packet: ParkedPacket<Q::Msg>,
@@ -1185,20 +1197,33 @@ impl<Q: PacketQueue> Worker<Q> {
         unsettled: process_resolve::Unsettled,
     ) -> anyhow::Result<()> {
         let tuple = socket_tuple(&packet.connection);
-        let is_same =
-            |held: &SettlingPacket<Q::Msg>| socket_tuple(&held.packet.connection) == tuple;
-        let copies = self.settling.iter().filter(|held| is_same(held)).count();
+        let mut connections = HashSet::new();
+        let mut copies = Vec::new();
+        for (n, held) in self.settling.iter().enumerate() {
+            let other = socket_tuple(&held.packet.connection);
+            if other == tuple {
+                copies.push(n);
+            }
+            if held.packet.flow.program == packet.flow.program {
+                connections.insert(other);
+            }
+        }
+        if copies.is_empty() && connections.len() >= MAX_CONNECTIONS_PER_PROMPT {
+            return self.drop_unrecorded(packet.message);
+        }
+        let room = copies.len() < packets_per_connection(packet.connection.protocol)
+            && self.has_packet_room(packet.flow.program.uid);
         // A retransmit takes the place of the oldest copy, as it does behind
-        // a prompt.
-        let replaced = (copies >= packets_per_connection(packet.connection.protocol))
-            .then(|| self.settling.iter().position(is_same))
-            .flatten()
-            .map(|oldest| self.settling.remove(oldest));
+        // a prompt, and its deadline: a file that keeps changing must not put
+        // the question off for ever.
+        let oldest = copies.first().filter(|_| !room);
+        let replaced = oldest.map(|&oldest| self.settling.remove(oldest));
+        let due = Instant::now() + unsettled.left + SETTLE_MARGIN;
         self.settling.push(SettlingPacket {
             packet,
             owner,
             unsettled,
-            due: Instant::now() + unsettled.left + SETTLE_MARGIN,
+            due: replaced.as_ref().map_or(due, |old| old.due.min(due)),
         });
         match replaced {
             Some(old) => self.drop_unrecorded(old.packet.message),
@@ -1244,15 +1269,17 @@ impl<Q: PacketQueue> Worker<Q> {
         Ok(())
     }
 
-    /// Asks about a packet that has waited, or lets it through while paused,
-    /// as `handle_packet` does with a new connection.
+    /// Asks about a packet that has waited, or lets it through where
+    /// `handle_packet` lets a new connection through: while paused, and to
+    /// this machine, unless a rule may be about it.
     fn ask_or_pass(
         &mut self,
         packet: ParkedPacket<Q::Msg>,
         fallback: Verdict,
         undecided: Option<uuid::Uuid>,
     ) -> anyhow::Result<()> {
-        if self.stats.is_paused() && undecided.is_none() {
+        let passes = self.stats.is_paused() || self.is_loopback(&packet.message);
+        if passes && undecided.is_none() {
             self.release(packet, Verdict::default_allow(), None)
         } else {
             self.park(packet, fallback, undecided)

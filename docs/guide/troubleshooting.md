@@ -806,7 +806,8 @@ user's session is refused with "this prompt was not delivered to you".
 One consequence worth knowing on a desktop: prompts for root-owned
 processes are only delivered to a root subscriber. With none connected,
 they resolve immediately with `no_ui_action` rather than waiting out the
-timeout. If you want to answer those interactively, run `sudo cfc
+timeout, or 2 seconds after the last change of the program's file if that is
+later. If you want to answer those interactively, run `sudo cfc
 prompts`. See [hardening](hardening.md) for the full delivery table.
 
 ## Reject behaves like Deny
