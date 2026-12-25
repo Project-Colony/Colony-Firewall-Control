@@ -9,7 +9,7 @@
 use super::*;
 use crate::prompts::{compute_binding, Claim, PromptBinding};
 use crate::question::{Origin, PromptOutcome};
-use cfc_core::{Action, Process, Rule, Verdict, VerdictSource};
+use cfc_core::{Action, Direction, Process, Rule, Verdict, VerdictSource};
 use cfc_proto::v1::{
     DecideBlockedProgramRequest, DecideBlockedProgramResponse, InboundFrom, RuleScope,
 };
@@ -91,6 +91,29 @@ fn refuse_inbound_from(from: i32) -> Result<(), Status> {
     Err(Status::invalid_argument(
         "inbound_from is only for an incoming connection, and this one is outgoing",
     ))
+}
+
+/// Refuses everything that waits behind a prompt about an incoming
+/// connection, whatever the answer was. The rules built here are about
+/// outgoing ones: an Allow would let the program out and nobody in.
+fn refuse_incoming(mut claim: Claim, answer: Verdict, quiet: bool) -> VerdictResponse {
+    let allow = answer.action == Action::Allow;
+    let verdict = if allow {
+        Verdict::from_policy(Action::Deny)
+    } else {
+        answer
+    };
+    claim.send(PromptOutcome::RefuseAll { verdict, quiet });
+    let what = if allow {
+        "nothing was allowed"
+    } else {
+        "the connection was refused, but no rule was stored"
+    };
+    VerdictResponse {
+        accepted: true,
+        persist_error: format!("{what}: answers about incoming connections are not supported yet"),
+        ..Default::default()
+    }
 }
 
 /// What an Allow for a blocked program must carry. The path is judged again,
@@ -185,6 +208,10 @@ impl FirewallService {
         // session (`nfqueue::prompt_session_seed`), which makes a stale card
         // naming a live id unlikely, not impossible. A verdict that reached
         // nothing should leave nothing behind.
+        let incoming = self
+            .router
+            .program_of(&req.prompt_id)
+            .is_some_and(|program| program.direction == Direction::Inbound);
         let claim = self.router.claim(&req.prompt_id);
         let accepted = claim.is_some();
         if let Some(id) = numeric_id {
@@ -210,6 +237,9 @@ impl FirewallService {
             }
             return Ok(VerdictResponse::default());
         };
+        if incoming {
+            return Ok(refuse_incoming(claim, verdict, req.keep_quiet));
+        }
         let service = self.clone();
         tokio::spawn(async move { service.settle_prompt(peer, req, verdict, claim).await })
             .await
@@ -446,6 +476,12 @@ impl FirewallService {
                 blocked.take(id, self.viewer(peer), &self.engine)
             })
             .ok_or_else(no_such_entry)?;
+        if entry.program.direction == Direction::Inbound {
+            self.router.blocked().put_back(entry);
+            return Err(Status::failed_precondition(
+                "a rule about incoming connections cannot be stored from this list yet",
+            ));
+        }
         // On its own task for the same reason as a prompt's answer: a client
         // that hangs up must not lose the entry halfway.
         let service = self.clone();

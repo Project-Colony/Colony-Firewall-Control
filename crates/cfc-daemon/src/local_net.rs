@@ -31,7 +31,7 @@ use tracing::warn;
 const VPN_PORTS: [(u16, &str); 3] = [(500, "IPsec"), (4500, "IPsec"), (1194, "OpenVPN")];
 
 /// The first uid of a person. Below it a service, which may be a VPN.
-const FIRST_PERSON: u32 = 1000;
+pub(crate) const FIRST_PERSON: u32 = 1000;
 
 /// How long the list of interfaces is kept. Read on the packet path.
 const CACHE_TTL: Duration = Duration::from_secs(1);

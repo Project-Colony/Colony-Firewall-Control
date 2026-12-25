@@ -3104,6 +3104,14 @@ fn miss_a_question(h: &mut LoopHarness, id: u32) {
     );
 }
 
+/// What `cfc prompts --auto-allow` says about itself.
+fn unattended() -> cfc_proto::v1::SubscribeRequest {
+    cfc_proto::v1::SubscribeRequest {
+        unattended: true,
+        ..Default::default()
+    }
+}
+
 fn quiet_left_secs(h: &mut LoopHarness) -> Option<i64> {
     let key = program(&conn_host(1, 1), &firefox());
     let quiet = h.worker().quiet.active(&key, Instant::now(), unix_ms())?;
@@ -3255,7 +3263,7 @@ fn an_unattended_answer_leaves_a_block_for_now_in_place() {
             quiet: true,
         },
     );
-    let unattended = h.router.subscribe_as(0, true, true);
+    let program = h.router.subscribe_as(0, true, unattended());
     for (id, outcome) in [
         PromptOutcome::ReleaseShown(user(Action::Allow)),
         PromptOutcome::AnswerShown(user(Action::Allow)),
@@ -3277,7 +3285,7 @@ fn an_unattended_answer_leaves_a_block_for_now_in_place() {
         h.end(req.prompt_id, PromptOutcome::Rejudge { shown: None });
         assert_eq!(quiet_left_secs(&mut h), Some(600), "{outcome:?}");
     }
-    drop(unattended);
+    drop(program);
     h.park(20, conn_host(2, 1), firefox());
     assert_eq!(h.verdicts().last(), Some(&(20, NfqVerdict::Drop)));
     assert!(h.prompt_rx.try_recv().is_err());
@@ -3290,23 +3298,23 @@ fn an_unattended_subscriber_is_asked_despite_a_quiet_period() {
     let mut h = LoopHarness::new(vec![], vec![], dp_deny());
     miss_a_question(&mut h, 1);
     let router = h.router.clone();
-    let read_only = router.subscribe_as(1000, false, true);
-    let stranger = router.subscribe_as(1001, true, true);
-    let attended = router.subscribe_as(1000, true, false);
+    let read_only = router.subscribe_as(1000, false, unattended());
+    let stranger = router.subscribe_as(1001, true, unattended());
+    let attended = router.subscribe(1000, true);
     h.park(2, conn_host(2, 1), firefox());
     assert!(
         h.prompt_rx.try_recv().is_err(),
         "none of these answer for it"
     );
     drop((read_only, stranger, attended));
-    let unattended = router.subscribe_as(0, true, true);
+    let program = router.subscribe_as(0, true, unattended());
     h.park(3, conn_host(3, 1), firefox());
     let req = h.only_prompt();
     h.end(
         req.prompt_id,
         PromptOutcome::ReleaseShown(user(Action::Allow)),
     );
-    drop(unattended);
+    drop(program);
     assert_eq!(h.verdicts().last(), Some(&(3, NfqVerdict::Accept)));
 }
 

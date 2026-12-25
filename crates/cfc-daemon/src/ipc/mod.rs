@@ -55,7 +55,7 @@
 //! Prompts travel on one broadcast, but they are *addressed*. Two steps:
 //!
 //! 1. **Delivery is uid-scoped.** Each subscriber stream drops events it is
-//!    not entitled to see ([`should_deliver`]): a prompt goes to the
+//!    not entitled to see ([`FeedEvent::is_for`]): a prompt goes to the
 //!    session that owns the process it is about, plus root (which sees
 //!    everything). A flow with no socket owner (an in-kernel client) goes to
 //!    root only. So another user's UI never even learns the prompt id.
@@ -74,7 +74,7 @@ use crate::config::IpcConfig;
 use crate::convert;
 use crate::decision::{Engine, SharedPolicy};
 use crate::nfqueue::{ObservedConnection, PromptRequest, PromptTx};
-use crate::prompts::{resolved_event, should_deliver, FeedEvent, PromptRouter, PromptSubscription};
+use crate::prompts::{resolved_event, FeedEvent, PromptRouter, PromptSubscription};
 use crate::stats::Stats;
 use crate::storage::{EventFilter, EventRow, RuleStore};
 use anyhow::Context;
@@ -758,6 +758,8 @@ struct PromptStream {
     /// The client follows its prompts to their end
     /// (`SubscribeRequest.updates`). Otherwise it gets one event per prompt.
     updates: bool,
+    /// The client can show incoming connections (`SubscribeRequest.inbound`).
+    inbound: bool,
     /// The control check to repeat and when it last passed; `None` for a
     /// read-only stream.
     recheck: Option<(Control, Option<std::time::Instant>)>,
@@ -828,13 +830,14 @@ impl PromptStream {
 
     /// Hands `event` to the client when this peer may see it and it is news
     /// to it. `Break` ends the stream.
-    async fn offer(&mut self, FeedEvent { owner, mut event }: FeedEvent) -> ControlFlow<()> {
+    async fn offer(&mut self, event: FeedEvent) -> ControlFlow<()> {
         // Addressing: the feed is shared, this stream is not. Skip prompts
         // about another session's process, so this peer never learns the id
         // and never enters the prompt's audience.
-        if !should_deliver(owner, self.peer.uid) {
+        if !event.is_for(self.peer.uid, self.inbound) {
             return ControlFlow::Continue(());
         }
+        let FeedEvent { mut event, .. } = event;
         // The router's ids are always numeric.
         let Ok(id) = event.prompt_id.parse::<u64>() else {
             return ControlFlow::Continue(());
@@ -1223,13 +1226,12 @@ impl Firewall for FirewallService {
         let (tx, rx) = mpsc::channel(64);
         // Subscribed before the replay reads the pending set, so a prompt
         // enqueued in between arrives one way or the other.
-        let sub = self
-            .router
-            .subscribe_as(peer.uid, answering, options.unattended);
+        let sub = self.router.subscribe_as(peer.uid, answering, options);
         let stream = PromptStream {
             peer,
             answering,
             updates: options.updates,
+            inbound: options.inbound,
             // Asked again before prompts: an upgrade replaces the binary
             // under a running app or tray, whose answers are then refused.
             // Left counted as a UI, it would hold every prompt for the full
