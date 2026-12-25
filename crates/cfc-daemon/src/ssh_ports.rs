@@ -6,8 +6,8 @@
 //! it says nothing about `sshd -p 2022`, and an Include it cannot open is
 //! missing without a word. What listens is what counts.
 //!
-//! Nothing calls this yet. Switching inbound filtering on and the first
-//! start of a new installation will.
+//! The list of what other machines can reach asks for them with a [`Scan`] it
+//! has made for itself.
 
 use crate::official::sealed_identity;
 use crate::process_resolve::DELETED_SUFFIX;
@@ -47,8 +47,12 @@ pub struct SshPorts {
 /// Looks at this machine. Runs systemctl and reads every process, so it is
 /// for the blocking pool. An error is not "SSH is not in use".
 pub fn find() -> anyhow::Result<SshPorts> {
+    find_in(&Scan::read(&[0]).context("listing the sockets that listen")?)
+}
+
+/// [`find`] in a pass that has been made already.
+pub(crate) fn find_in(scan: &Scan) -> anyhow::Result<SshPorts> {
     let units = enabled_units()?;
-    let scan = Scan::read(&[0]).context("listing the sockets that listen")?;
     anyhow::ensure!(
         scan.is_complete_for(0),
         "not every process of root could be read"

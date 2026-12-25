@@ -57,6 +57,18 @@ pub fn peer(indev: u32, src: IpAddr, protocol: Protocol, dst_port: u16) -> Peer 
     peer_on(&interfaces(), indev, src, protocol, dst_port)
 }
 
+/// Where `remote` is, the other end of a connection open to `local`, an
+/// address of this computer: what [`peer`] would say of its next one, if that
+/// comes in on the interface with this address.
+pub fn peer_of_connection(local: IpAddr, remote: IpAddr) -> Peer {
+    let interfaces = interfaces();
+    let holds_it = |i: &&Interface| i.addresses.iter().any(|net| net.addr() == local);
+    let index = interfaces.iter().find(holds_it).map(|i| i.index);
+    index.map_or(Peer::Outside, |index| {
+        peer_on(&interfaces, index, remote, Protocol::Tcp, 0)
+    })
+}
+
 /// Whether `ip` is an address of this computer.
 pub fn is_own(ip: IpAddr) -> bool {
     holds(&interfaces(), ip)
@@ -156,6 +168,20 @@ pub fn tunnel_of(local: IpAddr, remote: IpAddr) -> io::Result<Option<String>> {
     let name = if_indextoname(index)?.to_string_lossy().into_owned();
     let is_tunnel = is_tunnel(&Path::new(SYS_NET).join(&name), || has_default_route(index))?;
     Ok(is_tunnel.then_some(name))
+}
+
+/// Whether the kernel's WireGuard made the interface `name`. False when that
+/// cannot be read.
+pub fn is_wireguard(name: &str) -> bool {
+    let uevent = fs::read_to_string(Path::new(SYS_NET).join(name).join("uevent"));
+    uevent.is_ok_and(|text| text.lines().any(|line| line == "DEVTYPE=wireguard"))
+}
+
+/// The UDP ports of a VPN that [`tunnels`] names after its service and not
+/// after an interface.
+pub fn vpn_ports(name: &str) -> impl Iterator<Item = u16> + '_ {
+    let named = VPN_PORTS.iter().filter(move |(_, vpn)| *vpn == name);
+    named.map(|(port, _)| *port)
 }
 
 /// The VPNs among `sockets`, each once. Only a service counts: any user can

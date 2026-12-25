@@ -192,6 +192,27 @@ impl Receiver {
         }
     }
 
+    /// The programs behind the socket as the rules see them, at least one.
+    /// They have the uid of the socket and not their own: it is the socket
+    /// that receives, and a service may have changed user since it opened it.
+    pub fn programs(&self) -> Vec<Process> {
+        let mut programs = match &self.who {
+            Who::Programs(programs) => programs.clone(),
+            Who::Manager(manager) => vec![manager.clone()],
+            Who::Kernel | Who::Unidentified(_) => Vec::new(),
+        };
+        if programs.is_empty() {
+            programs.push(Process::unknown(0));
+        }
+        // A person's unit is their whole session, or has a name they chose.
+        let service = self.unit.as_ref().filter(|unit| unit.system);
+        for program in &mut programs {
+            program.uid = Some(self.uid);
+            program.service = service.map(|unit| unit.name.clone());
+        }
+        programs
+    }
+
     /// The pid and start time of every process judged.
     pub fn processes(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
         self.holders.iter().map(Holder::generation)
@@ -596,7 +617,12 @@ impl Scan {
     /// Who holds the socket `cookie`, and how long until every program among
     /// them can have a digest. `uid` is only for a socket that is gone. Not
     /// looked at any more past `deadline`.
-    fn describe(&self, cookie: u64, uid: u32, deadline: Instant) -> (Receiver, Option<Duration>) {
+    pub(crate) fn describe(
+        &self,
+        cookie: u64,
+        uid: u32,
+        deadline: Instant,
+    ) -> (Receiver, Option<Duration>) {
         if Instant::now() >= deadline {
             let late = Receiver::unidentified(self.started, uid, Why::Incomplete);
             return (late, None);

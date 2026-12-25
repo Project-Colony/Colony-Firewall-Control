@@ -299,27 +299,6 @@ fn owned_by(uid: Option<u32>) -> Process {
     }
 }
 
-/// The programs behind a socket as the rules see them, at least one. They
-/// have the uid of the socket and not their own: it is the socket that
-/// receives, and a service may have changed user since it opened it.
-fn programs_of(receiver: &Receiver) -> Vec<Process> {
-    let mut programs = match &receiver.who {
-        Who::Programs(programs) => programs.clone(),
-        Who::Manager(manager) => vec![manager.clone()],
-        Who::Kernel | Who::Unidentified(_) => Vec::new(),
-    };
-    if programs.is_empty() {
-        programs.push(Process::unknown(0));
-    }
-    // A person's unit is their whole session, or has a name they chose.
-    let service = receiver.unit.as_ref().filter(|unit| unit.system);
-    for program in &mut programs {
-        program.uid = Some(receiver.uid);
-        program.service = service.map(|unit| unit.name.clone());
-    }
-    programs
-}
-
 /// The program `receiver` stands for, when it is a single one of a person.
 /// Nobody is asked about anything else, and only a rule about the port can
 /// let it in.
@@ -327,7 +306,8 @@ fn program_of_a_person(conn: &Connection, receiver: &Receiver) -> Option<Program
     if !is_person(receiver.uid) || !matches!(receiver.who, Who::Programs(_)) {
         return None;
     }
-    let mut keys = programs_of(receiver)
+    let mut keys = receiver
+        .programs()
         .into_iter()
         .map(|process| FlowKey::for_flow(conn, &process).program);
     let key = keys.next()?;
@@ -753,7 +733,7 @@ impl<Q: PacketQueue> Worker<Q> {
             };
             (process, decision)
         };
-        let mut programs = programs_of(receiver).into_iter().map(decide);
+        let mut programs = receiver.programs().into_iter().map(decide);
         let first = programs
             .next()
             .unwrap_or_else(|| decide(owned_by(Some(receiver.uid))));
@@ -779,7 +759,8 @@ impl<Q: PacketQueue> Worker<Q> {
         }
         // The user has said who may reach this program, and this is somebody
         // else.
-        let answered = programs_of(receiver)
+        let answered = receiver
+            .programs()
             .iter()
             .any(|program| self.engine.admits_other_peers(conn, program));
         if answered {

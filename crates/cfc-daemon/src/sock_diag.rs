@@ -238,6 +238,19 @@ pub fn listeners() -> std::io::Result<Vec<LocalSocket>> {
     done.map(|()| found)
 }
 
+/// Every established TCP connection of this network namespace, whoever opened
+/// it.
+pub fn connections() -> std::io::Result<Vec<LocalSocket>> {
+    let mut found = Vec::new();
+    for ip in [
+        IpAddr::from(Ipv4Addr::UNSPECIFIED),
+        Ipv6Addr::UNSPECIFIED.into(),
+    ] {
+        dump(Protocol::Tcp, ip, 1 << TCP_ESTABLISHED, &mut found)?;
+    }
+    Ok(found)
+}
+
 /// One dump: the sockets of `protocol`, of the family of `any`, whose state
 /// is in the bit mask `states`.
 fn dump(
@@ -1199,6 +1212,27 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "still open");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn the_open_connections_are_listed_with_both_their_ends() {
+        if !diag_available() {
+            return;
+        }
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (accepted, _) = server.accept().unwrap();
+        let ends = |s: &std::net::TcpStream| (s.local_addr().unwrap(), s.peer_addr().unwrap());
+        let found = connections().unwrap();
+        for stream in [&client, &accepted] {
+            let (local, remote) = ends(stream);
+            let listed = |s: &&LocalSocket| {
+                s.local == (local.ip(), local.port()) && s.remote == (remote.ip(), remote.port())
+            };
+            assert_eq!(found.iter().filter(listed).count(), 1);
+        }
+        let port = server.local_addr().unwrap().port();
+        assert!(!found.iter().any(|s| s.local.1 == port && s.remote.1 == 0));
     }
 
     #[test]
