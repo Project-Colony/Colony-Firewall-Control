@@ -111,6 +111,8 @@ fn to_json(b: &proto::BlockedProgram) -> BlockedJson<'_> {
             proto::BlockedReason::ForNow => "for_now",
             proto::BlockedReason::Unanswered => "unanswered",
             proto::BlockedReason::NoUi => "no_ui",
+            proto::BlockedReason::NeverAsked => "never_asked",
+            proto::BlockedReason::OutsideRule => "outside_rule",
             proto::BlockedReason::Unspecified => "unknown",
         },
         refused: b.refused,
@@ -130,6 +132,8 @@ fn reason_label(reason: proto::BlockedReason) -> &'static str {
         proto::BlockedReason::ForNow => "blocked for now",
         proto::BlockedReason::Unanswered => "not answered",
         proto::BlockedReason::NoUi => "nobody to ask",
+        proto::BlockedReason::NeverAsked => "refused without asking",
+        proto::BlockedReason::OutsideRule => "not covered by its rule",
         proto::BlockedReason::Unspecified => "?",
     }
 }
@@ -240,6 +244,7 @@ pub async fn decide(client: &mut Client, cmd: BlockedCmd, format: OutputFormat) 
             action: action as i32,
             duration: duration as i32,
             duration_seconds,
+            ..Default::default()
         })
         .await
         .map_err(explain)?;
@@ -288,11 +293,13 @@ mod tests {
                 protocol: proto::Protocol::Tcp as i32,
                 host: String::new(),
                 host_verified: false,
+                ..Default::default()
             }],
             reason: proto::BlockedReason::ForNow as i32,
             quiet_until_unix_ms: 1_700_000_600_000,
             cannot_allow_program: true,
             path_sealed: false,
+            ..Default::default()
         }
     }
 

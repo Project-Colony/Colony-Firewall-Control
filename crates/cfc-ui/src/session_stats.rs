@@ -144,6 +144,7 @@ mod tests {
                 dst_port: 443,
                 dst_host: host.into(),
                 dst_host_verified: true,
+                ..Default::default()
             }),
             process: Some(proto::ProcessInfo {
                 pid: 1,
@@ -156,6 +157,7 @@ mod tests {
                 sha256: String::new(),
                 package: String::new(),
                 provenance: 0,
+                ..Default::default()
             }),
             verdict: verdict as i32,
             rule_id: String::new(),

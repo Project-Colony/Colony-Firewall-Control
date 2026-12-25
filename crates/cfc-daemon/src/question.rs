@@ -5,7 +5,7 @@
 //! router ([`crate::prompts`]) both speak. The worker decides who joins a
 //! question and holds the packets; the router shows it and hears the answer.
 
-use cfc_core::{Connection, Process, Protocol, Verdict};
+use cfc_core::{Connection, Direction, Process, Protocol, Verdict};
 use cfc_proto::v1 as pb;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -132,7 +132,8 @@ fn is_known_image(proc: &Process) -> bool {
                 && cfc_core::exe_path::is_root_sealed_image(&proc.exe).unwrap_or(false))
 }
 
-/// Where a flow was going, for display.
+/// Where a flow was going, for display. For an inbound flow, who called and on
+/// which of our ports.
 #[derive(Debug, Clone)]
 pub struct Target {
     ip: IpAddr,
@@ -140,6 +141,8 @@ pub struct Target {
     protocol: Protocol,
     host: Option<String>,
     host_verified: bool,
+    peer_is_local: bool,
+    peer_is_guest: bool,
 }
 
 /// How many recent destinations a question or a blocked program lists.
@@ -147,12 +150,16 @@ pub const MAX_TARGETS: usize = 5;
 
 impl Target {
     pub fn of(conn: &Connection) -> Self {
+        let inbound = conn.direction == Direction::Inbound;
         Self {
-            ip: conn.dst_ip,
+            ip: if inbound { conn.src_ip } else { conn.dst_ip },
             port: conn.dst_port,
             protocol: conn.protocol,
-            host: conn.dst_host.clone(),
-            host_verified: conn.dst_host_verified,
+            // Inbound it is a name for this machine.
+            host: conn.dst_host.clone().filter(|_| !inbound),
+            host_verified: conn.dst_host_verified && !inbound,
+            peer_is_local: conn.src_local,
+            peer_is_guest: conn.src_guest,
         }
     }
 
@@ -174,6 +181,8 @@ impl Target {
             protocol: crate::convert::protocol_to_pb(self.protocol) as i32,
             host: self.host.clone().unwrap_or_default(),
             host_verified: self.host_verified,
+            peer_is_local: self.peer_is_local,
+            peer_is_guest: self.peer_is_guest,
         }
     }
 }
@@ -388,7 +397,6 @@ pub enum RouterMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cfc_core::Direction;
     use std::net::Ipv4Addr;
 
     fn conn(last_octet: u8, src_port: u16) -> Connection {
@@ -439,6 +447,21 @@ mod tests {
         );
         assert_eq!(event.process_count, 2);
         assert_eq!(event.command_lines, ["python3 pip", "python3 x.py"]);
+    }
+
+    #[test]
+    fn a_target_of_an_inbound_flow_is_the_caller_and_our_port() {
+        let mut call = Connection {
+            direction: Direction::Inbound,
+            src_local: true,
+            ..conn(1, 40_000)
+        }
+        .with_host_verified("me.example", true);
+        call.src_guest = true;
+        let target = Target::of(&call).to_pb();
+        assert_eq!((target.ip.as_str(), target.port), ("10.0.0.1", 443));
+        assert_eq!((target.host.as_str(), target.host_verified), ("", false));
+        assert!(target.peer_is_local && target.peer_is_guest);
     }
 
     #[test]

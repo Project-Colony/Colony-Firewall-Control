@@ -693,6 +693,8 @@ pub async fn run(
             proto::SubscribeRequest {
                 updates: true,
                 unattended: auto.is_some(),
+                // The questions below are about outgoing connections only.
+                inbound: false,
             },
         ),
         open: VecDeque::new(),
@@ -1125,6 +1127,7 @@ mod tests {
             sha256: "9f2c1a3b4d5e6f708192a3b4c5d6e7f8".into(),
             package: "curl 8.21.0-1".into(),
             provenance: proto::Provenance::Verified as i32,
+            ..Default::default()
         }
     }
 
@@ -1140,6 +1143,7 @@ mod tests {
             dst_port: 443,
             dst_host: "example.com".into(),
             dst_host_verified: false,
+            ..Default::default()
         }
     }
 

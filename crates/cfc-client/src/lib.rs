@@ -357,7 +357,7 @@ impl Client {
     ) -> Result<Vec<proto::BlockedProgram>, ClientError> {
         let resp = self
             .inner
-            .list_blocked_programs(proto::ListBlockedProgramsRequest {})
+            .list_blocked_programs(proto::ListBlockedProgramsRequest { inbound: false })
             .await?;
         Ok(resp.into_inner().programs)
     }
@@ -927,6 +927,18 @@ mod tests {
                 &self,
                 _: Request<proto::DecideBlockedProgramRequest>,
             ) -> Result<Response<proto::DecideBlockedProgramResponse>, Status> {
+                unreachable!()
+            }
+            async fn list_inbound(
+                &self,
+                _: Request<proto::ListInboundRequest>,
+            ) -> Result<Response<proto::ListInboundResponse>, Status> {
+                unreachable!()
+            }
+            async fn set_inbound(
+                &self,
+                _: Request<proto::SetInboundRequest>,
+            ) -> Result<Response<proto::SetInboundResponse>, Status> {
                 unreachable!()
             }
         }

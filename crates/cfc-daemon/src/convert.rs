@@ -124,6 +124,19 @@ pub fn direction_from_pb(d: i32) -> Result<Direction, String> {
     }
 }
 
+/// The source an answer about an incoming connection asks for. A rule that
+/// names neither a program nor a uid still goes through [`scope_from_pb`],
+/// which stores [`SrcNet::Any`] as no source.
+pub fn src_net_from_pb(from: i32) -> Result<SrcNet, String> {
+    match pb::InboundFrom::try_from(from) {
+        Ok(pb::InboundFrom::LocalNetwork) => Ok(SrcNet::Local),
+        Ok(pb::InboundFrom::Anywhere) => Ok(SrcNet::Any),
+        Ok(pb::InboundFrom::Unspecified) | Err(_) => {
+            Err(format!("inbound_from unspecified/unknown: {from}"))
+        }
+    }
+}
+
 pub fn duration_to_pb(d: cfc_core::Duration) -> pb::Duration {
     use cfc_core::Duration as D;
     match d {
@@ -159,6 +172,8 @@ pub fn connection_to_pb(c: &Connection) -> pb::ConnectionInfo {
         dst_port: c.dst_port as u32,
         dst_host: c.dst_host.clone().unwrap_or_default(),
         dst_host_verified: c.dst_host_verified,
+        peer_is_local: c.src_local,
+        peer_is_guest: c.src_guest,
     }
 }
 
@@ -182,6 +197,7 @@ pub fn process_to_pb(p: &Process) -> pb::ProcessInfo {
         // check"; `provenance` is what tells those apart.
         package: p.package.clone().unwrap_or_default(),
         provenance: provenance_to_pb(p.provenance) as i32,
+        service: p.service.clone().unwrap_or_default(),
     }
 }
 
@@ -495,6 +511,11 @@ pub fn event_row_to_pb(row: &crate::storage::EventRow) -> pb::Event {
             .unwrap_or(pb::Action::Unspecified as i32),
         source: row.source.clone(),
         rule_id: row.rule_id.clone().unwrap_or_default(),
+        direction: match row.direction.as_deref() {
+            Some("out") => pb::Direction::Outbound,
+            Some("in") => pb::Direction::Inbound,
+            _ => pb::Direction::Unspecified,
+        } as i32,
     }
 }
 
@@ -1083,6 +1104,51 @@ mod tests {
 
         let row = event_row_from_observed(&observed(unconfirmed, proc, verdict, None));
         assert_eq!(row.dst_host, None, "an unconfirmed name is not logged");
+    }
+
+    #[test]
+    fn an_inbound_flow_tells_its_direction_and_where_the_peer_is() {
+        let mut conn = cfc_core::Connection::new(
+            Protocol::Tcp,
+            Direction::Inbound,
+            "172.17.0.2".parse().unwrap(),
+            40_000,
+            "172.17.0.1".parse().unwrap(),
+            22,
+        );
+        let wire = connection_to_pb(&conn);
+        assert!(!wire.peer_is_local && !wire.peer_is_guest);
+        conn.src_local = true;
+        conn.src_guest = true;
+        let wire = connection_to_pb(&conn);
+        assert!(wire.peer_is_local && wire.peer_is_guest);
+        let sshd = cfc_core::Process {
+            service: Some("sshd.service".into()),
+            ..cfc_core::Process::unknown(1)
+        };
+        assert_eq!(process_to_pb(&sshd).service, "sshd.service");
+
+        let allowed = cfc_core::Verdict::default_allow();
+        let mut row = event_row_from_observed(&observed(conn.clone(), sshd, allowed, None));
+        assert_eq!(event_row_to_pb(&row).direction(), pb::Direction::Inbound);
+        conn.direction = Direction::Outbound;
+        let nobody = cfc_core::Process::unknown(0);
+        let out = event_row_from_observed(&observed(conn, nobody, allowed, None));
+        assert_eq!(event_row_to_pb(&out).direction(), pb::Direction::Outbound);
+        row.direction = None;
+        assert_eq!(
+            event_row_to_pb(&row).direction(),
+            pb::Direction::Unspecified
+        );
+    }
+
+    #[test]
+    fn who_may_connect_is_never_guessed() {
+        let from = |from: pb::InboundFrom| src_net_from_pb(from as i32);
+        assert_eq!(from(pb::InboundFrom::LocalNetwork), Ok(SrcNet::Local));
+        assert_eq!(from(pb::InboundFrom::Anywhere), Ok(SrcNet::Any));
+        assert!(from(pb::InboundFrom::Unspecified).is_err());
+        assert!(src_net_from_pb(99).is_err());
     }
 
     #[test]

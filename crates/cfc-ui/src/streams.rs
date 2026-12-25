@@ -55,6 +55,8 @@ fn prompts_stream(path: PathBuf) -> impl Stream<Item = Message> + Send {
     let options = proto::SubscribeRequest {
         updates: true,
         unattended: false,
+        // The cards have no answer for an incoming connection.
+        inbound: false,
     };
     stream::once(async move {
         cfc_client::stream_resilient_with::<proto::PromptEvent>(path, options).map(map_prompts)

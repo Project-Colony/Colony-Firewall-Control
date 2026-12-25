@@ -330,6 +330,7 @@ impl App {
                     persist_scope: scope,
                     duration_seconds: 0,
                     keep_quiet,
+                    ..Default::default()
                 };
                 Task::perform(
                     submit_verdict(socket, request, false),

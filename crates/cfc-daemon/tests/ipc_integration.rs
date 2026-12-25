@@ -708,6 +708,7 @@ async fn a_client_with_updates_follows_a_question_to_its_end() {
         .stream_prompts_with(pb::SubscribeRequest {
             updates: true,
             unattended: false,
+            inbound: false,
         })
         .await
         .expect("subscribing to prompts");
@@ -785,6 +786,7 @@ async fn a_blocked_program_is_listed_and_settled_over_the_socket() {
             action: pb::Action::Allow as i32,
             duration: pb::Duration::Always as i32,
             duration_seconds: 0,
+            ..Default::default()
         })
         .await
         .expect("allowing the program");
@@ -803,6 +805,7 @@ async fn a_blocked_program_is_listed_and_settled_over_the_socket() {
             action: pb::Action::Deny as i32,
             duration: pb::Duration::Always as i32,
             duration_seconds: 0,
+            ..Default::default()
         })
         .await
         .expect_err("settled already");

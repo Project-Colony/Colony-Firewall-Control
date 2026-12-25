@@ -90,6 +90,8 @@ pub fn detail_lines(p: &proto::BlockedProgram) -> [String; 4] {
         proto::BlockedReason::ForNow => "blocked_reason_for_now",
         proto::BlockedReason::Unanswered => "blocked_reason_unanswered",
         proto::BlockedReason::NoUi => "blocked_reason_no_ui",
+        proto::BlockedReason::NeverAsked => "blocked_reason_never_asked",
+        proto::BlockedReason::OutsideRule => "blocked_reason_outside_rule",
         proto::BlockedReason::Unspecified => "blocked_reason_unspecified",
     });
     let target = p.targets.first().map_or_else(
@@ -206,6 +208,7 @@ mod tests {
                     protocol: proto::Protocol::Tcp as i32,
                     host: "example.com".into(),
                     host_verified: false,
+                    ..Default::default()
                 },
                 proto::PromptTarget::default(),
             ],
@@ -253,6 +256,7 @@ mod tests {
                 protocol: proto::Protocol::Tcp as i32,
                 host,
                 host_verified: false,
+                ..Default::default()
             }],
             ..Default::default()
         };

@@ -231,7 +231,8 @@ use cfc_proto::v1::{
     ApplyRulesRequest, ApplyRulesResponse, ConnectionEvent, DecideBlockedProgramRequest,
     DecideBlockedProgramResponse, DeleteRuleRequest, DeleteRuleResponse,
     ListBlockedProgramsRequest, ListBlockedProgramsResponse, ListEventsRequest, ListEventsResponse,
-    ListRulesRequest, ListRulesResponse, PromptEvent, PromptState, RuleInfo, SetPausedRequest,
+    ListInboundRequest, ListInboundResponse, ListRulesRequest, ListRulesResponse, PromptEvent,
+    PromptState, RuleInfo, SetInboundRequest, SetInboundResponse, SetPausedRequest,
     SetPausedResponse, StatusRequest, StatusResponse, SubscribeRequest, UpsertRuleRequest,
     UpsertRuleResponse, VerdictRequest, VerdictResponse,
 };
@@ -1183,6 +1184,12 @@ impl Firewall for FirewallService {
             .authorize(&req, "StreamPrompts", Access::ReadOnly)
             .await?;
         let options = req.into_inner();
+        if options.unattended && options.inbound {
+            return Err(Status::invalid_argument(
+                "only a person lets another machine in: `unattended` and `inbound` cannot \
+                 be set together",
+            ));
+        }
         let slot = self.stream_slot(peer)?;
         // Every peer is shown the prompts addressed to it; only one that may
         // answer them is counted as a UI and enters their audience.
@@ -1423,7 +1430,27 @@ impl Firewall for FirewallService {
             quiet_seconds: policy.quiet_secs,
             blocked_programs: self.router.blocked().count(self.viewer(peer), &self.engine) as u64,
             groups_prompts: true,
+            // Absent: this daemon does not read the inbound chain yet.
+            inbound: None,
         }))
+    }
+
+    async fn list_inbound(
+        &self,
+        _: Request<ListInboundRequest>,
+    ) -> Result<Response<ListInboundResponse>, Status> {
+        Err(Status::unimplemented(
+            "this daemon cannot list what other machines can reach",
+        ))
+    }
+
+    async fn set_inbound(
+        &self,
+        _: Request<SetInboundRequest>,
+    ) -> Result<Response<SetInboundResponse>, Status> {
+        Err(Status::unimplemented(
+            "this daemon has no switch for incoming connections",
+        ))
     }
 
     async fn set_paused(

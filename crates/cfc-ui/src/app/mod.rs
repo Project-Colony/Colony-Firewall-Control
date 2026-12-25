@@ -1234,6 +1234,7 @@ async fn decide_blocked(
             action: action as i32,
             duration: proto::Duration::Always as i32,
             duration_seconds: 0,
+            ..Default::default()
         })
         .await
         .map_err(|e| match e {

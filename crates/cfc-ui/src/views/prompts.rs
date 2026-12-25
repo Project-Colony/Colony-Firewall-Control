@@ -961,6 +961,7 @@ mod tests {
             sha256: "a".repeat(64),
             package: String::new(),
             provenance: 0,
+            ..Default::default()
         }
     }
 
@@ -976,6 +977,7 @@ mod tests {
             dst_port: 443,
             dst_host: "example.com".into(),
             dst_host_verified: false,
+            ..Default::default()
         }
     }
 
@@ -1412,6 +1414,7 @@ mod tests {
                     protocol: proto::Protocol::Tcp as i32,
                     host: "example.net".into(),
                     host_verified: i == 0,
+                    ..Default::default()
                 })
                 .collect(),
             ..alone()

@@ -206,6 +206,7 @@ mod tests {
             action: proto::Action::Deny as i32,
             source: "rule".into(),
             rule_id: "r-1".into(),
+            ..Default::default()
         }
     }
 
@@ -257,6 +258,7 @@ mod tests {
             action: proto::Action::Unspecified as i32,
             source: String::new(),
             rule_id: String::new(),
+            ..Default::default()
         };
         assert_eq!(destination(&blank), "?");
     }

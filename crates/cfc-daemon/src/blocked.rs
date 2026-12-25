@@ -137,6 +137,9 @@ impl Entry {
             },
             cannot_allow_program: self.cannot_allow(),
             path_sealed: self.binding.exe.is_some() && !self.binding.hash_expected,
+            // For inbound entries, and there are none yet.
+            owner: pb::ListenerOwner::Unspecified as i32,
+            quiet_until_restart: false,
         }
     }
 }

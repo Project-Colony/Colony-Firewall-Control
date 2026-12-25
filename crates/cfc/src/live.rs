@@ -296,6 +296,7 @@ mod tests {
                 dst_port,
                 dst_host: "example.com".into(),
                 dst_host_verified: true,
+                ..Default::default()
             }),
             process: Some(proto::ProcessInfo {
                 pid,
@@ -308,6 +309,7 @@ mod tests {
                 sha256: String::new(),
                 package: String::new(),
                 provenance: proto::Provenance::Unspecified as i32,
+                ..Default::default()
             }),
             verdict: verdict as i32,
             rule_id: String::new(),

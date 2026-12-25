@@ -486,6 +486,7 @@ pub fn prompt_answer(
         duration_seconds: ed.duration_seconds,
         persist_scope: scope,
         keep_quiet: false,
+        ..Default::default()
     }
 }
 

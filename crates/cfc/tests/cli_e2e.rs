@@ -133,6 +133,7 @@ impl Firewall for FakeDaemon {
                         dst_ip: "93.184.216.34".into(),
                         dst_port: 443,
                         dst_host: "example.com".into(),
+                        ..Default::default()
                     }),
                     process: Some(pb::ProcessInfo {
                         pid: 4242,
@@ -145,6 +146,7 @@ impl Firewall for FakeDaemon {
                         sha256: "9f2c1a3b4d5e6f70".into(),
                         package: "curl 8.21.0-1".into(),
                         provenance: pb::Provenance::Verified as i32,
+                        ..Default::default()
                     }),
                     // Far enough out that a slow CI box cannot expire it. A
                     // replayed prompt was raised 10 s ago, with the 15 s
@@ -230,6 +232,7 @@ impl Firewall for FakeDaemon {
             quiet_seconds: if self.groups_prompts { 600 } else { 0 },
             blocked_programs: self.blocked.len() as u64,
             groups_prompts: self.groups_prompts,
+            ..Default::default()
         }))
     }
 
@@ -335,6 +338,7 @@ impl Firewall for FakeDaemon {
                         dst_ip: "93.184.216.34".into(),
                         dst_port: 443,
                         dst_host: "example.com".into(),
+                        ..Default::default()
                     }),
                     process: Some(pb::ProcessInfo {
                         pid: 4242,
@@ -347,6 +351,7 @@ impl Firewall for FakeDaemon {
                         sha256: String::new(),
                         package: String::new(),
                         provenance: pb::Provenance::Unspecified as i32,
+                        ..Default::default()
                     }),
                     verdict: pb::Action::Deny as i32,
                     rule_id: "r-7".into(),
@@ -381,6 +386,7 @@ impl Firewall for FakeDaemon {
             action: pb::Action::Deny as i32,
             source: "rule".into(),
             rule_id: "r-7".into(),
+            ..Default::default()
         }];
         Ok(Response::new(pb::ListEventsResponse { events }))
     }
@@ -409,6 +415,20 @@ impl Firewall for FakeDaemon {
             rule_id: "11111111-1111-4111-8111-111111111111".into(),
             note: "bound to the binary's sha256".into(),
         }))
+    }
+
+    async fn list_inbound(
+        &self,
+        _: Request<pb::ListInboundRequest>,
+    ) -> Result<Response<pb::ListInboundResponse>, Status> {
+        Err(Status::unimplemented("not in this fake daemon"))
+    }
+
+    async fn set_inbound(
+        &self,
+        _: Request<pb::SetInboundRequest>,
+    ) -> Result<Response<pb::SetInboundResponse>, Status> {
+        Err(Status::unimplemented("not in this fake daemon"))
     }
 }
 
@@ -758,6 +778,7 @@ async fn auto_modes_answer_an_older_prompt_once_a_new_connection_joins_it() {
         pb::SubscribeRequest {
             updates: true,
             unattended: true,
+            inbound: false,
         }
     );
 }
@@ -994,6 +1015,7 @@ async fn deciding_a_blocked_program_sends_the_whole_id_and_the_lifetime() {
             action: pb::Action::Allow as i32,
             duration: pb::Duration::Seconds as i32,
             duration_seconds: 3600,
+            ..Default::default()
         }]
     );
 

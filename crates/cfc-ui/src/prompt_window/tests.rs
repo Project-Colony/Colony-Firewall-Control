@@ -920,6 +920,20 @@ mod daemon {
         ) -> Result<Response<proto::DecideBlockedProgramResponse>, Status> {
             unreachable!()
         }
+
+        async fn list_inbound(
+            &self,
+            _: Request<proto::ListInboundRequest>,
+        ) -> Result<Response<proto::ListInboundResponse>, Status> {
+            unreachable!()
+        }
+
+        async fn set_inbound(
+            &self,
+            _: Request<proto::SetInboundRequest>,
+        ) -> Result<Response<proto::SetInboundResponse>, Status> {
+            unreachable!()
+        }
     }
 }
 

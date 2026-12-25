@@ -784,6 +784,7 @@ fn answer(peer: PeerId) -> Request<VerdictRequest> {
             persist_scope: None,
             duration_seconds: 0,
             keep_quiet: false,
+            ..Default::default()
         },
         peer,
     )
@@ -1840,6 +1841,7 @@ async fn open_stream(
     let options = SubscribeRequest {
         updates,
         unattended: false,
+        inbound: false,
     };
     svc.stream_prompts(request(options, who))
         .await
@@ -2357,6 +2359,7 @@ async fn decide(
         action: action as i32,
         duration: cfc_proto::v1::Duration::Always as i32,
         duration_seconds: 0,
+        ..Default::default()
     };
     svc.decide_blocked_program(request(req, who))
         .await
@@ -2393,7 +2396,7 @@ async fn blocked_programs_are_listed_counted_and_settled_by_their_owner_only() {
         let svc = svc.clone();
         async move {
             let list = svc
-                .list_blocked_programs(request(ListBlockedProgramsRequest {}, who))
+                .list_blocked_programs(request(ListBlockedProgramsRequest { inbound: false }, who))
                 .await
                 .unwrap()
                 .into_inner()
@@ -2550,6 +2553,80 @@ async fn a_blocked_program_is_judged_again_when_it_is_allowed() {
     assert_eq!(svc.engine.rule_count(), 0);
 }
 
+/// Every question and every blocked program is about an outgoing connection.
+/// Ignored, the field would end in a rule about the wrong direction.
+#[tokio::test]
+async fn saying_who_may_connect_is_refused_and_the_question_stays_open() {
+    use cfc_proto::v1::InboundFrom;
+    let svc = service_with(true, polkit_must_not_be_asked);
+    let _ui = pending_prompt(&svc).await;
+    let id = block(&svc, crate::blocked::tests::tool(1000, 1), false);
+    let wrong = [
+        InboundFrom::LocalNetwork as i32,
+        InboundFrom::Anywhere as i32,
+        99,
+    ];
+    for from in wrong {
+        let mut req = answer(OFFICIAL);
+        req.get_mut().inbound_from = from;
+        let status = svc.submit_verdict(req).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert_eq!(svc.stats.prompts_pending(), 1);
+        let req = DecideBlockedProgramRequest {
+            id: id.clone(),
+            action: cfc_proto::v1::Action::Allow as i32,
+            duration: cfc_proto::v1::Duration::Always as i32,
+            inbound_from: from,
+            ..Default::default()
+        };
+        let decided = svc.decide_blocked_program(request(req, OFFICIAL)).await;
+        let status = decided.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    }
+    let reply = svc.submit_verdict(answer(OFFICIAL)).await.unwrap();
+    assert!(reply.into_inner().accepted);
+    decide(&svc, OFFICIAL, &id, cfc_proto::v1::Action::Allow)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_program_that_answers_by_itself_cannot_ask_for_inbound_questions() {
+    let svc = service(true);
+    let subscribe = |unattended, inbound| {
+        let options = SubscribeRequest {
+            updates: true,
+            unattended,
+            inbound,
+        };
+        svc.stream_prompts(request(options, OFFICIAL))
+    };
+    let status = subscribe(true, true).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert!(
+        !svc.router.has_answering_ui(1000),
+        "it was not counted either"
+    );
+    subscribe(false, true).await.unwrap();
+    subscribe(true, false).await.unwrap();
+}
+
+/// What a client gets from a daemon before 0.12, so it needs one case only.
+#[tokio::test]
+async fn the_inbound_list_and_switch_are_not_there_yet() {
+    let svc = service_with(true, polkit_must_not_be_asked);
+    let list = svc.list_inbound(request(ListInboundRequest {}, OFFICIAL));
+    let switch = svc.set_inbound(request(SetInboundRequest::default(), OFFICIAL));
+    for code in [
+        list.await.unwrap_err().code(),
+        switch.await.unwrap_err().code(),
+    ] {
+        assert_eq!(code, tonic::Code::Unimplemented);
+    }
+    let status = svc.get_status(request(StatusRequest {}, OFFICIAL)).await;
+    assert_eq!(status.unwrap().into_inner().inbound, None);
+}
+
 #[tokio::test]
 async fn a_decision_on_a_blocked_program_must_be_a_rule() {
     use cfc_proto::v1::{Action, Duration};
@@ -2561,6 +2638,7 @@ async fn a_decision_on_a_blocked_program_must_be_a_rule() {
             action: action as i32,
             duration: duration as i32,
             duration_seconds: seconds,
+            ..Default::default()
         };
         svc.decide_blocked_program(request(req, OFFICIAL))
     };

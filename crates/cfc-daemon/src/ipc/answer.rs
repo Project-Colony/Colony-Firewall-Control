@@ -10,7 +10,9 @@ use super::*;
 use crate::prompts::{compute_binding, Claim, PromptBinding};
 use crate::question::{Origin, PromptOutcome};
 use cfc_core::{Action, Process, Rule, Verdict, VerdictSource};
-use cfc_proto::v1::{DecideBlockedProgramRequest, DecideBlockedProgramResponse, RuleScope};
+use cfc_proto::v1::{
+    DecideBlockedProgramRequest, DecideBlockedProgramResponse, InboundFrom, RuleScope,
+};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -76,6 +78,19 @@ fn check_lifetime(duration: i32, duration_seconds: u32) -> Result<(), Status> {
         (false, _) => "duration_seconds requires timed duration".to_string(),
     };
     Err(Status::invalid_argument(problem))
+}
+
+/// Refuses an answer that says who may connect. Every question and every entry
+/// of the blocked list is about an outgoing connection; ignoring the field
+/// would store a rule about the wrong direction. Checked before anything is
+/// taken, so the prompt or the entry is still there.
+fn refuse_inbound_from(from: i32) -> Result<(), Status> {
+    if from == InboundFrom::Unspecified as i32 {
+        return Ok(());
+    }
+    Err(Status::invalid_argument(
+        "inbound_from is only for an incoming connection, and this one is outgoing",
+    ))
 }
 
 /// What an Allow for a blocked program must carry. The path is judged again,
@@ -153,6 +168,7 @@ impl FirewallService {
                 "keep_quiet means \"block for now\" and needs a Deny or a Reject",
             ));
         }
+        refuse_inbound_from(req.inbound_from)?;
         let verdict = Verdict {
             action,
             source: VerdictSource::UserPrompt,
@@ -416,6 +432,7 @@ impl FirewallService {
     ) -> Result<DecideBlockedProgramResponse, Status> {
         let action = convert::action_from_pb(req.action).map_err(Status::invalid_argument)?;
         check_lifetime(req.duration, req.duration_seconds)?;
+        refuse_inbound_from(req.inbound_from)?;
         // Taken out while it is settled, so two clicks store one rule.
         let entry = uuid::Uuid::parse_str(&req.id)
             .ok()
