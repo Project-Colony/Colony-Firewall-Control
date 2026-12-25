@@ -876,8 +876,9 @@ any group member's app can still write rules that affect the whole host.
 
 ## What hot-reloads and what needs a restart
 
-`systemctl reload` is not wired up; send `SIGHUP` (or
-`systemctl kill -s HUP colony-firewalld`). A reload never drops a packet.
+`sudo systemctl reload colony-firewalld` sends `SIGHUP` to the daemon. Do not
+use `systemctl kill -s HUP`: it signals every process of the unit, and would end
+an `nft` child in the middle of a write. A reload never drops a packet.
 A config file that fails to parse, or is missing when the signal arrives
 (moved aside, or replaced by unlink-then-write), is rejected with the running
 policy left in place and an error in the journal.

@@ -18,6 +18,9 @@ Type=notify
 NotifyAccess=main
 WatchdogSec=30
 ExecStart=/usr/bin/colony-firewalld --config /etc/colony-firewall/daemon.toml
+# Policy reload. `systemctl kill -s HUP` signals every process of the unit, and
+# would end an nft child in the middle of a write.
+ExecReload=/usr/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 # Final backstop only. On SIGTERM the daemon asks the NFQUEUE worker to
@@ -26,6 +29,10 @@ RestartSec=2
 # the pathological case instead of letting systemd's 90s default turn every
 # restart into a minute and a half of "timed out, killing".
 TimeoutStopSec=15
+# SIGTERM goes to the daemon only. With the default, systemd also signals the
+# nft child that writes the rules the stopped daemon leaves behind, and the
+# write is lost most of the time.
+KillMode=mixed
 
 # Privileges
 #
@@ -229,9 +236,10 @@ MemoryDenyWriteExecute=true
 # else about this unit is compatible with that child - ProtectSystem=strict
 # leaves /var/lib/rpm readable, and rpm needs no writable-executable memory. If
 # it ever is not compatible, the failure is a warning and an empty provenance
-# index, never a failure to filter. The other child is nft(8), run once at
-# start to flush the legacy Fast Allow set and once a minute to probe the
-# table. The same fork/execve and CAP_NET_ADMIN netlink operations are needed.
+# index, never a failure to filter. The other child is nft(8), run at start to
+# flush the legacy Fast Allow set, once a minute to probe the tables, and to
+# write the inbound chain when inbound filtering is on. The same fork/execve
+# and CAP_NET_ADMIN netlink operations are needed.
 # A failed flush is reported explicitly because an older installed ruleset
 # may still accept old marks.
 SystemCallFilter=@system-service
