@@ -22,6 +22,7 @@ pub mod ipc;
 pub mod local_net;
 pub mod maintenance;
 pub mod nfqueue;
+pub mod nft;
 pub mod official;
 pub mod packet;
 pub mod polkit;

@@ -824,8 +824,8 @@ pub(crate) fn errno_of(err: &anyhow::Error) -> Option<i32> {
 /// package transaction.
 const RPM_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How often a child's deadline is re-checked while waiting. Small enough
-/// that the deadline means something, large enough not to spin.
+/// The longest pause between two looks at a child that still runs. Small
+/// enough that the deadline means something, large enough not to spin.
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Waits for `child` until `timeout` has passed, then kills and reaps it.
@@ -837,6 +837,8 @@ pub(crate) fn wait_with_deadline(
     timeout: Duration,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     let deadline = Instant::now() + timeout;
+    // An nft command is over in a few milliseconds, and somebody waits for it.
+    let mut pause = Duration::from_millis(1);
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
@@ -846,7 +848,8 @@ pub(crate) fn wait_with_deadline(
             let _ = child.wait();
             return Ok(None);
         }
-        std::thread::sleep(CHILD_POLL_INTERVAL);
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(CHILD_POLL_INTERVAL);
     }
 }
 
