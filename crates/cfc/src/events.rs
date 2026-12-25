@@ -95,6 +95,10 @@ fn destination(e: &proto::Event) -> String {
     if host.is_empty() {
         return "?".to_string();
     }
+    // What the daemon says about packets it has not seen has no address.
+    if e.dst_ip.is_empty() {
+        return host.to_string();
+    }
     format!("{host}:{}", e.dst_port)
 }
 
@@ -261,5 +265,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(destination(&blank), "?");
+        // Packets the kernel let in by itself have no address to show.
+        let unrecorded = proto::Event {
+            dst_host: "7 packets accepted without being recorded".into(),
+            ..Default::default()
+        };
+        assert_eq!(destination(&unrecorded), unrecorded.dst_host);
     }
 }

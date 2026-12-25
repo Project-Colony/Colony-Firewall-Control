@@ -14,7 +14,9 @@
 use super::sets::{Host, Sets};
 use super::table::{is_listed, Counters, State, Table, SETS};
 use super::{inbound_queue, text, TABLE};
+use crate::convert;
 use crate::decision::Engine;
+use crate::ipc::EventSink;
 use crate::nft::Failed;
 use cfc_core::{Direction, Rule};
 use parking_lot::Mutex;
@@ -130,11 +132,16 @@ enum Request {
 /// Starts the task for a daemon whose first queue is `first_queue`, and
 /// attaches it to `engine`. The task ends with [`Writer::stop`], or with a
 /// panic, which must end the daemon: nothing else repairs the table.
-pub fn spawn(engine: &Engine, first_queue: u16) -> tokio::task::JoinHandle<()> {
-    spawn_with(engine, first_queue, Tools::of_this_computer())
+pub fn spawn(engine: &Engine, first_queue: u16, events: EventSink) -> tokio::task::JoinHandle<()> {
+    spawn_with(engine, first_queue, events, Tools::of_this_computer())
 }
 
-fn spawn_with(engine: &Engine, first_queue: u16, tools: Tools) -> tokio::task::JoinHandle<()> {
+fn spawn_with(
+    engine: &Engine,
+    first_queue: u16,
+    events: EventSink,
+    tools: Tools,
+) -> tokio::task::JoinHandle<()> {
     let (requests, incoming) = mpsc::unbounded_channel();
     let writer = Writer {
         requests,
@@ -145,6 +152,7 @@ fn spawn_with(engine: &Engine, first_queue: u16, tools: Tools) -> tokio::task::J
     let kernel = Kernel {
         tools,
         engine: engine.clone(),
+        events,
         first_queue,
         queue: None,
         pending: None,
@@ -508,6 +516,7 @@ pub(crate) fn changes_inbound(before: &[Rule], after: &[Rule]) -> bool {
 struct Kernel {
     tools: Tools,
     engine: Engine,
+    events: EventSink,
     first_queue: u16,
     /// Where new connections can go. `None` until somebody says it.
     queue: Option<u16>,
@@ -742,6 +751,7 @@ impl Kernel {
                 "{more} packets accepted without being recorded: more arrived on a port that a \
                  rule opens by number than the daemon can judge"
             );
+            self.events.push(convert::event_row_of_unrecorded(more));
         }
     }
 

@@ -490,6 +490,8 @@ message SetPausedResponse {
 }
 
 // One persisted verdict record (mirrors the daemon's `events` table).
+// Without addresses: packets the kernel let in by itself and nobody recorded.
+// `dst_host` then says how many. See InboundStatus.accepted_unrecorded.
 message Event {
   int64 ts_unix_ms = 1;
   string proto = 2;

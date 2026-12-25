@@ -228,6 +228,10 @@ pub fn redact_connection_event(event: &mut pb::ConnectionEvent) {
 
 /// [`redact_connection_event`] for a row of the event log.
 pub fn redact_event(event: &mut pb::Event) {
+    // Of nobody's connection: see `event_row_of_unrecorded`.
+    if event.src_ip.is_empty() && event.exe.is_empty() {
+        return;
+    }
     event.rule_id.clear();
     event.exe = cfc_core::UNKNOWN_EXE.to_string();
     event.pid = 0;
@@ -487,6 +491,20 @@ pub fn event_row_from_observed(
         source: verdict_source_db_str(&verdict.source).to_string(),
         rule_id: obs.rule_id().map(|id| id.to_string()),
         direction: Some(direction_db_str(conn.direction).to_string()),
+    }
+}
+
+/// The row for packets the kernel let in by itself, on a port that a rule opens
+/// by number, while more came than the daemon can judge. Nobody knows where
+/// they came from, so it has no address, and a number in place of a name.
+pub fn event_row_of_unrecorded(packets: u64) -> crate::storage::EventRow {
+    crate::storage::EventRow {
+        ts_unix_ms: chrono::Utc::now().timestamp_millis(),
+        dst_host: Some(format!("{packets} packets accepted without being recorded")),
+        action: action_db_str(Action::Allow).to_string(),
+        source: "rule".to_string(),
+        direction: Some(direction_db_str(Direction::Inbound).to_string()),
+        ..Default::default()
     }
 }
 

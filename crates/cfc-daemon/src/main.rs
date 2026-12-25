@@ -171,7 +171,7 @@ async fn run() -> anyhow::Result<()> {
     let mut inbound_handle = if args.dry_run {
         tokio::spawn(std::future::pending())
     } else {
-        inbound::writer::spawn(&engine, cfg.nfqueue.queue_num)
+        inbound::writer::spawn(&engine, cfg.nfqueue.queue_num, events.clone())
     };
 
     let (mut ipc_handle, prompt_tx) = ipc::spawn(

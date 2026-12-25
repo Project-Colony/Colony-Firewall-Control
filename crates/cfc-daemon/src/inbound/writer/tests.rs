@@ -7,7 +7,7 @@ use crate::inbound::table::tests as listing;
 use crate::inbound::testing::{allow_port, deny, socket};
 use crate::inbound::Transport::{Tcp, Udp};
 use crate::rule_change::{apply, Change, Changed};
-use crate::storage::RuleStore;
+use crate::storage::{EventRow, RuleStore};
 use cfc_core::{Protocol, RuleSet};
 use ipnet::IpNet;
 use serde_json::{json, Value};
@@ -159,6 +159,7 @@ pub(crate) struct Bench {
     store: RuleStore,
     fake: Arc<Mutex<Fake>>,
     host: Arc<Mutex<Host>>,
+    events: tokio::sync::mpsc::Receiver<EventRow>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -225,13 +226,15 @@ impl Bench {
             file,
             look_every,
         };
-        let task = spawn_with(engine, Q, tools);
+        let (sink, events) = EventSink::channel(8);
+        let task = spawn_with(engine, Q, sink, tools);
         Self {
             folder,
             engine: engine.clone(),
             store: store.clone(),
             fake,
             host,
+            events,
             task,
         }
     }
@@ -903,6 +906,38 @@ async fn a_policy_reload_changes_the_answer_of_closed_ports() {
             resets(&b.writes().last().unwrap().text)
         })
         .await;
+}
+
+/// The daemon never saw these connections, and whoever floods from his own
+/// address must not log in without a trace.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_kernel_let_in_unrecorded_leaves_one_row() {
+    let mut bench = Bench::wired(&[ssh()]).await;
+    // 40 is what an earlier daemon has reported.
+    for (counted, row) in [(40, None), (40, None), (47, Some(7)), (3, None)] {
+        bench.fake.lock().open_excess = counted;
+        if counted == 40 {
+            bench.writer().look().await.unwrap();
+            while bench.events.try_recv().is_ok() {}
+        }
+        bench.writer().look().await.unwrap();
+        let written = bench.events.try_recv().ok();
+        assert_eq!(written.is_some(), row.is_some(), "{counted}: {written:?}");
+        let (Some(written), Some(packets)) = (written, row) else {
+            continue;
+        };
+        let event = convert::event_row_to_pb(&written);
+        let text = format!("{packets} packets accepted without being recorded");
+        assert_eq!(
+            (event.dst_host.as_str(), event.src_ip.as_str()),
+            (&*text, "")
+        );
+        assert_eq!(event.direction(), cfc_proto::v1::Direction::Inbound);
+        // It says nothing about anybody's program, so everyone may read it.
+        let mut shown = event.clone();
+        convert::redact_event(&mut shown);
+        assert_eq!(shown, event);
+    }
 }
 
 #[test]
