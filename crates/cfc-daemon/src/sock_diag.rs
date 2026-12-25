@@ -283,7 +283,7 @@ fn parse_dump(
     Ok(false)
 }
 
-fn malformed() -> std::io::Error {
+pub(crate) fn malformed() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed netlink message")
 }
 
@@ -440,6 +440,13 @@ fn parse_response(buf: &[u8], protocol: Protocol) -> Option<SockInfo> {
 /// The first message of a reply as a socket, or the kernel's error (`ENOENT`
 /// for no such socket, `EPERM`...).
 fn parse_socket(buf: &[u8], protocol: Protocol) -> std::io::Result<LocalSocket> {
+    let payload = first_message(buf, SOCK_DIAG_BY_FAMILY)?;
+    inet_diag_msg(payload, protocol).ok_or_else(malformed)
+}
+
+/// The payload of the first message when it is of type `wanted`, or the
+/// error the kernel answered with instead.
+pub(crate) fn first_message(buf: &[u8], wanted: u16) -> std::io::Result<&[u8]> {
     let len = message_len(buf).ok_or_else(malformed)?;
     let kind = u16::from_ne_bytes([buf[4], buf[5]]);
     let payload = &buf[NLMSG_HDR_LEN..len];
@@ -447,10 +454,10 @@ fn parse_socket(buf: &[u8], protocol: Protocol) -> std::io::Result<LocalSocket> 
         let errno = errno(payload).ok_or_else(malformed)?;
         return Err(std::io::Error::from_raw_os_error(-errno));
     }
-    if kind != SOCK_DIAG_BY_FAMILY {
+    if kind != wanted {
         return Err(malformed());
     }
-    inet_diag_msg(payload, protocol).ok_or_else(malformed)
+    Ok(payload)
 }
 
 /// struct inet_diag_msg: family, state, timer, retrans, then the sockid

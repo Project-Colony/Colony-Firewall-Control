@@ -19,6 +19,7 @@ pub mod decision;
 pub mod dns;
 pub mod ebpf;
 pub mod ipc;
+pub mod local_net;
 pub mod maintenance;
 pub mod nfqueue;
 pub mod official;
