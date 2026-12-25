@@ -29,6 +29,7 @@ pub mod prompts;
 pub mod provenance;
 pub mod question;
 pub mod quiet;
+pub mod receivers;
 pub mod reject;
 pub mod sd_notify;
 pub mod sock_diag;

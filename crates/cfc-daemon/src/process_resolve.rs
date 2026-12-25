@@ -319,7 +319,8 @@ pub struct Holder {
 
 impl Holder {
     /// The process a search saw hold `inode` on its descriptor `fd`. `None`
-    /// when it is gone; it may have let go of the socket since.
+    /// when it no longer does: a server's child has the socket between its
+    /// fork and its exec, and that is no other program.
     pub fn read(pid: u32, fd: i32, inode: u64) -> Option<Self> {
         let owner = SocketOwner {
             pid,
@@ -327,10 +328,8 @@ impl Holder {
             inode,
             fd,
         };
-        Some(Self {
-            owner,
-            image: mapped_key(pid),
-        })
+        let image = mapped_key(pid);
+        fd_points_at_socket(pid, fd, inode).then_some(Self { owner, image })
     }
 
     /// The pid and the start time, which tell the process from a later one
@@ -2293,6 +2292,7 @@ mod tests {
         assert!(!recycled.is_unchanged(), "another process, same pid");
         drop(socket);
         assert!(!holder.is_unchanged());
+        assert_eq!(Holder::read(me, fd, inode), None);
         assert_eq!(Holder::read(u32::MAX, fd, inode), None);
     }
 
