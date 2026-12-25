@@ -49,6 +49,8 @@ pub struct EventRow {
     pub action: String,
     pub source: String,
     pub rule_id: Option<String>,
+    /// `crate::convert::direction_db_str`. `None` in a row written before 0.12.
+    pub direction: Option<String>,
 }
 
 /// Optional filters for [`RuleStore::query_events`]. All fields are ANDed.
@@ -183,8 +185,8 @@ fn unknown_fields(json: &str, rule: &Rule) -> Vec<String> {
 /// refuse more than written and cannot be edited through the API (a
 /// `parent_exe` refusal that names no program, an inbound destination
 /// scope, an inbound program refusal without a uid, which holds up the rules
-/// of every other program). The one refusal kept is the program-scoped `parent_exe` one,
-/// which [`heal_stored_rule`] corrects; run it first.
+/// of every other program). The one refusal kept is the program-scoped
+/// `parent_exe` one, which [`heal_stored_rule`] corrects; run it first.
 fn quarantine_reason(rule: &Rule) -> Option<String> {
     // A legacy hostname never authorizes a flow. Retain its complete scope
     // and original priority as uncertainty instead of removing its guard.
@@ -660,8 +662,8 @@ impl RuleStore {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO events(ts_unix_ms, proto, src_ip, src_port, dst_ip, dst_port, \
-                 dst_host, exe, pid, uid, action, source, rule_id) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 dst_host, exe, pid, uid, action, source, rule_id, direction) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
             for e in batch {
                 stmt.execute(rusqlite::params![
@@ -678,6 +680,7 @@ impl RuleStore {
                     e.action,
                     e.source,
                     e.rule_id,
+                    e.direction,
                 ])?;
             }
         }
@@ -719,6 +722,7 @@ impl RuleStore {
                     action: row.get(11)?,
                     source: row.get(12)?,
                     rule_id: row.get(13)?,
+                    direction: row.get(14)?,
                 })
             },
         )?;
@@ -758,7 +762,7 @@ fn events_query(by_action: bool) -> String {
     };
     format!(
         "SELECT id, ts_unix_ms, proto, src_ip, src_port, dst_ip, dst_port, dst_host, \
-         exe, pid, uid, action, source, rule_id \
+         exe, pid, uid, action, source, rule_id, direction \
          FROM events \
          WHERE (?1 IS NULL OR instr(exe, ?1) > 0) \
            AND {action} \
@@ -790,13 +794,75 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
             // a version bump that would lock older daemons out.
             SCHEMA_VERSION => {
                 conn.execute_batch(SCHEMA_V1).context("applying schema v1")?;
-                return Ok(());
+                return add_event_direction(conn).context("adding the direction column");
             }
             v => anyhow::bail!(
                 "database schema version {v} is newer than this daemon supports (max {SCHEMA_VERSION})"
             ),
         }
     }
+}
+
+/// Adds the `direction` column of the event log, and switches off the inbound
+/// rules that name a program or a uid, once: in the same transaction.
+///
+/// No version before 0.12 applied such a rule. 0.2.x stored them all the same,
+/// every later one set them aside at load, and some would come alive now. So
+/// they are disabled, and their owner decides. The column tells that it was
+/// done; from then on the rows belong to 0.12. A legacy hostname rule stays as
+/// it is: those were always loaded, and only ever refuse.
+///
+/// Not a schema version: 0.11 names the columns it writes, so it still works
+/// on this file, and a higher version would stop it from starting. The column
+/// is not in [`SCHEMA_V1`] either, or a file too old to have an event log
+/// would skip the second half.
+fn add_event_direction(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let done: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name = 'direction')",
+        [],
+        |row| row.get(0),
+    )?;
+    if done {
+        return Ok(());
+    }
+    tx.execute("ALTER TABLE events ADD COLUMN direction TEXT", [])?;
+    let rows: Vec<(String, String)> = tx
+        .prepare("SELECT id, data FROM rules")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, json) in rows {
+        // As in `merge_hit_counts`: a round trip through `Rule` would drop
+        // the fields it does not know.
+        let Ok(mut rule) = serde_json::from_str::<serde_json::Value>(&json) else {
+            continue;
+        };
+        let scope = &rule["scope"];
+        let names_owner = ["exe_path", "exe_sha256", "uid"]
+            .iter()
+            .any(|field| !scope[field].is_null());
+        if scope["direction"] != "Inbound"
+            || !names_owner
+            || !scope["dst_host"].is_null()
+            || rule["enabled"] == false
+        {
+            continue;
+        }
+        rule["enabled"] = false.into();
+        tx.execute(
+            "UPDATE rules SET enabled = 0, data = ?2 WHERE id = ?1",
+            rusqlite::params![id, rule.to_string()],
+        )?;
+        tracing::warn!(
+            rule_id = %id,
+            rule_name = %rule["name"],
+            "disabled a stored inbound rule that names a program or a user: no \
+             version so far applied it, and this one would. Enable it, or \
+             write it again, if it is still wanted"
+        );
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 const SCHEMA_V1: &str = r#"
@@ -1429,7 +1495,183 @@ mod tests {
             action: action.into(),
             source: "rule".into(),
             rule_id: None,
+            direction: Some("out".into()),
         }
+    }
+
+    /// A database as 0.11 leaves it: no direction column.
+    fn database_of_0_11(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(super::SCHEMA_V1).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn
+    }
+
+    #[test]
+    fn inbound_program_rules_from_before_0_12_are_disabled_once() {
+        use cfc_core::Direction;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let old = database_of_0_11(&path);
+        let inbound = RuleScope {
+            direction: Some(Direction::Inbound),
+            ..RuleScope::any()
+        };
+        let program = RuleScope {
+            exe_path: Some("/usr/bin/x".into()),
+            uid: Some(1000),
+            ..inbound.clone()
+        };
+        let put = |conn: &Connection, name: &str, action: Action, scope: RuleScope| {
+            let rule = Rule::new(name, action, scope);
+            let mut json = serde_json::to_value(&rule).unwrap();
+            json["from_the_future"] = "kept".into();
+            conn.execute(
+                "INSERT INTO rules(id, enabled, data) VALUES(?1, 1, ?2)",
+                rusqlite::params![rule.id.to_string(), json.to_string()],
+            )
+            .unwrap();
+        };
+        let from_lan = RuleScope {
+            src_net: Some("192.168.0.0/16".parse().unwrap()),
+            ..program.clone()
+        };
+        put(&old, "off: allow", Action::Allow, from_lan.clone());
+        put(&old, "off: deny", Action::Deny, program.clone());
+        for (name, scope) in [
+            (
+                "off: path only",
+                RuleScope {
+                    uid: None,
+                    ..program.clone()
+                },
+            ),
+            (
+                "off: user only",
+                RuleScope {
+                    exe_path: None,
+                    ..program.clone()
+                },
+            ),
+            (
+                "off: digest",
+                RuleScope {
+                    exe_sha256: Some("ab".repeat(32)),
+                    ..inbound.clone()
+                },
+            ),
+            (
+                "on: port",
+                RuleScope {
+                    dst_port: Some(22),
+                    ..inbound.clone()
+                },
+            ),
+            (
+                "on: hostname",
+                RuleScope {
+                    dst_host: Some("me.example".into()),
+                    ..program.clone()
+                },
+            ),
+            (
+                "on: outbound",
+                RuleScope {
+                    direction: None,
+                    ..program.clone()
+                },
+            ),
+        ] {
+            put(&old, name, Action::Allow, scope);
+        }
+        old.execute(
+            "INSERT INTO rules(id, enabled, data) VALUES('broken', 1, 'not json')",
+            [],
+        )
+        .unwrap();
+        drop(old);
+
+        let rows = |path: &Path| -> Vec<(String, bool, String)> {
+            let conn = Connection::open(path).unwrap();
+            let mut stmt = conn.prepare("SELECT id, enabled, data FROM rules").unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        drop(RuleStore::open(&path).unwrap());
+        let after = rows(&path);
+        assert_eq!(after.len(), 9);
+        for (id, enabled, data) in after {
+            if id == "broken" {
+                assert!(enabled && data == "not json");
+                continue;
+            }
+            let json: serde_json::Value = serde_json::from_str(&data).unwrap();
+            let name = json["name"].as_str().unwrap();
+            assert_eq!(enabled, name.starts_with("on:"), "{name}");
+            assert_eq!(json["enabled"], enabled, "{name}");
+            assert_eq!(json["from_the_future"], "kept", "{name}");
+        }
+
+        // Written by 0.12: no later start touches it.
+        let store = RuleStore::open(&path).unwrap();
+        let new = Rule::new("new", Action::Allow, from_lan);
+        store.upsert(&new).unwrap();
+        drop(store);
+        let set = RuleStore::open(&path).unwrap().snapshot().unwrap();
+        assert!(set.rules.iter().find(|r| r.id == new.id).unwrap().enabled);
+    }
+
+    /// A file that predates the event log has old rules too.
+    #[test]
+    fn a_file_without_an_event_log_loses_its_old_inbound_rules_as_well() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let old = database_of_0_11(&path);
+        old.execute_batch("DROP TABLE events; PRAGMA user_version = 0")
+            .unwrap();
+        let scope = cfc_core::RuleScope {
+            direction: Some(cfc_core::Direction::Inbound),
+            uid: Some(1000),
+            ..cfc_core::RuleScope::any()
+        };
+        let rule = Rule::new("old", Action::Deny, scope);
+        old.execute(
+            "INSERT INTO rules(id, enabled, data) VALUES(?1, 1, ?2)",
+            rusqlite::params![rule.id.to_string(), serde_json::to_string(&rule).unwrap()],
+        )
+        .unwrap();
+        drop(old);
+        let set = RuleStore::open(&path).unwrap().snapshot().unwrap();
+        assert_eq!(set.rules.len(), 1);
+        assert!(!set.rules[0].enabled);
+    }
+
+    #[test]
+    fn a_0_11_daemon_still_writes_to_the_event_log_of_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let store = RuleStore::open(&path).unwrap();
+        let inbound = EventRow {
+            direction: Some("in".into()),
+            ..sample_event(2, "/usr/bin/sshd", "Allow")
+        };
+        store.insert_events(std::slice::from_ref(&inbound)).unwrap();
+        // The statement 0.11 inserts with.
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO events(ts_unix_ms, proto, src_ip, src_port, dst_ip, dst_port, \
+                 dst_host, exe, pid, uid, action, source, rule_id) \
+                 VALUES(1, 'tcp', '', 1, '', 2, NULL, '/usr/bin/curl', 3, 4, 'Allow', 'rule', NULL)",
+                [],
+            )
+            .unwrap();
+        let seen = store.query_events(10, 0, EventFilter::default()).unwrap();
+        let directions: Vec<_> = seen.iter().map(|e| e.direction.as_deref()).collect();
+        assert_eq!(directions, [Some("in"), None]);
     }
 
     #[test]

@@ -42,6 +42,14 @@ pub fn action_db_str(a: Action) -> &'static str {
     }
 }
 
+/// String form of a direction as persisted in the `events` table.
+pub fn direction_db_str(d: Direction) -> &'static str {
+    match d {
+        Direction::Outbound => "out",
+        Direction::Inbound => "in",
+    }
+}
+
 /// Provenance label persisted alongside each event.
 pub fn verdict_source_db_str(s: &cfc_core::VerdictSource) -> &'static str {
     match s {
@@ -462,6 +470,7 @@ pub fn event_row_from_observed(
         action: action_db_str(verdict.action).to_string(),
         source: verdict_source_db_str(&verdict.source).to_string(),
         rule_id: obs.rule_id().map(|id| id.to_string()),
+        direction: Some(direction_db_str(conn.direction).to_string()),
     }
 }
 

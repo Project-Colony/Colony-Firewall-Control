@@ -490,6 +490,7 @@ fn event_row(ts: i64, exe: &str, action: &str) -> EventRow {
         action: action.into(),
         source: "rule".into(),
         rule_id: None,
+        direction: Some("out".into()),
     }
 }
 
