@@ -1288,6 +1288,87 @@ mod tests {
         assert!(digest.is_some());
     }
 
+    /// The file of a server is touched again and again. The visitor is not
+    /// kept waiting for ever: the program is named without a digest.
+    #[test]
+    fn a_program_whose_file_keeps_changing_is_answered_for_without_a_digest() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if scan().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("server");
+        let (receivers, _) = counted();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = info_of(&listener);
+        fs::copy("/bin/sh", &copy).unwrap();
+        let _server = hold(&copy, &listener);
+        drop(listener);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let found = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                wait_for(&receivers, &socket)
+            }));
+            stop.store(true, Ordering::Relaxed);
+            found.unwrap()
+        });
+        // Read while it changed, the image can also have no name at all.
+        if let Who::Programs(programs) = &found.who {
+            assert!(programs.iter().all(|p| p.sha256.is_none()), "{programs:?}");
+        } else {
+            panic!("{:?}", found.who);
+        }
+    }
+
+    /// A descriptor on its way through an AF_UNIX socket is in no process's
+    /// table, and its owner can take it back and accept.
+    #[test]
+    fn a_listener_hidden_in_a_message_has_no_holder_and_is_not_the_kernels() {
+        if scan().is_none() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = info_of(&listener);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = listener.as_raw_fd();
+        let mut byte = 0u8;
+        let mut data = libc::iovec {
+            iov_base: std::ptr::from_mut(&mut byte).cast(),
+            iov_len: 1,
+        };
+        let mut control = [0u64; 8];
+        // SAFETY: a zeroed msghdr is valid. The buffers it points to outlive
+        // the call, and `control` is large enough and aligned for one header
+        // with one descriptor.
+        unsafe {
+            let mut message: libc::msghdr = std::mem::zeroed();
+            message.msg_iov = &mut data;
+            message.msg_iovlen = 1;
+            message.msg_control = control.as_mut_ptr().cast();
+            message.msg_controllen = libc::CMSG_SPACE(4) as _;
+            let header = libc::CMSG_FIRSTHDR(&message);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(4) as _;
+            libc::CMSG_DATA(header).cast::<i32>().write_unaligned(fd);
+            assert_eq!(libc::sendmsg(a.as_raw_fd(), &message, 0), 1);
+        }
+        drop(listener);
+        let scan = scan().unwrap();
+        let (receiver, _) = scan.describe(socket.cookie.unwrap(), 0);
+        let expected = match uid() {
+            0 => Who::Kernel,
+            _ => Who::Unidentified(Why::Hidden),
+        };
+        assert_eq!(receiver.who, expected);
+    }
+
     #[test]
     fn a_failed_pass_and_a_dead_helper_never_name_a_program() {
         let socket = listener_of(1000, 7).info;
@@ -1376,6 +1457,24 @@ mod tests {
         assert!(scan.is_complete_for(uid()));
         let receiver = describe(&scan, &socket_of(&scan, &listener));
         assert_eq!(names(&receiver).len(), 1);
+    }
+
+    /// Loads the WireGuard module, so in a VM, as root:
+    /// `unshare -n <test binary> --ignored a_kernel_socket`
+    #[test]
+    #[ignore = "needs root and a kernel module: run it in a VM"]
+    fn a_kernel_socket_belongs_to_no_program() {
+        for args in ["link add cfcwg type wireguard", "link set cfcwg up"] {
+            let status = Command::new("ip").args(args.split(' ')).status().unwrap();
+            assert!(status.success(), "ip {args}");
+        }
+        // The namespace has no other socket.
+        let scan = Scan::read(&[0]).unwrap();
+        assert!(!scan.sockets.is_empty());
+        for socket in &scan.sockets {
+            assert_eq!(socket.info.uid, 0);
+            assert_eq!(describe(&scan, socket).who, Who::Kernel);
+        }
     }
 
     /// Needs root and systemd as pid 1. In a VM:
