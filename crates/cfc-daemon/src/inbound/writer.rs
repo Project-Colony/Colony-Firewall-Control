@@ -91,6 +91,9 @@ pub struct Report {
     /// The queues that the chain `judge` sends to by itself; `None` stands for
     /// one that is not a plain number.
     pub judge: BTreeSet<Option<u16>>,
+    /// Whether the table sends connections to the first queue, where only
+    /// rules decide and nobody is asked.
+    pub on_first_queue: bool,
     pub counters: Counters,
     /// Whether the kernel drops closed ports and floods by itself.
     pub kernel_filter: bool,
@@ -693,6 +696,7 @@ impl Kernel {
             at: std::time::Instant::now(),
             state: State::Off,
             judge: BTreeSet::new(),
+            on_first_queue: false,
             counters: Counters::default(),
             kernel_filter: self.kernel_filter,
             sets,
@@ -703,6 +707,8 @@ impl Kernel {
                 bound.extend(self.queue);
                 report.state = table.state(&bound);
                 report.judge = table.queues("judge");
+                report.on_first_queue = report.state == State::On
+                    && table.state(&[inbound_queue(self.first_queue)]) != State::On;
                 report.counters = table.counters;
                 differs |= self.is_wrong(&table, &report.sets);
                 self.count_excess(table.counters.open_excess);

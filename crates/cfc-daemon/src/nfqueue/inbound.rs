@@ -96,13 +96,21 @@ impl InboundSide {
     }
 
     /// Why nobody can be asked about an incoming connection, if so. A rule
-    /// that names a program then lets nothing in.
-    pub fn cannot_ask(&self) -> Option<String> {
-        match (&self.queue, &self.receivers) {
-            (Err(why), _) => Some(format!(
+    /// that names a program then lets nothing in. `on_first_queue`: the kernel
+    /// sends them there although this queue is bound, see
+    /// [`crate::inbound::writer::Report::on_first_queue`].
+    pub fn cannot_ask(&self, on_first_queue: bool) -> Option<String> {
+        let rules_only = |why: &str| {
+            Some(format!(
                 "{why}. A rule that names a program lets nothing in, and does not block the \
                  programs of root"
-            )),
+            ))
+        };
+        match (&self.queue, &self.receivers) {
+            (Err(why), _) => rules_only(why),
+            (Ok(_), _) if on_first_queue => {
+                rules_only("the kernel's rules send incoming connections to the first queue")
+            }
             (Ok(_), Some(receivers)) if receivers.works() => None,
             (Ok(_), _) => Some(
                 "the programs that listen cannot be identified at the moment. A rule that names \

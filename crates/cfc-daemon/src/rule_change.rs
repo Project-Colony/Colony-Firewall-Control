@@ -12,7 +12,7 @@ use crate::decision::Engine;
 use crate::inbound::writer::changes_inbound;
 use crate::storage::RuleStore;
 use anyhow::Context as _;
-use cfc_core::Rule;
+use cfc_core::{Action, Direction, Rule};
 use uuid::Uuid;
 
 /// One change of the rules.
@@ -89,10 +89,41 @@ pub fn apply(engine: &Engine, store: &RuleStore, change: Change) -> anyhow::Resu
     if !matches!(change, Change::Delete(_)) || removed > 0 {
         engine.replace_rules(after);
     }
-    Ok(Changed {
-        removed,
-        note: closing.and_then(|mut c| c.note.take()).unwrap_or_default(),
-    })
+    let mut note = closing.and_then(|mut c| c.note.take()).unwrap_or_default();
+    let stored = match &change {
+        Change::Upsert(rules) | Change::Replace(rules) => rules.as_slice(),
+        Change::Settle { stored, .. } => stored,
+        Change::Delete(_) | Change::Expire => &[],
+    };
+    if stored.iter().any(refuses_a_program_of_root) && arrives_on_the_first_queue(engine) {
+        if !note.is_empty() {
+            note.push_str("; ");
+        }
+        note.push_str(
+            "incoming connections are not matched with programs at the moment, so a refusal that \
+             names a program of root blocks nothing",
+        );
+    }
+    Ok(Changed { removed, note })
+}
+
+fn refuses_a_program_of_root(rule: &Rule) -> bool {
+    let scope = &rule.scope;
+    rule.enabled
+        && rule.action != Action::Allow
+        && scope.direction == Some(Direction::Inbound)
+        && scope.names_program()
+        && scope.uid == Some(0)
+}
+
+/// Whether the kernel sends new inbound connections to the first queue, where
+/// nobody searches for the program behind a port and such a refusal is left
+/// out: it would close the port of sshd. Asks nft.
+fn arrives_on_the_first_queue(engine: &Engine) -> bool {
+    let report = engine
+        .inbound_writer()
+        .and_then(|writer| futures::executor::block_on(writer.look()));
+    report.is_some_and(|report| report.on_first_queue)
 }
 
 fn expire(engine: &Engine, store: &RuleStore) -> anyhow::Result<Changed> {

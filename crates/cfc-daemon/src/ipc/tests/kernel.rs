@@ -167,3 +167,27 @@ async fn an_allow_counts_although_the_kernel_refuses_its_text() {
     bench.quiet().await;
     assert!(bench.kernel_opens(445) && bench.kernel_opens(8000));
 }
+
+/// On the first queue nobody looks for the program behind a port.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_of_a_program_of_root_says_when_it_blocks_nothing() {
+    let block = |uid| {
+        let block = rule(Action::Deny, |scope| {
+            scope.exe_path = Some("/usr/bin/smbd".into());
+            scope.uid = Some(uid);
+        });
+        convert::rule_to_pb(&block)
+    };
+    let (svc, bench, _worker) = filtering(&[]).await;
+    let note = |rule| async {
+        let req = UpsertRuleRequest { rule: Some(rule) };
+        let reply = svc.upsert_rule(request(req, ROOT)).await.unwrap();
+        reply.into_inner().note
+    };
+    assert_eq!(note(block(0)).await, "");
+    bench.writer().queue_failed();
+    bench.quiet().await;
+    assert_eq!(note(block(1000)).await, "");
+    let warned = note(block(0)).await;
+    assert!(warned.contains("a program of root blocks nothing"));
+}

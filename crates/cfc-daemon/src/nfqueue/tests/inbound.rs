@@ -1720,11 +1720,18 @@ async fn a_change_of_the_rules_reaches_what_waits_and_the_kernel() {
 }
 
 #[test]
-fn a_queue_that_is_taken_is_the_reason_why_nobody_is_asked() {
+fn nobody_is_asked_while_everything_arrives_on_the_first_queue() {
     let side = InboundSide::none("queue 3324 is taken");
     assert_eq!(side.queue(), None);
-    let why = side.cannot_ask().unwrap();
+    let why = side.cannot_ask(true).unwrap();
     assert!(why.starts_with("queue 3324 is taken. A rule"), "{why}");
+    // Bound, and a copy of the kernel's rules that does not name it.
+    let bound = InboundSide {
+        queue: Ok(3324),
+        ..side
+    };
+    let why = bound.cannot_ask(true).unwrap();
+    assert!(why.contains("does not block the programs of root"), "{why}");
 }
 
 /// A session older than the kernel tables, seen in both directions: the first
