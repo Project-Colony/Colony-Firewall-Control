@@ -329,7 +329,8 @@ impl Client {
         &mut self,
         req: proto::VerdictRequest,
     ) -> Result<VerdictOutcome, ClientError> {
-        let wanted_rule = req.persist_scope.is_some();
+        let wanted_rule = req.persist_scope.is_some()
+            || req.inbound_from != proto::InboundFrom::Unspecified as i32;
         let resp = self.inner.submit_verdict(req).await?.into_inner();
         let said_something = !resp.persisted_rule_id.is_empty() || !resp.persist_error.is_empty();
         Ok(VerdictOutcome {

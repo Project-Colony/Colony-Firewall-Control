@@ -37,7 +37,7 @@ use cfc_client::{proto as pb, Client, ClientError};
 use cfc_core::{Action, Connection, Direction, Process, Protocol, Verdict, VerdictSource};
 use cfc_daemon::blocked::{BlockedSink, Refused};
 use cfc_daemon::config::{DefaultPolicy, IpcConfig};
-use cfc_daemon::decision::{Engine, SharedPolicy};
+use cfc_daemon::decision::{Decision, Engine, SharedPolicy};
 use cfc_daemon::ipc::{self, IpcOptions};
 use cfc_daemon::nfqueue::{
     ObservedConnection, PromptOutcome, PromptRequest, PromptTx, RouterMessage,
@@ -744,6 +744,72 @@ async fn a_client_with_updates_follows_a_question_to_its_end() {
     assert_eq!(end.state(), pb::PromptState::Resolved);
     assert_eq!((end.prompt_id.as_str(), end.revision), ("45", 3));
     assert!(end.process.is_none());
+}
+
+/// Another machine calls a program of ours: the question reaches a client that
+/// can show it, the click names no rule, and the daemon stores one that lets
+/// the caller in and nothing out. The rule outlives the daemon.
+#[tokio::test]
+async fn an_incoming_connection_is_asked_about_and_let_in_over_the_socket() {
+    let d = TestDaemon::build().await;
+    let mut client = d.client().await;
+    let mut prompts = client
+        .stream_prompts_with(pb::SubscribeRequest {
+            inbound: true,
+            ..Default::default()
+        })
+        .await
+        .expect("subscribing to prompts");
+    let mut server = own_process();
+    server.exe = PathBuf::from("/home/u/bin/server");
+    server.sha256 = Some("ab".repeat(32));
+    server.started_at = chrono::DateTime::from_timestamp(1_700_000_000, 0);
+    let mut call = connection(8000);
+    call.direction = Direction::Inbound;
+    call.src_local = true;
+    d.prompt_tx
+        .send(PromptRequest::new(46, call.clone(), server.clone(), None))
+        .await
+        .expect("prompt channel");
+    let open = next_message(&mut prompts).await;
+    let shown = open.connection.expect("connection");
+    assert_eq!(shown.direction(), pb::Direction::Inbound);
+    assert!(shown.peer_is_local);
+
+    let outcome = client
+        .answer_prompt(pb::VerdictRequest {
+            prompt_id: "46".into(),
+            action: pb::Action::Allow as i32,
+            duration: pb::Duration::Always as i32,
+            inbound_from: pb::InboundFrom::LocalNetwork as i32,
+            ..Default::default()
+        })
+        .await
+        .expect("allowing the local network");
+    assert_eq!(outcome.rule_persisted, Some(true));
+    let told = d.verdicts.recv_timeout(SETTLE).expect("an outcome");
+    let by_the_rules = RouterMessage::Outcome {
+        prompt_id: 46,
+        outcome: PromptOutcome::Rejudge { shown: None },
+    };
+    assert_eq!(told, by_the_rules);
+
+    let rules = client.list_rules().await.expect("listing rules");
+    let scope = rules[0].scope.as_ref().expect("scope");
+    assert_eq!(scope.direction(), pb::Direction::Inbound);
+    assert_eq!((scope.src_net.as_str(), scope.has_uid), ("local", true));
+    let reopened = RuleStore::open(&d.db).expect("reopening the store");
+    let engine = Engine::new(reopened.snapshot().expect("snapshot"), d.policy.clone());
+    let gets_in = |conn: &Connection| {
+        matches!(
+            engine.peek(conn, &server),
+            Decision::Resolved(v) if v.action == Action::Allow
+        )
+    };
+    assert!(gets_in(&call));
+    call.src_local = false;
+    assert!(!gets_in(&call), "a stranger");
+    assert!(!gets_in(&connection(8000)), "nor out");
 }
 
 /// A program the worker refused without a rule is listed, and settling it
