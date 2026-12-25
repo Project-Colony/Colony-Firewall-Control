@@ -121,6 +121,11 @@ quiet_secs = 600
 # consumes - which under the shipped fail-closed rule is an outbound lockout
 # for everything except new loopback flows. Bind failure is fatal: the
 # daemon exits non-zero rather than running while enforcing nothing.
+#
+# The daemon also binds queue_num + 3324 for new incoming connections, and
+# tells the kernel by itself; no file has to name it. When another program has
+# that number, nobody is asked about incoming connections and only rules
+# decide.
 queue_num = 0
 # Kernel queue length: how many packets may wait for a verdict before the
 # queue overflows. Raise it on a busy host that prompts a lot; each queued

@@ -1833,7 +1833,6 @@ impl LoopHarness {
             last_activity: Arc::new(AtomicI64::new(unix_ms())),
             caps: OUTBOUND_CAPS,
             inbound: None,
-            on_first_queue: Arc::default(),
         };
         Self {
             worker: Some(worker),

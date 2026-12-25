@@ -94,12 +94,13 @@ use cfc_core::{Action, Connection, Direction, Process, Protocol, Verdict, Verdic
 use cfc_proto::v1::BlockedReason;
 use nfq::{Message, Queue, Verdict as NfqVerdict};
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, trace, warn};
 
@@ -570,6 +571,8 @@ pub struct NfqHandles {
     /// Shutdown request, observed by every worker at the top of every loop
     /// iteration.
     stop: Arc<AtomicBool>,
+    /// Closed once no worker has a queue any more. Nothing is ever sent.
+    running: mpsc::Receiver<Infallible>,
 }
 
 /// When each worker last turned its loop (see [`Worker::last_activity`]). One
@@ -607,17 +610,20 @@ impl NfqHandles {
             activity: Activity(Vec::new()),
             inbound: InboundSide::none("no queue is bound (--dry-run)"),
             stop: Arc::new(AtomicBool::new(false)),
+            running: mpsc::channel(1).1,
         }
     }
 
-    /// Asks the workers to leave their loops. Returns immediately; each
-    /// notices within one [`RECV_POLL_INTERVAL`] plus whatever packet it is
-    /// mid-way through.
+    /// Asks the workers to leave their loops, and waits until each has closed
+    /// its queue and lets nothing in any more. Each notices within one
+    /// [`RECV_POLL_INTERVAL`] plus whatever packet it is mid-way through. The
+    /// request stands when the caller stops waiting.
     ///
     /// `Relaxed` is enough: the flag carries no data, and the only thing
     /// that must happen-before anything is the worker's own return.
-    pub fn request_stop(&self) {
+    pub async fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let _ = self.running.recv().await;
     }
 }
 
@@ -741,7 +747,6 @@ pub fn spawn(
     let stop = Arc::new(AtomicBool::new(false));
     // One counter: an id names one question, whichever worker asks it.
     let next_prompt_id = Arc::new(AtomicU64::new(prompt_session_seed()));
-    let on_first_queue: Arc<Notify> = Arc::default();
     let worker = |queue, uid_reported, ends: RouterEnds, inbound: Option<_>| Worker {
         queue,
         loopback_ifindex,
@@ -778,7 +783,6 @@ pub fn spawn(
             None => OUTBOUND_CAPS,
         },
         inbound,
-        on_first_queue: on_first_queue.clone(),
     };
 
     let mut workers = vec![worker(queue, uid_reported, outbound, None)];
@@ -796,37 +800,45 @@ pub fn spawn(
             InboundSide {
                 queue: Ok(inbound_num),
                 receivers: Some(receivers),
-                on_first_queue,
             }
         }
         Err(why) => {
             warn!("nobody will be asked about incoming connections, only rules let them in: {why}");
-            InboundSide {
-                on_first_queue,
-                ..InboundSide::none(why)
-            }
+            InboundSide::none(why)
         }
     };
 
     let activity = Activity(workers.iter().map(|w| w.last_activity.clone()).collect());
+    let (token, running) = mpsc::channel(1);
     Ok(NfqHandles {
-        task: tokio::spawn(run_workers(workers)),
+        task: tokio::spawn(run_workers(workers, token)),
         activity,
         inbound,
         stop,
+        running,
     })
 }
 
-/// Runs each worker on a thread of its own until the first one ends.
-async fn run_workers<Q>(workers: Vec<Worker<Q>>) -> anyhow::Result<()>
+/// Runs each worker on a thread of its own until the first one ends. Each has
+/// a copy of `token` for as long as it has its queue.
+async fn run_workers<Q>(
+    workers: Vec<Worker<Q>>,
+    token: mpsc::Sender<Infallible>,
+) -> anyhow::Result<()>
 where
     Q: PacketQueue + Send + 'static,
     Q::Msg: Send,
 {
     let mut running = tokio::task::JoinSet::new();
     for worker in workers {
-        running.spawn_blocking(move || worker.run());
+        let token = token.clone();
+        running.spawn_blocking(move || {
+            let ended = worker.run();
+            drop(token);
+            ended
+        });
     }
+    drop(token);
     match running.join_next().await {
         Some(Ok(result)) => result,
         Some(Err(e)) => Err(anyhow::anyhow!("NFQUEUE blocking task panicked: {e}")),
@@ -964,8 +976,6 @@ struct Worker<Q: PacketQueue> {
     /// What the worker for incoming connections has besides. `None` in the
     /// worker of the first queue.
     inbound: Option<inbound::Inbound<Q::Msg>>,
-    /// Told when an incoming packet arrives on the first queue.
-    on_first_queue: Arc<Notify>,
 }
 
 impl<Q: PacketQueue> Worker<Q> {
@@ -1396,7 +1406,11 @@ impl<Q: PacketQueue> Worker<Q> {
             return self.receive_incoming(msg);
         }
         if msg.hook() == NF_INET_LOCAL_IN {
-            self.on_first_queue.notify_one();
+            // The kernel's rules do not name the inbound queue, yet or any
+            // more: somebody loaded the shipped file again.
+            if let Some(writer) = self.engine.inbound_writer() {
+                writer.arrived_on_first_queue();
+            }
             return self.judge_by_rules(msg);
         }
         let meta = PacketMeta {

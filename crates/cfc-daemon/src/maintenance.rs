@@ -302,6 +302,33 @@ mod tests {
         task.abort();
     }
 
+    /// While the refusal lasts, the kernel must not let anyone in on that port
+    /// by itself. Afterwards the port is protected again, without anybody
+    /// touching a rule.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timed_refusal_gives_its_port_back_to_the_kernel() {
+        use crate::inbound::testing::allow_port;
+        use crate::inbound::{writer::tests::Bench, Transport};
+        let store = storage::RuleStore::open_in_memory().unwrap();
+        let web = allow_port(Transport::Tcp, 8080, None);
+        let mut refusal = timed_rule(Duration::from_secs(3600));
+        refusal.scope = web.scope.clone();
+        store.apply_rules(&[web, refusal.clone()], false).unwrap();
+        let engine = engine(&store);
+        let bench = Bench::wired_over(&engine, &store).await;
+        let task = spawn_hit_flush(engine.clone(), store.clone());
+        assert!(!bench.kernel_opens(8080) && !bench.next_boot_opens(8080));
+
+        // Its hour is over in a second.
+        refusal.created_at = timed_rule(Duration::from_secs(1)).created_at;
+        bench.change(Change::Upsert(vec![refusal])).await.unwrap();
+        let open = || bench.kernel_opens(8080) && bench.next_boot_opens(8080);
+        assert!(wait_for(open).await);
+        assert_eq!(engine.rule_count(), 1);
+        assert_eq!(store.snapshot().unwrap().rules.len(), 1);
+        task.abort();
+    }
+
     #[test]
     fn a_reload_changes_the_quiet_period_and_a_broken_file_keeps_it() {
         let dir = tempfile::tempdir().unwrap();

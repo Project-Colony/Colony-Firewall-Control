@@ -952,8 +952,9 @@ daemon at about 90 seconds.
 
 Signals:
 
-- **SIGTERM / SIGINT** - graceful shutdown: the inbound chain goes back to the
-  first queue, `STOPPING=1`, final hit-count flush, control socket removed.
+- **SIGTERM / SIGINT** - graceful shutdown: `STOPPING=1`, both queues closed,
+  the inbound chain sent back to the first queue for whichever daemon starts
+  next, final hit-count flush, control socket removed.
 - **SIGHUP** - reloads `profile`, `[default_policy]`, `[prompts]` and
   `[provenance]` in place, without dropping a packet. The policy lives behind a
   shared `RwLock` that the engine and the prompt router read per decision, so the

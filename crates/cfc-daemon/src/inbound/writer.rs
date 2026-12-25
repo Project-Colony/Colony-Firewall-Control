@@ -739,12 +739,14 @@ impl Kernel {
         }
     }
 
-    /// One text for the first queue, and no other work after it.
+    /// One text for the first queue, and no other work after it. The file as
+    /// well: a [`Paused`] has deleted it, and the next boot needs it.
     fn stop(&mut self) {
+        let sets = Sets::of(&self.rules(), &(self.tools.host)(), now_unix_ms());
+        self.write_file(&sets);
         if self.queue.is_none() {
             return;
         }
-        let sets = Sets::of(&self.rules(), &(self.tools.host)(), now_unix_ms());
         match self.load(&text::short(self.first_queue, &sets)) {
             Ok(()) => debug!("new inbound connections go to the first queue again"),
             // Inbound filtering is off.
@@ -851,4 +853,4 @@ fn sync_folder(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

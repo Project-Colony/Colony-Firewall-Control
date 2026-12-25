@@ -1332,7 +1332,8 @@ impl Firewall for FirewallService {
                 );
                 Ok((deleted, note))
             })
-            .await?;
+            .await
+            .inspect_err(|status| log_refusal("DeleteRule", peer, status))?;
         Ok(Response::new(DeleteRuleResponse { deleted, note }))
     }
 

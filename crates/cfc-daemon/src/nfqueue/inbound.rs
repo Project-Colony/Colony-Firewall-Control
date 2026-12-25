@@ -78,7 +78,6 @@ pub struct InboundSide {
     /// The number bound, or why there is none.
     pub(super) queue: Result<u16, Arc<str>>,
     pub(super) receivers: Option<Arc<Receivers>>,
-    pub(super) on_first_queue: Arc<Notify>,
 }
 
 impl InboundSide {
@@ -87,7 +86,6 @@ impl InboundSide {
         Self {
             queue: Err(why.into()),
             receivers: None,
-            on_first_queue: Arc::default(),
         }
     }
 
@@ -112,13 +110,6 @@ impl InboundSide {
                     .into(),
             ),
         }
-    }
-
-    /// Resolves after an incoming packet has arrived on the first queue: the
-    /// kernel's rules do not name the inbound queue (yet, or not any more).
-    /// Packets that arrive while nobody waits count as one. For one waiter.
-    pub async fn arrived_on_first_queue(&self) {
-        self.on_first_queue.notified().await;
     }
 }
 

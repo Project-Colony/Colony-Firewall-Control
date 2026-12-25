@@ -26,6 +26,11 @@ use cfc_daemon::{
 /// (which waits forever) used to.
 const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// How long the daemon waits, when it stops, for the packet workers to close
+/// their queues. Each looks every few milliseconds; more means one is stuck,
+/// and the process ends all the same.
+const WORKER_STOP_GRACE: Duration = Duration::from_secs(1);
+
 /// How long the daemon waits, when it stops, for the inbound rules it leaves
 /// behind. One nft command gets five seconds.
 const INBOUND_STOP_GRACE: Duration = Duration::from_secs(6);
@@ -134,13 +139,6 @@ async fn run() -> anyhow::Result<()> {
     let policy: decision::SharedPolicy = Arc::new(parking_lot::RwLock::new(cfg.default_policy));
 
     let engine = decision::Engine::new(store.snapshot()?, policy.clone());
-    // Before the control socket, which changes rules. It writes nothing into
-    // the kernel until it is told which queue inbound connections can go to.
-    let mut inbound_handle = if args.dry_run {
-        tokio::spawn(std::future::pending())
-    } else {
-        inbound::writer::spawn(&engine, cfg.nfqueue.queue_num)
-    };
 
     let socket_path = args
         .socket
@@ -167,6 +165,14 @@ async fn run() -> anyhow::Result<()> {
     // worker queues its refusals into `events` after the verdict, and Allow
     // rows come off the live feed. No packet waits for the database.
     let events = ipc::spawn_event_pipeline(store.clone(), &observed_tx, cfg.events.max_rows);
+
+    // Before the control socket, which changes rules. It writes nothing into
+    // the kernel until it is told which queue inbound connections can go to.
+    let mut inbound_handle = if args.dry_run {
+        tokio::spawn(std::future::pending())
+    } else {
+        inbound::writer::spawn(&engine, cfg.nfqueue.queue_num)
+    };
 
     let (mut ipc_handle, prompt_tx) = ipc::spawn(
         ipc::IpcOptions {
@@ -215,6 +221,12 @@ async fn run() -> anyhow::Result<()> {
         )
         .context("starting NFQUEUE workers")?
     };
+    if let Some(writer) = engine.inbound_writer() {
+        match nfq.inbound.queue() {
+            Some(_) => writer.queue_bound(),
+            None => writer.queue_failed(),
+        }
+    }
 
     let mut flush_handle = maintenance::spawn_hit_flush(engine.clone(), store.clone());
     maintenance::spawn_provenance_warmer();
@@ -331,8 +343,18 @@ async fn run() -> anyhow::Result<()> {
         }
     };
 
-    // While both queues are still read, or the connections of these few
-    // milliseconds would wait for nobody.
+    let _ = sd_notify::notify(&["STOPPING=1"]);
+    // First, before any of the slower cleanup: the NFQUEUE workers leave their
+    // loops, so their blocking threads are already on the way out by the time
+    // `main` shuts the runtime down.
+    if tokio::time::timeout(WORKER_STOP_GRACE, nfq.stop())
+        .await
+        .is_err()
+    {
+        warn!("a packet worker has not stopped in time");
+    }
+    // Nothing is let in any more, so this is the last word: what a daemon that
+    // is not there leaves open.
     if let Some(writer) = engine.inbound_writer() {
         if tokio::time::timeout(INBOUND_STOP_GRACE, writer.stop())
             .await
@@ -342,12 +364,6 @@ async fn run() -> anyhow::Result<()> {
         }
     }
 
-    // Before any of the slower cleanup: tell the NFQUEUE workers
-    // to leave their loops, so their blocking threads are already on the way
-    // out by the time `main` shuts the runtime down.
-    nfq.request_stop();
-
-    let _ = sd_notify::notify(&["STOPPING=1"]);
     let deltas = engine.drain_hits();
     if let Err(e) = store.merge_hit_counts(&deltas) {
         tracing::warn!("final hit-count flush failed: {e}");

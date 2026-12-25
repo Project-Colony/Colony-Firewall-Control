@@ -32,6 +32,13 @@ pub const fn inbound_queue(first_queue: u16) -> u16 {
     first_queue.wrapping_add(3324)
 }
 
+#[test]
+fn the_inbound_queue_has_a_number_nobody_picks() {
+    assert_eq!(inbound_queue(0), 3324);
+    assert_eq!(inbound_queue(5), 3329);
+    assert_eq!(inbound_queue(u16::MAX), 3323);
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     use super::sets::Transport;

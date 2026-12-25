@@ -18,7 +18,7 @@ const STRANGER: &str = "203.0.113.9";
 const TOOL: &str = "/home/u/bin/1";
 
 /// Over 64 MiB where its user can change it, so it has no digest.
-fn game() -> Process {
+pub(super) fn game() -> Process {
     Process {
         sha256: None,
         ..tool(1000, 1)
@@ -27,7 +27,7 @@ fn game() -> Process {
 
 /// Somebody has connected to TCP port 8000 of `process`: prompt 5, on the
 /// screen of uid 1000 while the subscriptions live.
-async fn asked(svc: &FirewallService, process: Process) -> [PromptSubscription; 2] {
+pub(super) async fn asked(svc: &FirewallService, process: Process) -> [PromptSubscription; 2] {
     let shows_inbound = SubscribeRequest {
         inbound: true,
         ..Default::default()
@@ -40,7 +40,7 @@ async fn asked(svc: &FirewallService, process: Process) -> [PromptSubscription; 
 }
 
 /// A button of prompt 5.
-fn button(action: pb::Action, from: InboundFrom) -> Request<VerdictRequest> {
+pub(super) fn button(action: pb::Action, from: InboundFrom) -> Request<VerdictRequest> {
     let mut req = answer(OFFICIAL);
     req.get_mut().action = action as i32;
     req.get_mut().duration = pb::Duration::Always as i32;
@@ -48,7 +48,7 @@ fn button(action: pb::Action, from: InboundFrom) -> Request<VerdictRequest> {
     req
 }
 
-async fn submit(svc: &FirewallService, req: Request<VerdictRequest>) -> VerdictResponse {
+pub(super) async fn submit(svc: &FirewallService, req: Request<VerdictRequest>) -> VerdictResponse {
     let reply = svc.submit_verdict(req).await.unwrap().into_inner();
     assert!(reply.accepted);
     reply
@@ -61,9 +61,9 @@ const NOTHING_IN: PromptOutcome = PromptOutcome::RefuseAll {
     },
     quiet: false,
 };
-const BY_THE_RULES: PromptOutcome = PromptOutcome::Rejudge { shown: None };
+pub(super) const BY_THE_RULES: PromptOutcome = PromptOutcome::Rejudge { shown: None };
 
-fn blocked_all(action: Action) -> PromptOutcome {
+pub(super) fn blocked_all(action: Action) -> PromptOutcome {
     PromptOutcome::RefuseAll {
         verdict: user(action),
         quiet: false,
@@ -71,7 +71,7 @@ fn blocked_all(action: Action) -> PromptOutcome {
 }
 
 /// Every rule, by name. The store and the engine must hold the same ones.
-fn rules(svc: &FirewallService) -> Vec<Rule> {
+pub(super) fn rules(svc: &FirewallService) -> Vec<Rule> {
     let sorted = |mut rules: Vec<Rule>| {
         rules.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
         rules
@@ -82,7 +82,7 @@ fn rules(svc: &FirewallService) -> Vec<Rule> {
     loaded
 }
 
-fn names(rules: &[Rule]) -> Vec<(&str, bool)> {
+pub(super) fn names(rules: &[Rule]) -> Vec<(&str, bool)> {
     rules.iter().map(|r| (r.name.as_str(), r.enabled)).collect()
 }
 
@@ -825,7 +825,7 @@ async fn an_answer_takes_the_place_of_the_one_before() {
 // -- the blocked list -----------------------------------------------------
 
 /// Files one refusal nobody was asked about, and returns the id of its entry.
-fn entry(svc: &FirewallService, process: Process, port: Port, program: bool) -> String {
+pub(super) fn entry(svc: &FirewallService, process: Process, port: Port, program: bool) -> String {
     let conn = call(LAN, port.0, port.1, process.uid);
     svc.router.blocked().file(unasked(process, conn, program));
     let listed = svc.router.blocked().list(Viewer::All, &svc.engine, true);
@@ -833,7 +833,7 @@ fn entry(svc: &FirewallService, process: Process, port: Port, program: bool) -> 
     listed.iter().find(on_port).expect("listed").id.clone()
 }
 
-async fn decide_from(
+pub(super) async fn decide_from(
     svc: &FirewallService,
     who: PeerId,
     id: &str,
@@ -851,7 +851,7 @@ async fn decide_from(
     reply.map(Response::into_inner)
 }
 
-fn still_listed(svc: &FirewallService, id: &str) -> bool {
+pub(super) fn still_listed(svc: &FirewallService, id: &str) -> bool {
     let listed = svc.router.blocked().list(Viewer::All, &svc.engine, true);
     listed.iter().any(|e| e.id == id)
 }

@@ -3,10 +3,12 @@
 
 use super::super::inbound::{hears, Holders, Inbound, Network, CAPS, SEARCH_TIME};
 use super::*;
+use crate::inbound::writer::tests::Bench;
 use crate::process_resolve::{Holder, Running};
 use crate::prompts::{run_router_task, PromptRouter, PromptSubscription, Workers};
 use crate::question::Origin;
 use crate::receivers::{Unit, Who, Why};
+use crate::rule_change::Change;
 use crate::sock_diag::{LocalSocket, Lookup, SockInfo};
 use cfc_proto::v1::{PromptState, SubscribeRequest};
 use std::ops::{Deref, DerefMut, RangeInclusive};
@@ -1522,13 +1524,6 @@ fn an_allow_for_a_packet_the_kernel_let_go_of_is_not_recorded() {
     }
 }
 
-#[test]
-fn the_inbound_queue_has_a_number_nobody_picks() {
-    assert_eq!(inbound_queue(0), 3324);
-    assert_eq!(inbound_queue(5), 3329);
-    assert_eq!(inbound_queue(u16::MAX), 3323);
-}
-
 #[tokio::test]
 async fn one_dead_worker_ends_both() {
     // The first queue is broken, the second one, and none.
@@ -1544,11 +1539,22 @@ async fn one_dead_worker_ends_both() {
                 worker.queue.script.extend(errors);
             }
         }
-        let ended = tokio::time::timeout(Duration::from_secs(10), run_workers(workers));
+        let (token, running) = mpsc::channel(1);
+        let mut handles = NfqHandles {
+            running,
+            stop,
+            ..NfqHandles::inert(tokio::spawn(run_workers(workers, token)))
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(10), &mut handles.task);
         let ended = ended.await.expect("does not wait for the other one");
-        assert_eq!(ended.is_err(), broken.is_some(), "{broken:?}");
-        // The other one still turns.
-        stop.store(true, Ordering::Relaxed);
+        assert_eq!(ended.unwrap().is_err(), broken.is_some(), "{broken:?}");
+        // The other one still turns, until it is told to stop.
+        let left = handles.running.try_recv();
+        assert!(broken.is_none() || left == Err(mpsc::error::TryRecvError::Empty));
+        let stopped = tokio::time::timeout(Duration::from_secs(10), handles.stop());
+        stopped.await.expect("both have left");
+        let left = handles.running.try_recv();
+        assert_eq!(left, Err(mpsc::error::TryRecvError::Disconnected));
     }
 }
 
@@ -1653,17 +1659,13 @@ fn the_first_queue_judges_incoming_packets_by_rules_alone() {
     }
 }
 
-#[test]
-fn an_incoming_packet_on_the_first_queue_is_reported_to_the_writer_of_the_rules() {
+/// Somebody loaded the shipped file again, so everything arrives there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incoming_packet_on_the_first_queue_has_the_kernel_rules_written_again() {
     let (mut h, _) = first_queue(vec![], dp_deny());
-    let side = InboundSide {
-        on_first_queue: h.worker().on_first_queue.clone(),
-        ..InboundSide::none("queue 3324 is taken")
-    };
-    let told = || {
-        use futures::FutureExt as _;
-        side.arrived_on_first_queue().now_or_never().is_some()
-    };
+    let store = crate::storage::RuleStore::open_in_memory().unwrap();
+    let bench = Bench::wired_over(&h.worker().engine, &store).await;
+    bench.load_the_shipped_file();
     // Neither an outgoing packet nor a forwarded one says anything about it.
     let outgoing = FakeMsg::new(1, tcp_packet(443));
     let forwarded = FakeMsg {
@@ -1672,13 +1674,54 @@ fn an_incoming_packet_on_the_first_queue_is_reported_to_the_writer_of_the_rules(
     };
     for msg in [outgoing, forwarded] {
         h.worker().handle_message(msg).unwrap();
-        assert!(!told());
     }
-    for id in 3..5 {
-        let msg = incoming(id, call(LAN, 1, 22));
-        h.worker().handle_message(msg).unwrap();
-    }
-    assert!(told() && !told(), "two packets, told once");
+    bench.quiet().await;
+    assert!(!bench.sends_to_the_inbound_queue());
+    let msg = incoming(3, call(LAN, 1, 22));
+    h.worker().handle_message(msg).unwrap();
+    bench.quiet().await;
+    assert!(bench.sends_to_the_inbound_queue());
+}
+
+/// From a packet to a stored rule, and back to the packets and the kernel.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_the_rules_reaches_what_waits_and_the_kernel() {
+    let mut gate = Gate::with_server(vec![], dp_deny());
+    let store = crate::storage::RuleStore::open_in_memory().unwrap();
+    let bench = Bench::wired_over(&gate.worker().engine, &store).await;
+    let before = bench.quiet().await.len();
+    gate.receive(1, call(LAN, 1, PORT));
+    let req = gate.only_prompt();
+    let allow = program_rule(Action::Allow, SERVER, 1000, Some("local"));
+    let settled = Change::Settle {
+        stored: vec![allow.clone()],
+        deleted: vec![],
+    };
+    bench.change(settled).await.unwrap();
+    gate.end(req.prompt_id, PromptOutcome::Rejudge { shown: None });
+    assert_eq!(gate.accepted(), [1]);
+    assert_eq!(
+        store.snapshot().unwrap().rules,
+        std::slice::from_ref(&allow)
+    );
+    // No port opened by its number, and the text is written all the same: it
+    // ends the UDP streams that the old rules let in.
+    assert_eq!(bench.quiet().await.len(), before + 1);
+
+    // This one arrives under the rule, and is judged without it.
+    gate.world.state().found.clear();
+    gate.receive(2, call(LAN, 2, PORT));
+    assert_eq!(gate.searching(), 1);
+    bench.change(Change::Delete(allow.id)).await.unwrap();
+    gate.found(PORT, 1000, one(SERVER));
+    assert_eq!(gate.accepted(), [1]);
+    assert_eq!(gate.only_prompt().program, req.program);
+    assert_eq!(bench.quiet().await.len(), before + 2);
+}
+
+#[test]
+fn a_queue_that_is_taken_is_the_reason_why_nobody_is_asked() {
+    let side = InboundSide::none("queue 3324 is taken");
     assert_eq!(side.queue(), None);
     let why = side.cannot_ask().unwrap();
     assert!(why.starts_with("queue 3324 is taken. A rule"), "{why}");

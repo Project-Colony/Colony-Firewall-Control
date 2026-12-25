@@ -31,7 +31,7 @@ enum Loaded {
 
 /// One text that nft was given, with what was true at that moment.
 #[derive(Debug, Clone)]
-struct Seen {
+pub(crate) struct Seen {
     at: std::time::Instant,
     text: String,
     /// The file for the next boot.
@@ -153,27 +153,36 @@ impl Fake {
     }
 }
 
-struct Bench {
+pub(crate) struct Bench {
     folder: tempfile::TempDir,
     engine: Engine,
     store: RuleStore,
     fake: Arc<Mutex<Fake>>,
     host: Arc<Mutex<Host>>,
-    policy: crate::decision::SharedPolicy,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// A policy, and an engine and a store with these rules.
+fn daemon(rules: &[Rule]) -> (crate::decision::SharedPolicy, Engine, RuleStore) {
+    let store = RuleStore::open_in_memory().unwrap();
+    store.apply_rules(rules, false).unwrap();
+    let policy = Arc::new(parking_lot::RwLock::new(DefaultPolicy::default()));
+    let rules = RuleSet {
+        rules: rules.to_vec(),
+    };
+    (policy.clone(), Engine::new(rules, policy), store)
 }
 
 impl Bench {
     /// A daemon with these rules over this table.
     fn new(rules: &[Rule], loaded: Loaded, look_every: Duration) -> Self {
+        let (_, engine, store) = daemon(rules);
+        Self::over(&engine, &store, loaded, look_every)
+    }
+
+    /// The writer of a daemon that has these already.
+    fn over(engine: &Engine, store: &RuleStore, loaded: Loaded, look_every: Duration) -> Self {
         let folder = tempfile::tempdir().unwrap();
-        let store = RuleStore::open(&folder.path().join("rules.db")).unwrap();
-        store.apply_rules(rules, false).unwrap();
-        let policy = Arc::new(parking_lot::RwLock::new(DefaultPolicy::default()));
-        let rules = RuleSet {
-            rules: rules.to_vec(),
-        };
-        let engine = Engine::new(rules, policy.clone());
         let fake = Arc::new(Mutex::new(Fake {
             loaded,
             refuse_long: false,
@@ -216,21 +225,25 @@ impl Bench {
             file,
             look_every,
         };
-        let task = spawn_with(&engine, Q, tools);
+        let task = spawn_with(engine, Q, tools);
         Self {
             folder,
-            engine,
-            store,
+            engine: engine.clone(),
+            store: store.clone(),
             fake,
             host,
-            policy,
             task,
         }
     }
 
     /// The same, with the inbound queue bound and the first text written.
     async fn wired(rules: &[Rule]) -> Self {
-        let bench = Self::new(rules, Loaded::Shipped(Q), NEVER);
+        let (_, engine, store) = daemon(rules);
+        Self::wired_over(&engine, &store).await
+    }
+
+    pub(crate) async fn wired_over(engine: &Engine, store: &RuleStore) -> Self {
+        let bench = Self::over(engine, store, Loaded::Shipped(Q), NEVER);
         bench.writer().queue_bound();
         assert_eq!(bench.write().await.kernel, KernelWrite::Full);
         // The look at the start may still be running.
@@ -238,7 +251,39 @@ impl Bench {
         bench
     }
 
-    fn writer(&self) -> &Writer {
+    /// `systemctl reload colony-firewall-nft-inbound`, without its file for
+    /// the next boot.
+    pub(crate) fn load_the_shipped_file(&self) {
+        self.fake.lock().loaded = Loaded::Shipped(Q);
+    }
+
+    pub(crate) fn sends_to_the_inbound_queue(&self) -> bool {
+        matches!(
+            self.fake.lock().loaded,
+            Loaded::Long(N, _) | Loaded::Short(N, _)
+        )
+    }
+
+    /// Whether the kernel lets everyone reach this TCP port by itself when
+    /// the daemon cannot answer.
+    pub(crate) fn kernel_opens(&self, port: u16) -> bool {
+        match &self.fake.lock().loaded {
+            Loaded::Long(_, text) | Loaded::Short(_, text) => opens(text, port),
+            _ => false,
+        }
+    }
+
+    /// The same for a start in which the daemon fails.
+    pub(crate) fn next_boot_opens(&self, port: u16) -> bool {
+        opens(&self.file_text(), port)
+    }
+
+    /// Has nft refuse every text, or not any more.
+    pub(crate) fn refuse(&self, yes: bool) {
+        self.fake.lock().refuse_all = yes;
+    }
+
+    pub(crate) fn writer(&self) -> &Writer {
         self.engine.inbound_writer().unwrap()
     }
 
@@ -247,7 +292,7 @@ impl Bench {
     }
 
     /// As an RPC does it.
-    async fn change(&self, change: Change) -> anyhow::Result<Changed> {
+    pub(crate) async fn change(&self, change: Change) -> anyhow::Result<Changed> {
         let (engine, store) = (self.engine.clone(), self.store.clone());
         tokio::task::spawn_blocking(move || {
             let _mutation = engine.lock_mutations();
@@ -287,7 +332,7 @@ impl Bench {
     }
 
     /// Waits until nothing has been written for half a second.
-    async fn quiet(&self) -> Vec<Seen> {
+    pub(crate) async fn quiet(&self) -> Vec<Seen> {
         loop {
             let before = self.writes().len();
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -714,7 +759,7 @@ async fn without_a_chain_to_write_to_a_removal_goes_on() {
 
 /// Makes every new file impossible while the old one can be deleted: what a
 /// full disk does.
-fn fill_the_disk(bench: &Bench) {
+pub(crate) fn fill_the_disk(bench: &Bench) {
     let in_the_way = bench.folder.path().join("inbound-open.nft.tmp");
     std::fs::create_dir(&in_the_way).unwrap();
     std::fs::write(in_the_way.join("full"), "").unwrap();
@@ -831,7 +876,10 @@ async fn there_are_four_writes_a_second_at_most() {
 async fn a_clean_stop_leaves_the_first_queue_to_an_older_daemon() {
     let mut bench = Bench::wired(&[ssh()]).await;
     bench.fake.lock().signals = 1;
+    // In the middle of a switch, which has deleted the file.
+    let _paused = bench.writer().pause().await.unwrap();
     bench.writer().stop().await;
+    assert!(opens(&bench.file_text(), 22));
     assert!(matches!(&bench.fake.lock().loaded, Loaded::Short(Q, text) if opens(text, 22)));
     (&mut bench.task).await.unwrap();
     // Nothing answers any more, and nobody waits for it.
@@ -844,10 +892,11 @@ async fn a_clean_stop_leaves_the_first_queue_to_an_older_daemon() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_policy_reload_changes_the_answer_of_closed_ports() {
-    let bench = Bench::wired(&[ssh()]).await;
+    let (policy, engine, store) = daemon(&[ssh()]);
+    let bench = Bench::wired_over(&engine, &store).await;
     let resets = |text: &str| text.contains("reject with tcp reset");
     assert!(!resets(&bench.writes()[0].text));
-    bench.policy.write().inbound_action = cfc_core::Action::Reject;
+    policy.write().inbound_action = cfc_core::Action::Reject;
     bench.writer().rewrite();
     bench
         .wait_for("the new policy", |b| {

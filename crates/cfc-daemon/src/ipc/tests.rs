@@ -3,6 +3,7 @@ use crate::question::{PromptOutcome, RouterMessage};
 use crate::stats::TablePresence;
 
 mod incoming;
+mod kernel;
 mod list_inbound;
 
 #[tokio::test]
