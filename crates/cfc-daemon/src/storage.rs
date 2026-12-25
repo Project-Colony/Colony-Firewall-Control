@@ -873,8 +873,9 @@ fn add_event_direction(conn: &Connection) -> anyhow::Result<()> {
             rule_id = %id,
             rule_name = %rule["name"],
             "disabled a stored inbound rule that names a program or a user: no \
-             version so far applied it, and this one would. Enable it, or \
-             write it again, if it is still wanted"
+             version so far applied it, and this one would. If it is still \
+             wanted, delete it with `cfc rules remove {id}` and write it \
+             again; a rule for a program needs --uid, and to allow, --src-net"
         );
     }
     tx.commit()?;
@@ -1637,6 +1638,51 @@ mod tests {
         drop(store);
         let set = RuleStore::open(&path).unwrap().snapshot().unwrap();
         assert!(set.rules.iter().find(|r| r.id == new.id).unwrap().enabled);
+    }
+
+    /// The column is the only trace of the switch-off, so neither may reach
+    /// the disk without the other.
+    #[test]
+    fn the_direction_column_waits_for_the_old_rules_to_be_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let old = database_of_0_11(&path);
+        let scope = RuleScope {
+            direction: Some(cfc_core::Direction::Inbound),
+            exe_path: Some("/usr/bin/x".into()),
+            uid: Some(1000),
+            src_net: Some("192.168.0.0/16".parse().unwrap()),
+            ..RuleScope::any()
+        };
+        let rule = Rule::new("old", Action::Allow, scope);
+        old.execute(
+            "INSERT INTO rules(id, enabled, data) VALUES(?1, 1, ?2)",
+            rusqlite::params![rule.id.to_string(), serde_json::to_string(&rule).unwrap()],
+        )
+        .unwrap();
+        old.execute_batch(
+            "CREATE TRIGGER full BEFORE UPDATE ON rules \
+             BEGIN SELECT RAISE(ABORT, 'no room'); END",
+        )
+        .unwrap();
+        let Err(error) = RuleStore::open(&path) else {
+            panic!("the start must fail");
+        };
+        assert!(format!("{error:#}").contains("no room"), "{error:#}");
+        let columns: i64 = old
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('events') WHERE name = 'direction'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 0, "the next start would take the rules for done");
+
+        old.execute_batch("DROP TRIGGER full").unwrap();
+        drop(old);
+        let set = RuleStore::open(&path).unwrap().snapshot().unwrap();
+        assert_eq!(set.rules.len(), 1);
+        assert!(!set.rules[0].enabled);
     }
 
     /// A file that predates the event log has old rules too.
