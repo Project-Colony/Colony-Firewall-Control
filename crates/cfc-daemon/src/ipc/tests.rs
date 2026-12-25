@@ -2,6 +2,8 @@ use super::*;
 use crate::question::{PromptOutcome, RouterMessage};
 use crate::stats::TablePresence;
 
+mod list_inbound;
+
 #[tokio::test]
 async fn executable_policy_validation_refuses_alias_without_rewriting_scope() {
     let directory = tempfile::tempdir().unwrap();
@@ -177,6 +179,7 @@ fn service_parts(
         resume_at_ms: Arc::new(AtomicI64::new(0)),
         pause_default_secs: 600,
         dry_run: true,
+        inbound: super::list_inbound::Lists::new(Arc::new(list_inbound::Stub::default())),
     };
     (svc, verdicts)
 }
@@ -2780,16 +2783,11 @@ async fn a_program_that_answers_by_itself_cannot_ask_for_inbound_questions() {
 
 /// What a client gets from a daemon before 0.12, so it needs one case only.
 #[tokio::test]
-async fn the_inbound_list_and_switch_are_not_there_yet() {
+async fn the_inbound_switch_is_not_there_yet() {
     let svc = service_with(true, polkit_must_not_be_asked);
-    let list = svc.list_inbound(request(ListInboundRequest {}, OFFICIAL));
     let switch = svc.set_inbound(request(SetInboundRequest::default(), OFFICIAL));
-    for code in [
-        list.await.unwrap_err().code(),
-        switch.await.unwrap_err().code(),
-    ] {
-        assert_eq!(code, tonic::Code::Unimplemented);
-    }
+    let code = switch.await.unwrap_err().code();
+    assert_eq!(code, tonic::Code::Unimplemented);
     let status = svc.get_status(request(StatusRequest {}, OFFICIAL)).await;
     assert_eq!(status.unwrap().into_inner().inbound, None);
 }

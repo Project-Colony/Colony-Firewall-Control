@@ -14,10 +14,12 @@
 //!    (root-only) and keeps running, so a root CLI still works.
 //!
 //! 2. **Per-RPC peer identity.** Reading (status, rules, the live feed,
-//!    the event log, receiving prompts) is open to every peer that could
-//!    connect. In the live feed and the event log a non-root peer sees its
-//!    own uid's flows in full and other flows without what the kernel hides
-//!    from it ([`convert::redact_connection_event`]).
+//!    the event log, what listens here, receiving prompts) is open to every
+//!    peer that could connect. In the live feed and the event log a non-root
+//!    peer sees its own uid's flows in full and other flows without what the
+//!    kernel hides from it ([`convert::redact_connection_event`]). The lists
+//!    about incoming connections also name the services of the system
+//!    ([`Viewer::show`]).
 //!    Changing the firewall (answering a prompt, settling a blocked program,
 //!    writing or deleting rules, pause and resume, importing rules) is open
 //!    to:
@@ -96,6 +98,7 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 mod answer;
+mod list_inbound;
 
 /// Validates a rule's explicit executable target without blocking IPC.
 ///
@@ -969,6 +972,8 @@ struct FirewallService {
     resume_at_ms: Arc<AtomicI64>,
     pause_default_secs: u64,
     dry_run: bool,
+    /// Reads who listens on this machine.
+    inbound: list_inbound::Lists,
 }
 
 impl FirewallService {
@@ -1456,11 +1461,12 @@ impl Firewall for FirewallService {
 
     async fn list_inbound(
         &self,
-        _: Request<ListInboundRequest>,
+        req: Request<ListInboundRequest>,
     ) -> Result<Response<ListInboundResponse>, Status> {
-        Err(Status::unimplemented(
-            "this daemon cannot list what other machines can reach",
-        ))
+        let peer = self
+            .authorize(&req, "ListInbound", Access::ReadOnly)
+            .await?;
+        self.list_reachable(peer).await.map(Response::new)
     }
 
     async fn set_inbound(
@@ -1816,7 +1822,9 @@ fn secure_socket(path: &Path, ipc: &IpcConfig) -> SocketAuth {
 /// mutex or a full disk costs audit rows - counted and logged - and never
 /// stalls or ends the datapath. Refusals are also logged to the journal as
 /// "connection blocked", one line each up to a per-second budget and counted
-/// past it (see `nfqueue::REFUSAL_LINES_PER_WINDOW`).
+/// past it (see `nfqueue::REFUSAL_LINES_PER_WINDOW`). Of incoming connections
+/// only those within a budget get here at all
+/// (`nfqueue::INCOMING_REFUSED_PER_WINDOW`).
 #[derive(Clone)]
 pub struct EventSink {
     tx: mpsc::Sender<EventRow>,
@@ -2074,6 +2082,7 @@ pub async fn spawn(
         resume_at_ms: Arc::new(AtomicI64::new(0)),
         pause_default_secs: opts.pause_default_secs,
         dry_run: opts.dry_run,
+        inbound: list_inbound::Lists::new(Arc::new(crate::reachable::System)),
     };
 
     info!(socket = %socket_path.display(), "IPC listening");

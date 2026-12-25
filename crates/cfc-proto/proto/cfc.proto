@@ -19,10 +19,10 @@ package cfc.v1;
 // limited to the peer's own uid.
 //
 // Limits: a non-root uid may hold 32 connections, 16 subscriptions (the two
-// streams together) and 2 ListEvents calls in flight; all non-root uids
-// together 256 connections, 256 subscriptions and 32 ListEvents calls. Past
-// a limit a subscription or ListEvents call gets RESOURCE_EXHAUSTED and an
-// extra connection is closed. Root and the daemon's own uid take no share.
+// streams together), 2 ListEvents calls and 1 ListInbound call in flight; all
+// non-root uids together 256 connections, 256 subscriptions, 32 ListEvents and
+// 32 ListInbound calls. Past a limit a subscription or such a call gets
+// RESOURCE_EXHAUSTED and an extra connection is closed. Root and the daemon's own uid take no share.
 // The per-uid share protects other users from one uid only: a user who
 // controls several uids can use up the totals. Every connection carries at
 // most 32 concurrent streams and is closed if it sends no HTTP/2 preface
@@ -677,6 +677,7 @@ message ListInboundRequest {}
 message ListInboundResponse {
   // Sockets bound to loopback are left out.
   repeated InboundListener listeners = 1;
+  // At most 500, those of SSH first.
   repeated InboundSession sessions = 2;
   // Something could not be read, so more may listen. SetInbound(on) refuses.
   bool incomplete = 3;
@@ -685,7 +686,9 @@ message ListInboundResponse {
   repeated InboundLoss losses = 4;
 }
 
-// One program that listens, or one port no program could be named for.
+// One program that listens, or one port no program could be named for. The
+// temporary ports of the second kind share an entry, and so do all of them when
+// one uid has more than 64.
 message InboundListener {
   // Stands for this program with these ports, except those that are
   // maybe_temporary. Another one once either changes, or the daemon restarts.

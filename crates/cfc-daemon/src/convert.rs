@@ -519,7 +519,9 @@ pub fn event_row_to_pb(row: &crate::storage::EventRow) -> pb::Event {
     }
 }
 
-fn protocol_db_str(p: Protocol) -> &'static str {
+/// Name of a protocol, as persisted in the `events` table and in the names of
+/// rules about a port.
+pub fn protocol_db_str(p: Protocol) -> &'static str {
     match p {
         Protocol::Tcp => "tcp",
         Protocol::Udp => "udp",
