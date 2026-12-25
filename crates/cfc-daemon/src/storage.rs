@@ -488,30 +488,13 @@ impl RuleStore {
     }
 
     pub fn upsert(&self, rule: &Rule) -> anyhow::Result<()> {
-        rule.scope
-            .reject_hostname_policy()
-            .map_err(anyhow::Error::msg)?;
-        let json = serde_json::to_string(rule)?;
-        self.conn.lock().execute(
-            "INSERT INTO rules(id, enabled, data) VALUES(?1, ?2, ?3) \
-             ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, data = excluded.data",
-            rusqlite::params![rule.id.to_string(), enabled_for_0_11(rule), json],
-        )?;
+        put_rules(&self.conn.lock(), std::slice::from_ref(rule))?;
         self.settle_owed_hits([&rule.id]);
         Ok(())
     }
 
     /// Apply an import in one SQLite transaction; failure restores the old set.
     pub fn apply_rules(&self, rules: &[Rule], replace: bool) -> anyhow::Result<usize> {
-        for rule in rules {
-            rule.scope
-                .reject_hostname_policy()
-                .map_err(anyhow::Error::msg)?;
-        }
-        let serialized: Vec<_> = rules
-            .iter()
-            .map(|rule| Ok((rule, serde_json::to_string(rule)?)))
-            .collect::<anyhow::Result<_>>()?;
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
         let removed = if replace {
@@ -528,16 +511,29 @@ impl RuleStore {
         } else {
             0
         };
-        for (rule, json) in serialized {
-            tx.execute(
-                "INSERT INTO rules(id, enabled, data) VALUES(?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, data = excluded.data",
-                rusqlite::params![rule.id.to_string(), enabled_for_0_11(rule), json],
-            )?;
-        }
+        put_rules(&tx, rules)?;
         tx.commit()?;
         drop(conn);
         self.settle_owed_hits(rules.iter().map(|rule| &rule.id));
         Ok(removed)
+    }
+
+    /// Stores `rules`, new or not, and deletes those with the ids `gone`, in
+    /// one transaction: a failure leaves every rule as it was.
+    pub fn change_rules(&self, rules: &[Rule], gone: &[uuid::Uuid]) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        for id in gone {
+            tx.execute(
+                "DELETE FROM rules WHERE id = ?1",
+                rusqlite::params![id.to_string()],
+            )?;
+        }
+        put_rules(&tx, rules)?;
+        tx.commit()?;
+        drop(conn);
+        self.settle_owed_hits(rules.iter().map(|rule| &rule.id));
+        Ok(())
     }
 
     pub fn delete(&self, id: uuid::Uuid) -> anyhow::Result<bool> {
@@ -777,6 +773,23 @@ impl RuleStore {
         tx.commit()?;
         Ok(incoming + oldest)
     }
+}
+
+/// Writes `rules` into their rows, new or not. An error part of the way leaves
+/// the first ones written, so several need a transaction.
+fn put_rules(conn: &Connection, rules: &[Rule]) -> anyhow::Result<()> {
+    for rule in rules {
+        rule.scope
+            .reject_hostname_policy()
+            .map_err(anyhow::Error::msg)?;
+        let json = serde_json::to_string(rule)?;
+        conn.execute(
+            "INSERT INTO rules(id, enabled, data) VALUES(?1, ?2, ?3) \
+             ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, data = excluded.data",
+            rusqlite::params![rule.id.to_string(), enabled_for_0_11(rule), json],
+        )?;
+    }
+    Ok(())
 }
 
 /// The `query_events` statement, with or without an action filter.
@@ -2255,6 +2268,58 @@ mod tests {
 
         // Pruning below the cap is a no-op.
         assert_eq!(store.prune_events(10).unwrap(), 0);
+    }
+
+    /// A crash or a full disk between two of the writes: all of it or nothing.
+    #[test]
+    fn a_change_of_several_rules_is_never_half_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let store = RuleStore::open(&path).unwrap();
+        let [replaced, open, block] = ["replaced", "open", "block"].map(sample_rule);
+        store.upsert(&replaced).unwrap();
+        store.upsert(&open).unwrap();
+        let before = store.snapshot().unwrap().rules;
+        let off = Rule {
+            enabled: false,
+            ..open.clone()
+        };
+        let change =
+            |store: &RuleStore| store.change_rules(&[off.clone(), block.clone()], &[replaced.id]);
+        // The last write fails, after the deletion and the first one.
+        store
+            .conn
+            .lock()
+            .execute_batch(&format!(
+                "CREATE TRIGGER full BEFORE INSERT ON rules WHEN NEW.id = '{}' \
+                 BEGIN SELECT RAISE(FAIL, 'disk full'); END",
+                block.id
+            ))
+            .unwrap();
+        assert!(change(&store).is_err());
+        assert_eq!(store.snapshot().unwrap().rules, before);
+        // Killed before the commit: the next start reads the old rules.
+        {
+            let conn = store.conn.lock();
+            conn.execute_batch("DROP TRIGGER full; BEGIN").unwrap();
+            conn.execute("DELETE FROM rules", []).unwrap();
+        }
+        assert_eq!(
+            RuleStore::open(&path).unwrap().snapshot().unwrap().rules,
+            before
+        );
+        store.conn.lock().execute_batch("ROLLBACK").unwrap();
+
+        change(&store).unwrap();
+        let mut names: Vec<_> = store
+            .snapshot()
+            .unwrap()
+            .rules
+            .into_iter()
+            .map(|r| (r.name, r.enabled))
+            .collect();
+        names.sort();
+        assert_eq!(names, [("block".into(), true), ("open".into(), false)]);
     }
 
     #[test]

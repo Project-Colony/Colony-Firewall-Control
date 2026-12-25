@@ -2,6 +2,7 @@ use super::*;
 use crate::question::{PromptOutcome, RouterMessage};
 use crate::stats::TablePresence;
 
+mod incoming;
 mod list_inbound;
 
 #[tokio::test]
@@ -2400,82 +2401,6 @@ async fn only_a_client_that_shows_incoming_connections_is_sent_them() {
     assert_eq!(late.next().await.unwrap().unwrap().prompt_id, "6");
 }
 
-/// The rules answers make are about outgoing connections. An Allow must not
-/// let anybody in, nor store a rule that lets the program out.
-#[tokio::test]
-async fn every_answer_about_an_incoming_connection_refuses_it() {
-    use cfc_proto::v1::Action::{Allow, Deny};
-    let program = cfc_proto::v1::RuleScope {
-        exe_path: "/home/u/bin/1".into(),
-        ..Default::default()
-    };
-    for (action, scope, quiet) in [
-        (Allow, None, false),
-        (Allow, Some(program.clone()), false),
-        (Deny, Some(program), false),
-        (Deny, None, true),
-    ] {
-        let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
-        let shows_inbound = SubscribeRequest {
-            inbound: true,
-            ..Default::default()
-        };
-        let _ui = svc.router.subscribe_as(1000, true, shows_inbound);
-        let _pump = queue(&svc, incoming_prompt()).await;
-        svc.audience.record(5, 1000);
-        let mut req = persist(OFFICIAL, scope.clone().unwrap_or_default());
-        req.get_mut().persist_scope = scope;
-        req.get_mut().action = action as i32;
-        req.get_mut().keep_quiet = quiet;
-        let reply = svc.submit_verdict(req).await.unwrap().into_inner();
-        assert!(reply.accepted && reply.persisted_rule_id.is_empty());
-        assert!(!reply.persist_error.is_empty());
-        let RouterMessage::Outcome { prompt_id, outcome } = worker.try_recv().unwrap() else {
-            panic!("no outcome");
-        };
-        let PromptOutcome::RefuseAll { verdict, quiet: q } = outcome else {
-            panic!("{outcome:?}");
-        };
-        assert_eq!(
-            (prompt_id, verdict.action, q),
-            (5, cfc_core::Action::Deny, quiet)
-        );
-        assert!(worker.try_recv().is_err());
-        assert_eq!(svc.engine.rule_count(), 0);
-        assert!(svc.store.snapshot().unwrap().rules.is_empty());
-    }
-}
-
-#[tokio::test]
-async fn an_incoming_entry_of_the_blocked_list_is_not_settled_as_an_outgoing_one() {
-    use cfc_proto::v1::Action::{Allow, Deny};
-    let (svc, _worker) = service_and_worker(polkit_must_not_be_asked);
-    let req = incoming_prompt();
-    svc.router.blocked().file(crate::blocked::Refused::new(
-        req.program,
-        req.process,
-        req.connection,
-        cfc_proto::v1::BlockedReason::OutsideRule,
-        0,
-    ));
-    let id = svc
-        .router
-        .blocked()
-        .list(Viewer::Uid(1000), &svc.engine, true)[0]
-        .id
-        .clone();
-    for action in [Allow, Deny] {
-        let refused = decide(&svc, OFFICIAL, &id, action).await.unwrap_err();
-        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-    }
-    assert_eq!(svc.engine.rule_count(), 0);
-    let still = svc
-        .router
-        .blocked()
-        .list(Viewer::Uid(1000), &svc.engine, true);
-    assert_eq!(still[0].id, id);
-}
-
 // -- blocked programs ---------------------------------------------------
 
 /// Files one refusal of `process`, bound the way `binding` says.
@@ -2723,8 +2648,8 @@ async fn a_blocked_program_is_judged_again_when_it_is_allowed() {
     assert_eq!(svc.engine.rule_count(), 0);
 }
 
-/// Every question and every blocked program is about an outgoing connection.
-/// Ignored, the field would end in a rule about the wrong direction.
+/// These are about outgoing connections. Ignored, the field would end in a rule
+/// about the wrong direction.
 #[tokio::test]
 async fn saying_who_may_connect_is_refused_and_the_question_stays_open() {
     use cfc_proto::v1::InboundFrom;

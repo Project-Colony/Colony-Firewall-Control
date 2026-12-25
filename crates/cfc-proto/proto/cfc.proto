@@ -84,6 +84,10 @@ service Firewall {
   // ones too when the request asks for them. Kept in the daemon's memory
   // only. A non-root peer sees its own uid's programs, root sees all. An
   // entry goes once a rule decides the program.
+  //
+  // An incoming connection that only a rule about its port can let in (a
+  // system service, a program that could not be identified) has an entry for
+  // the port, which every peer sees unless it is another person's.
   rpc ListBlockedPrograms(ListBlockedProgramsRequest) returns (ListBlockedProgramsResponse);
 
   // Stores the rule that settles one entry of ListBlockedPrograms, and ends an
@@ -220,6 +224,14 @@ message VerdictRequest {
   // about an outgoing connection. A persist_scope for an incoming one must
   // carry DIRECTION_INBOUND, else INVALID_ARGUMENT. Either way the prompt
   // stays open.
+  //
+  // With PromptEvent.cannot_allow_program, an Allow is about the protocol and
+  // port of the shown connection instead, whatever program listens there, and
+  // needs polkit action org.projectcolony.firewall.inbound.
+  //
+  // The rule replaces the earlier one stored this way for the same program or
+  // port. A refusal also switches off the enabled inbound Allows for the
+  // program; VerdictResponse.persist_note names them.
   InboundFrom inbound_from = 7;
 }
 
@@ -239,8 +251,9 @@ message VerdictResponse {
   // Why the rule could not be stored. Empty when nothing went wrong.
   string persist_error = 4;
   // Something true about the rule that WAS stored, worth a line of screen:
-  // today, that it was bound to the binary's hash (and a replaced file will
-  // prompt again). Never a failure - `persist_error` owns those, including a
+  // that it was bound to the binary's hash (and a replaced file will prompt
+  // again), which other rules it replaced or switched off, and which rules
+  // still open a port of a program that was just blocked. Never a failure - `persist_error` owns those, including a
   // promised hash binding that could not be made: then no rule is stored.
   string persist_note = 5;
 }
@@ -544,7 +557,9 @@ message BlockedProgram {
   // Until when the program is refused without a question; 0 when it will be
   // asked about at its next connection.
   int64 quiet_until_unix_ms = 9;
-  // No usable identity: only a Deny can be stored.
+  // No usable identity: only a Deny can be stored. In an inbound entry an Allow
+  // is about the port of its targets, which is always the same one then, and
+  // so is a Deny when no program could be named.
   bool cannot_allow_program = 10;
   // The program ran from this path, and only root can change the file there.
   bool path_sealed = 11;

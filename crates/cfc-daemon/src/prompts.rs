@@ -49,7 +49,7 @@ use crate::decision::SharedPolicy;
 use crate::nfqueue::{PromptTx, VerdictTx};
 use crate::question::{ProgramKey, PromptOutcome, PromptRequest, RouterMessage, Waiting};
 use crate::stats::Stats;
-use cfc_core::{Action, Direction, Verdict};
+use cfc_core::{Action, Connection, Direction, Process, Verdict};
 use cfc_proto::v1 as pb;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
@@ -285,11 +285,24 @@ impl FeedEvent {
 struct Pending {
     binding: PromptBinding,
     program: ProgramKey,
+    /// The shown flow.
+    connection: Connection,
+    process: Process,
     waiting: Arc<Waiting>,
     /// State OPEN, with the latest numbers and revision.
     event: pb::PromptEvent,
     /// Claimed: nobody else can answer it, and it cannot time out.
     answering: bool,
+}
+
+/// What an open question is about, for whoever is about to answer it.
+#[derive(Debug, Clone)]
+pub struct Question {
+    pub program: ProgramKey,
+    pub binding: PromptBinding,
+    /// The flow the prompt shows.
+    pub connection: Connection,
+    pub process: Process,
 }
 
 impl Pending {
@@ -525,11 +538,16 @@ impl PromptRouter {
             .has_audience(Direction::Outbound, Some(uid))
     }
 
-    /// The program an open question is about, without claiming it.
-    pub fn program_of(&self, prompt_id: &str) -> Option<ProgramKey> {
+    /// What an open question is about, without claiming it.
+    pub fn question(&self, prompt_id: &str) -> Option<Question> {
         let prompt_id = prompt_id.parse::<u64>().ok()?;
         let pending = self.inner.pending.lock();
-        pending.get(&prompt_id).map(|p| p.program.clone())
+        pending.get(&prompt_id).map(|p| Question {
+            program: p.program.clone(),
+            binding: p.binding.clone(),
+            connection: p.connection.clone(),
+            process: p.process.clone(),
+        })
     }
 
     /// Reserves an open question for the caller to answer. `None` if the id
@@ -662,6 +680,8 @@ impl PromptRouter {
         let question = Pending {
             binding,
             program: req.program,
+            connection: req.connection,
+            process: req.process,
             waiting: req.waiting.clone(),
             event: event.clone(),
             answering: false,
@@ -1684,7 +1704,7 @@ mod tests {
 
         // Answered, dropped without an answer, and ended by a rule.
         caller(1);
-        assert_eq!(router.program_of("1"), Some(program.clone()));
+        assert_eq!(router.question("1").unwrap().program, program);
         router.submit("1", user_allow()).unwrap();
         assert_eq!(told(&in_rx).unwrap().prompt_id, 1);
         caller(2);

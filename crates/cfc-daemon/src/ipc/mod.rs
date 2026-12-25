@@ -98,6 +98,7 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 mod answer;
+mod incoming;
 mod list_inbound;
 
 /// Validates a rule's explicit executable target without blocking IPC.
@@ -1281,9 +1282,11 @@ impl Firewall for FirewallService {
         req: Request<UpsertRuleRequest>,
     ) -> Result<Response<UpsertRuleResponse>, Status> {
         let peer = self.authorize(&req, "UpsertRule", Access::Control).await?;
+        let named = incoming::programs_named(req.get_ref().rule.as_slice());
         self.upsert_rule_checked(peer, req.into_inner())
             .await
             .map(Response::new)
+            .inspect(|_| self.end_not_now(named))
             .inspect_err(|status| log_refusal("UpsertRule", peer, status))
     }
 
@@ -1298,9 +1301,11 @@ impl Firewall for FirewallService {
                 Access::Elevated(crate::polkit::IMPORT_RULES),
             )
             .await?;
+        let named = incoming::programs_named(&req.get_ref().rules);
         self.apply_rules_checked(peer, req.into_inner())
             .await
             .map(Response::new)
+            .inspect(|_| self.end_not_now(named))
             .inspect_err(|status| log_refusal("ApplyRules", peer, status))
     }
 

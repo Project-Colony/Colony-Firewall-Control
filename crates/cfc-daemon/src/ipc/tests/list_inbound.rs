@@ -19,7 +19,7 @@ pub(super) struct StubState {
     pub(super) fails: bool,
     readings: usize,
     /// The next reading waits until the other end is dropped.
-    hold: Option<std::sync::mpsc::Receiver<()>>,
+    pub(super) hold: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 impl Machine for Stub {
@@ -36,6 +36,10 @@ impl Machine for Stub {
     }
 
     fn listeners(&self, _: u32) -> std::io::Result<Vec<Listener>> {
+        let hold = self.0.lock().hold.take();
+        if let Some(hold) = hold {
+            let _ = hold.recv();
+        }
         let state = self.0.lock();
         if state.fails {
             return Err(std::io::ErrorKind::TimedOut.into());
