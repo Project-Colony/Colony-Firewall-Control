@@ -34,6 +34,7 @@ pub mod question;
 pub mod quiet;
 pub mod receivers;
 pub mod reject;
+pub mod rule_change;
 pub mod sd_notify;
 pub mod sock_diag;
 pub mod ssh_ports;

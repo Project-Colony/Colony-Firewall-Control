@@ -2,10 +2,10 @@
 //! on a local network, a virtual machine or a container here, or reached
 //! through a tunnel.
 //!
-//! Nothing calls this yet. The inbound packet worker will ask [`peer`] for
-//! rules about the local network and for the label on a question, the writer
-//! of the kernel rules will ask [`networks`], and switching inbound
-//! filtering on will ask [`tunnels`] and, for each open session,
+//! The writer of the inbound kernel rules asks [`networks`]. The rest waits
+//! for its callers: the inbound packet worker will ask [`peer`] for rules
+//! about the local network and for the label on a question, and switching
+//! inbound filtering on will ask [`tunnels`] and, for each open session,
 //! [`tunnel_of`].
 
 use crate::sock_diag::{

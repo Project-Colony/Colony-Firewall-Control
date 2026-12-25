@@ -75,6 +75,7 @@ use crate::convert;
 use crate::decision::{Engine, SharedPolicy};
 use crate::nfqueue::{ObservedConnection, PromptRequest, PromptTx};
 use crate::prompts::{resolved_event, should_deliver, FeedEvent, PromptRouter, PromptSubscription};
+use crate::rule_change::{self, Change, Changed};
 use crate::stats::Stats;
 use crate::storage::{EventFilter, EventRow, RuleStore};
 use anyhow::Context;
@@ -167,6 +168,11 @@ fn refuse_timed_to_always(
         ));
     }
     Ok(())
+}
+
+/// Changes the rules, with a failure as the client gets it.
+fn change_rules(engine: &Engine, store: &RuleStore, change: Change) -> Result<Changed, Status> {
+    rule_change::apply(engine, store, change).map_err(|e| Status::internal(format!("{e:#}")))
 }
 
 /// Logs a rule write the daemon refused, with its reason.
@@ -1062,9 +1068,7 @@ impl FirewallService {
             // that already included an unflushed delta.
             refuse_timed_to_always(&engine.snapshot(), &rule)?;
             engine.preserve_server_owned(&mut rule);
-            store
-                .upsert(&rule)
-                .map_err(|e| Status::internal(format!("storage: {e}")))?;
+            let note = change_rules(engine, store, Change::Upsert(vec![rule.clone()]))?.note;
             let id = rule.id.to_string();
             info!(
                 rpc = "UpsertRule",
@@ -1077,8 +1081,7 @@ impl FirewallService {
                 outcome = "ok",
                 "rule upserted"
             );
-            engine.upsert_rule(rule);
-            Ok(UpsertRuleResponse { id })
+            Ok(UpsertRuleResponse { id, note })
         })
         .await
     }
@@ -1111,10 +1114,13 @@ impl FirewallService {
                 refuse_timed_to_always(&existing, rule)?;
                 engine.preserve_server_owned(rule);
             }
-            let removed = store
-                .apply_rules(&pending, replace)
-                .map_err(|e| Status::internal(format!("storage: {e}")))?;
             let assigned: Vec<String> = pending.iter().map(|rule| rule.id.to_string()).collect();
+            let change = if replace {
+                Change::Replace(pending)
+            } else {
+                Change::Upsert(pending)
+            };
+            let Changed { removed, note } = change_rules(engine, store, change)?;
             info!(
                 rpc = "ApplyRules",
                 peer_uid = peer.uid,
@@ -1126,17 +1132,10 @@ impl FirewallService {
                 outcome = "ok",
                 "rules applied"
             );
-            let mut final_rules = if replace {
-                Vec::new()
-            } else {
-                engine.snapshot().rules
-            };
-            final_rules.retain(|rule| !ids.contains(&rule.id));
-            final_rules.extend(pending);
-            engine.replace_rules(final_rules);
             Ok(ApplyRulesResponse {
                 ids: assigned,
                 removed: u32::try_from(removed).unwrap_or(u32::MAX),
+                note,
             })
         })
         .await
@@ -1305,14 +1304,10 @@ impl Firewall for FirewallService {
         let id_str = req.into_inner().id;
         let id = uuid::Uuid::parse_str(&id_str)
             .map_err(|e| Status::invalid_argument(format!("bad uuid: {e}")))?;
-        let deleted = self
+        let (deleted, note) = self
             .mutate(move |engine, store| {
-                let deleted = store
-                    .delete(id)
-                    .map_err(|e| Status::internal(format!("storage: {e}")))?;
-                if deleted {
-                    engine.remove_rule(id);
-                }
+                let Changed { removed, note } = change_rules(engine, store, Change::Delete(id))?;
+                let deleted = removed > 0;
                 // Logged with the write: a client that hangs up now drops the
                 // handler, not this blocking task.
                 info!(
@@ -1323,10 +1318,10 @@ impl Firewall for FirewallService {
                     outcome = if deleted { "deleted" } else { "not-found" },
                     "rule delete"
                 );
-                Ok(deleted)
+                Ok((deleted, note))
             })
             .await?;
-        Ok(Response::new(DeleteRuleResponse { deleted }))
+        Ok(Response::new(DeleteRuleResponse { deleted, note }))
     }
 
     type StreamConnectionsStream =

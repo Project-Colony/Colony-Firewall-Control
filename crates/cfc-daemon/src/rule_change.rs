@@ -1,0 +1,98 @@
+//! The one way to change a rule: the store, the engine and, for an inbound
+//! rule, the kernel, in the order that never leaves a port open that the
+//! change closes.
+//!
+//! The kernel lets some ports in by itself when the daemon cannot answer (see
+//! [`crate::inbound`]). A change that closes one of them goes to the file the
+//! next boot loads and to the kernel first, then to the store, then to the
+//! kernel again. When the kernel refuses, the change is refused. Every other
+//! change is stored first, and the writer follows the engine by itself.
+
+use crate::decision::Engine;
+use crate::inbound::writer::changes_inbound;
+use crate::storage::RuleStore;
+use anyhow::Context as _;
+use cfc_core::Rule;
+use uuid::Uuid;
+
+/// One change of the rules.
+#[derive(Debug, Clone)]
+pub enum Change {
+    /// Adds these rules, or replaces those with the same ids. Enabling and
+    /// disabling a rule is this too.
+    Upsert(Vec<Rule>),
+    /// These rules are all there is.
+    Replace(Vec<Rule>),
+    Delete(Uuid),
+    /// Drops the `--for` rules whose time is over. They match nothing any
+    /// more, so this closes nothing.
+    Expire,
+}
+
+/// What a change did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// How many stored rules went away.
+    pub removed: usize,
+    /// Something true about it for the user who asked; may be empty.
+    pub note: String,
+}
+
+/// Applies `change` to the store and to the engine. Every rule in it must have
+/// passed [`Engine::preserve_server_owned`].
+///
+/// The caller holds [`Engine::lock_mutations`] and may block: a change that
+/// closes a port waits for nft, five seconds at most for each of two texts. An
+/// error means that no rule changed.
+pub fn apply(engine: &Engine, store: &RuleStore, change: Change) -> anyhow::Result<Changed> {
+    let before = engine.snapshot().rules;
+    let after = match &change {
+        Change::Upsert(rules) => {
+            let kept = |rule: &&Rule| !rules.iter().any(|new| new.id == rule.id);
+            before.iter().filter(kept).chain(rules).cloned().collect()
+        }
+        Change::Replace(rules) => rules.clone(),
+        Change::Delete(id) => {
+            let mut after = before.clone();
+            after.retain(|rule| rule.id != *id);
+            after
+        }
+        Change::Expire => return expire(engine, store),
+    };
+    // Dropped at the end, after the engine has the new rules or once the
+    // store has refused them: both times the kernel then gets the text for
+    // the rules of the engine.
+    let closing = match engine.inbound_writer() {
+        Some(writer) if changes_inbound(&before, &after) => writer
+            .close(after.clone())
+            .map_err(|error| anyhow::anyhow!("nothing was changed: {error}"))?,
+        _ => None,
+    };
+    let removed = match &change {
+        Change::Upsert(rules) => store.apply_rules(rules, false),
+        Change::Replace(rules) => store.apply_rules(rules, true),
+        Change::Delete(id) => store.delete(*id).map(usize::from),
+        Change::Expire => unreachable!("returned above"),
+    }
+    .context("storage")?;
+    // A row that the engine did not load can be deleted, and a rule without a
+    // row stays loaded.
+    if !matches!(change, Change::Delete(_)) || removed > 0 {
+        engine.replace_rules(after);
+    }
+    Ok(Changed {
+        removed,
+        note: closing.and_then(|mut c| c.note.take()).unwrap_or_default(),
+    })
+}
+
+fn expire(engine: &Engine, store: &RuleStore) -> anyhow::Result<Changed> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // The engine first: a failed purge must not leave the kernel refusing for
+    // a rule whose time is over.
+    engine.notify_rules_expired();
+    Ok(Changed {
+        removed: store.purge_expired(now_ms)?,
+        note: String::new(),
+    })
+}

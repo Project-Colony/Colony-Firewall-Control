@@ -16,8 +16,10 @@
 pub mod sets;
 pub mod table;
 pub mod text;
+pub mod writer;
 
 pub use sets::{Host, Sets, Transport};
+pub use writer::Writer;
 
 /// The table of `packaging/systemd/nftables-inbound.conf`.
 const TABLE: &str = "colony_firewall_inbound";

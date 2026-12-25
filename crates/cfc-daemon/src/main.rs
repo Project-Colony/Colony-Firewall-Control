@@ -12,7 +12,8 @@ use tracing::{info, warn};
 // integration tests can assemble the same graph this binary does. This file
 // stays the only place that wires them together for real.
 use cfc_daemon::{
-    config, decision, dns, ebpf, ipc, maintenance, nfqueue, prompts, sd_notify, stats, storage,
+    config, decision, dns, ebpf, inbound, ipc, maintenance, nfqueue, prompts, sd_notify, stats,
+    storage,
 };
 
 /// How long `main` waits for the tokio runtime -- in particular its
@@ -24,6 +25,10 @@ use cfc_daemon::{
 /// can never hold the process hostage the way a plain `Runtime` drop
 /// (which waits forever) used to.
 const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// How long the daemon waits, when it stops, for the inbound rules it leaves
+/// behind. One nft command gets five seconds.
+const INBOUND_STOP_GRACE: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Parser)]
 #[command(name = "colony-firewalld", version, about)]
@@ -129,6 +134,13 @@ async fn run() -> anyhow::Result<()> {
     let policy: decision::SharedPolicy = Arc::new(parking_lot::RwLock::new(cfg.default_policy));
 
     let engine = decision::Engine::new(store.snapshot()?, policy.clone());
+    // Before the control socket, which changes rules. It writes nothing into
+    // the kernel until it is told which queue inbound connections can go to.
+    let mut inbound_handle = if args.dry_run {
+        tokio::spawn(std::future::pending())
+    } else {
+        inbound::writer::spawn(&engine, cfg.nfqueue.queue_num)
+    };
 
     let socket_path = args
         .socket
@@ -284,6 +296,9 @@ async fn run() -> anyhow::Result<()> {
             r = &mut flush_handle => {
                 break r.context("hit-flush task crashed");
             }
+            r = &mut inbound_handle => {
+                break r.context("the task that writes the inbound rules crashed");
+            }
             _ = sigint.recv() => {
                 info!("SIGINT received, flushing hits and shutting down");
                 break Ok(());
@@ -295,11 +310,25 @@ async fn run() -> anyhow::Result<()> {
             _ = sighup.recv() => {
                 info!("SIGHUP received, reloading config");
                 maintenance::reload_policy(&args.config, &policy);
+                if let Some(writer) = engine.inbound_writer() {
+                    writer.rewrite();
+                }
             }
         }
     };
 
-    // First, before any of the slower cleanup: tell the NFQUEUE worker to
+    // While both queues are still read, or the connections of these few
+    // milliseconds would wait for nobody.
+    if let Some(writer) = engine.inbound_writer() {
+        if tokio::time::timeout(INBOUND_STOP_GRACE, writer.stop())
+            .await
+            .is_err()
+        {
+            warn!("the inbound rules for a stopped daemon were not written in time");
+        }
+    }
+
+    // Before any of the slower cleanup: tell the NFQUEUE worker to
     // leave its loop, so its blocking thread is already on the way out by
     // the time `main` shuts the runtime down.
     nfq.request_stop();

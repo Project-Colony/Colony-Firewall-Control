@@ -377,9 +377,8 @@ impl FirewallService {
                 if blocked.is_some_and(|entry| entry.is_decided(engine)) {
                     return Err(no_such_entry());
                 }
-                store
-                    .upsert(&rule)
-                    .map_err(|e| Status::internal(e.to_string()))?;
+                let Changed { note, .. } =
+                    change_rules(engine, store, Change::Upsert(vec![rule.clone()]))?;
                 // Logged with the write: a client that hangs up now drops the
                 // handler, not this blocking task.
                 info!(
@@ -392,12 +391,11 @@ impl FirewallService {
                     duration = ?rule.duration,
                     "prompt rule stored"
                 );
-                engine.upsert_rule(rule);
-                Ok(())
+                Ok(note)
             })
             .await
         };
-        match tokio::time::timeout(RULE_WRITE_TIMEOUT, write).await {
+        let mut note = match tokio::time::timeout(RULE_WRITE_TIMEOUT, write).await {
             Ok(written) => written.map_err(|status| status.message().to_string())?,
             Err(_) => {
                 let secs = RULE_WRITE_TIMEOUT.as_secs();
@@ -410,13 +408,14 @@ impl FirewallService {
                     format!("it could not be written within {secs} seconds")
                 });
             }
-        }
-        let note = if bound {
-            "the allow is bound to the prompted binary's sha256; a changed file will prompt again"
-                .to_string()
-        } else {
-            String::new()
         };
+        if bound {
+            let separator = if note.is_empty() { "" } else { ". " };
+            note = format!(
+                "the allow is bound to the prompted binary's sha256; a changed file will prompt \
+                 again{separator}{note}"
+            );
+        }
         Ok((id, note))
     }
 
