@@ -373,6 +373,10 @@ trait PacketMessage {
     fn hook(&self) -> u8;
     /// Kernel output interface index; zero means it was not reported.
     fn outdev(&self) -> u32;
+    /// Kernel input interface index; zero means it was not reported.
+    // For the inbound worker, which looks up a packet's receiver with it.
+    #[allow(dead_code)]
+    fn indev(&self) -> u32;
     fn set_verdict(&mut self, verdict: NfqVerdict);
 }
 
@@ -413,6 +417,10 @@ impl PacketMessage for Message {
 
     fn outdev(&self) -> u32 {
         self.get_outdev()
+    }
+
+    fn indev(&self) -> u32 {
+        self.get_indev()
     }
 
     fn set_verdict(&mut self, verdict: NfqVerdict) {
