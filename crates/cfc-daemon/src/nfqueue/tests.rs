@@ -6,6 +6,8 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+mod inbound;
+
 const IPPROTO_TCP: u8 = 6;
 
 /// A card left over from an earlier session must not name the id this
@@ -185,15 +187,17 @@ const NO_META: PacketMeta = PacketMeta {
     gid: None,
     direction: Direction::Outbound,
     loopback: false,
+    outdev: 0,
 };
 
-/// The same, for a packet the kernel queued from the input hook.
+/// The same, for a packet of a hook that is neither output nor input.
 const INBOUND_META: PacketMeta = PacketMeta {
     uid: None,
     uid_reported: false,
     gid: None,
     direction: Direction::Inbound,
     loopback: false,
+    outdev: 0,
 };
 
 struct TestEnv {
@@ -235,6 +239,7 @@ impl TestEnv {
             stats: &self.stats,
             dns: &self.dns,
             resolver: &self.resolver,
+            net: &inbound::World::default(),
             unowned: &self.unowned,
         };
         handle_packet(payload, meta, &deps)
@@ -860,6 +865,7 @@ fn decisions_do_not_start_dns_enrichment_before_delivery() {
         stats: &env.stats,
         dns: &dns,
         resolver: &env.resolver,
+        net: &inbound::World::default(),
         unowned: &env.unowned,
     };
     assert!(matches!(
@@ -1622,6 +1628,7 @@ struct FakeMsg {
     gid: Option<u32>,
     hook: u8,
     outdev: u32,
+    indev: u32,
     verdict: Option<NfqVerdict>,
 }
 
@@ -1634,6 +1641,7 @@ impl FakeMsg {
             gid: None,
             hook: NF_INET_LOCAL_OUT,
             outdev: 0,
+            indev: 0,
             verdict: None,
         }
     }
@@ -1645,7 +1653,7 @@ impl PacketMessage for FakeMsg {
     }
 
     fn indev(&self) -> u32 {
-        0
+        self.indev
     }
 
     fn hook(&self) -> u8 {
@@ -1680,6 +1688,9 @@ struct QueueLog {
     modes: Vec<bool>,
     /// recv calls, so a test can tell a turning loop from a stuck one.
     recv_calls: u64,
+    /// Packets the kernel has let go of: a verdict for one is answered with
+    /// ENOENT, behind what is already queued.
+    flushed: Vec<u32>,
 }
 
 struct FakeQueue {
@@ -1705,7 +1716,12 @@ impl PacketQueue for FakeQueue {
 
     fn verdict(&mut self, msg: FakeMsg) -> std::io::Result<()> {
         let verdict = msg.verdict.expect("worker verdicted without a verdict");
-        self.log.lock().unwrap().verdicts.push((msg.id, verdict));
+        let mut log = self.log.lock().unwrap();
+        log.verdicts.push((msg.id, verdict));
+        if log.flushed.contains(&msg.id) {
+            let stale = std::io::Error::from_raw_os_error(libc::ENOENT);
+            self.script.push_back(Err(stale));
+        }
         Ok(())
     }
 }
@@ -1799,6 +1815,7 @@ impl LoopHarness {
                 tree_lookups: std::sync::atomic::AtomicUsize::new(0),
                 unsettled: None,
             }),
+            net: Box::new(inbound::World::default()),
             waiters: HashMap::new(),
             pending_programs: HashMap::new(),
             settling: Vec::new(),
@@ -1806,7 +1823,7 @@ impl LoopHarness {
             quiet: QuietTable::default(),
             census: router.census(),
             blocked,
-            next_prompt_id: 1,
+            next_prompt_id: Arc::new(AtomicU64::new(1)),
             verdict_channel_open: true,
             tuning: test_tuning(),
             stale_verdicts: 0,
@@ -1814,6 +1831,9 @@ impl LoopHarness {
             unowned: unowned_cache(),
             stop: stop.clone(),
             last_activity: Arc::new(AtomicI64::new(unix_ms())),
+            caps: OUTBOUND_CAPS,
+            inbound: None,
+            on_first_queue: Arc::default(),
         };
         Self {
             worker: Some(worker),

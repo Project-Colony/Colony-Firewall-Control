@@ -196,7 +196,9 @@ impl Profile {
     /// The outbound table cannot lock an operator out of a remote machine: it
     /// queues only `ct state new` and connections a conntrack helper expected,
     /// so an inbound SSH session's replies are `ct state established` and are
-    /// never queued. While the
+    /// never queued. A session older than the tables is new to a kernel that
+    /// did not track connections before them; the daemon then recognises it by
+    /// its established socket. While the
     /// daemon runs, new loopback flows follow explicit policy and unmatched
     /// local IPC is allowed without prompting; while no daemon listens, the
     /// snippet's `bypass` on `lo` allows them. Rules can still be added with `cfc` from that

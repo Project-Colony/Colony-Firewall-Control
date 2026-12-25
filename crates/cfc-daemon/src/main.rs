@@ -84,8 +84,8 @@ fn main() -> anyhow::Result<()> {
         // `dns.rs` runs its blocking resolver calls here, at most eight at
         // once (`LOOKUP_MAX_IN_FLIGHT`), and rule validation and provenance
         // use the same pool. Nothing should ever need 512 threads at 2 MiB of
-        // stack reservation plus an arena apiece. Sixteen is plenty - the
-        // packet worker permanently occupies one of them - and excess calls
+        // stack reservation plus an arena apiece. Sixteen is plenty - the two
+        // packet workers permanently occupy two of them - and excess calls
         // then queue instead of spawning.
         .max_blocking_threads(16)
         .enable_all()
@@ -138,9 +138,15 @@ async fn run() -> anyhow::Result<()> {
     let stats = stats::Stats::new();
     let dns_cache = dns::DnsCache::with_reverse_lookups(cfg.dns.reverse_lookups);
     // Verdict responses flow from the async prompt router back to the
-    // NFQUEUE worker thread over a std channel.
-    let (verdict_tx, verdict_rx) = std::sync::mpsc::channel();
-    let router = prompts::PromptRouter::new(policy.clone(), stats.clone(), verdict_tx);
+    // NFQUEUE worker threads over a std channel each.
+    let (outbound_tx, outbound_rx) = std::sync::mpsc::channel();
+    let (inbound_tx, inbound_rx) = std::sync::mpsc::channel();
+    let workers = prompts::Workers {
+        outbound: outbound_tx,
+        inbound: inbound_tx,
+    };
+    let router = prompts::PromptRouter::new(policy.clone(), stats.clone(), workers);
+    let inbound_prompt_tx = router.spawn_inbound_pump();
     let census = router.census();
     let blocked = router.spawn_blocked_list();
 
@@ -175,8 +181,14 @@ async fn run() -> anyhow::Result<()> {
         nfqueue::spawn(
             &cfg.nfqueue,
             engine.clone(),
-            prompt_tx,
-            verdict_rx,
+            nfqueue::RouterEnds {
+                prompts: prompt_tx,
+                verdicts: outbound_rx,
+            },
+            nfqueue::RouterEnds {
+                prompts: inbound_prompt_tx,
+                verdicts: inbound_rx,
+            },
             observed_tx.clone(),
             stats.clone(),
             events,
@@ -187,13 +199,13 @@ async fn run() -> anyhow::Result<()> {
             census,
             blocked,
         )
-        .context("starting NFQUEUE worker")?
+        .context("starting NFQUEUE workers")?
     };
 
     let mut flush_handle = maintenance::spawn_hit_flush(engine.clone(), store.clone());
     maintenance::spawn_provenance_warmer();
     maintenance::spawn_nft_presence_probe(stats.clone());
-    maintenance::spawn_watchdog(nfq.last_activity.clone(), args.dry_run);
+    maintenance::spawn_watchdog(nfq.activity.clone(), args.dry_run);
 
     // Readiness / failure semantics under Type=notify: READY=1 goes out
     // only after ipc::spawn bound the control socket AND nfqueue::spawn
@@ -299,9 +311,9 @@ async fn run() -> anyhow::Result<()> {
         }
     };
 
-    // First, before any of the slower cleanup: tell the NFQUEUE worker to
-    // leave its loop, so its blocking thread is already on the way out by
-    // the time `main` shuts the runtime down.
+    // First, before any of the slower cleanup: tell the NFQUEUE workers to
+    // leave their loops, so their blocking threads are already on the way out
+    // by the time `main` shuts the runtime down.
     nfq.request_stop();
 
     let _ = sd_notify::notify(&["STOPPING=1"]);

@@ -61,6 +61,12 @@ impl Refused {
         }
     }
 
+    /// What it will be filed under, and why.
+    #[cfg(test)]
+    pub(crate) fn for_test(&self) -> (ProgramKey, pb::BlockedReason) {
+        (self.program.clone(), self.reason)
+    }
+
     /// Another connection refused together with the first.
     pub fn and(&mut self, process: Process, connection: Connection) {
         Target::of(&connection).remember(&mut self.targets);

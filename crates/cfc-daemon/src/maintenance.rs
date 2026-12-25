@@ -4,8 +4,6 @@
 //!
 //! `main` starts each of these once; none of them decides a verdict.
 
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info};
 
@@ -185,17 +183,17 @@ pub fn spawn_nft_presence_probe(stats: stats::Stats) {
 }
 
 /// Watchdog heartbeat. sd_notify::notify() no-ops without
-/// $NOTIFY_SOCKET, so this runs harmlessly outside systemd too. The
-/// worker stamps `last_activity` once per loop iteration and no
+/// $NOTIFY_SOCKET, so this runs harmlessly outside systemd too. Each
+/// worker stamps its activity once per loop iteration and no
 /// iteration blocks for more than a few milliseconds, so a stamp older
-/// than WORKER_STALL_MS means it wedged: withhold WATCHDOG=1 so
+/// than WORKER_STALL_MS means one wedged: withhold WATCHDOG=1 so
 /// systemd's WatchdogSec kills and restarts the daemon.
-pub fn spawn_watchdog(last_activity: Arc<AtomicI64>, dry_run: bool) {
+pub fn spawn_watchdog(activity: nfqueue::Activity, dry_run: bool) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(10));
         loop {
             tick.tick().await;
-            let stamp = last_activity.load(Ordering::Relaxed);
+            let stamp = activity.oldest();
             let healthy = dry_run || nfqueue::unix_ms() - stamp < WORKER_STALL_MS;
             if healthy {
                 if let Err(e) = sd_notify::notify(&["WATCHDOG=1"]) {
@@ -241,6 +239,7 @@ pub fn reload_policy(path: &std::path::Path, policy: &decision::SharedPolicy) {
 mod tests {
     use super::*;
     use cfc_core::{Action, Rule, RuleScope, RuleSet};
+    use std::sync::Arc;
 
     fn timed_rule(expires_in: Duration) -> Rule {
         let mut scope = RuleScope::any();

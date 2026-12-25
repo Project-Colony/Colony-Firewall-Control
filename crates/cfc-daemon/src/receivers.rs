@@ -7,7 +7,6 @@
 //! thread does that and publishes the answer by socket cookie. The packet
 //! worker keeps the packet meanwhile and looks again on its beat.
 //!
-//! Nothing calls [`Receivers`] yet: the inbound packet worker will.
 //! `crate::ssh_ports` reads a [`Scan`] directly.
 //!
 //! What this cannot see: a listener kept only in the queue of an AF_UNIX
@@ -181,6 +180,16 @@ impl Receiver {
 
     fn unidentified(at: Instant, uid: u32, why: Why) -> Self {
         Self::new(at, uid, None, Who::Unidentified(why))
+    }
+
+    /// An answer about the sockets `cookies`, as a pass would publish it.
+    #[cfg(test)]
+    pub(crate) fn for_test(uid: u32, cookies: &[u64], who: Who, holders: Vec<Holder>) -> Self {
+        Self {
+            cookies: cookies.to_vec(),
+            holders,
+            ..Self::new(Instant::now(), uid, None, who)
+        }
     }
 
     /// The pid and start time of every process judged.
