@@ -63,8 +63,9 @@ otherwise need one:
 
 - `crates/cfc-daemon/tests/nftables_snippets.rs` reads both shipped snippets
   and checks the rule properties the daemon relies on but never sees, such
-  as related traffic skipping the queue only as an ICMP error and the
-  inbound table admitting only the DHCPv6 client port.
+  as related traffic skipping the queue only as an ICMP error or, outbound,
+  a bare TCP reset, and the inbound table admitting only the DHCPv6 client
+  port.
 - The unprivileged tests in `crates/cfc/src/confinement` cover the runtime
   tree walk, the peer checks, the gate's systemd service-property
   attestation, the denial controls, the strike count of the running-tree

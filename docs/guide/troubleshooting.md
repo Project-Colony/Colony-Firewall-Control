@@ -93,7 +93,7 @@ down too. Two things can still cut you off:
 
 - **The inbound table** (`colony-firewall-nft-inbound`, opt-in). It queues
   every new inbound connection, SSH included, and only an inbound Allow rule
-  admits one. Its final `queue num 0` has no `bypass`, so while no daemon
+  admits one. The shipped file queues without `bypass`, so while no daemon
   listens it drops every new inbound connection whatever the rules say. The
   session you enabled it from survives; the next one does not. Its lockout
   guard (see above) refuses that start when no inbound Allow rule could admit
@@ -482,11 +482,11 @@ the daemon is down they drop, except outbound loopback ones.
 
 `colony-firewall-nft.service` loads
 `/usr/share/colony-firewall/nftables-snippet.conf`, and that file starts by
-deleting any `table inet colony_firewall` already loaded. A table of that name
-from `/etc/nftables.conf` or a manual `nft -f` is therefore replaced at boot,
-whenever the daemon starts (it requires the unit) and on every package
-upgrade (which reloads the unit). Carry changes as a local copy that the unit
-loads instead:
+emptying any `table inet colony_firewall` already loaded. The rules of a table
+of that name from `/etc/nftables.conf` or a manual `nft -f` are therefore
+replaced at boot, whenever the daemon starts (it requires the unit) and on
+every package upgrade (which reloads the unit). Carry changes as a local copy
+that the unit loads instead:
 
 ```sh
 sudo install -Dm644 /usr/share/colony-firewall/nftables-snippet.conf \
@@ -506,11 +506,15 @@ ExecReload=
 ExecReload=/usr/bin/nft -f /etc/colony-firewall/nftables-snippet.conf
 ```
 
-Then `sudo systemctl reload colony-firewall-nft`. Keep the `add table` and
-`delete table` lines at the top of the copy: they are what lets a reload
-replace the table in one transaction. Upgrades do not touch the copy, so
+Then `sudo systemctl reload colony-firewall-nft`. Keep the first `table` block
+and the `flush table` line at the top of the copy: with them a reload replaces
+the rules in one transaction. A copy from 0.11 or earlier starts with
+`add table` and `delete table` instead. It still loads, but each reload then
+drops the packets that wait for an answer. Upgrades do not touch the copy, so
 compare it with the shipped file after each one. The inbound unit takes the
-same drop-in with `nftables-inbound.conf`.
+same drop-in with `nftables-inbound.conf`. An inbound copy needs the chain
+`judge`, which the daemon rewrites; without it, everything stays on the first
+queue.
 
 A copy made from 0.9.3 or earlier lacks the output chain's first rule,
 `meta mark 0xcfc00002 oifname != "lo" drop`, the three
@@ -520,7 +524,10 @@ rules, and the removal of `set fast_allow`. Merge all of them. Without the
 accept lines, outbound Reject acts like Deny and the journal shows one WARN,
 `sending reject response failed`. Without the drop line, only the daemon's own
 address check keeps an outbound refusal that matches a known flow from leaving
-the host. An inbound copy needs the same related/expected split. The shipped
+the host. Also merge `ct state related tcp flags & (fin | syn | rst) == rst
+accept`, which came after 0.11: the kernel's own refusal of an inbound
+connection leaves by it. An inbound copy needs the same related/expected
+split. The shipped
 inbound table also stopped admitting UDP 547 from link-local peers: it admits
 only UDP 546 from `fe80::/10`, the DHCPv6 client port.
 

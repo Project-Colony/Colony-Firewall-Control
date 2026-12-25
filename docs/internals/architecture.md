@@ -157,7 +157,7 @@ kernel (nftables OUTPUT hook), in rule order
    |
    |  1. meta mark 0xcfc00002 oifname != "lo"  drop
    |  2. ct state established                   accept
-   |  3. ct state related, ICMP/ICMPv6 errors   accept
+   |  3. ct state related, ICMP/ICMPv6 errors and bare TCP resets  accept
    |  4. daemon refusal packets (root socket, RST or port-unreachable only):
    |       mark 0xcfc00001 on any interface, 0xcfc00002 on lo only  accept
    |  5. link control: ND, MLD, IGMP           accept
