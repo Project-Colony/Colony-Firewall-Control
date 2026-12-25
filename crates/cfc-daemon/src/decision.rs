@@ -189,9 +189,29 @@ impl Engine {
     /// apply the answer: a parked packet released with the user's verdict
     /// must not credit the rule it did not follow.
     pub fn peek(&self, conn: &Connection, proc: &Process) -> Decision {
+        self.peek_among(conn, proc, |_| true)
+    }
+
+    /// Whether an inbound Allow for this program would let the connection in
+    /// from another address. See [`RuleSet::admits_other_peers`].
+    pub fn admits_other_peers(&self, conn: &Connection, proc: &Process) -> bool {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let rules = self.inner.rules.read();
-        let (undecided, may_refuse) = match rules.lookup(conn, proc, now_unix_ms) {
+        rules.admits_other_peers(conn, proc, now_unix_ms)
+    }
+
+    /// [`Self::peek`] among the rules `considered` keeps. See
+    /// [`RuleSet::lookup_among`].
+    pub fn peek_among(
+        &self,
+        conn: &Connection,
+        proc: &Process,
+        considered: impl Fn(&Rule) -> bool,
+    ) -> Decision {
+        let now_unix_ms = chrono::Utc::now().timestamp_millis();
+        let rules = self.inner.rules.read();
+        let (undecided, may_refuse) = match rules.lookup_among(conn, proc, now_unix_ms, considered)
+        {
             // Verbatim: a Reject rule must reach the datapath as Reject so
             // the refusal is actually injected, not silently downgraded.
             cfc_core::rule::Match::Rule(r) => {

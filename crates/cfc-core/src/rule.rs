@@ -743,18 +743,34 @@ impl RuleSet {
         proc: &crate::Process,
         now_unix_ms: i64,
     ) -> Match<'_> {
-        let answer = self.walk(conn, proc, now_unix_ms, |_| true);
+        self.lookup_among(conn, proc, now_unix_ms, |_| true)
+    }
+
+    /// [`Self::lookup`] among the rules `considered` keeps, for a caller that
+    /// knows more than `proc` can say: that no program holds the socket, or
+    /// that nothing receives the packet here.
+    pub fn lookup_among(
+        &self,
+        conn: &crate::Connection,
+        proc: &crate::Process,
+        now_unix_ms: i64,
+        considered: impl Fn(&Rule) -> bool,
+    ) -> Match<'_> {
+        let answer = self.walk(conn, proc, now_unix_ms, &considered);
         if conn.direction != crate::Direction::Inbound || !conn.is_to_many() {
             return answer;
         }
-        let for_everyone = self.walk(conn, proc, now_unix_ms, |r| !r.scope.names_owner());
+        let for_everyone = self.walk(conn, proc, now_unix_ms, |r| {
+            considered(r) && !r.scope.names_owner()
+        });
         let decided_for_everyone = match answer {
             Match::Rule(r) => r.action != Action::Allow && r.scope.names_owner(),
             // Knowing the process would change nothing when those rules let
             // the packet in, nor when no Allow that names a program or a uid
             // could be about it.
             Match::Undecidable(..) => {
-                let own_allow = |r: &Rule| r.action == Action::Allow && r.scope.names_owner();
+                let own_allow =
+                    |r: &Rule| considered(r) && r.action == Action::Allow && r.scope.names_owner();
                 matches!(for_everyone, Match::Rule(r) if r.action == Action::Allow)
                     || self.walk(conn, proc, now_unix_ms, own_allow) == Match::None
             }
@@ -767,8 +783,31 @@ impl RuleSet {
         }
     }
 
-    /// [`Self::lookup`] among the rules `considered` keeps, before what it
-    /// says about packets sent to many.
+    /// Whether an inbound Allow names the program `proc` and would let this
+    /// connection in from another address: only the source the rule asks for
+    /// keeps the peer out.
+    pub fn admits_other_peers(
+        &self,
+        conn: &crate::Connection,
+        proc: &crate::Process,
+        now_unix_ms: i64,
+    ) -> bool {
+        self.rules
+            .iter()
+            .filter(|r| r.enabled && !r.is_expired(now_unix_ms))
+            .filter(|r| r.action == Action::Allow && r.scope.names_program())
+            .filter(|r| r.scope.direction == Some(crate::Direction::Inbound))
+            .any(|r| {
+                let anywhere = RuleScope {
+                    src_net: None,
+                    ..r.scope.clone()
+                };
+                !r.scope.matches(conn, proc) && anywhere.matches(conn, proc)
+            })
+    }
+
+    /// [`Self::lookup_among`] before what [`Self::lookup`] says about packets
+    /// sent to many.
     fn walk(
         &self,
         conn: &crate::Connection,
@@ -2815,6 +2854,79 @@ mod inbound_tests {
             assert_eq!(judged(&[&allow_x, &block_x], &nobody), Undecidable);
             assert_eq!(judged(&port_rule, &nobody), Answer::Allow);
         }
+    }
+
+    #[test]
+    fn a_program_allowed_from_elsewhere_is_told_from_one_nobody_allowed() {
+        use Action::{Allow, Deny};
+        let x = process(Some(X), Some(1000));
+        let elsewhere = |rules: &[Rule], src: &str, proc: &Process| {
+            let rules = rules.to_vec();
+            RuleSet { rules }.admits_other_peers(&inbound(Protocol::Tcp, src, 8000), proc, 0)
+        };
+        let local = program(Allow, X, Some(1000), Some("local"));
+        let net = program(Allow, X, Some(1000), Some("10.0.0.0/8"));
+        for rule in [&local, &net] {
+            assert!(elsewhere(std::slice::from_ref(rule), OUTSIDE, &x));
+        }
+        // It lets the peer in, so nothing keeps it out.
+        assert!(!elsewhere(std::slice::from_ref(&local), LAN, &x));
+        // Another program, another user, a program nobody could name.
+        let y = process(Some(Y), Some(1000));
+        let other_user = process(Some(X), Some(1001));
+        for proc in [&y, &other_user, &process(None, Some(1000))] {
+            assert!(!elsewhere(std::slice::from_ref(&local), OUTSIDE, proc));
+        }
+        // Something else than the source keeps it out too, or the rule is
+        // off, is over, refuses, or names no program.
+        let mut other_port = local.clone();
+        other_port.scope.dst_port = Some(9000);
+        let mut off = local.clone();
+        off.enabled = false;
+        let mut over = local.clone();
+        over.duration = Duration::Seconds(1);
+        over.created_at = chrono::DateTime::from_timestamp(-10, 0).unwrap();
+        let deny = program(Deny, X, Some(1000), Some("10.0.0.0/8"));
+        let any_program = port(Allow, Protocol::Tcp, 8000, Some("local"));
+        for rule in [other_port, off, over, deny, any_program] {
+            assert!(!elsewhere(&[rule], OUTSIDE, &x));
+        }
+    }
+
+    /// sshd on the queue that never looks for programs: a refusal somebody
+    /// wrote about a program of root must not hold up the rule for port 22.
+    #[test]
+    fn rules_can_be_looked_up_without_those_about_programs() {
+        use Action::{Allow, Deny};
+        let mut set = RuleSet {
+            rules: vec![
+                port(Allow, Protocol::Tcp, 22, None),
+                program(Deny, X, Some(0), None),
+            ],
+        };
+        set.sort_deterministic();
+        let ssh = inbound(Protocol::Tcp, OUTSIDE, 22);
+        let root = process(None, Some(0));
+        assert!(matches!(set.lookup(&ssh, &root, 0), Match::Undecidable(..)));
+        let found = set.lookup_among(&ssh, &root, 0, |r| !r.scope.names_program());
+        assert_eq!(found.rule().unwrap().action, Allow);
+
+        // Nor does a rule that was left out decide about an announcement.
+        let mut set = RuleSet {
+            rules: vec![program(Allow, X, Some(1000), Some("any"))],
+        };
+        set.sort_deterministic();
+        let many = Connection {
+            dst_ip: "224.0.0.251".parse().unwrap(),
+            ..inbound(Protocol::Udp, LAN, 5353)
+        };
+        let nobody = process(None, None);
+        assert!(matches!(
+            set.lookup(&many, &nobody, 0),
+            Match::Undecidable(..)
+        ));
+        let found = set.lookup_among(&many, &nobody, 0, |r| !r.scope.names_owner());
+        assert_eq!(found, Match::None);
     }
 
     /// The kernel unwraps these itself and no socket receives them, so a
