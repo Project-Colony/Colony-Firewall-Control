@@ -225,7 +225,7 @@ pub async fn remove(client: &mut Client, needle: &str, format: OutputFormat) -> 
         }
         Err(e) => return Err(e),
     };
-    let deleted = client.delete_rule(&id).await?;
+    let proto::DeleteRuleResponse { deleted, note } = client.delete_rule(&id).await?;
     if !deleted {
         // Either a race with another client or an id that was never there:
         // "not found" for the caller either way.
@@ -233,10 +233,11 @@ pub async fn remove(client: &mut Client, needle: &str, format: OutputFormat) -> 
     }
     if format.is_json() {
         return output::print_json(&serde_json::json!({
-            "deleted": true, "id": id, "name": name,
+            "deleted": true, "id": id, "name": name, "note": output::opt(&note),
         }));
     }
     println!("deleted {} ({})", id, output::terminal_safe(&name));
+    output::print_note(&note);
     Ok(())
 }
 
@@ -255,9 +256,10 @@ pub async fn set_enabled(
     // No executable validation here: the path is the stored one, sent back
     // unchanged, and the daemon validates only new or changed paths. Checking
     // it again refused to disable a rule whose target became an alias.
+    let mut note = String::new();
     if want != was {
         rule.enabled = want;
-        client.upsert_rule(rule.clone()).await?;
+        note = client.upsert_rule(rule.clone()).await?.note;
     }
 
     if format.is_json() {
@@ -267,6 +269,7 @@ pub async fn set_enabled(
             "was_enabled": was,
             "enabled": want,
             "changed": want != was,
+            "note": output::opt(&note),
         }));
     }
     let label = |b: bool| if b { "enabled" } else { "disabled" };
@@ -286,6 +289,7 @@ pub async fn set_enabled(
             label(want)
         );
     }
+    output::print_note(&note);
     Ok(())
 }
 

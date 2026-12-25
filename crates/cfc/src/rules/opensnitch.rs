@@ -133,9 +133,11 @@ pub async fn import_opensnitch(
     if format.is_json() {
         return output::print_json(&serde_json::json!({
             "imported": imported, "skipped": skipped, "removed": removed,
+            "note": output::opt(&response.note),
         }));
     }
     println!("imported {imported} rules ({skipped} skipped, {removed} removed)");
+    output::print_note(&response.note);
     Ok(())
 }
 

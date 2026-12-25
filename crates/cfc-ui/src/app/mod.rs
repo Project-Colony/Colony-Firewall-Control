@@ -284,7 +284,7 @@ pub enum Message {
     HandshakeDone(Result<HandshakeData, String>),
     RulesLoaded(Result<Vec<proto::RuleInfo>, String>),
     DeleteRule(String),
-    RuleDeleted(Result<(String, bool), String>),
+    RuleDeleted(Result<(String, proto::DeleteRuleResponse), String>),
     StatusLoaded(Result<proto::StatusResponse, String>),
     StatusTick,
     /// Fast tick, alive only while prompts are pending.
@@ -1153,10 +1153,17 @@ async fn fetch_status(path: PathBuf) -> Result<proto::StatusResponse, String> {
     client.status().await.map_err(|e| e.to_string())
 }
 
-async fn delete_rule(path: PathBuf, id: String) -> Result<(String, bool), String> {
-    let mut client = Client::connect(&path).await.map_err(|e| e.to_string())?;
-    let ok = client.delete_rule(&id).await.map_err(|e| e.to_string())?;
-    Ok((id, ok))
+async fn delete_rule(
+    path: PathBuf,
+    id: String,
+) -> Result<(String, proto::DeleteRuleResponse), String> {
+    // Not for a password: the kernel closes the port of the rule first, which
+    // can take longer than an ordinary call waits.
+    let mut client = Client::connect_interactive(&path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let done = client.delete_rule(&id).await.map_err(|e| e.to_string())?;
+    Ok((id, done))
 }
 
 /// Returns `(paused, resume_at_unix_ms)`. `duration_secs = 0` lets the
@@ -1178,7 +1185,8 @@ async fn fetch_rules(path: PathBuf) -> Result<Vec<proto::RuleInfo>, String> {
     client.list_rules().await.map_err(|e| e.to_string())
 }
 
-/// Saves `rule` and returns the log line describing what was stored.
+/// Saves `rule` and returns the log line describing what was stored, with
+/// what the daemon has to say about it.
 ///
 /// No executable validation here: the editor validates a path the user typed
 /// or changed, and the enable toggle sends the stored path back unchanged,
@@ -1192,8 +1200,16 @@ async fn upsert_rule(path: PathBuf, rule: proto::RuleInfo) -> Result<String, Str
     let mut client = Client::connect_interactive(&path)
         .await
         .map_err(|e| e.to_string())?;
-    client.upsert_rule(rule).await.map_err(|e| e.to_string())?;
-    Ok(line)
+    let note = client
+        .upsert_rule(rule)
+        .await
+        .map_err(|e| e.to_string())?
+        .note;
+    Ok(if note.is_empty() {
+        line
+    } else {
+        format!("{line}. {note}")
+    })
 }
 
 /// An enabled Allow that the daemon stores for `uid` only after polkit has

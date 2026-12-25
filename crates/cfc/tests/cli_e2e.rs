@@ -65,8 +65,9 @@ struct FakeDaemon {
     /// Send prompt 42 as the daemon replays one raised before the client
     /// subscribed: its deadline is 10 s short of a full prompt timeout.
     first_prompt_replayed: bool,
-    /// Take this long to answer SubmitVerdict, as with a slow disk.
-    verdict_delay: Duration,
+    /// Take this long to answer SubmitVerdict and DeleteRule, as with a slow
+    /// disk or a busy kernel.
+    write_delay: Duration,
     /// Mark every prompt as binding a persisted Allow to the image's digest.
     binds_to_hash: bool,
     /// Mark every prompt as raised by a program the daemon cannot name.
@@ -91,6 +92,8 @@ struct FakeDaemon {
     decision_error: Option<(tonic::Code, &'static str)>,
     /// Set when a prompt subscriber goes away.
     unsubscribed: Arc<std::sync::atomic::AtomicBool>,
+    /// Comes back with every change of a rule.
+    note: &'static str,
 }
 
 /// One mutation seen by the fake daemon.
@@ -189,7 +192,7 @@ impl Firewall for FakeDaemon {
             }
         }
         self.verdicts.lock().unwrap().push(Verdict::from(req));
-        tokio::time::sleep(self.verdict_delay).await;
+        tokio::time::sleep(self.write_delay).await;
         // A real daemon reports the rule separately from the verdict, and can
         // apply one without saving the other.
         let persisted = wanted_rule && !self.rule_persist_fails;
@@ -270,7 +273,7 @@ impl Firewall for FakeDaemon {
         self.calls.lock().unwrap().push(Call::Upsert(id.clone()));
         Ok(Response::new(pb::UpsertRuleResponse {
             id,
-            ..Default::default()
+            note: self.note.into(),
         }))
     }
 
@@ -308,7 +311,7 @@ impl Firewall for FakeDaemon {
         Ok(Response::new(pb::ApplyRulesResponse {
             ids,
             removed,
-            ..Default::default()
+            note: self.note.into(),
         }))
     }
 
@@ -316,6 +319,7 @@ impl Firewall for FakeDaemon {
         &self,
         req: Request<pb::DeleteRuleRequest>,
     ) -> Result<Response<pb::DeleteRuleResponse>, Status> {
+        tokio::time::sleep(self.write_delay).await;
         let id = req.into_inner().id;
         if self.delete_fails_for.contains(&id) {
             return Err(Status::internal("storage: disk full"));
@@ -323,7 +327,7 @@ impl Firewall for FakeDaemon {
         self.calls.lock().unwrap().push(Call::Delete(id));
         Ok(Response::new(pb::DeleteRuleResponse {
             deleted: true,
-            ..Default::default()
+            note: self.note.into(),
         }))
     }
 
@@ -798,7 +802,7 @@ async fn auto_modes_answer_an_older_prompt_once_a_new_connection_joins_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rule_that_takes_the_daemon_six_seconds_is_not_reported_as_a_failure() {
     let fake = FakeDaemon {
-        verdict_delay: Duration::from_secs(6),
+        write_delay: Duration::from_secs(6),
         ..Default::default()
     };
     let (got, out) = run_prompts("slow", fake, &["--count", "1"], Some("a\n3\n2\n")).await;
@@ -811,11 +815,24 @@ async fn a_rule_that_takes_the_daemon_six_seconds_is_not_reported_as_a_failure()
     assert!(!stderr.contains("answer failed"), "{stderr}");
 }
 
+// It closes the port of the rule in the kernel first, and nft gets 5 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_that_takes_the_daemon_six_seconds_is_not_reported_as_a_failure() {
+    let args = &["rules", "remove", "33333333-3333-4333-8333-333333333333"];
+    let fake = FakeDaemon {
+        write_delay: Duration::from_secs(6),
+        ..Default::default()
+    };
+    let (out, _) = run_against("slow-removal", fake, args).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_c_ends_the_session_while_the_daemon_stores_a_rule() {
     let path = socket_path("interrupt");
     let fake = FakeDaemon {
-        verdict_delay: Duration::from_secs(60),
+        write_delay: Duration::from_secs(60),
         ..Default::default()
     };
     let verdicts = fake.verdicts.clone();
@@ -1893,6 +1910,44 @@ async fn a_failed_bundle_removal_reports_what_was_removed() {
     assert_eq!(v["removed"], 1);
     assert_eq!(v["rules"], serde_json::json!(["inbound-ssh-lan"]));
     assert!(v["error"].as_str().unwrap().contains("disk full"), "{v}");
+}
+
+/// Such as a disk too full to keep SSH open if the daemon cannot start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_daemon_says_about_a_rule_change_is_shown() {
+    const ID: &str = "33333333-3333-4333-8333-333333333333";
+    let cases: [&'static [&'static str]; 4] = [
+        &["rules", "remove", ID],
+        &["rules", "disable", ID],
+        &["rules", "add", "--action", "deny", "--dst-port", "25"],
+        &["rules", "bundle", "add", "inbound"],
+    ];
+    for args in cases {
+        for json in [false, true] {
+            let fake = FakeDaemon {
+                note: "no room on the disk",
+                ..Default::default()
+            };
+            fake.existing.lock().unwrap().push(stub_rule(ID, "web"));
+            let args: Vec<&'static str> = json
+                .then_some("--json")
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect();
+            let (out, _) = run_against("note", fake, args.leak()).await;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let shown = match json {
+                false => stdout.contains("\nnote: no room on the disk\n"),
+                true => stdout.contains("\"note\": \"no room on the disk\""),
+            };
+            assert!(shown, "{stdout}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

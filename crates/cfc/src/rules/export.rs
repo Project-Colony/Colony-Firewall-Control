@@ -122,6 +122,7 @@ pub async fn import(
         return output::print_json(&serde_json::json!({
             "imported": imported,
             "removed": removed,
+            "note": output::opt(&response.note),
         }));
     }
     if replace {
@@ -129,6 +130,7 @@ pub async fn import(
     } else {
         println!("imported {imported} rules");
     }
+    output::print_note(&response.note);
     Ok(())
 }
 

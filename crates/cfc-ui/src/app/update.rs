@@ -102,13 +102,16 @@ impl App {
                 let socket = self.socket_path.clone();
                 Task::perform(delete_rule(socket, id), Message::RuleDeleted)
             }
-            Message::RuleDeleted(Ok((id, true))) => {
+            Message::RuleDeleted(Ok((id, done))) if done.deleted => {
                 self.read_only = None;
                 self.rules.retain(|r| r.id != id);
                 self.log.info(t("log_rule_deleted"), self.now_ms);
+                if !done.note.is_empty() {
+                    self.log.warn(done.note, self.now_ms);
+                }
                 Task::none()
             }
-            Message::RuleDeleted(Ok((_, false))) => {
+            Message::RuleDeleted(Ok(_)) => {
                 self.log.warn(t("log_rule_already_gone"), self.now_ms);
                 Task::none()
             }

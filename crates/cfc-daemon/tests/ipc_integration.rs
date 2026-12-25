@@ -1125,8 +1125,15 @@ async fn the_daemons_own_uid_has_full_control() {
     let id = client
         .upsert_rule(rule_pb("blocked", pb::Action::Deny, scope_port(25)))
         .await
-        .expect("the daemon's own uid may change rules");
-    assert!(client.delete_rule(&id).await.expect("and delete them"));
+        .expect("the daemon's own uid may change rules")
+        .id;
+    assert!(
+        client
+            .delete_rule(&id)
+            .await
+            .expect("and delete them")
+            .deleted
+    );
     assert!(client.set_paused(true, 60).await.expect("and pause").paused);
     assert!(
         !client
@@ -1151,7 +1158,8 @@ async fn rules_crud_round_trip_and_deterministic_order() {
     let broad_allow = client
         .upsert_rule(rule_pb("broad-allow", pb::Action::Allow, scope_port(443)))
         .await
-        .expect("upserting broad-allow");
+        .expect("upserting broad-allow")
+        .id;
     let specific_allow = client
         .upsert_rule(rule_pb(
             "specific-allow",
@@ -1164,11 +1172,13 @@ async fn rules_crud_round_trip_and_deterministic_order() {
             },
         ))
         .await
-        .expect("upserting specific-allow");
+        .expect("upserting specific-allow")
+        .id;
     let broad_deny = client
         .upsert_rule(rule_pb("broad-deny", pb::Action::Deny, scope_port(443)))
         .await
-        .expect("upserting broad-deny");
+        .expect("upserting broad-deny")
+        .id;
 
     // specificity DESC, then Deny before Allow on ties (see
     // RuleSet::sort_deterministic).
@@ -1185,28 +1195,35 @@ async fn rules_crud_round_trip_and_deterministic_order() {
     let mut renamed = rule_pb("broad-deny-renamed", pb::Action::Deny, scope_port(443));
     renamed.id.clone_from(&broad_deny);
     let same_id = client.upsert_rule(renamed).await.expect("re-upserting");
-    assert_eq!(same_id, broad_deny);
+    assert_eq!(same_id.id, broad_deny);
     let rules = client.list_rules().await.expect("listing rules");
     assert_eq!(rules.len(), 3);
     assert!(rules.iter().any(|r| r.name == "broad-deny-renamed"));
 
     // Delete: a known id once, then not again.
-    assert!(client
-        .delete_rule(&broad_allow)
-        .await
-        .expect("deleting a known rule"));
+    assert!(
+        client
+            .delete_rule(&broad_allow)
+            .await
+            .expect("deleting a known rule")
+            .deleted
+    );
     assert!(
         !client
             .delete_rule(&broad_allow)
             .await
-            .expect("deleting twice"),
+            .expect("deleting twice")
+            .deleted,
         "a second delete reports not-found rather than failing"
     );
     // An unknown but well-formed id is simply not found.
-    assert!(!client
-        .delete_rule(&uuid::Uuid::new_v4().to_string())
-        .await
-        .expect("deleting an unknown id"));
+    assert!(
+        !client
+            .delete_rule(&uuid::Uuid::new_v4().to_string())
+            .await
+            .expect("deleting an unknown id")
+            .deleted
+    );
     // A malformed id is a client error.
     let status = status_of(
         client
@@ -1250,7 +1267,7 @@ async fn a_rejected_batch_preserves_the_complete_policy() {
         assert_eq!(status_of(err).code(), tonic::Code::InvalidArgument);
         let rules = client.list_rules().await.unwrap();
         assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].id, old);
+        assert_eq!(rules[0].id, old.id);
         assert_eq!(d.store.snapshot().unwrap().rules.len(), 1);
     }
     let response = client.apply_rules(vec![valid], true).await.unwrap();
@@ -1268,7 +1285,7 @@ async fn a_timed_rule_keeps_its_lifetime_across_toggle_and_batch_import() {
     let mut timed = rule_pb("temporary-allow", pb::Action::Allow, scope_port(443));
     timed.duration = pb::Duration::Seconds as i32;
     timed.duration_seconds = 90;
-    let id = client.upsert_rule(timed).await.unwrap();
+    let id = client.upsert_rule(timed).await.unwrap().id;
     let mut read_back = client.list_rules().await.unwrap().remove(0);
     assert_eq!(read_back.duration, pb::Duration::Seconds as i32);
     assert_eq!(read_back.duration_seconds, 90);

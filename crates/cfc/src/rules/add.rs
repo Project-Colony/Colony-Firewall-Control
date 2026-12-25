@@ -291,11 +291,14 @@ pub async fn add(client: &mut Client, args: AddArgs, format: OutputFormat) -> Cl
         hit_count: 0,
     };
 
-    let id = client.upsert_rule(rule).await?;
+    let proto::UpsertRuleResponse { id, note } = client.upsert_rule(rule).await?;
     if format.is_json() {
-        return output::print_json(&serde_json::json!({ "id": id, "name": name }));
+        return output::print_json(&serde_json::json!({
+            "id": id, "name": name, "note": output::opt(&note),
+        }));
     }
     println!("added rule {id}");
+    output::print_note(&note);
     Ok(())
 }
 

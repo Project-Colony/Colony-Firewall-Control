@@ -263,9 +263,7 @@ pub async fn decide(client: &mut Client, cmd: BlockedCmd, format: OutputFormat) 
         "blocked"
     };
     println!("{done} {} (rule {})", exe(program), decided.rule_id);
-    if let Some(note) = opt(&decided.note) {
-        println!("note: {note}");
-    }
+    output::print_note(&decided.note);
     Ok(())
 }
 

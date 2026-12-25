@@ -369,8 +369,22 @@ async fn run(cli: Cli) -> CliResult {
         } => live::run_follow(&socket, filters, format).await,
         // The daemon may take 10 s to read the program's file and 10 s more
         // to write the rule: past the ordinary 5 s deadline, a rule it did
-        // store would be reported as a failure.
-        cmd @ (Command::Blocked { cmd: Some(_) } | Command::Prompts(_)) => {
+        // store would be reported as a failure. So would a rule that it
+        // removes, or refuses to, once the kernel has answered.
+        cmd @ (Command::Blocked { cmd: Some(_) }
+        | Command::Prompts(_)
+        | Command::Rules {
+            cmd:
+                RulesCmd::Add(_)
+                | RulesCmd::Remove { .. }
+                | RulesCmd::Toggle { .. }
+                | RulesCmd::Enable { .. }
+                | RulesCmd::Disable { .. }
+                | RulesCmd::Import { .. }
+                | RulesCmd::ImportOpensnitch { .. }
+                | RulesCmd::Bundle { .. }
+                | RulesCmd::BootstrapDefaults { .. },
+        }) => {
             let mut client = Client::connect_interactive(&socket).await?;
             dispatch(cmd, &mut client, &socket, format).await
         }

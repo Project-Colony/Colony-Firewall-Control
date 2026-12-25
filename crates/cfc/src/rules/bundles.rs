@@ -242,11 +242,13 @@ pub async fn bundle_add(
     }
     // One batch, as `import` does: a refused entry leaves none of the
     // others installed.
+    let mut note = String::new();
     if !dry_run && !pending.is_empty() {
-        client
+        note = client
             .apply_rules(pending.clone(), false)
             .await
-            .with_context(|| format!("bundle `{}` refused; no rules were changed", bundle.name))?;
+            .with_context(|| format!("bundle `{}` refused; no rules were changed", bundle.name))?
+            .note;
     }
 
     if format.is_json() {
@@ -257,6 +259,7 @@ pub async fn bundle_add(
             "already_present": skipped_present,
             "not_installed_here": planned.absent,
             "rules": added,
+            "note": output::opt(&note),
         }));
     }
     for rule in &pending {
@@ -291,6 +294,7 @@ pub async fn bundle_add(
         added.len(),
         planned.absent.len()
     );
+    output::print_note(&note);
     Ok(())
 }
 
@@ -319,6 +323,8 @@ pub async fn bundle_remove(
     let legacy = legacy_copies(&bundle, &existing);
     let mut removed = Vec::new();
     let mut kept = Vec::new();
+    // Of the last removal: it is about the state that all of them leave.
+    let mut note = String::new();
     for r in existing
         .iter()
         .filter(|r| owned.contains(&r.id) || legacy.contains(&r.id))
@@ -338,20 +344,23 @@ pub async fn bundle_remove(
             continue;
         }
         if !dry_run {
-            if let Err(error) = client.delete_rule(&r.id).await {
-                // There is no batch delete, so the ones before this are gone;
-                // the human output already listed each of them.
-                if format.is_json() {
-                    output::print_json(&serde_json::json!({
-                        "bundle": bundle.name,
-                        "dry_run": dry_run,
-                        "removed": removed.len(),
-                        "rules": removed,
-                        "kept": kept,
-                        "error": error.to_string(),
-                    }))?;
+            match client.delete_rule(&r.id).await {
+                Ok(done) => note = done.note,
+                Err(error) => {
+                    // There is no batch delete, so the ones before this are
+                    // gone; the human output already listed each of them.
+                    if format.is_json() {
+                        output::print_json(&serde_json::json!({
+                            "bundle": bundle.name,
+                            "dry_run": dry_run,
+                            "removed": removed.len(),
+                            "rules": removed,
+                            "kept": kept,
+                            "error": error.to_string(),
+                        }))?;
+                    }
+                    return Err(error.into());
                 }
-                return Err(error.into());
             }
         }
         if !format.is_json() {
@@ -372,6 +381,7 @@ pub async fn bundle_remove(
             "removed": removed.len(),
             "rules": removed,
             "kept": kept,
+            "note": output::opt(&note),
         }));
     }
     println!(
@@ -379,6 +389,7 @@ pub async fn bundle_remove(
         if dry_run { "dry-run" } else { "done" },
         removed.len()
     );
+    output::print_note(&note);
     Ok(())
 }
 

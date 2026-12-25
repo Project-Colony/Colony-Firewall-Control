@@ -71,6 +71,13 @@ pub fn opt(s: &str) -> Option<&str> {
     (!s.is_empty()).then_some(s)
 }
 
+/// What the daemon wants known about a change it made, if anything.
+pub fn print_note(note: &str) {
+    if let Some(note) = opt(note) {
+        println!("note: {note}");
+    }
+}
+
 /// Render untrusted values as one terminal-safe line. JSON keeps raw values.
 pub use cfc_client::convert::display_safe as terminal_safe;
 

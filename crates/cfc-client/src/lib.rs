@@ -198,9 +198,9 @@ impl Client {
         Self::connect_with_timeout(socket_path, REQUEST_TIMEOUT).await
     }
 
-    /// Connects for a request that may wait on an administrator password
-    /// (pause, resume, import, an Allow rule for every program): the daemon
-    /// asks polkit and polkit asks the user.
+    /// Connects for a request that changes rules, or that may wait on an
+    /// administrator password (pause, resume, import, an Allow rule for every
+    /// program): the daemon asks polkit and polkit asks the user.
     pub async fn connect_interactive(socket_path: impl AsRef<Path>) -> Result<Self, ClientError> {
         Self::connect_with_timeout(socket_path, INTERACTIVE_TIMEOUT).await
     }
@@ -246,32 +246,42 @@ impl Client {
         Ok(resp.into_inner().rules)
     }
 
-    pub async fn upsert_rule(&mut self, rule: proto::RuleInfo) -> Result<String, ClientError> {
-        let resp = self
-            .inner
-            .upsert_rule(proto::UpsertRuleRequest { rule: Some(rule) })
-            .await?;
-        Ok(resp.into_inner().id)
+    /// Stores one rule. As every call that changes rules, for a client of
+    /// [`Self::connect_interactive`]: the daemon closes a port in the kernel
+    /// first, which can take it longer than an ordinary call waits, and its
+    /// refusal must not be lost. The note is display-safe.
+    pub async fn upsert_rule(
+        &mut self,
+        rule: proto::RuleInfo,
+    ) -> Result<proto::UpsertRuleResponse, ClientError> {
+        let req = proto::UpsertRuleRequest { rule: Some(rule) };
+        let mut resp = self.inner.upsert_rule(req).await?.into_inner();
+        resp.note = convert::display_safe(&resp.note);
+        Ok(resp)
     }
 
+    /// Stores several rules, or replaces all of them. See
+    /// [`Self::upsert_rule`].
     pub async fn apply_rules(
         &mut self,
         rules: Vec<proto::RuleInfo>,
         replace: bool,
     ) -> Result<proto::ApplyRulesResponse, ClientError> {
-        Ok(self
-            .inner
-            .apply_rules(proto::ApplyRulesRequest { rules, replace })
-            .await?
-            .into_inner())
+        let req = proto::ApplyRulesRequest { rules, replace };
+        let mut resp = self.inner.apply_rules(req).await?.into_inner();
+        resp.note = convert::display_safe(&resp.note);
+        Ok(resp)
     }
 
-    pub async fn delete_rule(&mut self, id: &str) -> Result<bool, ClientError> {
-        let resp = self
-            .inner
-            .delete_rule(proto::DeleteRuleRequest { id: id.to_string() })
-            .await?;
-        Ok(resp.into_inner().deleted)
+    /// Deletes a rule. See [`Self::upsert_rule`].
+    pub async fn delete_rule(
+        &mut self,
+        id: &str,
+    ) -> Result<proto::DeleteRuleResponse, ClientError> {
+        let req = proto::DeleteRuleRequest { id: id.to_string() };
+        let mut resp = self.inner.delete_rule(req).await?.into_inner();
+        resp.note = convert::display_safe(&resp.note);
+        Ok(resp)
     }
 
     /// Queries the persisted verdict log, newest first. The daemon owns

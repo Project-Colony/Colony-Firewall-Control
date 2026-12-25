@@ -672,9 +672,13 @@ fn a_line_that_comes_or_goes_around_the_lists_disarms_their_buttons() {
         card
     };
     assert!(!moved(&mut app, Message::DeadlineTick));
+    let deleted = proto::DeleteRuleResponse {
+        deleted: true,
+        ..Default::default()
+    };
     assert!(moved(
         &mut app,
-        Message::RuleDeleted(Ok(("r".into(), true)))
+        Message::RuleDeleted(Ok(("r".into(), deleted)))
     ));
     assert!(!moved(&mut app, Message::DeadlineTick), "the line stays");
     app.log.prune(i64::MAX);
