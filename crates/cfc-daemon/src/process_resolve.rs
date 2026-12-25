@@ -57,7 +57,7 @@ use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, trace};
 
@@ -267,7 +267,9 @@ impl SocketOwner {
     fn read_identity(&self, wall: SystemTime) -> (Process, Option<ImageKey>) {
         let generation = (self.pid, self.starttime);
         let now = Instant::now();
-        let current = mapped_key(self.pid);
+        let current = fs::metadata(format!("/proc/{}/exe", self.pid))
+            .ok()
+            .map(|m| image_key(&m));
         let memo = IDENTITY_MEMO.with(|memo| memo.lock().get(&generation, now));
         if let Some((key, process)) = memo {
             if current == Some(key) {
@@ -309,53 +311,110 @@ impl SocketOwner {
     }
 }
 
-/// A process that holds a socket, and the image it ran when it was found.
-/// One of several, unlike a [`SocketOwner`] on its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Holder {
-    owner: SocketOwner,
+/// What a process runs: the path the kernel gives for its image, and the
+/// image. Two processes with the same pair run the same bytes under the same
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Program {
+    path: Option<Arc<Path>>,
     image: Option<ImageKey>,
 }
 
-impl Holder {
-    /// The process a search saw hold `inode` on its descriptor `fd`. `None`
-    /// when it no longer does: a server's child has the socket between its
-    /// fork and its exec, and that is no other program.
-    pub fn read(pid: u32, fd: i32, inode: u64) -> Option<Self> {
-        let owner = SocketOwner {
+/// A process at one moment, read once for all the sockets it holds.
+#[derive(Debug, Clone)]
+pub struct Running {
+    pid: u32,
+    starttime: u64,
+    program: Program,
+    is_remote: bool,
+}
+
+impl Running {
+    /// `process` is the directory of `pid` in /proc. `None` when it is gone.
+    /// `remote` keeps the answers of [`is_remote_mount`] by mount id.
+    pub fn read(process: &Path, pid: u32, remote: &mut HashMap<u64, bool>) -> Option<Self> {
+        let starttime = starttime_in(process)?;
+        let exe = process.join("exe");
+        let path = fs::read_link(&exe).ok().map(Arc::from);
+        let (image, mount) = stat_in_memory(&exe).unzip();
+        let is_remote = mount.zip(image).is_some_and(|(mount, image)| {
+            *remote
+                .entry(mount)
+                .or_insert_with(|| is_remote_mount(process, mount, image.0))
+        });
+        Some(Self {
             pid,
-            starttime: read_starttime(pid)?,
+            starttime,
+            program: Program { path, image },
+            is_remote,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Whether the image may be on a filesystem that a server or another
+    /// process answers for. To open such a file can take for ever.
+    pub fn is_remote(&self) -> bool {
+        self.is_remote
+    }
+
+    pub fn runs_image_of(&self, other: &Self) -> bool {
+        self.program.image.is_some() && self.program.image == other.program.image
+    }
+
+    /// The process as the holder of the socket `inode` on its descriptor `fd`.
+    pub fn holding(&self, fd: i32, inode: u64) -> Holder {
+        let owner = SocketOwner {
+            pid: self.pid,
+            starttime: self.starttime,
             inode,
             fd,
         };
-        let image = mapped_key(pid);
-        fd_points_at_socket(pid, fd, inode).then_some(Self { owner, image })
+        Holder {
+            owner,
+            program: self.program.clone(),
+        }
     }
+}
 
+/// A process that holds a socket, and what it ran when it was found. One of
+/// several, unlike a [`SocketOwner`] on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    owner: SocketOwner,
+    program: Program,
+}
+
+impl Holder {
     /// The pid and the start time, which tell the process from a later one
     /// with the same pid.
     pub fn generation(&self) -> (u32, u64) {
         (self.owner.pid, self.owner.starttime)
     }
 
-    /// The path the kernel gives for the image, and the image. Two holders
-    /// with the same pair run the same bytes under the same name.
-    pub fn program(&self) -> impl Eq + Hash {
-        let path = fs::read_link(format!("/proc/{}/exe", self.owner.pid)).ok();
-        (path, self.image)
+    pub fn program(&self) -> &Program {
+        &self.program
     }
 
-    /// Whether the process runs the image that `pid` runs now.
-    pub fn runs_image_of(&self, pid: u32) -> bool {
-        self.image.is_some() && self.image == mapped_key(pid)
+    /// Whether the process still holds the socket, whatever it runs by now.
+    pub fn still_holds(&self) -> bool {
+        let SocketOwner { pid, fd, inode, .. } = self.owner;
+        fd_points_at_socket(pid, fd, inode) && self.owner.is_same_process()
     }
 
     /// Whether the process still holds the socket and runs the same image.
     /// The start time is read last: it says whose the rest was.
+    ///
+    /// Asks no server, so the packet thread may call it. The path comes
+    /// first: another one is an answer without a look at the file.
     pub fn is_unchanged(&self) -> bool {
         let SocketOwner { pid, fd, inode, .. } = self.owner;
+        let exe = PathBuf::from(format!("/proc/{pid}/exe"));
         fd_points_at_socket(pid, fd, inode)
-            && mapped_key(pid) == self.image
+            && fs::read_link(&exe).ok().as_deref() == self.program.path.as_deref()
+            && stat_in_memory(&exe).map(|(image, _)| image) == self.program.image
             && self.owner.is_same_process()
     }
 
@@ -363,6 +422,71 @@ impl Holder {
     pub fn resolve(&self) -> (Process, Option<Unsettled>) {
         self.owner.resolve()
     }
+}
+
+/// The key of the file at `path` and the id of the mount it is on, from what
+/// the kernel has in memory: an ordinary stat of a file on NFS asks the
+/// server, and waits for ever when that is gone. The kernel has the inode of
+/// an image that runs.
+fn stat_in_memory(path: &Path) -> Option<(ImageKey, u64)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: all zeroes is a valid statx.
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is terminated and `stat` is writable.
+    let done = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_STATX_DONT_SYNC,
+            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
+            &mut stat,
+        )
+    };
+    if done != 0 {
+        return None;
+    }
+    let key = (
+        libc::makedev(stat.stx_dev_major, stat.stx_dev_minor),
+        stat.stx_ino,
+        stat.stx_size,
+        stat.stx_mtime.tv_sec,
+        i64::from(stat.stx_mtime.tv_nsec),
+        stat.stx_ctime.tv_sec,
+        i64::from(stat.stx_ctime.tv_nsec),
+    );
+    Some((key, stat.stx_mnt_id))
+}
+
+/// Whether the mount `id`, seen from the process whose directory in /proc is
+/// `process`, is of a filesystem that a server or another process answers
+/// for. `dev` is the device of a file on it.
+///
+/// A mount in neither table was detached, as administrators do to a dead
+/// NFS, or is hidden from a process that called chroot. Only a file on a
+/// block device is then taken for local.
+fn is_remote_mount(process: &Path, id: u64, dev: u64) -> bool {
+    let host = Path::new(cfc_core::exe_path::HOST_MOUNTINFO);
+    [process.join("mountinfo").as_path(), host]
+        .iter()
+        .find_map(|table| is_remote_in(&String::from_utf8_lossy(&fs::read(table).ok()?), id))
+        .unwrap_or(libc::major(dev) == 0)
+}
+
+/// [`is_remote_mount`] by the text of one `mountinfo`. `None` when it has no
+/// such mount.
+fn is_remote_in(mountinfo: &str, id: u64) -> Option<bool> {
+    let id = id.to_string();
+    let line = mountinfo
+        .lines()
+        .find(|line| line.split(' ').next() == Some(&id))?;
+    let kind = line.split_once(" - ")?.1.split(' ').next()?;
+    let is_fuse = kind == "fuse" || kind == "fuseblk" || kind.starts_with("fuse.");
+    let is_network = matches!(
+        kind,
+        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "afs" | "lustre" | "gfs2" | "ocfs2"
+    );
+    Some(is_fuse || is_network)
 }
 
 /// The table is a parameter rather than a reach into
@@ -1219,7 +1343,12 @@ fn fd_points_at_socket(pid: u32, fd: i32, inode: u64) -> bool {
 /// strict read answered `None` - "no process" - for every live process whose
 /// name is not UTF-8. U+FFFD cannot add a ')' or a field.
 pub(crate) fn read_starttime(pid: u32) -> Option<u64> {
-    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    starttime_in(Path::new(&format!("/proc/{pid}")))
+}
+
+/// [`read_starttime`] of the process whose directory in /proc is `process`.
+fn starttime_in(process: &Path) -> Option<u64> {
+    let stat = fs::read(process.join("stat")).ok()?;
     parse_starttime(&String::from_utf8_lossy(&stat))
 }
 
@@ -1428,13 +1557,6 @@ pub(crate) fn in_our_user_namespace(pid: u32) -> bool {
         Path::new(&format!("/proc/{pid}/ns/user")),
         Path::new("/proc/self/ns/user"),
     )
-}
-
-/// The key of the image `pid` maps now.
-fn mapped_key(pid: u32) -> Option<ImageKey> {
-    fs::metadata(format!("/proc/{pid}/exe"))
-        .ok()
-        .map(|m| image_key(&m))
 }
 
 fn image_key(meta: &fs::Metadata) -> ImageKey {
@@ -2261,39 +2383,97 @@ mod tests {
         assert_eq!(receiver_uid(Protocol::Icmp, from, from), None);
     }
 
+    /// This process, as a pass reads it.
+    fn running() -> Running {
+        let me = std::process::id();
+        let process = PathBuf::from(format!("/proc/{me}"));
+        Running::read(&process, me, &mut HashMap::new()).unwrap()
+    }
+
     #[test]
     fn a_holder_changes_when_it_closes_the_socket_or_execs() {
         use std::os::fd::AsRawFd as _;
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let fd = socket.as_raw_fd();
         let inode = fs::metadata(format!("/proc/self/fd/{fd}")).unwrap().ino();
-        let me = std::process::id();
-        let holder = Holder::read(me, fd, inode).unwrap();
-        assert_eq!(holder.generation().0, me);
-        assert!(holder.is_unchanged() && holder.runs_image_of(me));
-        assert!(!holder.runs_image_of(u32::MAX), "no image to compare with");
-        let other_image = Holder {
-            image: None,
-            ..holder
+        let running = running();
+        let holder = running.holding(fd, inode);
+        assert_eq!(holder.generation().0, std::process::id());
+        assert!(holder.is_unchanged());
+        let ran = |change: &dyn Fn(&mut Program)| {
+            let mut other = holder.clone();
+            change(&mut other.program);
+            other
         };
-        assert!(!other_image.is_unchanged());
-        assert!(
-            !other_image.runs_image_of(u32::MAX),
-            "two unknown images are not one"
-        );
-        let later = SocketOwner {
-            starttime: holder.owner.starttime + 1,
-            ..holder.owner
-        };
-        let recycled = Holder {
-            owner: later,
-            ..holder
-        };
+        let other_path = ran(&|p| p.path = Some(Path::new("/bin/other").into()));
+        assert!(!other_path.is_unchanged());
+        // Replaced under the same name.
+        let other_file = ran(&|p| p.image.as_mut().unwrap().1 ^= 1);
+        assert!(!other_file.is_unchanged() && other_file.still_holds());
+        let mut recycled = holder.clone();
+        recycled.owner.starttime += 1;
         assert!(!recycled.is_unchanged(), "another process, same pid");
+        assert!(!recycled.still_holds());
         drop(socket);
-        assert!(!holder.is_unchanged());
-        assert_eq!(Holder::read(me, fd, inode), None);
-        assert_eq!(Holder::read(u32::MAX, fd, inode), None);
+        assert!(!holder.is_unchanged() && !holder.still_holds());
+        let gone = Path::new("/proc/4294967295");
+        assert!(Running::read(gone, u32::MAX, &mut HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn processes_are_compared_by_an_image_that_could_be_read() {
+        let me = running();
+        assert!(me.runs_image_of(&running()));
+        let mut unread = me.clone();
+        unread.program.image = None;
+        assert!(!unread.runs_image_of(&me));
+        assert!(!unread.runs_image_of(&unread), "two unknown images");
+    }
+
+    #[test]
+    fn a_stat_in_memory_gives_the_key_of_an_ordinary_one() {
+        let exe = Path::new("/proc/self/exe");
+        let (key, mount) = stat_in_memory(exe).unwrap();
+        assert_eq!(key, image_key(&fs::metadata(exe).unwrap()));
+        assert_ne!(mount, 0, "this kernel gives mount ids");
+        assert!(!running().is_remote(), "the tests are built on a disk");
+        assert_eq!(stat_in_memory(Path::new("/proc/self/none")), None);
+    }
+
+    #[test]
+    fn an_image_that_somebody_else_answers_for_is_told_by_its_mount() {
+        let table = "\
+33 2 0:30 /@ / rw,relatime shared:1 - btrfs /dev/nvme1n1p2 rw,ssd
+92 33 0:70 / /home rw,nosuid shared:52 - nfs4 server:/home rw,hard
+93 33 0:71 / /mnt/a\\040- rw,nosuid shared:53 master:1 - fuse.sshfs u@h: rw,user_id=1000
+94 33 8:17 / /media rw,nosuid - fuseblk /dev/sdb1 rw
+95 33 0:72 / /share rw - cifs //server/share rw
+96 33 0:40 / /sys/fs/fuse/connections rw - fusectl fusectl rw
+9 33 0:9 / /srv rw - overlay overlay rw
+";
+        for (id, remote) in [
+            (33, Some(false)),
+            (92, Some(true)),
+            (93, Some(true)),
+            (94, Some(true)),
+            (95, Some(true)),
+            (96, Some(false)),
+            (9, Some(false)),
+            (3, None),
+        ] {
+            assert_eq!(is_remote_in(table, id), remote, "mount {id}");
+        }
+
+        let process = tempfile::tempdir().unwrap();
+        fs::write(process.path().join("mountinfo"), table).unwrap();
+        let (disk, no_disk) = (libc::makedev(8, 1), libc::makedev(0, 70));
+        let is_remote = |id, dev| is_remote_mount(process.path(), id, dev);
+        assert!(is_remote(92, no_disk) && is_remote(94, disk));
+        assert!(!is_remote(33, no_disk));
+        // Detached: only what is on a disk is known to be here.
+        const DETACHED: u64 = u64::MAX;
+        assert!(is_remote(DETACHED, no_disk));
+        assert!(!is_remote(DETACHED, disk));
     }
 
     #[test]

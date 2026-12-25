@@ -11,17 +11,21 @@
 //! `crate::ssh_ports` reads a [`Scan`] directly.
 //!
 //! What this cannot see: a listener kept only in the queue of an AF_UNIX
-//! socket or in an io_uring file table has no descriptor. A socket of an
-//! ordinary user without a holder is therefore [`Why::Hidden`], never "no
-//! program". A program that is handed the socket after a pass is not noticed
-//! before the next one.
+//! socket, in an io_uring file table or in a descriptor table that one thread
+//! has for itself (`unshare(CLONE_FILES)`) shows on no descriptor of a
+//! process. A socket of an ordinary user without a holder is therefore
+//! [`Why::Hidden`], never "no program", and so is one whose holder's first
+//! thread has exited. When an allowed program holds the socket as well, the
+//! hidden one receives connections under its rule: only the user who runs
+//! both can arrange that. A program that is handed the socket after a pass is
+//! not noticed before the next one.
 
-use crate::process_resolve::{status_ids, Holder};
+use crate::process_resolve::{status_ids, Holder, Running};
 use crate::sock_diag::{self, LocalSocket, SockInfo};
 use cfc_core::Process;
 use parking_lot::{Condvar, Mutex};
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io;
@@ -29,32 +33,60 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirEntryExt as _, MetadataExt as _};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
-// None of the numbers below comes from a measurement. Each one refuses the
+// None of the limits below comes from a measurement. Each one refuses the
 // connection when it is too small.
 
 /// How long an answer stays good. Until then only the holders it names are
 /// looked at again.
 const ENTRY_TTL: Duration = Duration::from_secs(10);
 
-/// Least time between two passes, and between two checks of one answer.
+/// The same for an answer that only says the pass did not get far enough.
+/// The next one may, once whoever filled it is known to be slow.
+const INCOMPLETE_TTL: Duration = Duration::from_secs(1);
+
+/// Least time between the starts of two passes, and between two checks of
+/// the holders of the known sockets.
 const PASS_GAP: Duration = Duration::from_millis(250);
 
-/// How long one pass spends on the processes of one user. Each has its own,
-/// so that a user with a million descriptors only hides his own sockets.
+/// How long one pass spends on one user: his processes, and the names of the
+/// programs asked about. Each has his own, so that a user with a million
+/// descriptors only hides his own sockets.
 const UID_BUDGET: Duration = Duration::from_secs(2);
 
-/// How long one pass spends on everybody. One user can own processes under
-/// 65536 subordinate uids, and a held packet waits for 3 s at most.
-const PASS_BUDGET: Duration = Duration::from_millis(2500);
+/// How long one pass spends on everybody, the lists of sockets and of
+/// processes included. One user can own processes under 65536 subordinate
+/// uids, and a held packet waits for 3 s at most.
+const PASS_BUDGET: Duration = Duration::from_millis(2250);
+
+/// How long the end of a pass takes to name the programs of the sockets that
+/// could not be answered for on the way, then to renew known answers.
+const DESCRIBE_BUDGET: Duration = Duration::from_millis(250);
+
+/// How long one check of the known holders takes. What does not fit has to
+/// be searched for again.
+const CHECK_BUDGET: Duration = Duration::from_millis(100);
+
+/// A pass that takes longer than this waits for something that may never
+/// answer: every step of it has a much shorter limit.
+const STUCK: Duration = Duration::from_secs(5);
 
 /// Most processes and most distinct images one socket may have.
 const MAX_HOLDERS: usize = 1000;
 const MAX_IMAGES: usize = 8;
+
+/// Most processes the packet thread looks at before it releases a packet:
+/// 6 ms of its time on a busy desktop.
+const MAX_RECHECKED: usize = 256;
+
+/// Most answers kept for the sockets of one user: as many as the packet
+/// worker holds packets for.
+const MAX_KNOWN: usize = 128;
 
 /// How long the walk of the cgroup tree may take. Units sit near its root,
 /// but a user can nest cgroups of his own below his.
@@ -101,6 +133,9 @@ pub enum Why {
     TooMany,
     /// An ordinary user's socket that no process shows.
     Hidden,
+    /// A program whose file is on a network or FUSE filesystem. To read it
+    /// can take for ever, and the search with it, for everybody.
+    Remote,
     /// The kernel did not list the sockets or the processes.
     Failed,
 }
@@ -116,22 +151,36 @@ pub struct Receiver {
     /// The sockets the kernel may choose among for this one.
     cookies: Vec<u64>,
     holders: Vec<Holder>,
-    /// When the pass started.
-    at: Instant,
-    checked: Mutex<Instant>,
+    /// When it was found, and until when it is good.
+    made: Instant,
+    until: Instant,
+    /// A packet asked for it since the last pass.
+    used: AtomicBool,
 }
 
 impl Receiver {
+    /// The answer of a pass that started at `at`.
     fn new(at: Instant, uid: u32, unit: Option<Unit>, who: Who) -> Self {
+        let made = Instant::now();
+        let until = match who {
+            // From now: such a pass can take longer than this.
+            Who::Unidentified(Why::Incomplete | Why::Failed) => made + INCOMPLETE_TTL,
+            _ => at + ENTRY_TTL,
+        };
         Self {
             uid,
             unit,
             who,
             cookies: Vec::new(),
             holders: Vec::new(),
-            at,
-            checked: Mutex::new(Instant::now()),
+            made,
+            until,
+            used: AtomicBool::new(false),
         }
+    }
+
+    fn unidentified(at: Instant, uid: u32, why: Why) -> Self {
+        Self::new(at, uid, None, Who::Unidentified(why))
     }
 
     /// The pid and start time of every process judged.
@@ -141,10 +190,13 @@ impl Receiver {
 
     /// Whether a held connection may still go to the programs named here.
     /// `now` is the socket the kernel names at this moment. To be asked right
-    /// before the packet is let in: another program can have taken the port.
+    /// before the packet is let in, once the rules allow it: another program
+    /// can have taken the port. False too when there are more processes than
+    /// the packet thread has time for.
     pub fn still_receives(&self, now: &SockInfo) -> bool {
         now.uid == self.uid
             && now.cookie.is_some_and(|c| self.cookies.contains(&c))
+            && self.holders.len() <= MAX_RECHECKED
             && self.is_unchanged()
     }
 
@@ -152,18 +204,9 @@ impl Receiver {
         self.holders.iter().all(Holder::is_unchanged)
     }
 
-    /// Whether the answer still holds, its holders checked at most once
-    /// every [`PASS_GAP`].
-    fn is_good(&self, now: Instant) -> bool {
-        if now.saturating_duration_since(self.at) >= ENTRY_TTL {
-            return false;
-        }
-        let mut checked = self.checked.lock();
-        if now.saturating_duration_since(*checked) < PASS_GAP {
-            return true;
-        }
-        *checked = now;
-        self.is_unchanged()
+    /// Whether the pass did not get far enough to say who holds the socket.
+    fn is_incomplete(&self) -> bool {
+        matches!(self.who, Who::Unidentified(Why::Incomplete | Why::Failed))
     }
 }
 
@@ -180,6 +223,7 @@ struct Shared {
 }
 
 /// Everything here is keyed by socket cookie, which the kernel never reuses.
+/// Locked for as long as a map takes: never while something is read.
 #[derive(Default)]
 struct State {
     /// Sockets to look up at the next pass, with their uid. As many as the
@@ -188,16 +232,47 @@ struct State {
     /// Sockets asked about and not answered yet.
     busy: HashSet<u64>,
     known: HashMap<u64, Arc<Receiver>>,
+    /// Since when the helper is in a pass or a check.
+    at_work: Option<Instant>,
     stop: bool,
 }
 
+impl State {
+    fn publish(&mut self, cookie: u64, mut receiver: Receiver) {
+        self.busy.remove(&cookie);
+        let now = Instant::now();
+        let known = self.known.get(&cookie).filter(|old| now < old.until);
+        // A pass that somebody else's processes used up says nothing against
+        // what an earlier one found.
+        if receiver.is_incomplete() && known.is_some_and(|old| !old.is_incomplete()) {
+            return;
+        }
+        if let Some(old) = known {
+            receiver.used = AtomicBool::new(old.used.load(Ordering::Relaxed));
+        }
+        let uid = receiver.uid;
+        self.known.insert(cookie, Arc::new(receiver));
+        let of_user = || self.known.iter().filter(|(_, r)| r.uid == uid);
+        if of_user().count() > MAX_KNOWN {
+            let others = of_user().filter(|(other, _)| **other != cookie);
+            if let Some(oldest) = others.min_by_key(|(_, r)| r.until).map(|(c, _)| *c) {
+                self.known.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// What a pass calls once the processes of one user are read, with what it
+/// has found so far, the user, and until when the user's time lasts.
+type AfterUser<'a> = dyn FnMut(&Scan, u32, Instant) + 'a;
+
 impl Receivers {
     pub fn spawn() -> io::Result<Self> {
-        Self::spawn_with(Scan::read)
+        Self::spawn_with(Scan::read_with)
     }
 
     fn spawn_with(
-        scan: impl FnMut(&[u32]) -> io::Result<Scan> + Send + 'static,
+        scan: impl FnMut(&[u32], &mut AfterUser) -> io::Result<Scan> + Send + 'static,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared::default());
         let helper = std::thread::Builder::new()
@@ -212,16 +287,24 @@ impl Receivers {
     /// What is known about the socket the kernel named for a packet. `None`
     /// while it is searched for: hold the packet and ask again.
     ///
+    /// Reads nothing but the answer. The helper checks the holders of the
+    /// known sockets every [`PASS_GAP`], and later during a long pass, so an
+    /// answer can be that much out of date. [`Receiver::still_receives`] looks
+    /// for itself.
+    ///
     /// Not for a packet the rules decide without the program, nor for a
     /// closed port: this is what starts a pass.
     pub fn look(&self, socket: &SockInfo) -> Option<Arc<Receiver>> {
         let cookie = socket.cookie?;
+        let now = Instant::now();
         let mut state = self.shared.state.lock();
-        if let Some(known) = state.known.get(&cookie) {
-            if known.is_good(Instant::now()) {
-                return Some(known.clone());
-            }
-            state.known.remove(&cookie);
+        if let Some(known) = state.known.get(&cookie).filter(|r| now < r.until) {
+            known.used.store(true, Ordering::Relaxed);
+            return Some(known.clone());
+        }
+        if !self.answers(&state) {
+            let failed = Receiver::unidentified(now, socket.uid, Why::Failed);
+            return Some(Arc::new(failed));
         }
         if !state.busy.contains(&cookie) && state.asked.insert(cookie, socket.uid).is_none() {
             self.shared.wake.notify_one();
@@ -232,7 +315,13 @@ impl Receivers {
     /// Whether programs can be told at all. When not, a question would have
     /// nobody to name.
     pub fn works(&self) -> bool {
-        sock_diag::diag_works() && !self.helper.is_finished()
+        sock_diag::diag_works() && self.answers(&self.shared.state.lock())
+    }
+
+    /// Whether the helper is alive and does not wait for something that may
+    /// never come.
+    fn answers(&self, state: &State) -> bool {
+        !self.helper.is_finished() && state.at_work.is_none_or(|since| since.elapsed() < STUCK)
     }
 }
 
@@ -245,14 +334,19 @@ impl Drop for Receivers {
 }
 
 /// The helper thread.
-fn run(shared: &Shared, mut scan: impl FnMut(&[u32]) -> io::Result<Scan>) {
+fn run(shared: &Shared, mut scan: impl FnMut(&[u32], &mut AfterUser) -> io::Result<Scan>) {
     // For the hash budget and the settle time: on another thread `resolve`
     // hashes any file at once, however large and however often it changes.
     crate::provenance::mark_datapath_thread();
     // Sockets whose program was built or copied less than 2 s ago, and when
     // it will have a digest. Each waits once, as in the packet worker.
     let mut settling: HashMap<u64, (u32, Instant)> = HashMap::new();
+    // What each user cost the last pass.
+    let mut costs: HashMap<u32, Duration> = HashMap::new();
     let mut last_pass: Option<Instant> = None;
+    let mut last_check = Instant::now();
+    // Warned about once, not at every packet.
+    let mut failing = false;
     loop {
         if !sock_diag::diag_works() {
             if let Err(e) = sock_diag::listeners() {
@@ -260,25 +354,32 @@ fn run(shared: &Shared, mut scan: impl FnMut(&[u32]) -> io::Result<Scan>) {
             }
         }
         let mut state = shared.state.lock();
-        let now = Instant::now();
-        let due = settling.values().map(|(_, due)| *due).min();
-        if state.asked.is_empty() && due.is_none_or(|due| due > now) && !state.stop {
-            let until = due.map_or(now + DIAG_RETRY, |due| due.min(now + DIAG_RETRY));
-            shared.wake.wait_until(&mut state, until);
-            continue;
-        }
-        if let Some(gap) = last_pass.and_then(|t| (t + PASS_GAP).checked_duration_since(now)) {
-            if !gap.is_zero() && !state.stop {
-                // Not on the condition: more questions join this pass.
-                drop(state);
-                std::thread::sleep(gap);
-                continue;
-            }
-        }
+        state.at_work = None;
         if state.stop {
             return;
         }
+        let now = Instant::now();
+        let wanted = match state.asked.is_empty() {
+            true => settling.values().map(|(_, due)| *due).min(),
+            false => Some(now),
+        };
+        let pass_at = wanted.map(|at| last_pass.map_or(at, |last| at.max(last + PASS_GAP)));
+        let check_at = (!state.known.is_empty()).then_some(last_check + PASS_GAP);
+        let next = pass_at.into_iter().chain(check_at).min();
+        if next.is_none_or(|next| next > now) {
+            let until = next.map_or(now + DIAG_RETRY, |next| next.min(now + DIAG_RETRY));
+            shared.wake.wait_until(&mut state, until);
+            continue;
+        }
+        state.at_work = Some(now);
+        if check_at.is_some_and(|at| at <= now) {
+            drop(state);
+            check_known(shared);
+            last_check = Instant::now();
+            continue;
+        }
 
+        last_pass = Some(now);
         let mut batch = std::mem::take(&mut state.asked);
         state.busy.extend(batch.keys());
         batch.extend(
@@ -287,27 +388,53 @@ fn run(shared: &Shared, mut scan: impl FnMut(&[u32]) -> io::Result<Scan>) {
                 .filter(|(_, (_, due))| *due <= now)
                 .map(|(cookie, (uid, _))| (*cookie, *uid)),
         );
-        // One pass answers for every socket: the ones already known are
-        // renewed with it, or each would need a pass of its own.
-        let known: Vec<(u64, u32)> = state
+        // One pass answers for every socket: the ones in use are renewed with
+        // it, or each would need a pass of its own.
+        let mut in_use: Vec<(u64, u32)> = state
             .known
             .iter()
             .filter(|(cookie, r)| !batch.contains_key(cookie) && !r.cookies.is_empty())
+            .filter(|(_, r)| r.used.swap(false, Ordering::Relaxed))
             .map(|(cookie, r)| (*cookie, r.uid))
             .collect();
         drop(state);
 
-        let first: Vec<u32> = batch.values().copied().collect();
-        let scan = scan(&first)
-            .inspect_err(|e| warn!("cannot look for the programs that receive connections: {e}"));
-        let mut found = Vec::new();
+        // Whoever cost little last time comes first, and does not wait for a
+        // user with a million descriptors. One without a last time comes
+        // between the two.
+        let rank = |(_, uid): &(u64, u32)| (costs.get(uid).copied().unwrap_or(PASS_GAP), *uid);
+        let mut batch: Vec<(u64, u32)> = batch.into_iter().collect();
+        batch.sort_by_key(rank);
+        in_use.sort_by_key(rank);
+        let mut first: Vec<u32> = Vec::new();
+        for (_, uid) in batch.iter().chain(&in_use) {
+            if !first.contains(uid) {
+                first.push(*uid);
+            }
+        }
+        let scan = scan(&first, &mut |scan, uid, deadline| {
+            // A program that holds a socket of its own user is an answer
+            // already, completed at the end with other users' programs. That
+            // nobody holds it is one only then.
+            for (cookie, _) in batch.iter().filter(|(_, u)| *u == uid) {
+                let (receiver, unsettled) = scan.describe(*cookie, uid, deadline);
+                if matches!(receiver.who, Who::Programs(_)) && unsettled.is_none() {
+                    shared.state.lock().publish(*cookie, receiver);
+                }
+            }
+        })
+        .inspect_err(|e| {
+            if !failing {
+                warn!("cannot look for the programs that receive connections: {e}");
+            }
+        });
+        failing = scan.is_err();
+
+        let deadline = Instant::now() + DESCRIBE_BUDGET;
         for (cookie, uid) in batch {
             let (receiver, unsettled) = match &scan {
-                Ok(scan) => scan.describe(cookie, uid),
-                Err(_) => {
-                    let failed = Who::Unidentified(Why::Failed);
-                    (Receiver::new(Instant::now(), uid, None, failed), None)
-                }
+                Ok(scan) => scan.describe(cookie, uid, deadline),
+                Err(_) => (Receiver::unidentified(now, uid, Why::Failed), None),
             };
             match unsettled {
                 Some(left) if !settling.contains_key(&cookie) => {
@@ -315,26 +442,46 @@ fn run(shared: &Shared, mut scan: impl FnMut(&[u32]) -> io::Result<Scan>) {
                 }
                 _ => {
                     settling.remove(&cookie);
-                    found.push((cookie, receiver));
+                    shared.state.lock().publish(cookie, receiver);
                 }
             }
         }
-        if let Ok(scan) = &scan {
-            for (cookie, uid) in known {
+        if let Ok(scan) = scan {
+            for (cookie, uid) in in_use {
                 // An image without its digest yet: the old answer stays.
-                if let (receiver, None) = scan.describe(cookie, uid) {
-                    found.push((cookie, receiver));
+                if let (receiver, None) = scan.describe(cookie, uid, deadline) {
+                    shared.state.lock().publish(cookie, receiver);
                 }
             }
+            costs = scan.costs;
         }
-        last_pass = Some(Instant::now());
+    }
+}
 
+/// Forgets the answers that are too old or whose holders changed.
+///
+/// Those with the fewest holders come first: a user whose thousand processes
+/// share hundreds of sockets uses up the time for his own. An answer nobody
+/// had time to check is forgotten too. One just found is left alone, or a
+/// program whose file changes all the time would be forgotten before anybody
+/// had read its name.
+fn check_known(shared: &Shared) {
+    let mut known: Vec<(u64, Arc<Receiver>)> = {
         let mut state = shared.state.lock();
-        state.known.retain(|_, r| r.at.elapsed() < ENTRY_TTL);
-        for (cookie, receiver) in found {
-            state.busy.remove(&cookie);
-            state.known.insert(cookie, Arc::new(receiver));
-        }
+        state.known.retain(|_, r| Instant::now() < r.until);
+        let known = state.known.iter();
+        known
+            .filter(|(_, r)| r.made.elapsed() >= PASS_GAP)
+            .map(|(c, r)| (*c, r.clone()))
+            .collect()
+    };
+    known.sort_by_key(|(_, r)| r.holders.len());
+    let deadline = Instant::now() + CHECK_BUDGET;
+    known.retain(|(_, r)| Instant::now() >= deadline || !r.is_unchanged());
+    // Only this thread publishes, so these are still the same answers.
+    let mut state = shared.state.lock();
+    for (cookie, _) in known {
+        state.known.remove(&cookie);
     }
 }
 
@@ -346,32 +493,54 @@ pub(crate) struct Scan {
     started: Instant,
     pub(crate) sockets: Vec<LocalSocket>,
     held: Held,
-    /// Users of whom a process was unreadable or not read in full.
+    /// Every process in `held`.
+    running: HashMap<u32, Running>,
+    /// Sockets that a process let go of while it was read.
+    let_go: HashSet<u64>,
+    /// Users of whom not every process was read in full, or not yet.
     cut: HashSet<u32>,
+    /// How long the processes of each user took.
+    costs: HashMap<u32, Duration>,
     /// The service manager: pid 1 under systemd, which hands out sockets.
-    manager: Option<u32>,
+    manager: Option<Running>,
+    /// The mounts seen, and whether [`Running::is_remote`] holds for them.
+    remote: HashMap<u64, bool>,
     units: OnceCell<HashMap<u64, Unit>>,
 }
 
 impl Scan {
     /// One pass, the processes of the users in `first` before the others.
     pub(crate) fn read(first: &[u32]) -> io::Result<Self> {
+        Self::read_with(first, &mut |_, _, _| {})
+    }
+
+    /// [`Self::read`], which calls `after` for each user in `first` that has
+    /// processes, as soon as they are read.
+    fn read_with(first: &[u32], after: &mut AfterUser) -> io::Result<Self> {
         let started = Instant::now();
-        let sockets = sock_diag::listeners()?;
-        let mut held = Held::new();
-        for socket in sockets.iter().filter(|s| s.info.inode != 0) {
-            held.insert(socket.info.inode, Vec::new());
+        let mut scan = Self::new(started, sock_diag::listeners()?);
+        // The test of sd_booted(3).
+        if Path::new("/run/systemd/system").exists() {
+            scan.manager = Running::read(Path::new("/proc/1"), 1, &mut scan.remote);
         }
-        let cut = walk(Path::new("/proc"), first, &mut held, &Instant::now)?;
-        Ok(Self {
+        scan.walk(Path::new("/proc"), first, &Instant::now, after)?;
+        Ok(scan)
+    }
+
+    fn new(started: Instant, sockets: Vec<LocalSocket>) -> Self {
+        let inodes = sockets.iter().map(|s| s.info.inode);
+        Self {
             started,
+            held: inodes.filter(|i| *i != 0).map(|i| (i, vec![])).collect(),
             sockets,
-            held,
-            cut,
-            // The test of sd_booted(3).
-            manager: Path::new("/run/systemd/system").exists().then_some(1),
+            running: HashMap::new(),
+            let_go: HashSet::new(),
+            cut: HashSet::new(),
+            costs: HashMap::new(),
+            manager: None,
+            remote: HashMap::new(),
             units: OnceCell::new(),
-        })
+        }
     }
 
     /// Whether every process of `uid` was read in full.
@@ -409,12 +578,17 @@ impl Scan {
     }
 
     /// Who holds the socket `cookie`, and how long until every program among
-    /// them can have a digest. `uid` is only for a socket that is gone.
-    fn describe(&self, cookie: u64, uid: u32) -> (Receiver, Option<Duration>) {
+    /// them can have a digest. `uid` is only for a socket that is gone. Not
+    /// looked at any more past `deadline`.
+    fn describe(&self, cookie: u64, uid: u32, deadline: Instant) -> (Receiver, Option<Duration>) {
+        if Instant::now() >= deadline {
+            let late = Receiver::unidentified(self.started, uid, Why::Incomplete);
+            return (late, None);
+        }
         let named = self.sockets.iter().find(|s| s.info.cookie == Some(cookie));
         let Some(socket) = named else {
-            let gone = Who::Unidentified(Why::Gone);
-            return (Receiver::new(self.started, uid, None, gone), None);
+            let gone = Receiver::unidentified(self.started, uid, Why::Gone);
+            return (gone, None);
         };
         let group = self.group(socket);
         let mut unsettled = None;
@@ -430,7 +604,8 @@ impl Scan {
                     })
                     .collect();
                 // `holders` leaves managers out or finds nobody else.
-                let who = if holders.first().is_some_and(|h| self.is_manager(h)) {
+                let first = holders.first().map(|h| h.generation().0);
+                let who = if first.is_some_and(|pid| self.is_manager(pid)) {
                     Who::Manager(processes.swap_remove(0))
                 } else if !processes.is_empty() {
                     Who::Programs(processes)
@@ -464,28 +639,43 @@ impl Scan {
             let inode = socket.info.inode;
             for (pid, fd) in self.held.get(&inode).into_iter().flatten() {
                 if pids.insert(*pid) {
-                    holders.extend(Holder::read(*pid, *fd, inode));
+                    holders.extend(self.running.get(pid).map(|r| r.holding(*fd, inode)));
                 }
                 if pids.len() > MAX_HOLDERS {
                     return Err(Why::TooMany);
                 }
             }
         }
+        let mut let_go = group.iter().any(|s| self.let_go.contains(&s.info.inode));
+        // A server's child has the socket between its fork and its exec, and
+        // that is no other program. In a crowd it is found at the next check:
+        // a thousand processes can share hundreds of sockets.
+        if holders.len() <= MAX_RECHECKED {
+            let found = holders.len();
+            holders.retain(Holder::still_holds);
+            let_go |= holders.len() < found;
+        }
+        let (managers, others): (Vec<_>, Vec<_>) = holders
+            .into_iter()
+            .partition(|h| self.is_manager(h.generation().0));
         // Only a socket that no process at all holds passes for one of the
-        // kernel's. Not one that was let go of within this pass, nor one that
-        // a setuid program could hold, read on the time of a user who used
-        // his up.
-        if holders.is_empty() && !(pids.is_empty() && self.cut.is_empty()) {
+        // kernel's, and only one that nobody else holds for one the manager
+        // keeps. Not one that was let go of within this pass, nor one that a
+        // process of another user could hold, a service or a setuid program,
+        // when that user's were not all read.
+        if others.is_empty() && (let_go || !self.cut.is_empty()) {
             return Err(Why::Incomplete);
         }
-        let (managers, others): (Vec<_>, Vec<_>) =
-            holders.into_iter().partition(|h| self.is_manager(h));
         let holders = if others.is_empty() { managers } else { others };
+        let is_remote = |h: &Holder| self.running[&h.generation().0].is_remote();
+        if holders.iter().any(is_remote) {
+            return Err(Why::Remote);
+        }
         let mut images = HashSet::new();
         let mut programs = Vec::new();
         for holder in &holders {
             if images.insert(holder.program()) {
-                programs.push(*holder);
+                programs.push(holder.clone());
             }
             if images.len() > MAX_IMAGES {
                 return Err(Why::TooMany);
@@ -495,50 +685,129 @@ impl Scan {
     }
 
     /// Pid 1, or a user's instance of the same image.
-    fn is_manager(&self, holder: &Holder) -> bool {
-        self.manager
-            .is_some_and(|pid| holder.generation().0 == pid || holder.runs_image_of(pid))
+    fn is_manager(&self, pid: u32) -> bool {
+        self.manager.as_ref().is_some_and(|manager| {
+            let running = self.running.get(&pid);
+            pid == manager.pid() || running.is_some_and(|r| r.runs_image_of(manager))
+        })
     }
-}
 
-/// Fills `held` from the descriptors of every process under `proc`, and
-/// returns the users of whom not everything could be read.
-///
-/// The users in `first` come first, then by ascending uid: root and the
-/// services before people, people before subordinate uids.
-fn walk(
-    proc: &Path,
-    first: &[u32],
-    held: &mut Held,
-    clock: &dyn Fn() -> Instant,
-) -> io::Result<HashSet<u32>> {
-    let mut cut = HashSet::new();
-    let mut by_uid: BTreeMap<(bool, u32), Vec<u32>> = BTreeMap::new();
-    for entry in fs::read_dir(proc)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.parse().ok()) else {
-            continue;
-        };
-        match real_uid(&entry.path()) {
-            Ok(uid) => by_uid
-                .entry((!first.contains(&uid), uid))
-                .or_default()
-                .push(pid),
-            Err(e) if is_gone(&e) => {}
-            Err(_) => cut.extend(entry.metadata().map(|m| m.uid())),
-        }
-    }
-    let end = clock() + PASS_BUDGET;
-    for ((_, uid), pids) in by_uid {
-        let deadline = end.min(clock() + UID_BUDGET);
-        for pid in pids {
-            if !read_descriptors(proc, pid, held, deadline, clock) {
-                cut.insert(uid);
+    /// Reads the descriptors of every process under `proc`, and notes the
+    /// users of whom not everything could be read.
+    ///
+    /// The users in `first` come first, in that order, and `after` is called
+    /// for each. Then by ascending uid: root and the services before people,
+    /// people before subordinate uids.
+    fn walk(
+        &mut self,
+        proc: &Path,
+        first: &[u32],
+        clock: &dyn Fn() -> Instant,
+        after: &mut AfterUser,
+    ) -> io::Result<()> {
+        let end = self.started + PASS_BUDGET;
+        let mut unreadable = HashSet::new();
+        let mut by_uid: BTreeMap<(usize, u32), Vec<u32>> = BTreeMap::new();
+        for entry in fs::read_dir(proc)? {
+            // Whose processes are missing from the list is not known.
+            if clock() >= end {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|n| n.parse().ok()) else {
+                continue;
+            };
+            match real_uid(&entry.path()) {
+                Ok(uid) => {
+                    let rank = first.iter().position(|u| *u == uid);
+                    let rank = rank.unwrap_or(first.len());
+                    by_uid.entry((rank, uid)).or_default().push(pid);
+                }
+                Err(e) if is_gone(&e) => {}
+                Err(_) => unreadable.extend(entry.metadata().map(|m| m.uid())),
             }
         }
+        self.cut = by_uid.keys().map(|(_, uid)| *uid).collect();
+        self.cut.extend(&unreadable);
+        for ((rank, uid), pids) in by_uid {
+            let start = clock();
+            let deadline = end.min(start + UID_BUDGET);
+            let mut complete = !unreadable.contains(&uid);
+            for pid in pids {
+                complete &= self.read_descriptors(proc, pid, deadline, clock);
+            }
+            if complete {
+                self.cut.remove(&uid);
+            }
+            if rank < first.len() {
+                after(self, uid, deadline);
+            }
+            self.costs.insert(uid, clock() - start);
+        }
+        Ok(())
     }
-    Ok(cut)
+
+    /// Adds the sockets one process holds to `held`. False when the process
+    /// was unreadable or the deadline came first; one that is gone holds
+    /// nothing.
+    fn read_descriptors(
+        &mut self,
+        proc: &Path,
+        pid: u32,
+        deadline: Instant,
+        clock: &dyn Fn() -> Instant,
+    ) -> bool {
+        if clock() >= deadline {
+            return false;
+        }
+        let process = proc.join(pid.to_string());
+        let dir = process.join("fd");
+        let opened = fs::read_dir(&dir).and_then(|names| Ok((names, fs::File::open(&dir)?)));
+        let (names, dir) = match opened {
+            Ok(opened) => opened,
+            Err(e) => return is_gone(&e),
+        };
+        for name in names {
+            if clock() >= deadline {
+                return false;
+            }
+            let inode = match name.and_then(|n| Ok((socket_inode(&dir, &n.file_name())?, n))) {
+                Ok((Some(inode), name)) => Some((inode, name.file_name())),
+                Ok((None, _)) => None,
+                Err(e) if is_gone(&e) => None,
+                Err(_) => return false,
+            };
+            let Some((inode, name)) = inode else { continue };
+            let Some(holders) = self.held.get_mut(&inode) else {
+                continue;
+            };
+            // Read once, before the other descriptors and for all of them:
+            // a thousand processes can share hundreds of sockets.
+            if let Entry::Vacant(slot) = self.running.entry(pid) {
+                let Some(running) = Running::read(&process, pid, &mut self.remote) else {
+                    self.let_go.insert(inode);
+                    return !process.exists();
+                };
+                slot.insert(running);
+                // What it ran when it held this one may be another image.
+                if socket_inode(&dir, &name).ok().flatten() != Some(inode) {
+                    self.let_go.insert(inode);
+                    continue;
+                }
+            }
+            let fd = name.to_str().and_then(|n| n.parse().ok());
+            if let Some(fd) = fd {
+                // One descriptor per process, and one process more than an
+                // answer may name: that is enough to know it is too many.
+                let seen = holders.last().is_some_and(|(last, _)| *last == pid);
+                if !seen && holders.len() <= MAX_HOLDERS {
+                    holders.push((pid, fd));
+                }
+            }
+        }
+        true
+    }
 }
 
 /// The real uid of a process. Not the effective one: a user can start a
@@ -549,51 +818,6 @@ fn real_uid(process: &Path) -> io::Result<u32> {
     status_ids(&String::from_utf8_lossy(&status))
         .map(|(_, uid, _, _)| uid)
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
-}
-
-/// Adds the sockets one process holds to `held`. False when the process was
-/// unreadable or the deadline came first; one that is gone holds nothing.
-fn read_descriptors(
-    proc: &Path,
-    pid: u32,
-    held: &mut Held,
-    deadline: Instant,
-    clock: &dyn Fn() -> Instant,
-) -> bool {
-    if clock() >= deadline {
-        return false;
-    }
-    let dir = proc.join(pid.to_string()).join("fd");
-    let opened = fs::read_dir(&dir).and_then(|names| Ok((names, fs::File::open(&dir)?)));
-    let (names, dir) = match opened {
-        Ok(opened) => opened,
-        Err(e) => return is_gone(&e),
-    };
-    for name in names {
-        if clock() >= deadline {
-            return false;
-        }
-        let inode = match name.and_then(|n| Ok((socket_inode(&dir, &n.file_name())?, n))) {
-            Ok((Some(inode), name)) => Some((inode, name.file_name())),
-            Ok((None, _)) => None,
-            Err(e) if is_gone(&e) => None,
-            Err(_) => return false,
-        };
-        let Some((inode, name)) = inode else { continue };
-        let Some(holders) = held.get_mut(&inode) else {
-            continue;
-        };
-        let fd = name.to_str().and_then(|n| n.parse().ok());
-        if let Some(fd) = fd {
-            // One descriptor per process, and one process more than an
-            // answer may name: that is enough to know it is too many.
-            let seen = holders.last().is_some_and(|(last, _)| *last == pid);
-            if !seen && holders.len() <= MAX_HOLDERS {
-                holders.push((pid, fd));
-            }
-        }
-    }
-    true
 }
 
 /// The inode behind the descriptor `name` of an open `fd` directory when it
@@ -688,7 +912,8 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
 
     // -- the walk ------------------------------------------------------------
 
@@ -698,6 +923,9 @@ mod tests {
         fs::create_dir_all(dir.join("fd")).unwrap();
         let status = format!("Name:\tx\nPPid:\t1\nUid:\t{uids}\nGid:\t0\t0\t0\t0\n");
         fs::write(dir.join("status"), status).unwrap();
+        let stat = format!("{pid} (x) S{} 77 0\n", " 0".repeat(18));
+        fs::write(dir.join("stat"), stat).unwrap();
+        symlink("/bin/sh", dir.join("exe")).unwrap();
         for (fd, inode) in sockets.iter().enumerate() {
             symlink(
                 format!("socket:[{inode}]"),
@@ -709,17 +937,29 @@ mod tests {
 
     /// Walks `proc` with a clock that advances by `tick` at every reading.
     fn walk_at(proc: &Path, first: &[u32], wanted: &[u64], tick: Duration) -> (Held, HashSet<u32>) {
-        let mut held: Held = wanted.iter().map(|i| (*i, Vec::new())).collect();
+        let scan = walked(proc, first, wanted, tick, &mut |_, _, _| {}).unwrap();
+        (scan.held, scan.cut)
+    }
+
+    fn walked(
+        proc: &Path,
+        first: &[u32],
+        wanted: &[u64],
+        tick: Duration,
+        after: &mut AfterUser,
+    ) -> io::Result<Scan> {
+        let sockets = wanted.iter().map(|inode| listener_of(0, *inode)).collect();
         let now = Cell::new(Instant::now());
+        let mut scan = Scan::new(now.get(), sockets);
         let clock = || {
             now.set(now.get() + tick);
             now.get()
         };
-        let cut = walk(proc, first, &mut held, &clock).unwrap();
-        for holders in held.values_mut() {
+        scan.walk(proc, first, &clock, after)?;
+        for holders in scan.held.values_mut() {
             holders.sort_unstable();
         }
-        (held, cut)
+        Ok(scan)
     }
 
     #[test]
@@ -752,26 +992,70 @@ mod tests {
         let proc = tempfile::tempdir().unwrap();
         let proc = proc.path();
         process(proc, 1, "0\t0\t0\t0", &[70]);
-        process(proc, 20, "1000\t1000\t1000\t1000", &[99; 40]);
+        process(proc, 20, "1000\t1000\t1000\t1000", &[99; 200]);
         // The same user's setuid program is his, not root's.
-        process(proc, 21, "1000\t0\t0\t0", &[99; 40]);
+        process(proc, 21, "1000\t0\t0\t0", &[99; 200]);
         process(proc, 30, "1001\t1001\t1001\t1001", &[71]);
         // Subordinate uids of the same user, each with a budget of its own.
-        for pid in 100..110 {
-            process(proc, pid, "100001\t0\t0\t0", &[99; 40]);
+        for pid in 100..103 {
+            process(proc, pid, "100001\t0\t0\t0", &[99; 200]);
         }
         process(proc, 110, "100002\t0\t0\t0", &[72]);
 
-        let tick = UID_BUDGET / 40;
+        let tick = UID_BUDGET / 200;
         let (held, cut) = walk_at(proc, &[], &[70, 71, 72], tick);
         assert_eq!(held[&70], [(1, 0)]);
-        assert!(cut.contains(&1000) && !cut.contains(&0));
-        assert!(held[&72].is_empty(), "the pass itself is bounded too");
-        assert!(cut.contains(&100_002));
-        // The user asked about is read before the one who fills the pass.
-        let (held, cut) = walk_at(proc, &[1001], &[71], tick);
         assert_eq!(held[&71], [(30, 0)]);
-        assert!(cut.contains(&1000) && !cut.contains(&1001));
+        assert!(held[&72].is_empty(), "the pass itself is bounded too");
+        assert_eq!(cut, HashSet::from([1000, 100_001, 100_002]));
+        // The users asked about are read before the one who fills the pass,
+        // and in the order given.
+        let (held, cut) = walk_at(proc, &[100_002, 100_001], &[70, 72], tick);
+        assert_eq!(held[&72], [(110, 0)]);
+        assert_eq!(cut, HashSet::from([100_001, 1000, 1001]));
+    }
+
+    /// The list of processes counts too: 100,000 of them take seconds.
+    #[test]
+    fn a_pass_that_cannot_list_the_processes_in_time_fails() {
+        let proc = tempfile::tempdir().unwrap();
+        let proc = proc.path();
+        for pid in 1..5 {
+            process(proc, pid, "0\t0\t0\t0", &[70]);
+        }
+        let failed = walked(proc, &[], &[70], PASS_BUDGET / 3, &mut |_, _, _| {});
+        assert_eq!(failed.err().unwrap().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_user_asked_about_is_reported_as_soon_as_he_is_read() {
+        let proc = tempfile::tempdir().unwrap();
+        let proc = proc.path();
+        process(proc, 20, "1000\t1000\t1000\t1000", &[70, 70, 71]);
+        process(proc, 30, "1001\t1001\t1001\t1001", &[71, 72]);
+        process(proc, 40, "0\t0\t0\t0", &[72]);
+        let mut seen = Vec::new();
+        let scan = walked(
+            proc,
+            &[1001, 1000, 1002],
+            &[70, 71, 72],
+            Duration::ZERO,
+            &mut |scan, uid, _| {
+                let complete: Vec<u32> = [0, 1000, 1001]
+                    .into_iter()
+                    .filter(|uid| scan.is_complete_for(*uid))
+                    .collect();
+                seen.push((uid, complete, scan.held[&72].len()));
+            },
+        )
+        .unwrap();
+        let expected = [(1001, vec![1001], 1), (1000, vec![1000, 1001], 1)];
+        assert_eq!(seen, expected, "and nobody else, nor one without a process");
+        assert_eq!(scan.held[&72].len(), 2);
+        assert!(scan.cut.is_empty() && scan.let_go.is_empty());
+        let mut pids: Vec<_> = scan.running.keys().copied().collect();
+        pids.sort_unstable();
+        assert_eq!(pids, [20, 30, 40], "each read once");
     }
 
     #[test]
@@ -877,6 +1161,7 @@ mod tests {
     /// such a child is a copy of this process, sockets included.
     fn undisturbed(mut scan: Scan) -> Scan {
         scan.cut.clear();
+        scan.let_go.clear();
         let image = |pid| fs::read_link(format!("/proc/{pid}/exe")).ok();
         let me = std::process::id();
         for holders in scan.held.values_mut() {
@@ -895,7 +1180,17 @@ mod tests {
     }
 
     fn describe(scan: &Scan, socket: &LocalSocket) -> Receiver {
-        scan.describe(socket.info.cookie.unwrap(), 0).0
+        scan.describe(socket.info.cookie.unwrap(), 0, later()).0
+    }
+
+    /// A deadline nobody misses.
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    fn running(pid: u32) -> Option<Running> {
+        let process = PathBuf::from(format!("/proc/{pid}"));
+        Running::read(&process, pid, &mut HashMap::new())
     }
 
     /// The executables `receiver` names.
@@ -978,6 +1273,9 @@ mod tests {
         assert!(receiver.is_unchanged());
         drop(held);
         assert!(!receiver.is_unchanged(), "two of the three are gone");
+        // Gone between the walk and the answer.
+        let receiver = describe(&shared, &socket_of(&shared, &listener));
+        assert_eq!(receiver.processes().count(), 1);
     }
 
     #[test]
@@ -1003,16 +1301,16 @@ mod tests {
         assert_eq!(receiver.processes().count(), 0);
     }
 
-    /// A pass that found `socket` and says `pids` hold it.
+    /// A pass that found `sockets` and says who holds them.
     fn made_up(sockets: Vec<LocalSocket>, held: &[(u64, Vec<(u32, i32)>)]) -> Scan {
-        Scan {
-            started: Instant::now(),
-            sockets,
-            held: held.iter().cloned().collect(),
-            cut: HashSet::new(),
-            manager: None,
-            units: OnceCell::new(),
+        let mut scan = Scan::new(Instant::now(), sockets);
+        for (inode, holders) in held {
+            for (pid, _) in holders {
+                scan.running.extend(running(*pid).map(|r| (*pid, r)));
+            }
+            scan.held.insert(*inode, holders.clone());
         }
+        scan
     }
 
     fn listener_of(uid: u32, inode: u64) -> LocalSocket {
@@ -1046,14 +1344,20 @@ mod tests {
         assert_eq!(who(0, vec![], &[1000]), unidentified(Why::Incomplete));
         assert_eq!(who(1000, vec![], &[]), unidentified(Why::Hidden));
         assert_eq!(who(1000, vec![], &[1000]), unidentified(Why::Incomplete));
-        // It had a holder a moment ago.
-        let exited = vec![(u32::MAX, 3)];
-        assert_eq!(who(0, exited, &[]), unidentified(Why::Incomplete));
+        // It had a holder a moment ago: before it was read, and after.
+        let socket = listener_of(0, 7);
+        let mut scan = made_up(vec![socket], &[]);
+        scan.let_go.insert(7);
+        assert_eq!(describe(&scan, &socket).who, unidentified(Why::Incomplete));
+        let closed = vec![(std::process::id(), 3)];
+        assert_eq!(who(0, closed, &[]), unidentified(Why::Incomplete));
         let crowd: Vec<_> = (0..=MAX_HOLDERS as u32).map(|n| (n + 1, 3)).collect();
         assert_eq!(who(0, crowd, &[]), unidentified(Why::TooMany));
-        let scan = made_up(vec![], &[]);
-        assert_eq!(scan.describe(9, 5).0.who, unidentified(Why::Gone));
-        assert_eq!(scan.describe(9, 5).0.uid, 5);
+        let scan = made_up(vec![socket], &[]);
+        let gone = scan.describe(9, 5, later()).0;
+        assert_eq!((gone.uid, gone.who), (5, unidentified(Why::Gone)));
+        let late = scan.describe(8, 5, Instant::now()).0;
+        assert_eq!((late.uid, late.who), (5, unidentified(Why::Incomplete)));
     }
 
     /// A shell plays the service manager, and a second one a user's instance
@@ -1067,9 +1371,9 @@ mod tests {
         let me = std::process::id();
         let mine = (me, listener.as_raw_fd());
         let socket = listener_of(0, inode(&listener));
-        let who = |held: &[(u32, i32)], manager| {
+        let who = |held: &[(u32, i32)], manager: Option<u32>| {
             let mut scan = made_up(vec![socket], &[(socket.info.inode, held.to_vec())]);
-            scan.manager = manager;
+            scan.manager = manager.and_then(running);
             let receiver = describe(&scan, &socket);
             let pids: Vec<u32> = receiver.processes().map(|p| p.0).collect();
             (receiver.who, pids)
@@ -1083,6 +1387,40 @@ mod tests {
         // Without systemd, pid 1 is a program like another.
         let (init, _) = who(&[(system, 1), mine], None);
         assert!(matches!(init, Who::Programs(p) if p.len() == 2));
+
+        // A service that runs as a user whose processes were not all read
+        // could hold it as well.
+        let mut scan = made_up(vec![socket], &[(socket.info.inode, vec![(system, 1)])]);
+        scan.manager = running(system);
+        scan.cut.insert(33);
+        let who = describe(&scan, &socket).who;
+        assert_eq!(who, Who::Unidentified(Why::Incomplete));
+        scan.held.insert(socket.info.inode, vec![(system, 1), mine]);
+        scan.running.extend(running(me).map(|r| (me, r)));
+    }
+
+    /// To open such a file can block the helper for ever.
+    #[test]
+    fn a_program_on_a_dead_server_is_not_named() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let me = std::process::id();
+        let socket = listener_of(1000, inode(&listener));
+        let held = [(socket.info.inode, vec![(me, listener.as_raw_fd())])];
+        let mut scan = made_up(vec![socket], &held);
+        assert_eq!(names(&describe(&scan, &socket)).len(), 1);
+        // What the mount of this program would say if it were NFS.
+        let process = PathBuf::from(format!("/proc/{me}"));
+        let mount = {
+            let mut mounts = HashMap::new();
+            Running::read(&process, me, &mut mounts).unwrap();
+            *mounts.keys().next().expect("a mount id")
+        };
+        let mut remote = HashMap::from([(mount, true)]);
+        let running = Running::read(&process, me, &mut remote).unwrap();
+        scan.running.insert(me, running);
+        let receiver = describe(&scan, &socket);
+        assert_eq!(receiver.who, Who::Unidentified(Why::Remote));
+        assert_eq!(receiver.processes().count(), 0);
     }
 
     #[test]
@@ -1192,7 +1530,7 @@ mod tests {
     fn counted() -> (Receivers, Arc<AtomicUsize>) {
         let passes = Arc::new(AtomicUsize::new(0));
         let count = passes.clone();
-        let receivers = Receivers::spawn_with(move |first| {
+        let receivers = Receivers::spawn_with(move |first, _| {
             count.fetch_add(1, Ordering::Relaxed);
             Scan::read(first).map(undisturbed)
         });
@@ -1219,11 +1557,12 @@ mod tests {
         assert_eq!(passes.load(Ordering::Relaxed), 1);
         assert!(receivers.works());
 
-        // One holder exits: the answer goes with it.
+        // One holder exits: the answer goes with it at the next check.
         drop(shell);
         assert!(!both.still_receives(&socket));
-        std::thread::sleep(PASS_GAP);
-        assert!(receivers.look(&socket).is_none());
+        until("the answer is forgotten", || {
+            receivers.look(&socket).is_none()
+        });
         let mine = wait_for(&receivers, &socket);
         assert_eq!(names(&mine).len(), 1);
         assert_eq!(passes.load(Ordering::Relaxed), 2);
@@ -1239,7 +1578,9 @@ mod tests {
         assert!(!mine.still_receives(&info_of(&again)));
 
         // A socket that is gone is searched for once and not again.
-        std::thread::sleep(PASS_GAP);
+        until("the answer is forgotten", || {
+            receivers.look(&socket).is_none()
+        });
         let gone = wait_for(&receivers, &socket);
         assert_eq!(gone.who, Who::Unidentified(Why::Gone));
         std::thread::sleep(PASS_GAP * 2);
@@ -1368,7 +1709,7 @@ mod tests {
         }
         drop(listener);
         let scan = scan().unwrap();
-        let (receiver, _) = scan.describe(socket.cookie.unwrap(), 0);
+        let (receiver, _) = scan.describe(socket.cookie.unwrap(), 0, later());
         let expected = match uid() {
             0 => Who::Kernel,
             _ => Who::Unidentified(Why::Hidden),
@@ -1379,16 +1720,171 @@ mod tests {
     #[test]
     fn a_failed_pass_and_a_dead_helper_never_name_a_program() {
         let socket = listener_of(1000, 7).info;
-        let failing = Receivers::spawn_with(|_| Err(io::ErrorKind::TimedOut.into())).unwrap();
+        let failed = Who::Unidentified(Why::Failed);
+        let failing = Receivers::spawn_with(|_, _| Err(io::ErrorKind::TimedOut.into())).unwrap();
         let answer = wait_for(&failing, &socket);
-        assert_eq!(answer.who, Who::Unidentified(Why::Failed));
-        assert_eq!(answer.uid, 1000);
+        assert_eq!((&answer.who, answer.uid), (&failed, 1000));
 
-        let dying = Receivers::spawn_with(|_| panic!("on purpose")).unwrap();
+        let dying = Receivers::spawn_with(|_, _| panic!("on purpose")).unwrap();
         assert!(dying.look(&socket).is_none());
         until("the helper is dead", || dying.helper.is_finished());
         assert!(!dying.works());
-        assert!(dying.look(&socket).is_none());
+        assert_eq!(dying.look(&socket).unwrap().who, failed, "at once");
+    }
+
+    /// A listener of this process that passes for one of the user `uid`, and
+    /// the pass that finds it.
+    fn mine(uid: u32) -> (TcpListener, LocalSocket) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut socket = listener_of(uid, inode(&listener));
+        socket.local.1 = listener.local_addr().unwrap().port();
+        (listener, socket)
+    }
+
+    fn found(sockets: &[(TcpListener, LocalSocket)]) -> Scan {
+        let me = std::process::id();
+        let held: Vec<_> = sockets
+            .iter()
+            .map(|(listener, s)| (s.info.inode, vec![(me, listener.as_raw_fd())]))
+            .collect();
+        made_up(sockets.iter().map(|(_, s)| *s).collect(), &held)
+    }
+
+    /// One user can fill a pass. The others' programs stay known, and theirs
+    /// are read before anybody's nobody asked about.
+    #[test]
+    fn a_pass_somebody_else_filled_does_not_replace_a_good_answer() {
+        let sockets = [mine(1001), mine(1002), mine(1003), mine(1004)];
+        let [quiet, loud, late, last] = sockets.each_ref().map(|(_, s)| s.info);
+        let (tell, orders) = mpsc::channel();
+        let receivers = Receivers::spawn_with(move |first, _| {
+            tell.send(first.to_vec()).unwrap();
+            let mut scan = found(&sockets);
+            // Whoever is not asked about first is not read.
+            scan.cut.extend(1001..=1004);
+            scan.cut.remove(&first[0]);
+            Ok(scan)
+        })
+        .unwrap();
+        let known = wait_for(&receivers, &quiet);
+        assert_eq!(names(&known).len(), 1);
+        assert_eq!(orders.recv().unwrap(), [1001]);
+
+        let other = wait_for(&receivers, &loud);
+        assert_eq!(names(&other).len(), 1);
+        assert_eq!(orders.recv().unwrap(), [1002, 1001], "after those asked");
+        let still = receivers.look(&quiet).unwrap();
+        assert!(Arc::ptr_eq(&known, &still), "with the age it had");
+
+        // Nobody has asked for the first two since.
+        wait_for(&receivers, &late);
+        assert_eq!(orders.recv().unwrap(), [1003, 1001, 1002]);
+        wait_for(&receivers, &last);
+        assert_eq!(orders.recv().unwrap(), [1004, 1003]);
+    }
+
+    #[test]
+    fn an_answer_that_only_says_the_pass_was_too_short_does_not_last() {
+        let now = Instant::now();
+        let lasts = |who| Receiver::new(now, 5, None, who).until - now;
+        let soon = [Why::Incomplete, Why::Failed].map(|why| lasts(Who::Unidentified(why)));
+        assert!(soon.iter().all(|t| *t < 2 * INCOMPLETE_TTL), "{soon:?}");
+        assert_eq!(lasts(Who::Unidentified(Why::Gone)), ENTRY_TTL);
+        assert_eq!(lasts(Who::Kernel), ENTRY_TTL);
+    }
+
+    #[test]
+    fn a_users_answer_does_not_wait_for_the_end_of_the_pass() {
+        let sockets = [mine(1001), mine(1002)];
+        let [first, second] = sockets.each_ref().map(|(_, s)| s.info);
+        let (go, wait) = mpsc::channel::<()>();
+        let receivers = Receivers::spawn_with(move |_, after| {
+            let mut scan = found(&sockets);
+            scan.cut.insert(1002);
+            after(&scan, 1001, later());
+            after(&scan, 1002, later());
+            wait.recv().unwrap();
+            scan.cut.clear();
+            Ok(scan)
+        })
+        .unwrap();
+        // Both in one pass: the first look only wakes the helper up.
+        let mut state = receivers.shared.state.lock();
+        state
+            .asked
+            .extend([first, second].map(|s| (s.cookie.unwrap(), s.uid)));
+        drop(state);
+        receivers.shared.wake.notify_one();
+        assert_eq!(names(&wait_for(&receivers, &first)).len(), 1);
+        assert!(receivers.shared.state.lock().at_work.is_some());
+        assert!(receivers.look(&second).is_none(), "he is not read yet");
+        go.send(()).unwrap();
+        assert_eq!(names(&wait_for(&receivers, &second)).len(), 1);
+    }
+
+    #[test]
+    fn a_user_has_a_limited_number_of_answers() {
+        let mut state = State::default();
+        let start = Instant::now();
+        let kernel =
+            |n: u64, uid| Receiver::new(start + Duration::from_millis(n), uid, None, Who::Kernel);
+        state.publish(5000, kernel(0, 6));
+        let last = MAX_KNOWN as u64 + 10;
+        for n in 1..=last {
+            state.publish(n, kernel(n, 5));
+        }
+        assert_eq!(state.known.len(), MAX_KNOWN + 1);
+        assert!(state.known.contains_key(&5000), "another user's");
+        assert!(state.known.contains_key(&last) && !state.known.contains_key(&10));
+        // Not the one that was just searched for, though it lasts less.
+        let short = Receiver::unidentified(start, 5, Why::Incomplete);
+        state.publish(9000, short);
+        assert!(state.known.contains_key(&9000));
+        assert_eq!(state.known.len(), MAX_KNOWN + 1);
+    }
+
+    /// The image of a program on a dead NFS, for example.
+    #[test]
+    fn a_helper_that_waits_for_ever_is_reported_and_can_come_back() {
+        if scan().is_none() {
+            return;
+        }
+        let sockets = [mine(1001)];
+        let socket = sockets[0].1.info;
+        let (go, wait) = mpsc::channel::<()>();
+        let receivers = Receivers::spawn_with(move |_, _| {
+            wait.recv().unwrap();
+            Ok(found(&sockets))
+        })
+        .unwrap();
+        assert!(receivers.look(&socket).is_none());
+        until("the pass has started", || {
+            receivers.shared.state.lock().at_work.is_some()
+        });
+        assert!(receivers.works() && receivers.look(&socket).is_none());
+        receivers.shared.state.lock().at_work = Some(Instant::now() - STUCK);
+        assert!(!receivers.works());
+        let answer = receivers.look(&socket).expect("at once");
+        assert_eq!(answer.who, Who::Unidentified(Why::Failed));
+
+        go.send(()).unwrap();
+        until("the program is named", || {
+            let answer = receivers.look(&socket);
+            answer.is_some_and(|a| matches!(a.who, Who::Programs(_)))
+        });
+        until("the helper rests", || receivers.works());
+    }
+
+    #[test]
+    fn the_packet_thread_looks_at_a_limited_number_of_holders() {
+        let sockets = [mine(1001)];
+        let mut receiver = describe(&found(&sockets), &sockets[0].1);
+        let one = receiver.holders[0].clone();
+        let info = &sockets[0].1.info;
+        receiver.holders = vec![one.clone(); MAX_RECHECKED];
+        assert!(receiver.still_receives(info));
+        receiver.holders.push(one);
+        assert!(!receiver.still_receives(info));
     }
 
     // -- not in the ordinary run ---------------------------------------------
@@ -1418,10 +1914,91 @@ mod tests {
         println!("units: median {:?}, {} cgroups", times[25].1, times[25].3);
     }
 
-    /// Needs root, for another uid and its descriptor limit. In a VM:
-    /// `sudo <test binary> --ignored another_users_descriptors --nocapture`
+    /// One user has 990 processes that share 200 listeners, somebody contacts
+    /// all of them, and a program of root is searched for meanwhile. Needs
+    /// root for the other uid. In a VM, or in a namespace with subordinate
+    /// uids, where pid 1 must not be the test:
+    /// `unshare -r --map-auto -pf --mount-proc sh -c '<test binary>
+    /// --ignored a_crowd_of_holders --nocapture; true'`
     #[test]
-    #[ignore = "needs root: run it in a VM"]
+    #[ignore = "needs root: run it in a VM or a user namespace"]
+    fn a_crowd_of_holders_does_not_hide_another_users_program() {
+        const USER: u32 = 54321;
+        struct Crowd(Vec<libc::pid_t>);
+        impl Drop for Crowd {
+            fn drop(&mut self) {
+                for pid in &self.0 {
+                    // SAFETY: a child of this process that nobody has reaped.
+                    unsafe {
+                        libc::kill(*pid, libc::SIGKILL);
+                        libc::waitpid(*pid, std::ptr::null_mut(), 0);
+                    }
+                }
+            }
+        }
+        let shared: Vec<_> = (0..200)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        for listener in &shared {
+            std::os::unix::fs::fchown(listener, Some(USER), None).unwrap();
+        }
+        let mut crowd = Crowd(Vec::new());
+        for _ in 0..990 {
+            // SAFETY: the child only calls setuid and pause, which are
+            // async-signal-safe.
+            match unsafe { libc::fork() } {
+                0 => loop {
+                    unsafe {
+                        libc::setuid(USER);
+                        libc::pause();
+                    }
+                },
+                pid => crowd.0.push(pid),
+            }
+        }
+        let start = Instant::now();
+        let scan = Scan::read(&[USER]).unwrap();
+        println!("one pass: {:?}", start.elapsed());
+        let sockets: Vec<_> = shared.iter().map(info_of).collect();
+        assert!(sockets.iter().all(|s| s.uid == USER));
+        let start = Instant::now();
+        let holders: usize = sockets
+            .iter()
+            .map(|s| scan.describe(s.cookie.unwrap(), 0, later()).0)
+            .map(|receiver| receiver.processes().count())
+            .sum();
+        println!("{holders} holders named in {:?}", start.elapsed());
+
+        let receivers = Receivers::spawn().unwrap();
+        for _ in 0..8 {
+            for socket in &sockets {
+                receivers.look(socket);
+            }
+            std::thread::sleep(PASS_GAP / 2);
+            let alone = TcpListener::bind("127.0.0.1:0").unwrap();
+            let alone = info_of(&alone);
+            let start = Instant::now();
+            let mut looks = Duration::ZERO;
+            let mut answer = None;
+            until("an answer", || {
+                let look = Instant::now();
+                for socket in &sockets {
+                    receivers.look(socket);
+                }
+                looks = looks.max(look.elapsed());
+                answer = receivers.look(&alone);
+                answer.is_some()
+            });
+            let took = start.elapsed();
+            println!("answered in {took:?}, 200 looks took {looks:?} at most");
+            assert_eq!(names(&answer.unwrap()).len(), 1);
+            assert!(took < Duration::from_secs(3));
+        }
+    }
+
+    /// Needs root, for another uid and its descriptor limit: see above.
+    #[test]
+    #[ignore = "needs root: run it in a VM or a user namespace"]
     fn another_users_descriptors_do_not_hide_this_users_programs() {
         use std::os::unix::process::CommandExt as _;
         const COPIES: u64 = 524_000;
@@ -1464,6 +2041,24 @@ mod tests {
         assert!(scan.is_complete_for(uid()));
         let receiver = describe(&scan, &socket_of(&scan, &listener));
         assert_eq!(names(&receiver).len(), 1);
+
+        // Nor while somebody contacts a listener of theirs all the time.
+        let theirs = TcpListener::bind("127.0.0.1:0").unwrap();
+        std::os::unix::fs::fchown(&theirs, Some(54321), None).unwrap();
+        let (theirs, mine) = (info_of(&theirs), info_of(&listener));
+        let receivers = Receivers::spawn().unwrap();
+        receivers.look(&theirs);
+        std::thread::sleep(PASS_GAP / 2);
+        let start = Instant::now();
+        let mut answer = None;
+        until("an answer", || {
+            receivers.look(&theirs);
+            answer = receivers.look(&mine);
+            answer.is_some()
+        });
+        println!("answered in {:?}", start.elapsed());
+        assert_eq!(names(&answer.unwrap()).len(), 1);
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     /// Loads the WireGuard module, so in a VM, as root:
