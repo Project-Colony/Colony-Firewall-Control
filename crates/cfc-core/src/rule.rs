@@ -132,6 +132,17 @@ pub struct RuleScope {
     pub protocol: Option<crate::Protocol>,
 }
 
+/// Whether the kernel handles the packets of `protocol` itself: ICMP, and the
+/// tunnels IPIP (4), 6in4 (41), GRE (47), ESP (50) and AH (51). What comes out
+/// of a tunnel passes the inbound chain again.
+///
+/// Any other protocol may have a program behind it, SCTP for one, and a
+/// refusal that names a program then holds the packet up.
+fn reaches_no_program(protocol: crate::Protocol) -> bool {
+    use crate::Protocol::{Icmp, Other};
+    matches!(protocol, Icmp | Other(4 | 41 | 47 | 50 | 51))
+}
+
 /// Longest `exe_path` a rule may carry.
 ///
 /// `PATH_MAX` on Linux is 4096 including the terminator, so nothing longer can
@@ -479,11 +490,12 @@ impl RuleScope {
             None if conn.direction != crate::Direction::Outbound => return false,
             _ => {}
         }
-        // A ping reaches no program. Without this, one "block X" rule would be
-        // undecidable for every ping and stop the ones another rule allows.
+        // A ping or a tunnel packet reaches no program. Without this, one
+        // "block X" rule would be undecidable for every one of them and stop
+        // those another rule allows.
         if conn.direction == crate::Direction::Inbound
-            && conn.protocol == crate::Protocol::Icmp
             && self.names_owner()
+            && reaches_no_program(conn.protocol)
         {
             return false;
         }
@@ -2803,6 +2815,28 @@ mod inbound_tests {
         }
     }
 
+    /// The kernel unwraps these itself and no socket receives them, so a
+    /// refusal about a program must not stop a peer that a rule lets in.
+    #[test]
+    fn blocking_a_program_leaves_tunnels_open() {
+        use Action::{Allow, Deny};
+        let mut peer = port(Allow, Protocol::Tcp, 0, Some("203.0.113.0/24"));
+        peer.scope.dst_port = None;
+        peer.scope.protocol = None;
+        let rules = [peer, program(Deny, X, Some(1000), None)];
+        let nobody = process(None, None);
+        for tunnel in [4, 41, 47, 50, 51] {
+            let packet = inbound(Protocol::Other(tunnel), OUTSIDE, 0);
+            assert_eq!(answer(&rules, &packet, &nobody), Answer::Allow, "{tunnel}");
+        }
+        // SCTP, and a fragment whose protocol is not known: a program may be
+        // behind them.
+        for other in [Protocol::Other(132), Protocol::Other(44), Protocol::Udp] {
+            let packet = inbound(other, OUTSIDE, 0);
+            assert_eq!(answer(&rules, &packet, &nobody), Undecidable, "{other:?}");
+        }
+    }
+
     /// Random numbers for the test below (splitmix64), the same at each run.
     struct Dice(u64);
 
@@ -2887,8 +2921,16 @@ mod inbound_tests {
             };
             set.sort_deterministic();
             let mut conn = template.clone();
-            conn.protocol =
-                dice.pick(&[Protocol::Tcp, Protocol::Tcp, Protocol::Udp, Protocol::Icmp]);
+            conn.protocol = dice.pick(&[
+                Protocol::Tcp,
+                Protocol::Tcp,
+                Protocol::Tcp,
+                Protocol::Udp,
+                Protocol::Udp,
+                Protocol::Icmp,
+                Protocol::Other(50),
+                Protocol::Other(132),
+            ]);
             conn.src_ip = dice
                 .pick::<&str>(&[LAN, OUTSIDE, "fe80::1"])
                 .parse::<IpAddr>()
