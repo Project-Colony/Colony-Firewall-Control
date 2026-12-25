@@ -6,6 +6,13 @@ After 0.8.0, release-please writes each section from the conventional
 commits merged since the previous release; 0.8.0 and earlier were written by
 hand in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
+## [0.11.1](https://github.com/Project-Colony/Colony-Firewall-Control/compare/v0.11.0...v0.11.1) (2026-12-25)
+
+
+### Fixes
+
+* ask once about a program whose file has just changed ([#130](https://github.com/Project-Colony/Colony-Firewall-Control/issues/130)) ([ebbd2af](https://github.com/Project-Colony/Colony-Firewall-Control/commit/ebbd2af5e97e1f9efb2249a8d6162563b4a52da5))
+
 ## [0.11.0](https://github.com/Project-Colony/Colony-Firewall-Control/compare/v0.10.2...v0.11.0) (2026-12-24)
 
 
