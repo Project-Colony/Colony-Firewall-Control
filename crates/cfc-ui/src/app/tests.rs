@@ -117,14 +117,35 @@ fn a_save_result_reaches_only_the_editor_that_sent_it() {
 }
 
 #[test]
-fn only_an_allow_for_every_program_waits_on_the_administrator() {
+fn which_saves_wait_on_the_administrator() {
+    let asks = |ed: &RuleEditor| asks_for_admin(&build_rule_from_editor(ed).unwrap(), 1000);
     let mut ed = editor_with_scope();
-    assert!(!asks_for_admin(&build_rule_from_editor(&ed).unwrap()));
+    assert!(!asks(&ed));
     ed.exe.clear();
     ed.dst_port = "443".into();
-    assert!(asks_for_admin(&build_rule_from_editor(&ed).unwrap()));
+    assert!(asks(&ed));
     ed.action = proto::Action::Deny;
-    assert!(!asks_for_admin(&build_rule_from_editor(&ed).unwrap()));
+    assert!(!asks(&ed));
+
+    // Inbound, only a program of the user's own is free.
+    let mut ed = editor_with_scope();
+    ed.carried_scope.direction = proto::Direction::Inbound as i32;
+    ed.carried_scope.has_direction = true;
+    ed.carried_scope.src_net = "any".into();
+    ed.carried_scope.has_uid = true;
+    ed.carried_scope.uid = 1000;
+    assert!(!asks(&ed));
+    ed.carried_scope.uid = 33;
+    assert!(asks(&ed), "another user's program");
+    ed.enabled = false;
+    assert!(!asks(&ed), "it opens nothing");
+    ed.enabled = true;
+    ed.action = proto::Action::Deny;
+    assert!(!asks(&ed));
+    // Outbound, the uid makes no difference.
+    ed.action = proto::Action::Allow;
+    ed.carried_scope.direction = proto::Direction::Outbound as i32;
+    assert!(!asks(&ed));
 }
 
 #[test]

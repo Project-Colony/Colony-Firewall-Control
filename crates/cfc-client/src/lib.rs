@@ -433,6 +433,13 @@ pub fn seal_official_process() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The uid the daemon sees for this process. Not from `/proc/self`, whose
+/// files belong to root once [`seal_official_process`] has run.
+pub fn own_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
 fn close_inherited_fds() -> std::io::Result<()> {
     // SAFETY: close_range(2) only closes descriptors; nothing in this
     // single-threaded prologue owns one above stderr yet.
@@ -764,8 +771,7 @@ mod tests {
         assert!(matches!(err, ClientError::StaleSocket { .. }), "{err:?}");
 
         // Root ignores the mode bits, so EACCES only shows up for other users.
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } != 0 {
+        if own_uid() != 0 {
             use std::os::unix::fs::PermissionsExt as _;
             let locked = dir.join("locked.sock");
             let _listener = std::os::unix::net::UnixListener::bind(&locked).unwrap();

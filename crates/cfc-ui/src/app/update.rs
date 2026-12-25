@@ -579,7 +579,8 @@ impl App {
                     Ok(rule) => {
                         editor.validation = None;
                         // Said only once a request is on its way.
-                        let admin_line = asks_for_admin(&rule).then(|| t("log_waiting_for_admin"));
+                        let admin_line = asks_for_admin(&rule, cfc_client::own_uid())
+                            .then(|| t("log_waiting_for_admin"));
                         let socket = self.socket_path.clone();
                         if let Some(prompt_id) = editor.prompt_id.clone() {
                             let request = prompt_answer(editor, prompt_id.clone(), rule.scope);

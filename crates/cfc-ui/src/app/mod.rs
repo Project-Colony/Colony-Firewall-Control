@@ -1185,7 +1185,7 @@ async fn fetch_rules(path: PathBuf) -> Result<Vec<proto::RuleInfo>, String> {
 /// which the daemon accepts as is. Checking it again refused to toggle a rule
 /// whose target had since become an alias.
 ///
-/// An Allow that names no program waits on an administrator password: the
+/// A rule that [`asks_for_admin`] waits on an administrator password: the
 /// daemon asks polkit first.
 async fn upsert_rule(path: PathBuf, rule: proto::RuleInfo) -> Result<String, String> {
     let line = saved_rule_line(&rule);
@@ -1196,15 +1196,19 @@ async fn upsert_rule(path: PathBuf, rule: proto::RuleInfo) -> Result<String, Str
     Ok(line)
 }
 
-/// An enabled Allow that names no program, which the daemon stores only
-/// after polkit has asked for an administrator.
-fn asks_for_admin(rule: &proto::RuleInfo) -> bool {
+/// An enabled Allow that the daemon stores for `uid` only after polkit has
+/// asked for an administrator: one that names no program, or an inbound one
+/// about a program that is not the user's own. Mirrors the daemon's
+/// `password_for`.
+fn asks_for_admin(rule: &proto::RuleInfo, uid: u32) -> bool {
     rule.enabled
         && rule.action == proto::Action::Allow as i32
-        && rule
-            .scope
-            .as_ref()
-            .is_none_or(|s| s.exe_path.is_empty() && s.exe_sha256.is_empty())
+        && rule.scope.as_ref().is_none_or(|s| {
+            let names_program = !s.exe_path.is_empty() || !s.exe_sha256.is_empty();
+            let inbound = s.has_direction && s.direction == proto::Direction::Inbound as i32;
+            let own = s.has_uid && s.uid == uid;
+            !names_program || (inbound && !own)
+        })
 }
 
 async fn fetch_blocked(path: PathBuf) -> Result<Vec<proto::BlockedProgram>, String> {
