@@ -2333,7 +2333,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        let (fresh, unsettled, later, memoized, touched) = std::thread::scope(|s| {
+        let (fresh, unsettled, later, given_up, memoized, touched) = std::thread::scope(|s| {
             s.spawn(|| {
                 crate::provenance::mark_datapath_thread();
                 let budget = Instant::now() + Duration::from_secs(2);
@@ -2356,11 +2356,11 @@ mod tests {
                 // Nor is a connection given up meanwhile a reason to forget
                 // who opened it.
                 let closed = SocketOwner { fd: -1, ..owner };
-                assert!(!closed.resolve().0.exe_is_known());
-                assert_eq!(closed.resolve_same(&was), later);
+                let given_up = (closed.resolve().0, closed.resolve_same(&was));
                 let memoized = owner.resolve();
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-                (fresh, was, later, memoized, owner.resolve_same(&was))
+                let touched = owner.resolve_same(&was);
+                (fresh, was, later, given_up, memoized, touched)
             })
             .join()
             .unwrap()
@@ -2373,6 +2373,8 @@ mod tests {
             (path.as_path(), &None)
         );
         assert!(unsettled.left <= DIGEST_SETTLE);
+        assert!(!given_up.0.exe_is_known());
+        assert_eq!(given_up.1, later);
         let later = later.expect("the same image");
         assert_eq!(later.sha256, sha256_file(&path, SHA256_MAX_LEN));
         assert!(later.sha256.is_some());
