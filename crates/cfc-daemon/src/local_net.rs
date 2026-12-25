@@ -3,9 +3,9 @@
 //! through a tunnel.
 //!
 //! The packet workers ask [`peer`] for rules about the local network and for
-//! the label on a question. The writer of the kernel rules will ask
-//! [`networks`], and switching inbound filtering on will ask [`tunnels`] and,
-//! for each open session, [`tunnel_of`].
+//! the label on a question. The writer of the inbound kernel rules asks
+//! [`networks`]. What switching inbound filtering on would lose is worked out
+//! from [`tunnels`] and, for each open session, [`tunnel_of`].
 
 use crate::sock_diag::{
     attribute, dump_messages, first_message, listeners, malformed, DiagSocket, LocalSocket,

@@ -72,16 +72,6 @@ pub(super) const CAPS: Caps = Caps {
     packets_per_uid: 32,
 };
 
-/// Added to `[nfqueue] queue_num` for the number of the inbound queue. Large
-/// and odd on purpose: Suricata, nfqws and OpenSnitch use small numbers, and
-/// an upgrade must not take a queue from them.
-const INBOUND_QUEUE_OFFSET: u16 = 3324;
-
-/// The number of the queue for incoming connections.
-pub fn inbound_queue(queue_num: u16) -> u16 {
-    queue_num.wrapping_add(INBOUND_QUEUE_OFFSET)
-}
-
 /// What became of the inbound queue, for the rest of the daemon.
 #[derive(Clone)]
 pub struct InboundSide {

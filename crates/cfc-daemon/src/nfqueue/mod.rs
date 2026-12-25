@@ -79,6 +79,7 @@ use crate::config::NfqConfig;
 use crate::confinement;
 use crate::decision::{Decision, Engine};
 use crate::dns::DnsCache;
+use crate::inbound::inbound_queue;
 use crate::ipc::EventSink;
 use crate::packet;
 use crate::process_resolve;
@@ -104,7 +105,7 @@ use tracing::{debug, error, info, trace, warn};
 
 mod inbound;
 
-pub use inbound::{inbound_queue, InboundSide};
+pub use inbound::InboundSide;
 
 /// Room for the packets the kernel has queued and the worker has not read.
 /// The default holds 221 of them, whatever `queue_max_len` says, and the rest

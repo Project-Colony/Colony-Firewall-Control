@@ -76,27 +76,6 @@ pub(super) fn answer_rule(
     })
 }
 
-/// Stores `rules`, new or not, and deletes those with the ids `gone`: all of
-/// it or nothing. Then the engine has it too. Every rule an answer changes
-/// goes through here.
-///
-/// The caller holds [`Engine::lock_mutations`].
-fn write_rules(
-    engine: &Engine,
-    store: &RuleStore,
-    rules: Vec<Rule>,
-    gone: &[uuid::Uuid],
-) -> Result<(), Status> {
-    store
-        .change_rules(&rules, gone)
-        .map_err(|e| Status::internal(e.to_string()))?;
-    let mut all = engine.snapshot().rules;
-    all.retain(|old| !gone.contains(&old.id) && rules.iter().all(|new| new.id != old.id));
-    all.extend(rules);
-    engine.replace_rules(all);
-    Ok(())
-}
-
 /// Checks `duration_seconds` against `duration` before anything is answered,
 /// so a client can correct the request and send it again.
 fn check_lifetime(duration: i32, duration_seconds: u32) -> Result<(), Status> {
@@ -438,7 +417,11 @@ impl FirewallService {
                 }
                 changed.push(rule.clone());
                 let replaced = incoming::ids(&superseded.replaced);
-                write_rules(engine, store, changed, &replaced)?;
+                let change = Change::Settle {
+                    stored: changed,
+                    deleted: replaced.clone(),
+                };
+                let Changed { note, .. } = change_rules(engine, store, change)?;
                 // Logged with the write: a client that hangs up now drops the
                 // handler, not this blocking task.
                 info!(
@@ -453,7 +436,9 @@ impl FirewallService {
                     disabled = ?incoming::ids(&superseded.disabled),
                     "prompt rule stored"
                 );
-                Ok(superseded.note())
+                let mut parts = superseded.note();
+                parts.extend(Some(note).filter(|note| !note.is_empty()));
+                Ok(parts)
             })
             .await
         };

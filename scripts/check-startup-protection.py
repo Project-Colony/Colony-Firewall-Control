@@ -37,6 +37,32 @@ for line in (ROOT / "packaging/systemd/colony-firewalld.service").read_text().sp
         for path in paths.split():
             assert path.startswith("-"), f"{key} {path} must be optional ('-')"
 
+# An older daemon still runs while an upgrade reloads the inbound file: it
+# reads queue 0 only, and nothing in the file says which ports a rule opens.
+inbound_rules = [line.strip() for line in
+                 (ROOT / "packaging/systemd/nftables-inbound.conf").read_text().splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+assert [line for line in inbound_rules if "queue" in line] == ["queue num 0"], \
+    "The shipped inbound file must queue to 0, without bypass, and nowhere else"
+
+# An upgrade reenables the enabled units, and Also= would then switch inbound
+# filtering on for a machine that never asked for it.
+for path in (ROOT / "packaging/systemd").glob("*.service"):
+    assert "colony-firewall-nft-inbound" not in unit(path.name)["Install"].get("Also", ""), \
+        f"{path.name} must not enable inbound filtering through Also="
+
+# With two of the units, the inbound one brings the daemon and the outbound
+# table back at the next boot.
+for path in (ROOT / "README.md", *(ROOT / "docs").rglob("*.md"), *(ROOT / "packaging").rglob("*.*")):
+    # A shell command may go on after a backslash.
+    text = path.read_text().replace(".service", "").replace("\\\n", " ")
+    for line in text.splitlines():
+        command = " ".join(line.partition("disable --now ")[2].split())
+        if "colony-firewalld" in command:
+            assert command.startswith(
+                "colony-firewall-nft-inbound colony-firewall-nft colony-firewalld"), \
+                f"{path}: the command that lifts filtering must name the three units: {line.strip()}"
+
 # %systemd_preun stops with --no-reload, under the managers' loaded Requires=,
 # which would stop NetworkManager on erase. A reload-first disable must run
 # before it.

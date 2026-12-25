@@ -5,7 +5,7 @@
 # `profile`, everything under [default_policy], [prompts] and [provenance]
 # are re-read on SIGHUP:
 #
-#     sudo systemctl kill -s HUP colony-firewalld
+#     sudo systemctl reload colony-firewalld
 #
 # The change applies without dropping a packet. A file that fails to parse,
 # or is missing when the signal arrives, is rejected with the running policy

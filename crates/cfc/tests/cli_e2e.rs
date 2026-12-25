@@ -268,7 +268,10 @@ impl Firewall for FakeDaemon {
             r.id.to_ascii_lowercase()
         };
         self.calls.lock().unwrap().push(Call::Upsert(id.clone()));
-        Ok(Response::new(pb::UpsertRuleResponse { id }))
+        Ok(Response::new(pb::UpsertRuleResponse {
+            id,
+            ..Default::default()
+        }))
     }
 
     async fn apply_rules(
@@ -302,7 +305,11 @@ impl Firewall for FakeDaemon {
                 removed += 1;
             }
         }
-        Ok(Response::new(pb::ApplyRulesResponse { ids, removed }))
+        Ok(Response::new(pb::ApplyRulesResponse {
+            ids,
+            removed,
+            ..Default::default()
+        }))
     }
 
     async fn delete_rule(
@@ -314,7 +321,10 @@ impl Firewall for FakeDaemon {
             return Err(Status::internal("storage: disk full"));
         }
         self.calls.lock().unwrap().push(Call::Delete(id));
-        Ok(Response::new(pb::DeleteRuleResponse { deleted: true }))
+        Ok(Response::new(pb::DeleteRuleResponse {
+            deleted: true,
+            ..Default::default()
+        }))
     }
 
     /// Sends one event and then closes the stream, which is what a daemon

@@ -7,6 +7,7 @@
 use std::time::Duration;
 use tracing::{error, info};
 
+use crate::rule_change::{self, Change};
 use crate::{config, decision, ebpf, nfqueue, provenance, sd_notify, stats, storage};
 
 /// How stale the NFQUEUE worker's activity stamp may get before the
@@ -54,6 +55,7 @@ pub fn spawn_hit_flush(
 /// once. The deadline is wall-clock and the sleep is monotonic, so a
 /// suspend can only make the wake late; the flush tick bounds how late.
 async fn rule_maintenance(engine: decision::Engine, store: storage::RuleStore) {
+    let mut changes = engine.changes();
     let mut tick = tokio::time::interval(HIT_FLUSH_INTERVAL);
     tick.tick().await; // skip immediate fire
     loop {
@@ -64,7 +66,7 @@ async fn rule_maintenance(engine: decision::Engine, store: storage::RuleStore) {
         let flush_hits = tokio::select! {
             _ = tick.tick() => true,
             _ = tokio::time::sleep(until_expiry.unwrap_or(Duration::MAX)), if until_expiry.is_some() => false,
-            () = engine.rules_changed() => continue,
+            _ = changes.changed() => continue,
         };
         let (engine, store) = (engine.clone(), store.clone());
         // On the blocking pool: sqlite commits with synchronous=FULL, and
@@ -108,12 +110,10 @@ fn maintain_rules(engine: &decision::Engine, store: &storage::RuleStore, flush_h
     {
         return;
     }
-    // Something's deadline has passed. Rebuild the kernel's rule table before
-    // dropping the rows: expiry is not a rule edit, so nothing else would
-    // tell it.
-    engine.notify_rules_expired();
-    match store.purge_expired(now_ms) {
-        Ok(n) if n > 0 => tracing::debug!(removed = n, "purged expired rules"),
+    match rule_change::apply(engine, store, Change::Expire) {
+        Ok(done) if done.removed > 0 => {
+            tracing::debug!(removed = done.removed, "purged expired rules");
+        }
         Ok(_) => {}
         Err(e) => tracing::warn!("expired-rule purge failed: {e}"),
     }

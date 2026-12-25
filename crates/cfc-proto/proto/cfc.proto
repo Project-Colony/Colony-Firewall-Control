@@ -380,6 +380,9 @@ message UpsertRuleResponse {
   // Field 2 was `error`, always empty: a failed upsert is an RPC error.
   reserved 2;
   reserved "error";
+  // Something true about the change that the user should know, such as a disk
+  // too full to keep SSH open if the daemon cannot start. Usually empty.
+  string note = 3;
 }
 
 message ApplyRulesRequest {
@@ -389,6 +392,8 @@ message ApplyRulesRequest {
 message ApplyRulesResponse {
   repeated string ids = 1;
   uint32 removed = 2;
+  // As UpsertRuleResponse.note.
+  string note = 3;
 }
 
 message DeleteRuleRequest {
@@ -396,6 +401,8 @@ message DeleteRuleRequest {
 }
 message DeleteRuleResponse {
   bool deleted = 1;
+  // As UpsertRuleResponse.note.
+  string note = 2;
 }
 
 message StatusRequest {}

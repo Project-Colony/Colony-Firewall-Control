@@ -25,8 +25,8 @@ Everything a package ships, at a glance:
 Key design points:
 
 - **`colony-firewall-nft.service`** makes enforcement persistent
-  (`nft -f` the snippet on start, `nft delete table inet colony_firewall`
-  on explicit nft-unit stop). The table survives daemon restarts and stops,
+  (`nft -f` the snippet on start, delete `table inet colony_firewall` on
+  explicit nft-unit stop). The table survives daemon restarts and stops,
   so new non-loopback flows fail closed while its queue listener is absent. Upgrades reload
   active nft units atomically and leave inactive inbound filtering opt-in.
   The daemon requires this unit before initialization. Enabling either nft
@@ -300,7 +300,7 @@ unmatched DHCP, DNS and NTP flows are denied.
 Order matters because the nftables snippet is fail-closed:
 
 1. `systemctl disable --now colony-firewall-nft-inbound colony-firewall-nft colony-firewalld`
-   (stopping the nft unit runs `nft delete table inet colony_firewall`).
+   (stopping the nft unit deletes `table inet colony_firewall`).
 2. Delete `table inet colony_firewall` and `table inet colony_firewall_inbound`
    if still present, in case either was loaded manually.
 3. Remove `/sys/fs/bpf/colony-firewall` so pinned kernel denials cannot outlive

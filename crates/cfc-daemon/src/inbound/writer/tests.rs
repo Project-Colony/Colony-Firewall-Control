@@ -1,0 +1,881 @@
+//! The writer against a stand-in for nft that keeps a table, answers in the
+//! JSON of nft and can be told to refuse, hang or die.
+
+use super::*;
+use crate::config::DefaultPolicy;
+use crate::inbound::table::tests as listing;
+use crate::inbound::testing::{allow_port, deny, socket};
+use crate::inbound::Transport::{Tcp, Udp};
+use crate::rule_change::{apply, Change, Changed};
+use crate::storage::RuleStore;
+use cfc_core::{Protocol, RuleSet};
+use ipnet::IpNet;
+use serde_json::{json, Value};
+use std::process::ExitStatus;
+
+const Q: u16 = 0;
+const N: u16 = 3324;
+
+/// A look that never comes by itself after the one at the start.
+const NEVER: Duration = Duration::from_secs(3600);
+
+#[derive(Debug, Clone, PartialEq)]
+enum Loaded {
+    Missing,
+    /// A local copy of the shipped file, without the chain `judge`.
+    Copy,
+    Shipped(u16),
+    Long(u16, String),
+    Short(u16, String),
+}
+
+/// One text that nft was given, with what was true at that moment.
+#[derive(Debug, Clone)]
+struct Seen {
+    at: std::time::Instant,
+    text: String,
+    /// The file for the next boot.
+    file: Option<String>,
+    /// The names of the stored rules.
+    stored: Vec<String>,
+}
+
+#[derive(Debug)]
+struct Fake {
+    loaded: Loaded,
+    refuse_long: bool,
+    refuse_all: bool,
+    hang: bool,
+    /// How many of the next commands die of a signal.
+    signals: u32,
+    open_excess: u64,
+    /// Whether nft can list anything.
+    deaf: bool,
+    /// Listed in place of `loaded`, until the next write.
+    listed: Option<String>,
+    writes: Vec<Seen>,
+}
+
+fn refused(line: &str) -> Failed {
+    Failed::Nft {
+        status: ExitStatus::from_raw(1 << 8),
+        stderr: format!("/dev/stdin:1:1-2: Error: {line}\nflush chain\n^^\n"),
+    }
+}
+
+/// The elements of one set in a text, as nft lists them.
+fn elements(text: &str, set: &str) -> Value {
+    let start = format!("add element inet {TABLE} {set} {{ ");
+    let line = text.lines().find_map(|line| line.strip_prefix(&start));
+    let list = line.map_or(Vec::new(), |line| {
+        let list = line.strip_suffix(" }").unwrap();
+        list.split(", ").collect()
+    });
+    let element = |element: &str| {
+        let parts: Vec<&str> = element.split(" . ").collect();
+        let mut key = vec![json!(parts[0]), json!(parts[1].parse::<u16>().unwrap())];
+        if let Some(net) = parts.get(2) {
+            let net: IpNet = net.parse().unwrap();
+            key.push(if net.prefix_len() == net.max_prefix_len() {
+                json!(net.addr())
+            } else {
+                json!({"prefix": {"addr": net.network(), "len": net.prefix_len()}})
+            });
+        }
+        json!({ "concat": key })
+    };
+    list.into_iter().map(element).collect()
+}
+
+impl Fake {
+    fn run(&mut self, args: &[&str], input: &str, seen: Seen) -> Result<String, Failed> {
+        let is_write = args == ["-f", "-"];
+        if is_write {
+            self.writes.push(seen);
+        }
+        if self.signals > 0 {
+            self.signals -= 1;
+            return Err(Failed::Nft {
+                status: ExitStatus::from_raw(15),
+                stderr: String::new(),
+            });
+        }
+        if self.hang {
+            return Err(Failed::Run(anyhow::anyhow!("nft did not finish")));
+        }
+        let missing = matches!(self.loaded, Loaded::Missing);
+        if is_write {
+            let long = input.contains("chain excess {");
+            if missing || self.loaded == Loaded::Copy {
+                return Err(refused("Could not process rule: No such file or directory"));
+            }
+            if self.refuse_all || long && self.refuse_long {
+                // What a missing module looks like.
+                return Err(refused("Could not process rule: No such file or directory"));
+            }
+            self.listed = None;
+            let last = input.rsplit_once("queue num ").unwrap().1;
+            let queue = last.split_whitespace().next().unwrap().parse().unwrap();
+            self.loaded = if long {
+                Loaded::Long(queue, input.into())
+            } else {
+                Loaded::Short(queue, input.into())
+            };
+            return Ok(String::new());
+        }
+        if self.deaf {
+            return Err(refused("Operation not permitted"));
+        }
+        match args {
+            ["-j", "-t", "list", "table", "inet", TABLE] if self.listed.is_some() => {
+                Ok(self.listed.clone().unwrap())
+            }
+            ["-j", "-t", "list", "table", "inet", TABLE] => match &self.loaded {
+                Loaded::Missing => Err(refused("No such file or directory")),
+                Loaded::Copy => Ok(listing::shipped(Q).replace("judge", "mine")),
+                Loaded::Shipped(queue) => Ok(listing::shipped(*queue)),
+                Loaded::Long(queue, _) => Ok(listing::full(*queue, self.open_excess)),
+                Loaded::Short(queue, _) => Ok(listing::short(*queue)),
+            },
+            ["-j", "-t", "list", "tables"] => Ok(listing::tables(if missing {
+                &["colony_firewall"]
+            } else {
+                &["colony_firewall", TABLE]
+            })),
+            ["-j", "list", "set", "inet", TABLE, set] => match &self.loaded {
+                Loaded::Long(_, text) | Loaded::Short(_, text) => {
+                    Ok(listing::set_listing(set, elements(text, set)))
+                }
+                _ => Err(refused("No such file or directory")),
+            },
+            other => panic!("nft was asked something new: {other:?}"),
+        }
+    }
+}
+
+struct Bench {
+    folder: tempfile::TempDir,
+    engine: Engine,
+    store: RuleStore,
+    fake: Arc<Mutex<Fake>>,
+    host: Arc<Mutex<Host>>,
+    policy: crate::decision::SharedPolicy,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Bench {
+    /// A daemon with these rules over this table.
+    fn new(rules: &[Rule], loaded: Loaded, look_every: Duration) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let store = RuleStore::open(&folder.path().join("rules.db")).unwrap();
+        store.apply_rules(rules, false).unwrap();
+        let policy = Arc::new(parking_lot::RwLock::new(DefaultPolicy::default()));
+        let rules = RuleSet {
+            rules: rules.to_vec(),
+        };
+        let engine = Engine::new(rules, policy.clone());
+        let fake = Arc::new(Mutex::new(Fake {
+            loaded,
+            refuse_long: false,
+            refuse_all: false,
+            hang: false,
+            signals: 0,
+            open_excess: 0,
+            deaf: false,
+            listed: None,
+            writes: Vec::new(),
+        }));
+        let host = Arc::new(Mutex::new(Host {
+            networks: vec!["192.168.1.0/24".parse().unwrap()],
+            sockets: Some(vec![socket(Tcp, 22, 0)]),
+            unprivileged_from: 1024,
+            ephemeral: (32768, 60999),
+        }));
+        let file = folder.path().join("inbound-open.nft");
+        let nft = {
+            let (fake, store, file) = (fake.clone(), store.clone(), file.clone());
+            move |args: &[&str], input: &str| {
+                let stored = store.snapshot().unwrap().rules.into_iter();
+                let mut stored: Vec<String> = stored.map(|r| r.name).collect();
+                stored.sort();
+                let seen = Seen {
+                    at: std::time::Instant::now(),
+                    text: input.into(),
+                    file: std::fs::read_to_string(&file).ok(),
+                    stored,
+                };
+                fake.lock().run(args, input, seen)
+            }
+        };
+        let tools = Tools {
+            nft: Box::new(nft),
+            host: Box::new({
+                let host = host.clone();
+                move || host.lock().clone()
+            }),
+            file,
+            look_every,
+        };
+        let task = spawn_with(&engine, Q, tools);
+        Self {
+            folder,
+            engine,
+            store,
+            fake,
+            host,
+            policy,
+            task,
+        }
+    }
+
+    /// The same, with the inbound queue bound and the first text written.
+    async fn wired(rules: &[Rule]) -> Self {
+        let bench = Self::new(rules, Loaded::Shipped(Q), NEVER);
+        bench.writer().queue_bound();
+        assert_eq!(bench.write().await.kernel, KernelWrite::Full);
+        // The look at the start may still be running.
+        bench.quiet().await;
+        bench
+    }
+
+    fn writer(&self) -> &Writer {
+        self.engine.inbound_writer().unwrap()
+    }
+
+    async fn write(&self) -> Written {
+        self.writer().write().await.expect("the task is gone")
+    }
+
+    /// As an RPC does it.
+    async fn change(&self, change: Change) -> anyhow::Result<Changed> {
+        let (engine, store) = (self.engine.clone(), self.store.clone());
+        tokio::task::spawn_blocking(move || {
+            let _mutation = engine.lock_mutations();
+            apply(&engine, &store, change)
+        })
+        .await
+        .unwrap()
+    }
+
+    fn file(&self) -> PathBuf {
+        self.folder.path().join("inbound-open.nft")
+    }
+
+    fn file_text(&self) -> String {
+        std::fs::read_to_string(self.file()).unwrap_or_default()
+    }
+
+    fn writes(&self) -> Vec<Seen> {
+        self.fake.lock().writes.clone()
+    }
+
+    fn stored(&self) -> Vec<String> {
+        let rules = self.store.snapshot().unwrap().rules;
+        let mut names: Vec<String> = rules.into_iter().map(|r| r.name).collect();
+        names.sort();
+        names
+    }
+
+    async fn wait_for(&self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        for _ in 0..1000 {
+            if done(self) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}: {:#?}", self.fake.lock());
+    }
+
+    /// Waits until nothing has been written for half a second.
+    async fn quiet(&self) -> Vec<Seen> {
+        loop {
+            let before = self.writes().len();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if self.writes().len() == before {
+                return self.writes();
+            }
+        }
+    }
+}
+
+/// Whether a text, or the file, opens this port to everyone.
+fn opens(text: &str, port: u16) -> bool {
+    let listed = elements(text, "open");
+    let wanted = json!({"concat": ["tcp", port]});
+    listed.as_array().unwrap().contains(&wanted)
+}
+
+fn ssh() -> Rule {
+    allow_port(Tcp, 22, None)
+}
+
+fn web() -> Rule {
+    allow_port(Tcp, 8080, None)
+}
+
+/// "Block" for a program of a user.
+fn block() -> Rule {
+    let mut rule = deny();
+    rule.scope.exe_path = Some("/home/u/game".into());
+    rule.scope.uid = Some(1000);
+    rule
+}
+
+/// Until the packet side says where inbound connections can go, the daemon
+/// leaves the kernel as 0.11 did. The file is written all the same: it is for
+/// the next boot.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_reaches_the_kernel_before_a_queue_is_announced() {
+    let bench = Bench::new(
+        &[ssh(), web()],
+        Loaded::Shipped(Q),
+        Duration::from_millis(50),
+    );
+    assert_eq!(bench.write().await.kernel, KernelWrite::Idle);
+    bench.writer().arrived_on_first_queue();
+    bench.writer().rewrite();
+    let id = bench.engine.snapshot().rules[1].id;
+    let done = bench.change(Change::Delete(id)).await.unwrap();
+    assert_eq!((done.removed, done.note.as_str()), (1, ""));
+    bench.writer().stop().await;
+    assert!(bench.writes().is_empty());
+    assert_eq!(bench.fake.lock().loaded, Loaded::Shipped(Q));
+    assert!(opens(&bench.file_text(), 22) && !opens(&bench.file_text(), 8080));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bound_queue_gets_the_long_text_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bench = Bench::new(&[ssh()], Loaded::Shipped(Q), Duration::from_millis(50));
+    bench.writer().queue_bound();
+    bench
+        .wait_for(
+            "the long text",
+            |b| matches!(&b.fake.lock().loaded, Loaded::Long(N, text) if opens(text, 22)),
+        )
+        .await;
+    // Ten looks later: what nft lists equals what was written.
+    assert_eq!(bench.quiet().await.len(), 1);
+    let report = bench.writer().look().await.unwrap();
+    assert_eq!(report.state, State::On);
+    assert_eq!(report.judge, [Some(N)].into());
+    assert!(report.kernel_filter);
+    assert!(report.sets.open.contains(&(Tcp, 22)));
+    // The file is for a start without a daemon, so it names the first queue.
+    let file = bench.file_text();
+    assert!(file.contains("queue num 0\n") && !file.contains("3324"));
+    let mode = std::fs::metadata(bench.file()).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_repairs_the_table_and_the_file() {
+    let bench = Bench::new(&[ssh()], Loaded::Shipped(Q), Duration::from_millis(100));
+    bench.writer().queue_bound();
+    let wired =
+        |b: &Bench| matches!(&b.fake.lock().loaded, Loaded::Long(N, text) if opens(text, 22));
+    bench.wait_for("the first text", wired).await;
+    // Somebody reloaded the unit, or changed a set by hand.
+    bench.fake.lock().loaded = Loaded::Shipped(Q);
+    bench.wait_for("after a reload", wired).await;
+    bench.fake.lock().loaded = Loaded::Long(N, String::new());
+    bench.wait_for("after a change of a set", wired).await;
+    bench.fake.lock().loaded = Loaded::Long(7, String::new());
+    bench.wait_for("after another queue", wired).await;
+    std::fs::remove_file(bench.file()).unwrap();
+    bench
+        .wait_for("the file", |b| opens(&b.file_text(), 22))
+        .await;
+}
+
+/// A reload of the unit empties the chains and keeps the sets, and an
+/// administrator can change one rule alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_checks_each_chain_that_queues() {
+    let bench = Bench::wired(&[ssh()]).await;
+    let queues_to_0 = |chain: &str| {
+        let mut table: Value = serde_json::from_str(&listing::full(N, 0)).unwrap();
+        for object in table["nftables"].as_array_mut().unwrap() {
+            if object["rule"]["chain"] != chain {
+                continue;
+            }
+            for statement in object["rule"]["expr"].as_array_mut().unwrap() {
+                if statement["queue"].is_object() {
+                    statement["queue"]["num"] = json!(0);
+                }
+            }
+        }
+        table.to_string()
+    };
+    for chain in ["judge", "ask"] {
+        let before = bench.writes().len();
+        bench.fake.lock().listed = Some(queues_to_0(chain));
+        bench.writer().look().await.unwrap();
+        assert_eq!(bench.quiet().await.len(), before + 1, "{chain}");
+        bench.writer().look().await.unwrap();
+        assert_eq!(bench.quiet().await.len(), before + 1, "{chain}");
+    }
+    // The short text over the long one: `ask` is still there, and nothing
+    // leads to it.
+    bench.fake.lock().refuse_long = true;
+    assert!(matches!(bench.write().await.kernel, KernelWrite::Short(_)));
+    {
+        let mut fake = bench.fake.lock();
+        (fake.refuse_long, fake.listed) = (false, Some(listing::full(N, 0)));
+    }
+    bench.writer().look().await.unwrap();
+    bench.quiet().await;
+    assert!(matches!(bench.fake.lock().loaded, Loaded::Long(N, _)));
+}
+
+/// The networks of this computer, and who listens on it, change without any
+/// rule doing so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_follows_the_network() {
+    let ssh = allow_port(Tcp, 22, Some("local"));
+    let bench = Bench::new(&[ssh], Loaded::Shipped(Q), Duration::from_millis(100));
+    bench.writer().queue_bound();
+    bench
+        .wait_for("the first network", |b| {
+            b.file_text().contains("tcp . 22 . 192.168.1.0/24")
+        })
+        .await;
+    bench.host.lock().networks = vec!["10.7.0.0/16".parse().unwrap()];
+    bench
+        .wait_for("the next one", |b| {
+            matches!(&b.fake.lock().loaded, Loaded::Long(N, text)
+                if text.contains("tcp . 22 . 10.7.0.0/16") && !text.contains("192.168.1.0"))
+        })
+        .await;
+}
+
+/// A reload of the unit puts the shipped file back, and everything arrives on
+/// the first queue. One write puts it right; a table that cannot be written
+/// gets no more than one try every five seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_packet_on_the_first_queue_asks_for_one_write() {
+    let bench = Bench::wired(&[ssh()]).await;
+    let before = bench.quiet().await.len();
+    bench.fake.lock().loaded = Loaded::Shipped(Q);
+    for _ in 0..50 {
+        bench.writer().arrived_on_first_queue();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(bench.quiet().await.len(), before + 1);
+    assert!(matches!(bench.fake.lock().loaded, Loaded::Long(N, _)));
+}
+
+/// Without the inbound queue they belong on the first one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_that_could_not_be_bound_sends_everything_to_the_first() {
+    let left_by_an_earlier_run = Loaded::Long(N, String::new());
+    let bench = Bench::new(&[ssh()], left_by_an_earlier_run, Duration::from_millis(50));
+    bench.writer().queue_failed();
+    bench
+        .wait_for(
+            "the short text",
+            |b| matches!(&b.fake.lock().loaded, Loaded::Short(Q, text) if opens(text, 22)),
+        )
+        .await;
+    bench.writer().arrived_on_first_queue();
+    assert_eq!(bench.quiet().await.len(), 1);
+    let report = bench.writer().look().await.unwrap();
+    assert_eq!(report.state, State::On);
+    assert!(!report.kernel_filter);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kernel_without_the_modules_gets_the_short_text() {
+    let bench = Bench::new(&[ssh()], Loaded::Shipped(Q), Duration::from_millis(100));
+    bench.fake.lock().refuse_long = true;
+    bench.writer().queue_bound();
+    let written = bench.write().await;
+    assert!(matches!(&written.kernel, KernelWrite::Short(why) if why.contains("Error:")));
+    assert!(matches!(&bench.fake.lock().loaded, Loaded::Short(N, text) if opens(text, 22)));
+    assert!(!bench.writer().look().await.unwrap().kernel_filter);
+    // The long one is tried again, for a kernel whose lock was held.
+    bench.fake.lock().refuse_long = false;
+    bench
+        .wait_for("the long text", |b| {
+            matches!(b.fake.lock().loaded, Loaded::Long(N, _))
+        })
+        .await;
+    assert!(bench.writer().look().await.unwrap().kernel_filter);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kernel_that_refuses_both_texts_keeps_its_table() {
+    let bench = Bench::new(&[ssh()], Loaded::Shipped(Q), NEVER);
+    bench.fake.lock().refuse_all = true;
+    bench.writer().queue_bound();
+    let written = bench.write().await;
+    assert!(matches!(written.kernel, KernelWrite::Refused(_)));
+    assert_eq!(bench.fake.lock().loaded, Loaded::Shipped(Q));
+}
+
+/// `systemctl kill` and a stop signal the children of the daemon as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_died_of_a_signal_is_run_once_more() {
+    let bench = Bench::wired(&[ssh()]).await;
+    bench.fake.lock().signals = 1;
+    let before = bench.writes().len();
+    assert_eq!(bench.write().await.kernel, KernelWrite::Full);
+    assert_eq!(bench.writes().len(), before + 2);
+    // Four deaths: twice for each text.
+    bench.fake.lock().signals = 4;
+    let before = bench.writes().len();
+    assert!(matches!(
+        bench.write().await.kernel,
+        KernelWrite::Refused(_)
+    ));
+    assert_eq!(bench.writes().len(), before + 4);
+}
+
+/// The file, the kernel, the store, the kernel again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_closes_a_port_reaches_the_kernel_before_the_store() {
+    let web = web();
+    let bench = Bench::wired(&[ssh(), web.clone()]).await;
+    let before = bench.quiet().await.len();
+    let done = bench.change(Change::Delete(web.id)).await.unwrap();
+    assert_eq!((done.removed, done.note.as_str()), (1, ""));
+    assert_eq!(bench.engine.rule_count(), 1);
+    let writes = bench.quiet().await.split_off(before);
+    assert_eq!(writes.len(), 2, "{writes:#?}");
+    for write in &writes {
+        assert!(opens(&write.text, 22) && !opens(&write.text, 8080));
+        assert!(!opens(write.file.as_ref().unwrap(), 8080), "the file first");
+    }
+    assert_eq!(writes[0].stored.len(), 2, "the kernel before the store");
+    assert_eq!(writes[1].stored.len(), 1, "and again after it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_that_shuts_a_network_out_closes_too() {
+    let bench = Bench::wired(&[ssh()]).await;
+    let before = bench.quiet().await.len();
+    let mut ban = deny();
+    ban.scope.src_net = Some("203.0.113.0/24".parse().unwrap());
+    ban.scope.dst_port = Some(22);
+    bench.change(Change::Upsert(vec![ban])).await.unwrap();
+    let writes = bench.quiet().await.split_off(before);
+    assert_eq!(writes.len(), 2, "{writes:#?}");
+    assert_eq!(writes[0].stored, ["open 22"]);
+    assert!(writes[0]
+        .text
+        .contains("shut4 { tcp . 22 . 203.0.113.0/24 }"));
+}
+
+/// An Allow opens nothing that was not wanted, so it is stored first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_opens_a_port_is_stored_first() {
+    let bench = Bench::wired(&[ssh()]).await;
+    let before = bench.quiet().await.len();
+    bench.change(Change::Upsert(vec![web()])).await.unwrap();
+    let writes = bench.quiet().await.split_off(before);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    assert_eq!(writes[0].stored.len(), 2);
+    assert!(opens(&writes[0].text, 8080));
+}
+
+/// The sets stay as they are, and the text is written all the same: emptying
+/// `seen` is what ends a UDP stream that the program receives already.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_change_of_an_inbound_rule_is_written() {
+    let bench = Bench::wired(&[ssh()]).await;
+    let before = bench.quiet().await.len();
+    let mut rule = block();
+    bench
+        .change(Change::Upsert(vec![rule.clone()]))
+        .await
+        .unwrap();
+    assert_eq!(bench.quiet().await.len(), before + 1);
+    rule.enabled = false;
+    bench
+        .change(Change::Upsert(vec![rule.clone()]))
+        .await
+        .unwrap();
+    assert_eq!(bench.quiet().await.len(), before + 2);
+    // Also when somebody changes the engine without going through `apply`.
+    bench.engine.remove_rule(rule.id);
+    assert_eq!(bench.quiet().await.len(), before + 3);
+
+    let mut outbound = deny();
+    outbound.scope.direction = None;
+    outbound.scope.dst_port = Some(22);
+    bench
+        .change(Change::Upsert(vec![outbound.clone()]))
+        .await
+        .unwrap();
+    // A hit on an inbound rule is no change of it.
+    bench.engine.count_hit(bench.engine.snapshot().rules[0].id);
+    bench.change(Change::Delete(outbound.id)).await.unwrap();
+    assert_eq!(bench.quiet().await.len(), before + 3, "outbound rules");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_whose_time_is_over_is_written_out() {
+    let mut timed = web();
+    timed.duration = cfc_core::Duration::Seconds(1);
+    timed.created_at = chrono::Utc::now() - chrono::Duration::seconds(5);
+    let bench = Bench::wired(&[ssh(), timed]).await;
+    let before = bench.quiet().await.len();
+    let done = bench.change(Change::Expire).await.unwrap();
+    assert_eq!(done.removed, 1);
+    assert_eq!(bench.stored(), ["open 22"]);
+    assert_eq!(bench.quiet().await.len(), before + 1);
+}
+
+/// Import with "replace": what it drops closes, what it brings opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_closes_what_it_leaves_out() {
+    let bench = Bench::wired(&[ssh(), web()]).await;
+    let before = bench.quiet().await.len();
+    let dns = allow_port(Udp, 53, None);
+    let change = Change::Replace(vec![ssh(), dns]);
+    assert_eq!(bench.change(change).await.unwrap().removed, 2);
+    let writes = bench.quiet().await.split_off(before);
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].stored, ["open 22", "open 8080"]);
+    assert!(!opens(&writes[0].text, 8080));
+    assert_eq!(bench.stored(), ["open 22", "open 53"]);
+}
+
+/// The user must not read that a port is closed while the kernel keeps it
+/// open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_the_kernel_refuses_is_refused() {
+    let web = web();
+    let bench = Bench::wired(&[ssh(), web.clone()]).await;
+    for failure in ["refused", "hung"] {
+        {
+            let mut fake = bench.fake.lock();
+            fake.refuse_all = failure == "refused";
+            fake.hang = failure == "hung";
+        }
+        let error = bench.change(Change::Delete(web.id)).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.starts_with("nothing was changed: "), "{error}");
+        assert_eq!(bench.stored().len(), 2, "{failure}");
+        assert_eq!(bench.engine.rule_count(), 2, "{failure}");
+        // The file goes back to the rules that stand.
+        bench
+            .wait_for("the file", |b| opens(&b.file_text(), 8080))
+            .await;
+    }
+    // A change that opens a port is not held up by the kernel.
+    bench
+        .change(Change::Upsert(vec![allow_port(Tcp, 443, None)]))
+        .await
+        .unwrap();
+    assert_eq!(bench.stored().len(), 3);
+}
+
+/// The store refuses a hostname rule. The kernel has closed the port by then
+/// and must open it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_the_store_refuses_is_undone_in_the_kernel() {
+    let bench = Bench::wired(&[ssh()]).await;
+    let before = bench.quiet().await.len();
+    let mut named = deny();
+    named.scope.dst_host = Some("example.org".into());
+    named.scope.dst_port = Some(22);
+    named.scope.protocol = Some(Protocol::Tcp);
+    let error = bench.change(Change::Upsert(vec![named])).await.unwrap_err();
+    assert!(format!("{error:#}").starts_with("storage: "), "{error:#}");
+    let writes = bench.quiet().await.split_off(before);
+    assert_eq!(writes.len(), 2);
+    assert!(!opens(&writes[0].text, 22) && opens(&writes[1].text, 22));
+    assert!(opens(&bench.file_text(), 22));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_chain_to_write_to_a_removal_goes_on() {
+    for loaded in [Loaded::Missing, Loaded::Copy] {
+        let web = web();
+        let bench = Bench::new(&[ssh(), web.clone()], loaded.clone(), NEVER);
+        bench.writer().queue_bound();
+        assert_eq!(bench.write().await.kernel, KernelWrite::NoChain);
+        bench.change(Change::Delete(web.id)).await.unwrap();
+        assert_eq!(bench.stored(), ["open 22"]);
+        assert_eq!(bench.fake.lock().loaded, loaded);
+        assert!(!opens(&bench.file_text(), 8080));
+        let report = bench.writer().look().await.unwrap();
+        let missing = loaded == Loaded::Missing;
+        assert_eq!(report.state == State::Off, missing, "{report:?}");
+        // Nobody can tell whether there is a chain, so there may be one.
+        bench.fake.lock().deaf = true;
+        let ssh = bench.engine.snapshot().rules[0].id;
+        assert!(bench.change(Change::Delete(ssh)).await.is_err());
+        let report = bench.writer().look().await.unwrap();
+        assert!(matches!(report.state, State::Unknown(_)), "{report:?}");
+    }
+}
+
+/// Makes every new file impossible while the old one can be deleted: what a
+/// full disk does.
+fn fill_the_disk(bench: &Bench) {
+    let in_the_way = bench.folder.path().join("inbound-open.nft.tmp");
+    std::fs::create_dir(&in_the_way).unwrap();
+    std::fs::write(in_the_way.join("full"), "").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_full_disk_the_old_file_goes_and_the_user_is_told() {
+    let web = web();
+    let bench = Bench::wired(&[ssh(), web.clone()]).await;
+    bench.quiet().await;
+    fill_the_disk(&bench);
+    // One that opens a port leaves the old file: SSH keeps its protection.
+    let done = bench.change(Change::Upsert(vec![allow_port(Tcp, 443, None)]));
+    assert_eq!(done.await.unwrap().note, "");
+    bench.quiet().await;
+    assert!(opens(&bench.file_text(), 22) && !opens(&bench.file_text(), 443));
+
+    let done = bench.change(Change::Delete(web.id)).await.unwrap();
+    assert_eq!(done.removed, 1);
+    assert!(done.note.contains("SSH included, stays closed"), "{done:?}");
+    assert!(!bench.file().exists(), "it would open the port again");
+    // Room again: any later write brings it back.
+    std::fs::remove_dir_all(bench.folder.path().join("inbound-open.nft.tmp")).unwrap();
+    assert_eq!(bench.write().await.file, FileWrite::Written);
+    assert!(opens(&bench.file_text(), 22) && !opens(&bench.file_text(), 8080));
+}
+
+/// The first removal has deleted the file, and nothing is known about it any
+/// more. The next one says the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_removal_on_a_full_disk_tells_the_user() {
+    let (web, dns) = (web(), allow_port(Udp, 53, None));
+    let bench = Bench::new(&[ssh(), web.clone(), dns.clone()], Loaded::Missing, NEVER);
+    bench.quiet().await;
+    fill_the_disk(&bench);
+    for rule in [web, dns] {
+        let done = bench.change(Change::Delete(rule.id)).await.unwrap();
+        assert!(done.note.contains("SSH included"), "{done:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_deleted_refuses_the_removal() {
+    let web = web();
+    let bench = Bench::wired(&[ssh(), web.clone()]).await;
+    bench.quiet().await;
+    // A folder in its place can be neither replaced nor deleted as a file.
+    std::fs::remove_file(bench.file()).unwrap();
+    std::fs::create_dir(bench.file()).unwrap();
+    let error = bench.change(Change::Delete(web.id)).await.unwrap_err();
+    assert!(format!("{error:#}").contains("neither replaced nor"));
+    assert_eq!(bench.stored(), ["open 22", "open 8080"]);
+    bench
+        .wait_for(
+            "the kernel goes back too",
+            |b| matches!(&b.fake.lock().loaded, Loaded::Long(N, text) if opens(text, 8080)),
+        )
+        .await;
+}
+
+/// Loading the shipped file while the daemon runs: what it says must be
+/// readable, whatever arrives meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_leaves_the_shipped_file_to_be_read_back() {
+    let bench = Bench::wired(&[ssh()]).await;
+    let before = bench.writes().len();
+    let paused = bench.writer().pause().await.unwrap();
+    assert!(!bench.file().exists());
+    // The unit, with a file for another daemon.
+    bench.fake.lock().loaded = Loaded::Shipped(9);
+    bench.writer().arrived_on_first_queue();
+    bench.writer().rewrite();
+    let report = bench.writer().look().await.unwrap();
+    assert_eq!(bench.quiet().await.len(), before);
+    assert_eq!(report.judge, [Some(9)].into());
+    assert_eq!(report.state, State::DropsAll);
+    assert_eq!(paused.write().await.unwrap().kernel, KernelWrite::Full);
+    assert!(opens(&bench.file_text(), 22));
+
+    // Given up in the middle.
+    drop(bench.writer().pause().await.unwrap());
+    bench
+        .wait_for("the file", |b| opens(&b.file_text(), 22))
+        .await;
+    // Nothing to read back while the file stays.
+    bench.quiet().await;
+    std::fs::remove_file(bench.file()).unwrap();
+    std::fs::create_dir(bench.file()).unwrap();
+    assert!(bench.writer().pause().await.is_err());
+    assert_eq!(bench.write().await.kernel, KernelWrite::Full);
+}
+
+/// Each write gives the flood limits a fresh burst.
+#[tokio::test(flavor = "multi_thread")]
+async fn there_are_four_writes_a_second_at_most() {
+    let bench = Bench::wired(&[ssh()]).await;
+    for port in 1000..1030 {
+        bench
+            .change(Change::Upsert(vec![allow_port(Tcp, port, None)]))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let writes = bench.quiet().await;
+    assert!(opens(&writes.last().unwrap().text, 1029));
+    assert!(writes.len() < 20, "{} writes", writes.len());
+    for five in writes.windows(5) {
+        let spread = five[4].at - five[0].at;
+        assert!(spread > Duration::from_millis(900), "{spread:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_stop_leaves_the_first_queue_to_an_older_daemon() {
+    let mut bench = Bench::wired(&[ssh()]).await;
+    bench.fake.lock().signals = 1;
+    bench.writer().stop().await;
+    assert!(matches!(&bench.fake.lock().loaded, Loaded::Short(Q, text) if opens(text, 22)));
+    (&mut bench.task).await.unwrap();
+    // Nothing answers any more, and nobody waits for it.
+    assert!(bench.writer().look().await.is_none());
+    assert!(bench.writer().write().await.is_none());
+    let ssh = bench.engine.snapshot().rules[0].id;
+    let error = bench.change(Change::Delete(ssh)).await.unwrap_err();
+    assert!(format!("{error:#}").contains("is gone"), "{error:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_reload_changes_the_answer_of_closed_ports() {
+    let bench = Bench::wired(&[ssh()]).await;
+    let resets = |text: &str| text.contains("reject with tcp reset");
+    assert!(!resets(&bench.writes()[0].text));
+    bench.policy.write().inbound_action = cfc_core::Action::Reject;
+    bench.writer().rewrite();
+    bench
+        .wait_for("the new policy", |b| {
+            resets(&b.writes().last().unwrap().text)
+        })
+        .await;
+}
+
+#[test]
+fn the_range_of_client_ports_is_read_whole_or_not_at_all() {
+    assert_eq!(ephemeral_range("32768\t60999\n"), Some((32768, 60999)));
+    assert_eq!(ephemeral_range("1024 65535"), Some((1024, 65535)));
+    for broken in ["", "1024", "60999 32768", "1024 70000", "a b"] {
+        assert_eq!(ephemeral_range(broken), None, "{broken}");
+    }
+}
+
+#[test]
+fn a_kernel_counter_is_compared_with_the_last_look() {
+    assert_eq!(grown(None, 40), 0);
+    assert_eq!(grown(Some(40), 47), 7);
+    assert_eq!(grown(Some(40), 3), 0);
+}
+
+/// What this machine answers, as any user.
+#[test]
+fn this_host_can_be_described() {
+    let host = this_host();
+    assert!(host.ephemeral.0 <= host.ephemeral.1);
+    assert!(host.networks.iter().all(|net| *net == net.trunc()));
+}

@@ -1,0 +1,863 @@
+//! The one task that writes the inbound table, and the file the next boot
+//! loads after the shipped one.
+//!
+//! Everything the task writes is a whole text (see [`super::text`]) made from
+//! the rules of that moment. It writes when the inbound rules change, when a
+//! queue is bound, after a policy reload, when an inbound packet shows up on
+//! the first queue (somebody loaded the shipped file again), and when the
+//! look it takes every minute finds something else than it would write.
+//!
+//! It leaves the kernel alone until [`Writer::queue_bound`] or
+//! [`Writer::queue_failed`] says where inbound packets can go: a chain that
+//! sends them to a queue nobody reads would shut the machine off.
+
+use super::sets::{Host, Sets};
+use super::table::{is_listed, Counters, State, Table, SETS};
+use super::{inbound_queue, text, TABLE};
+use crate::decision::Engine;
+use crate::nft::Failed;
+use cfc_core::{Direction, Rule};
+use parking_lot::Mutex;
+use std::collections::{BTreeSet, VecDeque};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::time::Instant;
+use tracing::{debug, error, info, warn};
+
+/// The short text for the first queue. `colony-firewall-nft-inbound.service`
+/// loads it after the shipped file, so that a machine whose daemon cannot
+/// start after a reboot still answers on the ports a rule opens by number.
+const OPEN_FILE: &str = "/var/lib/colony-firewall/inbound-open.nft";
+
+/// How often the table and the file are compared with what they should be.
+const LOOK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Changes that arrive together share a write. Each write also gives the
+/// flood limits a fresh burst, so there must not be many.
+const WRITES_PER_SECOND: usize = 4;
+
+/// The pause after a write that a packet on the first queue asked for. A
+/// table that cannot be written keeps sending them there.
+const ARRIVAL_PAUSE: Duration = Duration::from_secs(5);
+
+/// What became of [`OPEN_FILE`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileWrite {
+    Written,
+    /// Not written, and the old file stays: it opens nothing that must close.
+    Kept(String),
+    /// Not written, and the old file is gone. Until there is room again, every
+    /// port is closed after a start in which the daemon fails.
+    Missing(String),
+    /// Neither written nor deleted: the next boot can open a port that a rule
+    /// closes now.
+    Stale(String),
+}
+
+/// What became of the table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelWrite {
+    /// Nobody has said yet which queue is bound.
+    Idle,
+    /// Inbound filtering is off, or the table is a local copy without the
+    /// chain `judge`. There is nothing to write.
+    NoChain,
+    /// The long text is loaded.
+    Full,
+    /// The short text is loaded. Carries why the long one is not, empty when
+    /// it was not tried: for the first queue there is only the short one.
+    Short(String),
+    /// The table is as it was before.
+    Refused(String),
+}
+
+/// The result of one write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    pub file: FileWrite,
+    pub kernel: KernelWrite,
+}
+
+/// The inbound table, as last read from the kernel.
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub at: std::time::Instant,
+    pub state: State,
+    /// The queues that the chain `judge` sends to by itself; `None` stands for
+    /// one that is not a plain number.
+    pub judge: BTreeSet<Option<u16>>,
+    pub counters: Counters,
+    /// Whether the kernel drops closed ports and floods by itself.
+    pub kernel_filter: bool,
+    /// What the stored rules keep open without the daemon.
+    pub sets: Sets,
+}
+
+/// A way to reach the task. Clones reach the same one.
+#[derive(Debug, Clone)]
+pub struct Writer {
+    requests: mpsc::UnboundedSender<Request>,
+    arrived: Arc<Notify>,
+    last: Arc<Mutex<Option<Report>>>,
+}
+
+/// `None` in an answer: nothing had to be written.
+type Reply = oneshot::Sender<Option<Written>>;
+
+#[derive(Debug)]
+enum Request {
+    /// Whether the inbound queue is bound.
+    Bound(bool),
+    Write(Option<Reply>),
+    /// These rules are about to replace the ones of the engine.
+    Close(Vec<Rule>, Reply),
+    /// They did, or they will not.
+    Settled,
+    Look(oneshot::Sender<Report>),
+    Pause(oneshot::Sender<Result<Paused, String>>),
+    Resume,
+    Stop(oneshot::Sender<()>),
+}
+
+/// Starts the task for a daemon whose first queue is `first_queue`, and
+/// attaches it to `engine`. The task ends with [`Writer::stop`], or with a
+/// panic, which must end the daemon: nothing else repairs the table.
+pub fn spawn(engine: &Engine, first_queue: u16) -> tokio::task::JoinHandle<()> {
+    spawn_with(engine, first_queue, Tools::of_this_computer())
+}
+
+fn spawn_with(engine: &Engine, first_queue: u16, tools: Tools) -> tokio::task::JoinHandle<()> {
+    let (requests, incoming) = mpsc::unbounded_channel();
+    let writer = Writer {
+        requests,
+        arrived: Arc::new(Notify::new()),
+        last: Arc::new(Mutex::new(None)),
+    };
+    engine.attach_inbound_writer(writer.clone());
+    let kernel = Kernel {
+        tools,
+        engine: engine.clone(),
+        first_queue,
+        queue: None,
+        pending: None,
+        written_for: None,
+        filed: None,
+        loaded: None,
+        kernel_filter: false,
+        open_excess: None,
+        said: None,
+    };
+    tokio::spawn(run(kernel, incoming, writer))
+}
+
+impl Writer {
+    /// The inbound queue is bound and in copy mode: the kernel may send new
+    /// connections to it.
+    pub fn queue_bound(&self) {
+        self.send(Request::Bound(true));
+    }
+
+    /// The inbound queue could not be bound. A table wired by an earlier run
+    /// still sends to it, SSH included, so everything goes back to the first.
+    pub fn queue_failed(&self) {
+        self.send(Request::Bound(false));
+    }
+
+    /// A new inbound connection arrived on the first queue, while the
+    /// inbound queue is bound. Cheap, for the packet thread: call it for
+    /// each such packet.
+    pub fn arrived_on_first_queue(&self) {
+        self.arrived.notify_one();
+    }
+
+    /// Writes everything again, soon. For a policy reload: the answer for
+    /// closed ports is in the text.
+    pub fn rewrite(&self) {
+        self.send(Request::Write(None));
+    }
+
+    /// Writes everything again and says how it went. `None` when the task is
+    /// gone.
+    pub async fn write(&self) -> Option<Written> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Request::Write(Some(reply)));
+        answer.await.ok().flatten()
+    }
+
+    /// Reads the table now, and has it repaired if it is not what it should
+    /// be. `None` when the task is gone.
+    pub async fn look(&self) -> Option<Report> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Request::Look(reply));
+        answer.await.ok()
+    }
+
+    /// Deletes the file for the next boot and writes nothing more, for whoever
+    /// loads the shipped file and wants to read back what it says. Otherwise
+    /// the unit loads the file on top of it, or the first packet on the first
+    /// queue has the table rewritten, and a queue number that does not fit
+    /// the daemon stays hidden.
+    ///
+    /// Do not change a rule while holding the result: a change that closes a
+    /// port would wait for a write that cannot come.
+    pub async fn pause(&self) -> Result<Paused, String> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Request::Pause(reply));
+        answer
+            .await
+            .map_err(|_| "the task that writes the kernel rules is gone".to_string())?
+    }
+
+    /// What the last look found; there is one every minute.
+    pub fn last_report(&self) -> Option<Report> {
+        self.last.lock().clone()
+    }
+
+    /// Sends new connections back to the first queue and ends the task: an
+    /// older daemon installed next reads no other. Writes nothing when no
+    /// queue was ever announced.
+    pub async fn stop(&self) {
+        let (reply, stopped) = oneshot::channel();
+        self.send(Request::Stop(reply));
+        let _ = stopped.await;
+    }
+
+    /// Closes in the file and in the kernel what `rules` closes, before they
+    /// are stored. `Ok(None)` when they close nothing. Blocks, so it is for a
+    /// thread that may. The error says why the change must not be made.
+    pub(crate) fn close(&self, rules: Vec<Rule>) -> Result<Option<Closing<'_>>, String> {
+        let gone = || "the task that writes the kernel rules is gone".to_string();
+        let (reply, answer) = oneshot::channel();
+        self.send(Request::Close(rules, reply));
+        let Some(written) = answer.blocking_recv().map_err(|_| gone())? else {
+            return Ok(None);
+        };
+        // From here on, leaving in any way tells the task to go by the
+        // engine's rules again.
+        let mut closing = Closing {
+            writer: self,
+            note: None,
+        };
+        if let KernelWrite::Refused(error) = written.kernel {
+            return Err(format!("the kernel refused the inbound rules: {error}"));
+        }
+        match written.file {
+            FileWrite::Stale(error) => Err(format!(
+                "{OPEN_FILE}, which the next start loads, could be neither replaced nor \
+                 deleted: {error}"
+            )),
+            FileWrite::Missing(error) => {
+                closing.note = Some(format!(
+                    "{OPEN_FILE} could not be written ({error}). Until there is room on the \
+                     disk, every port, SSH included, stays closed after a start in which the \
+                     daemon fails"
+                ));
+                Ok(Some(closing))
+            }
+            FileWrite::Written | FileWrite::Kept(_) => Ok(Some(closing)),
+        }
+    }
+
+    /// An error means that the task is gone, and with it the daemon soon.
+    fn send(&self, request: Request) {
+        let _ = self.requests.send(request);
+    }
+}
+
+/// A change that the kernel applies already and the rules do not yet.
+///
+/// Dropping it, whether the change was stored or given up, writes the text
+/// for the rules of the engine. After a stored change that is the second
+/// write, and it is needed: between the first and the store the daemon still
+/// accepted with the old rules, and a UDP stream it let in then would stay in
+/// for 30 seconds.
+pub(crate) struct Closing<'a> {
+    writer: &'a Writer,
+    /// For the user who asked for the change.
+    pub(crate) note: Option<String>,
+}
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.writer.send(Request::Settled);
+    }
+}
+
+/// While it lives, neither the table nor the file is written. Dropping it
+/// writes both again, soon.
+#[must_use]
+#[derive(Debug)]
+pub struct Paused {
+    writer: Writer,
+}
+
+impl Paused {
+    /// Ends the pause, writes both and says how it went.
+    pub async fn write(self) -> Option<Written> {
+        let writer = self.writer.clone();
+        drop(self);
+        writer.write().await
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        self.writer.send(Request::Resume);
+    }
+}
+
+async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>, writer: Writer) {
+    let mut changes = kernel.engine.changes();
+    let mut look = tokio::time::interval(kernel.tools.look_every);
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut recent = VecDeque::with_capacity(WRITES_PER_SECOND);
+    let mut next_arrival = Instant::now();
+    // The file belongs to the rules this daemon starts with.
+    let mut must_write = true;
+    let mut paused = false;
+    let mut waiting: Vec<Reply> = Vec::new();
+    loop {
+        let next_write = match recent.front() {
+            Some(oldest) if recent.len() == WRITES_PER_SECOND => *oldest + Duration::from_secs(1),
+            _ => Instant::now(),
+        };
+        let mut look_now = false;
+        let mut asked_by = None;
+        tokio::select! {
+            request = requests.recv() => match request {
+                None => return,
+                Some(Request::Bound(bound)) => {
+                    let first = kernel.first_queue;
+                    kernel.queue = Some(if bound { inbound_queue(first) } else { first });
+                    must_write = true;
+                }
+                Some(Request::Write(reply)) => {
+                    waiting.extend(reply);
+                    must_write = true;
+                }
+                Some(Request::Close(rules, reply)) => {
+                    let closes;
+                    (kernel, closes) = on_a_thread(kernel, move |kernel| {
+                        kernel.pending = kernel.is_closed_by(&rules).then_some(rules);
+                        kernel.pending.is_some()
+                    })
+                    .await;
+                    if closes {
+                        waiting.push(reply);
+                        must_write = true;
+                    } else {
+                        let _ = reply.send(None);
+                    }
+                }
+                Some(Request::Settled) => {
+                    kernel.pending = None;
+                    must_write = true;
+                }
+                Some(Request::Look(reply)) => {
+                    asked_by = Some(reply);
+                    look_now = true;
+                }
+                Some(Request::Pause(reply)) => {
+                    let deleted;
+                    (kernel, deleted) = on_a_thread(kernel, |kernel| {
+                        kernel.filed = None;
+                        delete_file(&kernel.tools.file).map_err(|e| {
+                            format!("{} could not be deleted: {e}", kernel.tools.file.display())
+                        })
+                    })
+                    .await;
+                    paused = deleted.is_ok();
+                    // Made here: when nobody waits for the answer any more,
+                    // it is dropped, and that resumes.
+                    let _ = reply.send(deleted.map(|()| Paused {
+                        writer: writer.clone(),
+                    }));
+                }
+                Some(Request::Resume) => {
+                    paused = false;
+                    must_write = true;
+                }
+                Some(Request::Stop(reply)) => {
+                    let _ = on_a_thread(kernel, Kernel::stop).await;
+                    let _ = reply.send(());
+                    return;
+                }
+            },
+            _ = changes.changed() => {
+                must_write |= kernel.written_for.as_ref() != Some(&inbound_part(&kernel.rules()));
+            }
+            // A packet that arrives meanwhile is remembered.
+            () = async {
+                tokio::time::sleep_until(next_arrival).await;
+                writer.arrived.notified().await;
+            }, if kernel.has_inbound_queue() => {
+                next_arrival = Instant::now() + ARRIVAL_PAUSE;
+                must_write = true;
+            }
+            _ = look.tick() => look_now = true,
+            () = tokio::time::sleep_until(next_write), if must_write && !paused => {
+                must_write = false;
+                if recent.len() == WRITES_PER_SECOND {
+                    recent.pop_front();
+                }
+                recent.push_back(Instant::now());
+                let written;
+                (kernel, written) = on_a_thread(kernel, Kernel::write).await;
+                for reply in waiting.drain(..) {
+                    let _ = reply.send(Some(written.clone()));
+                }
+            }
+        }
+        if look_now {
+            let (report, differs);
+            (kernel, (report, differs)) = on_a_thread(kernel, Kernel::look).await;
+            must_write |= differs;
+            *writer.last.lock() = Some(report.clone());
+            if let Some(reply) = asked_by {
+                let _ = reply.send(report);
+            }
+        }
+    }
+}
+
+/// Runs `work` on a thread of its own and hands `kernel` back. Not the
+/// blocking pool: rule changes wait there for this very task, and enough of
+/// them would leave it no thread. A panic ends the task.
+async fn on_a_thread<T: Send + 'static>(
+    mut kernel: Kernel,
+    work: impl FnOnce(&mut Kernel) -> T + Send + 'static,
+) -> (Kernel, T) {
+    let (done, result) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("cfc-inbound".into())
+        .spawn(move || {
+            let answer = work(&mut kernel);
+            let _ = done.send((kernel, answer));
+        })
+        .expect("starting a thread for the inbound rules");
+    result.await.expect("writing the inbound rules panicked")
+}
+
+/// What the task uses of the computer. Tests bring their own.
+struct Tools {
+    nft: Box<Nft>,
+    host: Box<dyn Fn() -> Host + Send>,
+    file: PathBuf,
+    look_every: Duration,
+}
+
+/// Runs one nft command: its arguments, and what it reads from its input.
+type Nft = dyn Fn(&[&str], &str) -> Result<String, Failed> + Send;
+
+impl Tools {
+    fn of_this_computer() -> Self {
+        Self {
+            nft: Box::new(crate::nft::run),
+            host: Box::new(this_host),
+            file: OPEN_FILE.into(),
+            look_every: LOOK_INTERVAL,
+        }
+    }
+}
+
+fn this_host() -> Host {
+    let sysctl = |name| std::fs::read_to_string(Path::new("/proc/sys/net/ipv4").join(name));
+    // Without it no port counts as root's, and more refusals close ports.
+    let unprivileged_from = sysctl("ip_unprivileged_port_start")
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0);
+    let sockets = crate::sock_diag::listeners()
+        .inspect_err(|e| debug!("cannot list the sockets for the inbound rules: {e}"))
+        .ok();
+    Host {
+        networks: crate::local_net::networks(),
+        sockets,
+        unprivileged_from,
+        // The default of the kernel.
+        ephemeral: sysctl("ip_local_port_range")
+            .ok()
+            .and_then(|text| ephemeral_range(&text))
+            .unwrap_or((32768, 60999)),
+    }
+}
+
+/// The two numbers of `net.ipv4.ip_local_port_range`.
+fn ephemeral_range(text: &str) -> Option<(u16, u16)> {
+    let mut ports = text.split_whitespace().map(|port| port.parse().ok());
+    let (low, high) = (ports.next()??, ports.next()??);
+    (low <= high).then_some((low, high))
+}
+
+/// The rules the table is made from, without what does not change it: a hit
+/// count moves with every packet.
+fn inbound_part(rules: &[Rule]) -> Vec<Rule> {
+    let inbound = |r: &&Rule| r.scope.direction == Some(Direction::Inbound);
+    let mut rules: Vec<Rule> = rules.iter().filter(inbound).cloned().collect();
+    for rule in &mut rules {
+        rule.hit_count = 0;
+    }
+    rules
+}
+
+/// Whether two rule sets differ in what they say about inbound connections.
+pub(crate) fn changes_inbound(before: &[Rule], after: &[Rule]) -> bool {
+    inbound_part(before) != inbound_part(after)
+}
+
+/// What the task knows. Moves to a thread for each piece of work.
+struct Kernel {
+    tools: Tools,
+    engine: Engine,
+    first_queue: u16,
+    /// Where new connections can go. `None` until somebody says it.
+    queue: Option<u16>,
+    /// The rules of a change that is not stored yet. While there are any,
+    /// everything written is made from them: a look in between must not open
+    /// again what the change closes.
+    pending: Option<Vec<Rule>>,
+    /// The [`inbound_part`] of the rules last written.
+    written_for: Option<Vec<Rule>>,
+    /// What the file and the table open, as far as this task wrote them.
+    filed: Option<Sets>,
+    loaded: Option<Sets>,
+    kernel_filter: bool,
+    /// The counter of that name at the last look.
+    open_excess: Option<u64>,
+    /// The last result that was logged.
+    said: Option<Written>,
+}
+
+/// The answer to "what does the table look like".
+enum Found {
+    Table(Table),
+    Missing,
+    Unknown(String),
+}
+
+impl Kernel {
+    fn rules(&self) -> Vec<Rule> {
+        self.pending
+            .clone()
+            .unwrap_or_else(|| self.engine.snapshot().rules)
+    }
+
+    fn has_inbound_queue(&self) -> bool {
+        self.queue == Some(inbound_queue(self.first_queue))
+    }
+
+    /// Whether `rules` would close something that is open now, by the rules
+    /// of the engine, in the table or in the file.
+    fn is_closed_by(&self, rules: &[Rule]) -> bool {
+        let host = (self.tools.host)();
+        let now = now_unix_ms();
+        let next = Sets::of(rules, &host, now);
+        let by_the_rules = Sets::of(&self.engine.snapshot().rules, &host, now);
+        by_the_rules.closes(&next)
+            || [&self.filed, &self.loaded]
+                .into_iter()
+                .flatten()
+                .any(|open| open.closes(&next))
+    }
+
+    /// Writes the file, then the table.
+    fn write(&mut self) -> Written {
+        let rules = self.rules();
+        let host = (self.tools.host)();
+        let sets = Sets::of(&rules, &host, now_unix_ms());
+        let written = Written {
+            file: self.write_file(&sets),
+            kernel: self.write_table(&sets, &host),
+        };
+        self.written_for = Some(inbound_part(&rules));
+        self.say(&written);
+        written
+    }
+
+    fn write_file(&mut self, sets: &Sets) -> FileWrite {
+        let path = self.tools.file.clone();
+        let text = text::short(self.first_queue, sets);
+        let is_current = std::fs::read_to_string(&path).is_ok_and(|old| old == text);
+        if !is_current {
+            if let Err(error) = replace_file(&path, &text) {
+                let opens_too_much = self.filed.as_ref().is_none_or(|old| old.closes(sets));
+                if !opens_too_much && path.exists() {
+                    return FileWrite::Kept(error.to_string());
+                }
+                // The old file would open the port again at the next boot.
+                // Deleting it can also make the room that was missing.
+                self.filed = None;
+                if let Err(error) = delete_file(&path) {
+                    return FileWrite::Stale(error.to_string());
+                }
+                if let Err(error) = replace_file(&path, &text) {
+                    return FileWrite::Missing(error.to_string());
+                }
+            }
+        }
+        self.filed = Some(sets.clone());
+        FileWrite::Written
+    }
+
+    fn write_table(&mut self, sets: &Sets, host: &Host) -> KernelWrite {
+        let Some(queue) = self.queue else {
+            return KernelWrite::Idle;
+        };
+        let mut why = String::new();
+        if self.has_inbound_queue() {
+            let unmatched = self.engine.inbound_default();
+            match self.load(&text::full(queue, sets, unmatched, host.ephemeral)) {
+                Ok(()) => {
+                    self.kernel_filter = true;
+                    self.loaded = Some(sets.clone());
+                    return KernelWrite::Full;
+                }
+                Err(refusal) => {
+                    if self.has_no_chain(&refusal) {
+                        return KernelWrite::NoChain;
+                    }
+                    why = first_line(refusal);
+                }
+            }
+        }
+        self.kernel_filter = false;
+        match self.load(&text::short(queue, sets)) {
+            Ok(()) => {
+                self.loaded = Some(sets.clone());
+                KernelWrite::Short(why)
+            }
+            Err(refusal) if self.has_no_chain(&refusal) => KernelWrite::NoChain,
+            Err(refusal) => KernelWrite::Refused(first_line(refusal)),
+        }
+    }
+
+    /// Gives one text to nft. A child that died of a signal has done nothing:
+    /// `systemctl kill` signals the children of the daemon too.
+    fn load(&self, text: &str) -> Result<(), Failed> {
+        let run = || (self.tools.nft)(&["-f", "-"], text).map(drop);
+        match run() {
+            Err(Failed::Nft { status, .. }) if status.signal().is_some() => run(),
+            done => done,
+        }
+    }
+
+    /// Whether nft refused a text because there is no chain to write to. Asked
+    /// from the kernel: a missing module reads the same in the refusal.
+    fn has_no_chain(&mut self, refusal: &Failed) -> bool {
+        let answered = matches!(refusal, Failed::Nft { status, .. } if status.code().is_some());
+        let none = answered
+            && match self.read_table() {
+                Found::Table(table) => !table.has_judge(),
+                Found::Missing => true,
+                Found::Unknown(_) => false,
+            };
+        if none {
+            self.loaded = None;
+        }
+        none
+    }
+
+    fn read_table(&self) -> Found {
+        let table = (self.tools.nft)(&["-j", "-t", "list", "table", "inet", TABLE], "")
+            .map_err(first_line)
+            .and_then(|json| Table::parse(&json).map_err(|e| format!("{e:#}")));
+        let error = match table {
+            Ok(table) => return Found::Table(table),
+            Err(error) => error,
+        };
+        // nft exits with 1 whatever went wrong. The list of tables is what
+        // tells a table that is not there.
+        let listed = (self.tools.nft)(&["-j", "-t", "list", "tables"], "")
+            .map_err(first_line)
+            .and_then(|json| is_listed(&json).map_err(|e| format!("{e:#}")));
+        match listed {
+            Ok(false) => Found::Missing,
+            Ok(true) => Found::Unknown(error),
+            Err(error) => Found::Unknown(error),
+        }
+    }
+
+    fn read_sets(&self) -> anyhow::Result<Sets> {
+        let mut sets = Sets::default();
+        for name in SETS {
+            let json = (self.tools.nft)(&["-j", "list", "set", "inet", TABLE, name], "")
+                .map_err(|e| e.into_error("nft list set"))?;
+            sets.read(&json)?;
+        }
+        Ok(sets)
+    }
+
+    /// Reads the table, and tells whether it or the file must be written.
+    fn look(&mut self) -> (Report, bool) {
+        let host = (self.tools.host)();
+        let sets = Sets::of(&self.rules(), &host, now_unix_ms());
+        let file = std::fs::read_to_string(&self.tools.file);
+        let mut differs = !file.is_ok_and(|file| file == text::short(self.first_queue, &sets));
+        let mut report = Report {
+            at: std::time::Instant::now(),
+            state: State::Off,
+            judge: BTreeSet::new(),
+            counters: Counters::default(),
+            kernel_filter: self.kernel_filter,
+            sets,
+        };
+        match self.read_table() {
+            Found::Table(table) => {
+                let mut bound = vec![self.first_queue];
+                bound.extend(self.queue);
+                report.state = table.state(&bound);
+                report.judge = table.queues("judge");
+                report.counters = table.counters;
+                differs |= self.is_wrong(&table, &report.sets);
+                self.count_excess(table.counters.open_excess);
+            }
+            Found::Missing => {}
+            Found::Unknown(error) => report.state = State::Unknown(error),
+        }
+        (report, differs)
+    }
+
+    /// Whether the table holds something else than [`Self::write`] would
+    /// write, or could hold more.
+    fn is_wrong(&self, table: &Table, sets: &Sets) -> bool {
+        let Some(queue) = self.queue.filter(|_| table.has_judge()) else {
+            return false;
+        };
+        let to_the_queue = |chain| table.queues(chain) == BTreeSet::from([Some(queue)]);
+        let long = self.has_inbound_queue();
+        long && !self.kernel_filter
+            || !to_the_queue("judge")
+            || long && !to_the_queue("ask")
+            || !self.read_sets().is_ok_and(|loaded| loaded == *sets)
+    }
+
+    /// Somebody who floods the machine from his own address could otherwise
+    /// log in without leaving a trace.
+    fn count_excess(&mut self, packets: u64) {
+        let more = grown(self.open_excess.replace(packets), packets);
+        if more > 0 {
+            warn!(
+                "{more} packets accepted without being recorded: more arrived on a port that a \
+                 rule opens by number than the daemon can judge"
+            );
+        }
+    }
+
+    /// One text for the first queue, and no other work after it.
+    fn stop(&mut self) {
+        if self.queue.is_none() {
+            return;
+        }
+        let sets = Sets::of(&self.rules(), &(self.tools.host)(), now_unix_ms());
+        match self.load(&text::short(self.first_queue, &sets)) {
+            Ok(()) => debug!("new inbound connections go to the first queue again"),
+            // Inbound filtering is off.
+            Err(refusal) if refusal.is_no_such_object() => {}
+            Err(refusal) => warn!(
+                "new inbound connections keep going to a queue that nobody reads until the \
+                 daemon starts again: {}",
+                first_line(refusal)
+            ),
+        }
+    }
+
+    /// Logs a result when it is not the one before.
+    fn say(&mut self, written: &Written) {
+        let before = self.said.replace(written.clone());
+        if before.as_ref() == Some(written) {
+            return;
+        }
+        let path = self.tools.file.display();
+        match &written.file {
+            FileWrite::Written => {}
+            FileWrite::Kept(error) => warn!("{path} could not be brought up to date: {error}"),
+            FileWrite::Missing(error) => error!(
+                "{path} could not be written: {error}. Until there is room, every port, SSH \
+                 included, stays closed after a start in which the daemon fails"
+            ),
+            FileWrite::Stale(error) => error!(
+                "{path} could be neither replaced nor deleted: {error}. The next start may open \
+                 ports that a rule closes now"
+            ),
+        }
+        match &written.kernel {
+            KernelWrite::Idle | KernelWrite::NoChain => {}
+            KernelWrite::Full => info!("the kernel filters inbound connections by itself first"),
+            KernelWrite::Short(why) if why.is_empty() => {
+                info!("inbound connections go to the first queue");
+            }
+            KernelWrite::Short(why) => warn!(
+                "the kernel refused the inbound filter, so closed ports and floods reach the \
+                 daemon: {why}"
+            ),
+            KernelWrite::Refused(error) => {
+                error!("the kernel refused the inbound rules, which stay as they were: {error}");
+            }
+        }
+    }
+}
+
+/// By how much a counter of the kernel grew. Nothing at the first look, which
+/// may find what an earlier daemon has reported, and nothing when it went
+/// down: the table was loaded anew.
+fn grown(before: Option<u64>, now: u64) -> u64 {
+    now.saturating_sub(before.unwrap_or(now))
+}
+
+fn now_unix_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// The reason for a refusal. nft goes on with the text it refused.
+fn first_line(failed: Failed) -> String {
+    let message = format!("{:#}", failed.into_error("nft"));
+    message.lines().next().unwrap_or_default().to_string()
+}
+
+/// Puts `text` in `path` so that a power cut leaves the old file or the new
+/// one, whole.
+fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    // Left by a daemon that was killed in the middle.
+    let _ = std::fs::remove_file(&temporary);
+    let write = || {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)?;
+        sync_folder(path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })
+}
+
+fn delete_file(path: &Path) -> std::io::Result<()> {
+    // Without the folder there is no file either.
+    for step in [std::fs::remove_file(path), sync_folder(path)] {
+        match step {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            done => done?,
+        }
+    }
+    Ok(())
+}
+
+fn sync_folder(path: &Path) -> std::io::Result<()> {
+    let folder = path.parent().unwrap_or(Path::new("/"));
+    std::fs::File::open(folder)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests;

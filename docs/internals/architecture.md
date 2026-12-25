@@ -157,7 +157,7 @@ kernel (nftables OUTPUT hook), in rule order
    |
    |  1. meta mark 0xcfc00002 oifname != "lo"  drop
    |  2. ct state established                   accept
-   |  3. ct state related, ICMP/ICMPv6 errors   accept
+   |  3. ct state related, ICMP/ICMPv6 errors and bare TCP resets  accept
    |  4. daemon refusal packets (root socket, RST or port-unreachable only):
    |       mark 0xcfc00001 on any interface, 0xcfc00002 on lo only  accept
    |  5. link control: ND, MLD, IGMP           accept
@@ -750,6 +750,41 @@ rule, an answered prompt, or the default policy - so a persisted `Reject`
 rule refuses exactly like an interactive one. Deny and Reject are only
 merged at the very last step, when the kernel is told to DROP.
 
+## Inbound rules in the kernel
+
+`colony-firewall-nft-inbound.service` owns `table inet
+colony_firewall_inbound`, and the table is loaded when inbound filtering is on.
+The shipped file sends each new connection to the chain `judge`, which queues
+it to the first queue. Once the daemon has an inbound queue
+(`[nfqueue] queue_num` + 3324), it replaces the content of `judge`: the kernel
+then drops closed ports and floods without asking. The code is in
+`crates/cfc-daemon/src/inbound/`, and the two texts are `judge.nft` and
+`judge-short.nft` there. The short one is for kernels that lack `nft_socket`,
+`nft_fib` or `nft_limit`.
+
+An `always` Allow that names a protocol, a port and at most a source network
+puts its port into the sets `open`, `open4` and `open6` (`sets.rs`). The kernel
+accepts these ports by itself in two cases: nobody reads the queue, or more
+connections arrive than the daemon can judge. SSH therefore stays reachable
+when the daemon is dead. A refusal that could win over the Allow takes the port
+out again, or closes it to one network through `shut4` and `shut6`. A refusal
+for one user's program is ignored on the ports of root that no program of this
+user holds.
+
+One task (`writer.rs`) runs every `nft` that writes the table, four times a
+second at most, always with a whole text. Every minute it compares the table
+with what it would write, and repairs it. It also keeps
+`/var/lib/colony-firewall/inbound-open.nft`, the short text for the first
+queue, meant for a boot in which the daemon does not start.
+
+Rule changes go through `rule_change::apply`. A change that closes one of these
+ports is written to the file and to the kernel first, then to the database, then
+to the kernel again, because until the database has it the daemon still accepts
+with the old rules. When nft refuses, the rule stays and the client gets the
+error. Other changes are stored first. When the disk is too full for a new
+file, the old one is deleted, since it would open the port at the next boot,
+and the reply says so in `note`.
+
 ## Event log
 
 Every verdict is persisted off the packet path. The worker verdicts a parsed
@@ -917,8 +952,8 @@ daemon at about 90 seconds.
 
 Signals:
 
-- **SIGTERM / SIGINT** - graceful shutdown: `STOPPING=1`, final hit-count
-  flush, control socket removed.
+- **SIGTERM / SIGINT** - graceful shutdown: the inbound chain goes back to the
+  first queue, `STOPPING=1`, final hit-count flush, control socket removed.
 - **SIGHUP** - reloads `profile`, `[default_policy]`, `[prompts]` and
   `[provenance]` in place, without dropping a packet. The policy lives behind a
   shared `RwLock` that the engine and the prompt router read per decision, so the

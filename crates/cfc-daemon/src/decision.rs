@@ -44,8 +44,10 @@ struct EngineInner {
     /// Serializes every write that touches both the store and these rules.
     /// See [`Engine::lock_mutations`].
     mutations: Mutex<()>,
-    /// Woken after every rule-set change; see [`Engine::rules_changed`].
-    changed: tokio::sync::Notify,
+    /// Counts the rule-set changes; see [`Engine::changes`].
+    changes: tokio::sync::watch::Sender<u64>,
+    /// See [`Engine::inbound_writer`].
+    inbound_writer: std::sync::OnceLock<crate::inbound::Writer>,
 }
 
 pub enum Decision {
@@ -78,7 +80,8 @@ impl Engine {
                 hits: Mutex::new(HashMap::new()),
                 on_change: RwLock::new(None),
                 mutations: Mutex::new(()),
-                changed: tokio::sync::Notify::new(),
+                changes: tokio::sync::watch::Sender::new(0),
+                inbound_writer: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -142,15 +145,30 @@ impl Engine {
         if let Some(f) = self.inner.on_change.read().as_ref() {
             f();
         }
-        self.inner.changed.notify_one();
+        self.inner.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// Resolves after the next rule-set change, or at once if one happened
-    /// since the last call. For one waiter: the daemon's expiry scheduler,
-    /// which must re-read [`Self::next_expiry_unix_ms`] when a rule with a
-    /// nearer deadline arrives.
-    pub async fn rules_changed(&self) {
-        self.inner.changed.notified().await;
+    /// A counter that moves after every rule-set change. Each caller gets a
+    /// receiver of its own, so each sees every change, or the last of several
+    /// that came together: the expiry scheduler, which must read
+    /// [`Self::next_expiry_unix_ms`] again when a rule with a nearer deadline
+    /// arrives, and the writer of the inbound kernel rules.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.changes.subscribe()
+    }
+
+    /// The task that writes the inbound rules into the kernel. `None` in a
+    /// dry run, which writes none. Kept here because every change of a rule
+    /// has to go past it: see [`crate::rule_change`].
+    pub fn inbound_writer(&self) -> Option<&crate::inbound::Writer> {
+        self.inner.inbound_writer.get()
+    }
+
+    /// Sets [`Self::inbound_writer`], once.
+    pub(crate) fn attach_inbound_writer(&self, writer: crate::inbound::Writer) {
+        if self.inner.inbound_writer.set(writer).is_err() {
+            tracing::error!("a second writer of the inbound rules was started and is ignored");
+        }
     }
 
     /// The earliest deadline among the loaded `Duration::Seconds` rules,
