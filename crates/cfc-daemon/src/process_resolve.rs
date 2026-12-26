@@ -63,8 +63,62 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, trace};
 
-/// Per-lookup budget for the /proc slow path.
+/// How long one search may work, in time of its thread. By the clock it would
+/// be over as soon as the thread is not scheduled for that long: the search
+/// gives up without having looked, and the connection of a program that has a
+/// rule waits behind a question about an unknown one.
 const RESOLVE_BUDGET: Duration = Duration::from_millis(50);
+
+/// How long one search may last by the clock, however little of it the thread
+/// was given. Every packet behind this one waits meanwhile. After a second
+/// without an answer, TCP sends the first packet of a connection again.
+const RESOLVE_LIMIT: Duration = Duration::from_secs(1);
+
+/// When a search gives up. Looked at between two system calls, so the one
+/// that is running still ends.
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    started: Instant,
+    /// What the thread had worked by then.
+    worked: Duration,
+    budget: Duration,
+    limit: Duration,
+}
+
+impl Deadline {
+    fn of_a_search() -> Self {
+        Self::new(RESOLVE_BUDGET, RESOLVE_LIMIT)
+    }
+
+    fn new(budget: Duration, limit: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            worked: thread_time(),
+            budget,
+            limit,
+        }
+    }
+
+    fn has_passed(&self) -> bool {
+        let elapsed = self.started.elapsed();
+        // The thread has not worked for longer than the clock ran, so most
+        // searches end before they need the second system call.
+        elapsed >= self.limit
+            || elapsed >= self.budget && thread_time().saturating_sub(self.worked) >= self.budget
+    }
+}
+
+/// How long this thread has run on a processor.
+fn thread_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is there for the length of the call, and the kernel
+    // always has this clock.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
 
 /// inode -> (pid, fd) entries live this long before a re-walk is forced.
 /// Short: it only needs to cover the burst of packets a new connection
@@ -758,8 +812,20 @@ pub fn socket_owner(
     if direction == Direction::Inbound {
         return None;
     }
-    let deadline = Instant::now() + RESOLVE_BUDGET;
+    let deadline = Deadline::of_a_search();
+    find_owner(protocol, src_ip, src_port, dst_ip, dst_port, uid, deadline)
+}
 
+/// [`socket_owner`] of an outgoing connection.
+fn find_owner(
+    protocol: Protocol,
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_ip: IpAddr,
+    dst_port: u16,
+    uid: Option<u32>,
+    deadline: Deadline,
+) -> Option<SocketOwner> {
     // UDP diagnostics return one socket, not proof that it sent this packet.
     // Any socket on the local port can have sent it, so collect them all
     // across both address-family tables first.
@@ -868,7 +934,7 @@ enum Probe {
 ///
 /// The unit of work the probe lists reuse: one process's fd table instead of
 /// every process's.
-fn pid_has_socket_inode(pid: u32, inode: u64, deadline: Instant) -> Probe {
+fn pid_has_socket_inode(pid: u32, inode: u64, deadline: Deadline) -> Probe {
     walk_for_socket(pid, inode, deadline, PID_WALK_CAP, true)
 }
 
@@ -881,11 +947,11 @@ fn pid_has_socket_inode(pid: u32, inode: u64, deadline: Instant) -> Probe {
 fn walk_for_socket(
     pid: u32,
     inode: u64,
-    deadline: Instant,
+    deadline: Deadline,
     cap: usize,
     skip_overran: bool,
 ) -> Probe {
-    if inode == 0 || Instant::now() >= deadline {
+    if inode == 0 || deadline.has_passed() {
         return Probe::Absent;
     }
     let Ok(p) = ProcFsProcess::new(pid as i32) else {
@@ -908,18 +974,21 @@ fn walk_for_socket(
     // Not `flatten()`: it would skip a run of failed entries (descriptors
     // closing under the walk) inside one `next()`, past the deadline check.
     for (visited, fd) in fds.enumerate() {
-        let now = Instant::now();
-        if now >= deadline {
+        if deadline.has_passed() {
             return Probe::Absent;
         }
         if visited >= cap {
             debug!(pid, "descriptor walk passed its cap");
-            OVERRUN_PIDS.lock().insert((pid, starttime), (), now);
+            OVERRUN_PIDS
+                .lock()
+                .insert((pid, starttime), (), Instant::now());
             return Probe::Overran;
         }
         let Ok(fd) = fd else { continue };
         if matches!(fd.target, FDTarget::Socket(i) if i == inode) {
-            INODE_PID_CACHE.lock().insert(inode, (pid, fd.fd), now);
+            INODE_PID_CACHE
+                .lock()
+                .insert(inode, (pid, fd.fd), Instant::now());
             return Probe::Found(SocketOwner {
                 pid,
                 starttime,
@@ -933,13 +1002,13 @@ fn walk_for_socket(
 
 /// Whether `pid` holds every socket in `inodes`, read in one walk of at most
 /// [`PID_WALK_CAP`] of its descriptors.
-fn pid_holds_sockets(pid: u32, inodes: &[u64], deadline: Instant) -> bool {
+fn pid_holds_sockets(pid: u32, inodes: &[u64], deadline: Deadline) -> bool {
     let Ok(fds) = ProcFsProcess::new(pid as i32).and_then(|p| p.fd()) else {
         return false;
     };
     let mut missing: Vec<u64> = inodes.to_vec();
     for fd in fds.take(PID_WALK_CAP) {
-        if missing.is_empty() || Instant::now() >= deadline {
+        if missing.is_empty() || deadline.has_passed() {
             break;
         }
         if let Ok(fd) = fd {
@@ -963,7 +1032,7 @@ fn proc_net_inode(
     dst_ip: IpAddr,
     dst_port: u16,
     uid: Option<u32>,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Option<u64> {
     let tables: &[&str] = match (protocol, src_ip.to_canonical()) {
         (Protocol::Tcp, IpAddr::V4(_)) => &["/proc/net/tcp", "/proc/net/tcp6"],
@@ -972,7 +1041,7 @@ fn proc_net_inode(
     };
 
     for table in tables {
-        if Instant::now() > deadline {
+        if deadline.has_passed() {
             break;
         }
         let Ok(contents) = fs::read_to_string(table) else {
@@ -993,7 +1062,7 @@ fn udp_inodes(
     src_ip: IpAddr,
     src_port: u16,
     uid: Option<u32>,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Option<Vec<u64>> {
     let tables: &[&str] = match src_ip.to_canonical() {
         IpAddr::V4(_) => &["/proc/net/udp", "/proc/net/udp6"],
@@ -1012,7 +1081,7 @@ fn udp_inodes_from_tables(
     tables: &[&str],
     port: u16,
     uid: Option<u32>,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Option<Vec<u64>> {
     // `None` leaves the flow unattributed; it is then prompted with the
     // identity shown as unknown.
@@ -1021,7 +1090,7 @@ fn udp_inodes_from_tables(
 }
 
 /// Every row of `tables`, or `None` when one could not be read in time.
-fn table_entries(tables: &[&str], deadline: Instant) -> Option<Vec<TableEntry>> {
+fn table_entries(tables: &[&str], deadline: Deadline) -> Option<Vec<TableEntry>> {
     // Named, so the journal says why.
     let expired = || {
         debug!("attribution budget expired");
@@ -1029,7 +1098,7 @@ fn table_entries(tables: &[&str], deadline: Instant) -> Option<Vec<TableEntry>> 
     };
     let mut entries = Vec::new();
     for table in tables {
-        if Instant::now() > deadline {
+        if deadline.has_passed() {
             return expired();
         }
         let contents = match fs::read_to_string(table) {
@@ -1042,7 +1111,7 @@ fn table_entries(tables: &[&str], deadline: Instant) -> Option<Vec<TableEntry>> 
         };
         entries.extend(contents.lines().skip(1).filter_map(parse_table_line));
     }
-    if Instant::now() > deadline {
+    if deadline.has_passed() {
         return expired();
     }
     Some(entries)
@@ -1073,8 +1142,10 @@ pub fn receiver_uid(
         let now = Instant::now();
         // The first name tells the four sets of tables apart.
         let entries = kept.get(&tables[0], now).unwrap_or_else(|| {
-            let read = table_entries(tables, now + RESOLVE_BUDGET).map(Rc::new);
-            kept.insert(tables[0], read.clone(), now);
+            let read = table_entries(tables, Deadline::of_a_search()).map(Rc::new);
+            // Not `now`: a read held up for a second would be made again for
+            // the next packet.
+            kept.insert(tables[0], read.clone(), Instant::now());
             read
         });
         receiver_uid_in(&entries?, protocol, local, remote)
@@ -1260,8 +1331,12 @@ fn format_addr_port(ip: IpAddr, port: u16) -> String {
 /// except as the connecting process the cookie names: that one is walked up
 /// to the cap, and if the socket is not found within it, attribution gives up
 /// rather than walking every other process for a socket it most likely holds.
-fn pid_owning_inode(inode: u64, cookie_pid: Option<u32>, deadline: Instant) -> Option<SocketOwner> {
-    if inode == 0 || Instant::now() >= deadline {
+fn pid_owning_inode(
+    inode: u64,
+    cookie_pid: Option<u32>,
+    deadline: Deadline,
+) -> Option<SocketOwner> {
+    if inode == 0 || deadline.has_passed() {
         return None;
     }
     let cached = INODE_PID_CACHE.lock().get(&inode, Instant::now());
@@ -1269,7 +1344,7 @@ fn pid_owning_inode(inode: u64, cookie_pid: Option<u32>, deadline: Instant) -> O
         // One start time read: `SocketOwner::resolve` reads it again after
         // the descriptor check, which catches a pid recycled in between.
         if let Some(starttime) = read_starttime(pid) {
-            if fd_points_at_socket(pid, fd, inode) && Instant::now() < deadline {
+            if fd_points_at_socket(pid, fd, inode) && !deadline.has_passed() {
                 return Some(SocketOwner {
                     pid,
                     starttime,
@@ -1333,7 +1408,7 @@ fn pid_owning_inode(inode: u64, cookie_pid: Option<u32>, deadline: Instant) -> O
         .collect();
     pids.sort_unstable_by(|a, b| b.cmp(a));
     for pid in pids {
-        if Instant::now() > deadline {
+        if deadline.has_passed() {
             return None;
         }
         if let Probe::Found(found) = pid_has_socket_inode(pid, inode, deadline) {
@@ -1894,6 +1969,44 @@ mod tests {
 
     // -- table scanning ---------------------------------------------------
 
+    /// A deadline by the clock alone.
+    fn within(limit: Duration) -> Deadline {
+        Deadline::new(Duration::MAX, limit)
+    }
+
+    /// The thread that sleeps here stands for one that is not scheduled.
+    #[test]
+    fn a_search_that_is_held_up_still_finds_the_program() {
+        use std::net::{TcpListener, TcpStream};
+        let here = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let listener = TcpListener::bind((here, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let caller = TcpStream::connect((here, port)).unwrap();
+        let from = caller.local_addr().unwrap().port();
+        let us = std::process::id();
+        let search = |deadline| {
+            // Looked at first, so that the walk is short on any computer.
+            record_resolved_pid(us);
+            find_owner(Protocol::Tcp, here, from, here, port, None, deadline).map(|o| o.pid())
+        };
+
+        // More than once, for a computer so busy that the limit passes too.
+        let held_up = |time| {
+            let deadline = Deadline::of_a_search();
+            std::thread::sleep(time);
+            search(deadline)
+        };
+        assert!((0..5).any(|_| held_up(RESOLVE_BUDGET * 2) == Some(us)));
+        assert_eq!(held_up(RESOLVE_LIMIT), None, "the clock has the last word");
+
+        let working = Deadline::new(RESOLVE_BUDGET, Duration::from_secs(3600));
+        while !working.has_passed() {
+            std::hint::spin_loop();
+        }
+        assert!(thread_time() - working.worked >= RESOLVE_BUDGET);
+        assert_eq!(search(working), None, "it has worked for long enough");
+    }
+
     #[test]
     fn cookie_pid_hint_requires_live_socket_ownership() {
         use std::os::fd::AsRawFd;
@@ -1911,7 +2024,7 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let budget = || Instant::now() + Duration::from_secs(2);
+        let budget = || within(Duration::from_secs(2));
         let owner = pid_owning_inode(inode, Some(pid), budget()).unwrap();
         assert_eq!(owner.pid(), pid);
         assert_ne!(owner.resolve().0.exe.to_str(), Some(cfc_core::UNKNOWN_EXE));
@@ -1923,7 +2036,7 @@ mod tests {
         );
         assert_eq!(pid_owning_inode(0, Some(pid), budget()), None);
         assert_eq!(
-            pid_owning_inode(inode, Some(pid), Instant::now() - Duration::from_secs(1)),
+            pid_owning_inode(inode, Some(pid), within(Duration::ZERO)),
             None
         );
         // Model a different process generation at the validation-to-use edge.
@@ -1953,7 +2066,7 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let budget = Instant::now() + Duration::from_secs(2);
+        let budget = within(Duration::from_secs(2));
         let owner = pid_owning_inode(inode, Some(std::process::id()), budget).unwrap();
         let generation = (owner.pid, owner.starttime);
         // The memo counts from the start of a read. The first one in a process
@@ -2294,7 +2407,7 @@ mod tests {
         let remote = v4(9, 9, 9, 9, 443);
         fs::write(&table4, format!("{HEADER}{}", line(local, remote, "01", 1))).unwrap();
         let tables = [table4.to_str().unwrap(), table6.to_str().unwrap()];
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = within(Duration::from_secs(1));
         // A table that exists but cannot be read leaves the search partial.
         fs::create_dir(&table6).unwrap();
         assert_eq!(
@@ -2332,12 +2445,7 @@ mod tests {
         );
         fs::write(&table6, HEADER).unwrap();
         assert_eq!(
-            udp_inodes_from_tables(
-                &tables,
-                local.1,
-                Some(1000),
-                Instant::now() - Duration::from_secs(1)
-            ),
+            udp_inodes_from_tables(&tables, local.1, Some(1000), within(Duration::ZERO)),
             None
         );
         // No socket on the port at all.
@@ -2746,7 +2854,7 @@ mod tests {
         let (fresh, unsettled, later, given_up, memoized, touched) = std::thread::scope(|s| {
             s.spawn(|| {
                 crate::provenance::mark_datapath_thread();
-                let budget = Instant::now() + Duration::from_secs(2);
+                let budget = within(Duration::from_secs(2));
                 let owner = pid_owning_inode(inode, Some(child.id()), budget).unwrap();
                 // Changed again if this machine is too busy to get here
                 // within 2 s.
@@ -2869,14 +2977,14 @@ mod tests {
         drop(socket);
         let pid = child.id();
         let held = format!("/proc/{pid}/fd/{raw}");
-        let far = || Instant::now() + Duration::from_secs(5);
-        let wait = far();
+        let far = || within(Duration::from_secs(5));
+        let wait = Instant::now() + Duration::from_secs(5);
         while !fs::read_link(&held).is_ok_and(|t| t == link) && Instant::now() < wait {
             std::thread::sleep(Duration::from_millis(10));
         }
 
         // An expired deadline, as under load, says nothing about the table.
-        let expired = walk_for_socket(pid, u64::MAX, Instant::now(), 0, true);
+        let expired = walk_for_socket(pid, u64::MAX, within(Duration::ZERO), 0, true);
         let after_expiry = pid_has_socket_inode(pid, inode, far());
         INODE_PID_CACHE.lock().remove(&inode);
         // A zero cap stands in for a descriptor table too long to walk.

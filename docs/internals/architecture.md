@@ -486,7 +486,10 @@ package data, and the old path and arguments after an exec of the same file
 through another name (a hard link or a bind mount). The descriptor and start
 time checks still run on every packet. A cache hit on the inode cache
 is re-verified by reading the `/proc/<pid>/fd` link back before it is trusted.
-The socket lookup has a 50ms budget per flow.
+The socket lookup has a budget of 50 ms per flow, counted while its thread runs:
+on a computer so busy that the daemon has to wait for a processor, the wait does
+not use it up. After one second by the clock the lookup ends in any case, because
+every other new outgoing connection waits behind it.
 
 The binary's SHA-256 is read through `/proc/<pid>/exe`, so it hashes the
 image actually running even if the file on disk was replaced or deleted.
