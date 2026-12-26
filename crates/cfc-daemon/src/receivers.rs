@@ -318,7 +318,7 @@ type AfterUser<'a> = dyn FnMut(&Scan, u32, Instant) + 'a;
 
 impl Receivers {
     pub fn spawn() -> io::Result<Self> {
-        Self::spawn_with(Scan::read_with)
+        Self::spawn_with(|first, after| Scan::read_with(first, &[], after))
     }
 
     fn spawn_with(
@@ -568,14 +568,26 @@ pub(crate) struct Scan {
 impl Scan {
     /// One pass, the processes of the users in `first` before the others.
     pub(crate) fn read(first: &[u32]) -> io::Result<Self> {
-        Self::read_with(first, &mut |_, _, _| {})
+        Self::read_also(first, &[])
     }
 
-    /// [`Self::read`], which calls `after` for each user in `first` that has
-    /// processes, as soon as they are read.
-    fn read_with(first: &[u32], after: &mut AfterUser) -> io::Result<Self> {
+    /// [`Self::read`], and who holds `connections`, for [`Self::pids`].
+    pub(crate) fn read_also(first: &[u32], connections: &[LocalSocket]) -> io::Result<Self> {
+        Self::read_with(first, connections, &mut |_, _, _| {})
+    }
+
+    /// [`Self::read_also`], which calls `after` for each user in `first` that
+    /// has processes, as soon as they are read.
+    fn read_with(
+        first: &[u32],
+        connections: &[LocalSocket],
+        after: &mut AfterUser,
+    ) -> io::Result<Self> {
         let started = Instant::now();
         let mut scan = Self::new(started, sock_diag::listeners()?);
+        let inodes = connections.iter().map(|s| s.info.inode);
+        scan.held
+            .extend(inodes.filter(|i| *i != 0).map(|i| (i, vec![])));
         // The test of sd_booted(3).
         if Path::new("/run/systemd/system").exists() {
             scan.manager = Running::read(Path::new("/proc/1"), 1, &mut scan.remote);

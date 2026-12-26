@@ -614,6 +614,7 @@ async fn a_switch_that_is_refused_has_changed_nothing() {
         seen.tunnels = vec![crate::reachable::Tunnel {
             name: "wg0".into(),
             ports: vec![(Protocol::Udp, 51820)],
+            ..Default::default()
         }];
         let world = World::on_computer(&[web()], filters, seen).await;
         let losses = |refused| match refused {
@@ -625,13 +626,15 @@ async fn a_switch_that_is_refused_has_changed_nothing() {
         };
         let both = [("ssh-22".to_string(), 2), ("tunnel-wg0".to_string(), 0)];
         assert_eq!(losses(world.on(&[]).await), both);
-        // The local network alone still loses the one from far away.
+        // The local network alone still loses the one from far away, and
+        // whoever comes through the VPN.
         let local = Rule {
             name: "local".into(),
             ..allow_port(Tcp, 22, Some("local"))
         };
         let wg = allow_port(Udp, 51820, None);
-        assert_eq!(losses(world.on(&[local, wg]).await), [("ssh-22".into(), 1)]);
+        let lost = losses(world.on(&[local, wg]).await);
+        assert_eq!(lost, [("ssh-22".into(), 1), ("tunnel-wg0".into(), 0)]);
         let accept = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
         let on = |ids: &[&str]| world.switch.on(0, |_| Ok(vec![ssh()]), accept(ids));
         assert_eq!(

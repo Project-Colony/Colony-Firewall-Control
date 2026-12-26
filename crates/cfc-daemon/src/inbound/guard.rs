@@ -91,9 +91,8 @@ fn check(
         return Ok(Vec::new());
     }
     let seen = machine.reachable(0);
-    let over_ssh = seen.sessions.iter().any(|s| seen.ssh.has(s.port));
     let mut lost = Vec::new();
-    if over_ssh {
+    if seen.has_logins() {
         lost = losses(&stored_rules(config)?, &seen);
         // Nobody is cut off from a tunnel that carries no session.
         lost.retain(|loss| loss.sessions > 0);
@@ -132,7 +131,10 @@ fn refusal(lost: &[Loss]) -> String {
             // It has no session, so it is not among them.
             LossKind::SshNotFound => continue,
             LossKind::Tunnel(name) => {
-                format!("  {sessions} through {name}, and no rule opens the port that carries it\n")
+                format!(
+                    "  {sessions} through {name}: no rule opens the port that carries it, or SSH \
+                     to its addresses\n"
+                )
             }
         };
     }
@@ -323,6 +325,7 @@ mod tests {
         seen.tunnels = vec![Tunnel {
             name: "wg0".into(),
             ports: vec![(Protocol::Udp, 51820)],
+            ..Tunnel::default()
         }];
         let disk = Disk::with(&[ssh(None)]);
         assert_eq!(disk.check(seen.clone()), Ok(vec![]));
@@ -330,6 +333,29 @@ mod tests {
         assert_eq!(disk.check(seen.clone()), Ok(vec![("tunnel-wg0".into(), 1)]));
         let wg = port_rule("wg".into(), (Protocol::Udp, 51820), None);
         assert_eq!(Disk::with(&[ssh(None), wg]).check(seen), Ok(vec![]));
+    }
+
+    /// sshd listens on 2222 since a moment ago, and the rule is still about 22.
+    /// Or it is reached through sslh, whose port has no rule.
+    #[test]
+    fn a_session_whose_port_is_no_more_the_one_to_come_back_on_counts() {
+        let disk = Disk::with(&[ssh(None)]);
+        let mut moved = in_use();
+        moved.ssh.ports = [2222].into();
+        moved.sessions = vec![session("203.0.113.9", 22, 0)];
+        moved.sessions[0].listener = None;
+        assert_eq!(disk.check(moved), Ok(vec![("ssh-2222".into(), 1)]));
+        let mut passed_on = in_use();
+        passed_on.sessions.drain(..2);
+        passed_on.tunnels = vec![Tunnel {
+            name: "sslh".into(),
+            ports: vec![(Protocol::Tcp, 443)],
+            passed_on: 1,
+        }];
+        let lost = disk.check(passed_on.clone());
+        assert_eq!(lost, Ok(vec![("tunnel-sslh".into(), 1)]));
+        let https = port_rule("https".into(), (Protocol::Tcp, 443), None);
+        assert_eq!(Disk::with(&[https]).check(passed_on), Ok(vec![]));
     }
 
     /// An sshd started by hand, or in a container on the network of the host.

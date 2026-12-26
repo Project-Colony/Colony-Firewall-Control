@@ -9,15 +9,19 @@
 //! The list of what other machines can reach asks for them with a [`Scan`] it
 //! has made for itself.
 
+use crate::local_net;
 use crate::official::sealed_identity;
 use crate::process_resolve::{status_ids, DELETED_SUFFIX};
-use crate::receivers::{Scan, Unit};
+use crate::reachable::is_from_elsewhere;
+use crate::receivers::{real_uid, Scan, Unit};
+use crate::sock_diag::{self, LocalSocket};
 use crate::systemctl::{self, Answer};
 use anyhow::Context as _;
 use cfc_core::{Process, Protocol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::IpAddr;
+use std::ops::RangeInclusive;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -47,6 +51,13 @@ pub struct SshPorts {
     /// SSH is in use on a port that could not be told: one of `suspected`, or
     /// one that nobody has seen when there is none.
     pub unknown: bool,
+    /// Where somebody is logged in and nothing listens any more: the server
+    /// has moved to another port since.
+    pub left: BTreeSet<u16>,
+    /// This computer is on the internet and on no local network, see
+    /// [`local_net::is_on_the_internet_only`]. A rule for the local network
+    /// lets nobody in then.
+    pub nobody_near: bool,
     /// The programs that listen on these ports, for the rules that name one.
     pub programs: BTreeMap<u16, Vec<Process>>,
 }
@@ -60,16 +71,39 @@ impl SshPorts {
     pub fn has(&self, port: u16) -> bool {
         self.ports.contains(&port) || self.suspected.contains(&port)
     }
+
+    /// Adds what those who are logged in tell of ports that nothing with the
+    /// name of a server listens on.
+    fn add_logins(&mut self, logins: impl IntoIterator<Item = Login>) {
+        for Login { port, listener } in logins {
+            match listener {
+                _ if self.has(port) => {}
+                Behind::Nothing => {
+                    self.left.insert(port);
+                }
+                Behind::Itself => {}
+                Behind::Another => {
+                    self.suspected.insert(port);
+                    self.unknown = true;
+                }
+            }
+        }
+    }
 }
 
 /// Looks at this machine. Runs systemctl and reads every process, so it is
 /// for the blocking pool. An error is not "SSH is not in use".
 pub fn find() -> anyhow::Result<SshPorts> {
-    find_in(&Scan::read(&[0]).context("listing the sockets that listen")?)
+    let connections = sock_diag::connections().context("listing the open connections")?;
+    let scan = Scan::read_also(&[0], &connections);
+    find_in(
+        &scan.context("listing the sockets that listen")?,
+        &connections,
+    )
 }
 
-/// [`find`] in a pass that has been made already.
-pub(crate) fn find_in(scan: &Scan) -> anyhow::Result<SshPorts> {
+/// [`find`] in a pass that has been made already, for `connections` as well.
+pub(crate) fn find_in(scan: &Scan, connections: &[LocalSocket]) -> anyhow::Result<SshPorts> {
     let units = enabled_units()?;
     anyhow::ensure!(
         scan.is_complete_for(0),
@@ -92,6 +126,12 @@ pub(crate) fn find_in(scan: &Scan) -> anyhow::Result<SshPorts> {
         })
         .collect();
     let mut found = ssh_ports(&units, &listeners, starts_ssh)?;
+    found.nobody_near = local_net::is_on_the_internet_only();
+    let temporary = local_net::temporary_ports();
+    let from_elsewhere = connections
+        .iter()
+        .filter(|c| c.info.uid == 0 && is_from_elsewhere(c, local_net::is_own));
+    found.add_logins(from_elsewhere.filter_map(|c| login(scan, c, &temporary)));
     let deadline = Instant::now() + NAMING_BUDGET;
     for socket in &scan.sockets {
         let port = socket.local.1;
@@ -132,6 +172,60 @@ struct Server {
     /// Another server has started it, for one login. Before OpenSSH 9.8 such
     /// a process runs `sshd` too, and listens for `ssh -R` and X11.
     is_login: bool,
+}
+
+/// Somebody who is logged in from another computer.
+#[derive(Debug, PartialEq, Eq)]
+struct Login {
+    /// Of this computer.
+    port: u16,
+    listener: Behind,
+}
+
+/// What listens on the port of a login.
+#[derive(Debug, PartialEq, Eq)]
+enum Behind {
+    Nothing,
+    /// The process that serves the login: the port is that of `ssh -R`, and
+    /// the connection is one it passes on.
+    Itself,
+    /// xinetd, for example, which starts a server for each connection.
+    Another,
+}
+
+/// `connection` as a login, if its owner runs a process for it that has the
+/// name of a server, or of the program a server runs for each login.
+/// `temporary`: see [`local_net::temporary_ports`].
+fn login(scan: &Scan, connection: &LocalSocket, temporary: &RangeInclusive<u16>) -> Option<Login> {
+    let port = connection.local.1;
+    let serves = |pid: &u32| {
+        let owner = real_uid(&PathBuf::from(format!("/proc/{pid}")));
+        file_of(*pid).is_some_and(|file| is_login_name(&file))
+            && owner.is_ok_and(|uid| uid == connection.info.uid)
+    };
+    let pids: Vec<u32> = scan.pids(connection).filter(serves).collect();
+    if pids.is_empty() {
+        return None;
+    }
+    let mut listeners = scan
+        .sockets
+        .iter()
+        .filter(|s| s.protocol == Protocol::Tcp && s.local.1 == port)
+        .filter(|s| !s.local.0.to_canonical().is_loopback())
+        .peekable();
+    let listener = if listeners.peek().is_none() {
+        // The process asks other computers as well, an LDAP server for
+        // example, from a port that the kernel picks.
+        if temporary.contains(&port) {
+            return None;
+        }
+        Behind::Nothing
+    } else if listeners.any(|s| scan.pids(s).any(|pid| pids.contains(&pid))) {
+        Behind::Itself
+    } else {
+        Behind::Another
+    };
+    Some(Login { port, listener })
 }
 
 /// The ports among `listeners`, given the SSH units that are enabled.
@@ -263,6 +357,19 @@ fn server_file(pid: u32) -> Option<PathBuf> {
     is_server_name(path.file_name()?.to_str()?).then_some(path)
 }
 
+/// The name of the file `pid` runs.
+fn file_of(pid: u32) -> Option<String> {
+    let path = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Some(path.file_name()?.to_str()?.to_string())
+}
+
+/// Whether a process that runs `file` serves a login: a server, or the
+/// `sshd-session` that OpenSSH runs since 9.8, by whatever name its package
+/// gives them (`hpnsshd`).
+fn is_login_name(file: &str) -> bool {
+    is_server_name(file) || file.contains("sshd")
+}
+
 /// A server that was upgraded and not restarted still has its name.
 fn is_server_name(file: &str) -> bool {
     SERVERS.contains(&file.strip_suffix(DELETED_SUFFIX).unwrap_or(file))
@@ -315,7 +422,9 @@ fn parse_unit_files(code: Option<i32>, stdout: &str, stderr: &str) -> anyhow::Re
 mod tests {
     use super::*;
     use std::io::BufRead as _;
-    use std::process::{Command, Stdio};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::OwnedFd;
+    use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
     const SEALED: Server = Server {
@@ -556,6 +665,45 @@ mod tests {
         assert!(silent.unknown && silent.all().next().is_none());
     }
 
+    /// xinetd listens and starts `sshd -i`, or the server has another name.
+    /// Nothing but the sessions that are open shows that SSH is in use.
+    #[test]
+    fn those_who_are_logged_in_tell_of_a_port_nobody_knew() {
+        let with = |logins: Vec<(u16, Behind)>| {
+            let mut found = search(&[], &[listener(0, "0.0.0.0:22", SERVICE, &[SEALED])]);
+            let logins = logins.into_iter();
+            found.add_logins(logins.map(|(port, listener)| Login { port, listener }));
+            assert_eq!(found.ports, [22].into());
+            (found.suspected, found.left, found.unknown)
+        };
+        let none = BTreeSet::new;
+        let logins = vec![(22, Behind::Another), (22, Behind::Nothing)];
+        assert_eq!(with(logins), (none(), none(), false));
+        let inetd = vec![(2222, Behind::Another), (2222, Behind::Another)];
+        assert_eq!(with(inetd), ([2222].into(), none(), true));
+        let moved = vec![(2200, Behind::Nothing)];
+        assert_eq!(with(moved), (none(), [2200].into(), false));
+        let forwarded = vec![(8080, Behind::Itself)];
+        assert_eq!(with(forwarded), (none(), none(), false));
+    }
+
+    #[test]
+    fn a_login_is_known_by_the_name_of_what_serves_it() {
+        for name in [
+            "sshd",
+            "sshd-session",
+            "hpnsshd",
+            "dropbear",
+            "tinysshd",
+            "sshd (deleted)",
+        ] {
+            assert!(is_login_name(name), "{name}");
+        }
+        for name in ["ssh", "sshguard", "sslh", "xinetd"] {
+            assert!(!is_login_name(name), "{name}");
+        }
+    }
+
     #[test]
     fn only_enabled_units_with_the_known_names_count() {
         let listed = "\
@@ -604,32 +752,111 @@ broken
         assert!(!is_ssh_unit("sshd") && !is_ssh_unit("") && !is_ssh_unit("@.socket"));
     }
 
+    /// Starts a program that has just been copied. Another test's fork briefly
+    /// holds the copy open.
+    fn start(command: &mut Command) -> Child {
+        let mut tries = (0..40).map(|_| command.spawn());
+        let started = tries.find_map(|spawned| match spawned {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(Duration::from_millis(50));
+                None
+            }
+            other => Some(other.unwrap()),
+        });
+        started.expect("started")
+    }
+
+    /// Real sockets and a real process named `sshd-session`, all of this user:
+    /// first this process listens in the place of xinetd, then nobody does,
+    /// then the one that serves the login.
+    #[test]
+    fn a_login_is_told_by_the_process_that_serves_it() {
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (served, _) = listener.accept().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sshd-session");
+        fs::copy("/bin/sh", &path).unwrap();
+        // It has the listener too, or an empty file in its place.
+        let serve = |second: OwnedFd| {
+            start(
+                Command::new(&path)
+                    .args(crate::process_resolve::SH_WAITS)
+                    .stdin(OwnedFd::from(served.try_clone().unwrap()))
+                    .stdout(second),
+            )
+        };
+        let nothing = || fs::File::open("/dev/null").unwrap().into();
+        let mut child = serve(nothing());
+        let connection = |port| {
+            let connections = match sock_diag::connections() {
+                Ok(connections) => connections,
+                Err(e) => {
+                    eprintln!("skipped: sock_diag unavailable here ({e})");
+                    return None;
+                }
+            };
+            connections.into_iter().find(|c| c.local.1 == port)
+        };
+        let Some(connection) = connection(port) else {
+            return;
+        };
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        // Until the copy runs and may be looked at. Another test's fork can have
+        // the listener for a moment.
+        let wait_for = |listener: Behind| {
+            let expected = Some(Login { port, listener });
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut found = None;
+            while found != expected && Instant::now() < deadline {
+                let scan = Scan::read_also(&[uid], &[connection]).unwrap();
+                found = login(&scan, &connection, &(1..=0));
+            }
+            assert_eq!(found, expected);
+        };
+        wait_for(Behind::Another);
+        let listener = OwnedFd::from(listener);
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut child = serve(listener.try_clone().unwrap());
+        drop(listener);
+        wait_for(Behind::Itself);
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut child = serve(nothing());
+        wait_for(Behind::Nothing);
+        let scan = Scan::read_also(&[uid], &[connection]).unwrap();
+        // One that sshd itself opened, for all anybody can tell.
+        assert_eq!(login(&scan, &connection, &(port..=port)), None);
+        let stranger = LocalSocket {
+            info: sock_diag::SockInfo {
+                uid: uid + 1,
+                ..connection.info
+            },
+            ..connection
+        };
+        assert_eq!(login(&scan, &stranger, &(1..=0)), None);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     /// A user's own `sshd`, running for real, and one that it starts.
     #[test]
     fn a_server_from_a_users_folder_is_not_sealed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sshd");
         fs::copy("/bin/sh", &path).unwrap();
-        let mut child = (0..40)
-            .find_map(|_| {
-                // It starts itself again, as for a login, and that one says
-                // its number and waits.
-                let spawned = Command::new(&path)
-                    .args(["-c", "\"$0\" -c 'echo $$; read _'; :"])
-                    .arg(&path)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .spawn();
-                match spawned {
-                    // Another test's fork briefly holds the fresh copy open.
-                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                        std::thread::sleep(Duration::from_millis(50));
-                        None
-                    }
-                    other => Some(other.unwrap()),
-                }
-            })
-            .expect("started");
+        // It starts itself again, as for a login, and that one says its number
+        // and waits.
+        let mut child = start(
+            Command::new(&path)
+                .args(["-c", "\"$0\" -c 'echo $$; read _'; :"])
+                .arg(&path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped()),
+        );
         let mut login = String::new();
         let mut said = std::io::BufReader::new(child.stdout.take().unwrap());
         said.read_line(&mut login).unwrap();

@@ -15,7 +15,7 @@ use cfc_core::rule::Match;
 use cfc_core::{Action, Connection, Direction, Duration, Process, Protocol, Rule, RuleScope};
 use cfc_core::{RuleSet, SrcNet};
 use ipnet::IpNet;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
@@ -113,19 +113,23 @@ pub struct Session {
     pub peer_is_local: bool,
     /// On this machine.
     pub port: u16,
-    /// Which of [`Reachable::listeners`] it was opened to.
-    pub listener: usize,
+    /// Which of [`Reachable::listeners`] it was opened to. `None` for one of
+    /// SSH on a port that the server has left since.
+    pub listener: Option<usize>,
     /// For a session of SSH, the tunnel it goes through.
     pub tunnel: Option<String>,
 }
 
-/// See [`local_net::tunnels`] and [`vpn_servers`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// See [`local_net::tunnels`], [`vpn_servers`] and [`relays`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tunnel {
     pub name: String,
     /// The ports that carry it, all of them needed. Empty when that is not
     /// known.
     pub ports: Vec<Port>,
+    /// The SSH sessions that a program of this computer passes on, when this
+    /// is one. sshd sees an address of this computer at their other end.
+    pub passed_on: u32,
 }
 
 /// Everything read at one moment.
@@ -182,6 +186,17 @@ impl Reachable {
         protocol == Protocol::Tcp && self.ssh.ports.contains(&port)
     }
 
+    /// Whether `session` is one of SSH.
+    pub fn is_login(&self, session: &Session) -> bool {
+        session.listener.is_none() || self.ssh.has(session.port)
+    }
+
+    /// Whether anybody is connected to SSH, by whatever way.
+    pub fn has_logins(&self) -> bool {
+        let passed_on = self.tunnels.iter().any(|tunnel| tunnel.passed_on > 0);
+        passed_on || self.sessions.iter().any(|session| self.is_login(session))
+    }
+
     /// The rule that keeps `port` of `listener` open to `from`, whatever
     /// program listens there.
     pub fn rule_to_keep(&self, listener: &Listener, port: Port, from: SrcNet) -> Rule {
@@ -234,7 +249,7 @@ pub fn is_connected() -> io::Result<bool> {
         .any(|c| is_from_elsewhere(c, local_net::is_own)))
 }
 
-fn is_from_elsewhere(connection: &LocalSocket, is_own: impl Fn(IpAddr) -> bool) -> bool {
+pub(crate) fn is_from_elsewhere(connection: &LocalSocket, is_own: impl Fn(IpAddr) -> bool) -> bool {
     let peer = connection.remote.0.to_canonical();
     !peer.is_loopback() && !is_own(peer)
 }
@@ -255,15 +270,26 @@ fn on_its_own_thread<T: Send + 'static>(
 }
 
 fn read(uid: u32) -> Reachable {
+    let mut problems = Vec::new();
+    let connections = sock_diag::connections().unwrap_or_else(|e| {
+        problems.push(format!("the open connections could not be read: {e}"));
+        Vec::new()
+    });
+    // Those SSH can have: sshd is root's, and a program that passes a session
+    // on connects to it from here.
+    let (within, from_elsewhere): (Vec<LocalSocket>, Vec<_>) = connections
+        .iter()
+        .partition(|c| !is_from_elsewhere(c, local_net::is_own));
+    let of_root = from_elsewhere.into_iter().filter(|c| c.info.uid == 0);
+    let watched: Vec<LocalSocket> = within.iter().copied().chain(of_root).collect();
     // Root first: SSH is root's.
-    let scan = match Scan::read(&[0, uid]) {
+    let scan = match Scan::read_also(&[0, uid], &watched) {
         Ok(scan) => scan,
         Err(e) => {
             return Reachable::nothing(format!("the listening sockets could not be read: {e}"))
         }
     };
-    let mut problems = Vec::new();
-    let ssh = ssh_ports::find_in(&scan).unwrap_or_else(|e| {
+    let ssh = ssh_ports::find_in(&scan, &connections).unwrap_or_else(|e| {
         problems.push(format!("the ports of SSH could not be looked for: {e:#}"));
         SshPorts {
             unknown: true,
@@ -277,40 +303,17 @@ fn read(uid: u32) -> Reachable {
         port == MDNS || is_ssh && listener.uid == 0
     };
     let (listeners, holders) = group(&sockets, alone);
-    let connections = sock_diag::connections().unwrap_or_else(|e| {
-        problems.push(format!("the open connections could not be read: {e}"));
+    let mut sessions = sessions(&connections, &sockets, &holders, &ssh, local_net::is_own);
+    let interfaces = local_net::tunnels().unwrap_or_else(|e| {
+        problems.push(format!("the network interfaces could not be read: {e}"));
         Vec::new()
     });
-    let mut sessions = sessions(&connections, &sockets, &holders, local_net::is_own);
-    let kernel_ports: Vec<Port> = listeners
-        .iter()
-        .filter(|l| l.kind == Kind::Kernel)
-        .flat_map(|l| &l.ports)
-        .filter(|(protocol, _)| *protocol == Protocol::Udp)
-        .copied()
-        .collect();
-    let tunnels: Vec<Tunnel> = local_net::tunnels()
-        .unwrap_or_else(|e| {
-            problems.push(format!("the network interfaces could not be read: {e}"));
-            Vec::new()
-        })
-        .into_iter()
-        .map(|name| Tunnel {
-            // Which of the kernel's sockets is that of one interface is not
-            // shown, so all of them have to be open.
-            ports: match local_net::is_wireguard(&name) {
-                true => kernel_ports.clone(),
-                false => local_net::vpn_ports(&name)
-                    .map(|port| (Protocol::Udp, port))
-                    .collect(),
-            },
-            name,
-        })
-        .chain(vpn_servers(&sockets))
-        .collect();
+    let is_wireguard = |name: &str| local_net::is_wireguard(name);
+    let mut tunnels = tunnels(interfaces, is_wireguard, &listeners, &sockets);
+    tunnels.extend(relays(callers(&scan, &within, &ssh), &sockets, &ssh));
     if !tunnels.is_empty() {
         for (session, local) in &mut sessions {
-            if ssh.has(session.port) {
+            if session.listener.is_none() || ssh.has(session.port) {
                 // An error is a session whose route is gone. Its tunnel is
                 // listed all the same.
                 session.tunnel = local_net::tunnel_of(*local, session.peer.0).ok().flatten();
@@ -329,6 +332,37 @@ fn read(uid: u32) -> Reachable {
         temporary,
         problems,
     }
+}
+
+/// Every VPN of this computer: its `interfaces`, see [`local_net::tunnels`],
+/// and the servers that have none yet.
+fn tunnels(
+    interfaces: Vec<String>,
+    is_wireguard: impl Fn(&str) -> bool,
+    listeners: &[Listener],
+    sockets: &[Open],
+) -> Vec<Tunnel> {
+    let kernel_ports: Vec<Port> = listeners
+        .iter()
+        .filter(|l| l.kind == Kind::Kernel)
+        .flat_map(|l| &l.ports)
+        .filter(|(protocol, _)| *protocol == Protocol::Udp)
+        .copied()
+        .collect();
+    let of_interface = |name: String| Tunnel {
+        // Which of the kernel's sockets is that of one interface is not
+        // shown, so all of them have to be open.
+        ports: match is_wireguard(&name) {
+            true => kernel_ports.clone(),
+            false => local_net::vpn_ports(&name)
+                .map(|port| (Protocol::Udp, port))
+                .collect(),
+        },
+        name,
+        passed_on: 0,
+    };
+    let interfaces = interfaces.into_iter().map(of_interface);
+    interfaces.chain(vpn_servers(sockets)).collect()
 }
 
 /// A socket that takes packets from other machines, and who holds it.
@@ -379,6 +413,7 @@ fn vpn_servers(sockets: &[Open]) -> Vec<Tunnel> {
             None => found.push(Tunnel {
                 name: name.into(),
                 ports: vec![*port],
+                passed_on: 0,
             }),
         }
     }
@@ -388,6 +423,49 @@ fn vpn_servers(sockets: &[Open]) -> Vec<Tunnel> {
         }
     }
     found
+}
+
+/// The program behind each connection from this computer to its own sshd.
+/// `within`: the connections that have both ends here.
+fn callers<'a>(
+    scan: &'a Scan,
+    within: &'a [LocalSocket],
+    ssh: &'a SshPorts,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    let runs = |pid: u32| std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let to_ssh = within.iter().filter(|c| ssh.has(c.remote.1));
+    to_ssh.filter_map(move |c| scan.pids(c).find_map(runs))
+}
+
+/// The programs that pass SSH on from a port of their own, such as sslh,
+/// haproxy or stunnel. `callers`: see [`callers`]. One that other machines
+/// cannot reach is somebody's client.
+fn relays(
+    callers: impl IntoIterator<Item = PathBuf>,
+    sockets: &[Open],
+    ssh: &SshPorts,
+) -> Vec<Tunnel> {
+    let mut found: BTreeMap<PathBuf, u32> = BTreeMap::new();
+    for caller in callers {
+        *found.entry(caller).or_default() += 1;
+    }
+    let relay = |(exe, passed_on): (PathBuf, u32)| {
+        let mut ports: Vec<Port> = Vec::new();
+        for Open { port, receiver, .. } in sockets {
+            // A jump over this computer: sshd calls itself.
+            let is_ssh = port.0 == Protocol::Tcp && ssh.has(port.1);
+            let is_its = || receiver.programs().iter().any(|p| p.exe == exe);
+            if !is_ssh && !ports.contains(port) && is_its() {
+                ports.push(*port);
+            }
+        }
+        (!ports.is_empty()).then(|| Tunnel {
+            name: exe.file_name().unwrap_or_default().to_string_lossy().into(),
+            ports,
+            passed_on,
+        })
+    };
+    found.into_iter().filter_map(relay).collect()
 }
 
 /// The listeners behind `sockets`, and which of them each socket belongs to.
@@ -427,10 +505,12 @@ fn group(sockets: &[Open], alone: impl Fn(&Listener, Port) -> bool) -> (Vec<List
 ///
 /// One whose listener is gone is left out: nothing tells it from a connection
 /// this computer opened, and it could not come back with or without a filter.
+/// Except those of SSH, whose server can have moved: see [`SshPorts::left`].
 fn sessions(
     connections: &[LocalSocket],
     sockets: &[Open],
     holders: &[usize],
+    ssh: &SshPorts,
     is_own: impl Fn(IpAddr) -> bool,
 ) -> Vec<(Session, IpAddr)> {
     connections
@@ -444,12 +524,15 @@ fn sessions(
             let opened_to = sockets.iter().position(|open| {
                 open.port == (Protocol::Tcp, port)
                     && (open.ip.is_unspecified() || open.ip.to_canonical() == local)
-            })?;
+            });
+            if opened_to.is_none() && !ssh.left.contains(&port) {
+                return None;
+            }
             let session = Session {
                 peer: (peer, peer_port),
                 peer_is_local: local_net::peer_of_connection(local, peer) != Peer::Outside,
                 port,
-                listener: holders[opened_to],
+                listener: opened_to.map(|at| holders[at]),
                 tunnel: None,
             };
             Some((session, local))
@@ -629,17 +712,22 @@ impl Loss {
 pub fn losses(rules: &RuleSet, seen: &Reachable) -> Vec<Loss> {
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let mut losses = Vec::new();
-    for port in seen.ssh.all() {
-        let on_port = seen.sessions.iter().filter(|s| s.port == port);
-        let lost = on_port.filter(|session| {
-            let port = (Protocol::Tcp, port);
-            let call = next_call(port, session.peer.0, session.peer_is_local);
-            !lets_in_to_ssh(rules, &seen.ssh, &call, is_lasting)
-        });
-        let lost = count(lost.count());
+    let ports: Vec<u16> = seen.ssh.all().collect();
+    let comes_back = |session: &Session, port: u16| {
+        let port = (Protocol::Tcp, port);
+        let call = next_call(port, session.peer.0, session.peer_is_local);
+        lets_in_to_ssh(rules, &seen.ssh, &call, is_lasting)
+    };
+    for port in &ports {
+        let is_lost = |session: &&Session| match session.listener {
+            Some(_) => session.port == *port && !comes_back(session, *port),
+            // They come back on any port of now. Named with the first.
+            None => port == &ports[0] && !ports.iter().any(|port| comes_back(session, *port)),
+        };
+        let lost = count(seen.sessions.iter().filter(is_lost).count());
         if lost > 0 {
             losses.push(Loss {
-                kind: LossKind::SshPort(port),
+                kind: LossKind::SshPort(*port),
                 sessions: lost,
             });
         }
@@ -653,39 +741,71 @@ pub fn losses(rules: &RuleSet, seen: &Reachable) -> Vec<Loss> {
     if seen.ssh.ports.is_empty() && !seen.ssh.unknown {
         return losses;
     }
-    for Tunnel { name, ports } in &seen.tunnels {
-        if !ports.is_empty()
-            && ports
-                .iter()
-                .all(|port| opens_to_everyone(rules, seen, *port))
-        {
+    // The other end of a VPN has an address of the VPN, never a local one.
+    let lets_vpn_in = ports.is_empty() || lets_in_from_afar(rules, seen);
+    for tunnel in &seen.tunnels {
+        let is_open = |port: &Port| opens_to_everyone(rules, seen, *port);
+        let ends_here = tunnel.passed_on > 0 || lets_vpn_in;
+        if ends_here && !tunnel.ports.is_empty() && tunnel.ports.iter().all(is_open) {
             continue;
         }
-        let through = |s: &&Session| s.tunnel.as_ref() == Some(name);
+        let through = |s: &&Session| s.tunnel.as_ref() == Some(&tunnel.name);
+        let through = count(seen.sessions.iter().filter(through).count());
         losses.push(Loss {
-            kind: LossKind::Tunnel(name.clone()),
-            sessions: count(seen.sessions.iter().filter(through).count()),
+            kind: LossKind::Tunnel(tunnel.name.clone()),
+            sessions: through.saturating_add(tunnel.passed_on),
         });
     }
     losses
 }
 
-/// The ports of `ssh` that no rule lets anybody in on. One that is open to a
-/// network or to the local network only has a rule: somebody chose that.
-pub fn ssh_ports_without_rule(rules: &RuleSet, ssh: &SshPorts) -> Vec<u16> {
-    let peers = |rule: &Rule| match rule.scope.src_net {
+/// Whether a lasting rule lets anybody in to SSH who is not on a local
+/// network.
+fn lets_in_from_afar(rules: &RuleSet, seen: &Reachable) -> bool {
+    let is_near = |rule: &Rule| match rule.scope.src_net {
+        Some(SrcNet::Local) => true,
+        Some(SrcNet::Net(net)) => seen.networks.iter().any(|local| local.contains(&net)),
+        _ => false,
+    };
+    seen.ssh.all().any(|port| {
+        lets_somebody_in(rules, &seen.ssh, port, |rule| {
+            is_lasting(rule) && !(rule.action == Action::Allow && is_near(rule))
+        })
+    })
+}
+
+/// Whether the rules `considered` keeps let in to SSH on `port` whom one of
+/// the Allows among them names.
+fn lets_somebody_in(
+    rules: &RuleSet,
+    ssh: &SshPorts,
+    port: u16,
+    considered: impl Fn(&Rule) -> bool,
+) -> bool {
+    let named = |rule: &Rule| match rule.scope.src_net {
         None | Some(SrcNet::Any) => STRANGERS.map(|ip| (ip, false)).to_vec(),
         Some(SrcNet::Local) => vec![(Ipv4Addr::new(169, 254, 0, 1).into(), true)],
         Some(SrcNet::Net(net)) => vec![(net.addr(), false)],
     };
-    let has_rule = |port: u16| {
-        let allows = rules.rules.iter().filter(|r| r.action == Action::Allow);
-        allows.flat_map(peers).any(|(peer, is_local)| {
-            let call = next_call((Protocol::Tcp, port), peer, is_local);
-            lets_in_to_ssh(rules, ssh, &call, |_| true)
-        })
+    let allows = rules.rules.iter().filter(|r| r.action == Action::Allow);
+    let allows = allows.filter(|rule| considered(rule));
+    allows.flat_map(named).any(|(peer, is_local)| {
+        let call = next_call((Protocol::Tcp, port), peer, is_local);
+        lets_in_to_ssh(rules, ssh, &call, &considered)
+    })
+}
+
+/// The ports of `ssh` that no rule lets anybody in on. One that is open to a
+/// network or to the local network only has a rule: somebody chose that. Not
+/// where there is no local network, and nobody gets in by that choice.
+pub fn ssh_ports_without_rule(rules: &RuleSet, ssh: &SshPorts) -> Vec<u16> {
+    let is_for_somebody = |rule: &Rule| {
+        rule.action != Action::Allow
+            || !(ssh.nobody_near && rule.scope.src_net == Some(SrcNet::Local))
     };
-    ssh.all().filter(|port| !has_rule(*port)).collect()
+    ssh.all()
+        .filter(|port| !lets_somebody_in(rules, ssh, *port, is_for_somebody))
+        .collect()
 }
 
 /// What to tell the user about one of them.
@@ -797,7 +917,7 @@ pub(crate) mod tests {
             peer: (ip, 50_000),
             peer_is_local: peer.starts_with("192.168.1."),
             port,
-            listener,
+            listener: Some(listener),
             tunnel: None,
         }
     }
@@ -924,19 +1044,25 @@ pub(crate) mod tests {
         let elsewhere = connections.iter().map(|c| is_from_elsewhere(c, own));
         let expected = [true, true, true, true, true, false, false];
         assert_eq!(elsewhere.collect::<Vec<_>>(), expected);
-        let found = sessions(&connections, &sockets, &holders, own);
-        let found: Vec<_> = found
-            .iter()
-            .map(|(s, local)| (s.peer.0.to_string(), s.peer.1, s.port, s.listener, local))
-            .collect();
-        let here = &"192.168.1.10".parse().unwrap();
-        assert_eq!(
-            found,
-            [
-                (STRANGER.into(), 5000, 22, 0, here),
-                (LAN.into(), 5001, 80, 1, here)
-            ]
-        );
+        let mut ssh = SshPorts::default();
+        let found = |ssh: &SshPorts| -> Vec<_> {
+            let found = sessions(&connections, &sockets, &holders, ssh, own).into_iter();
+            found
+                .map(|(s, local)| {
+                    assert_eq!(local, "192.168.1.10".parse::<IpAddr>().unwrap());
+                    (s.peer.0.to_string(), s.peer.1, s.port, s.listener)
+                })
+                .collect()
+        };
+        let expected = [
+            (STRANGER.to_string(), 5000, 22, Some(0)),
+            (LAN.to_string(), 5001, 80, Some(1)),
+        ];
+        assert_eq!(found(&ssh), expected);
+        // sshd listened on 443 until a moment ago.
+        ssh.left = [443].into();
+        let logged_in = (STRANGER.to_string(), 443, 443, None);
+        assert_eq!(found(&ssh)[2..], [logged_in]);
     }
 
     #[test]
@@ -1164,6 +1290,7 @@ pub(crate) mod tests {
             .map(|(name, port)| Tunnel {
                 name: name.into(),
                 ports: vec![(Udp, port)],
+                ..Tunnel::default()
             })
             .into();
         let udp = |port| port_rule("x".into(), (Udp, port), None);
@@ -1177,16 +1304,18 @@ pub(crate) mod tests {
             lost.iter().map(Loss::id).collect()
         };
         // Nobody could tell which program listens: it may be the refused one.
-        assert_eq!(lost("/usr/bin/cupsd", &here), ["ssh-22", "tunnel-tun0"]);
+        // Then nobody gets in to SSH through a VPN either.
+        let all = ["ssh-22", "tunnel-wg0", "tunnel-IPsec", "tunnel-tun0"];
+        assert_eq!(lost("/usr/bin/cupsd", &here), all);
         here.ssh.programs = [(22, vec![of_root("/usr/bin/sshd")])].into();
         assert_eq!(lost("/usr/bin/cupsd", &here), ["tunnel-tun0"]);
-        assert_eq!(lost("/usr/bin/sshd", &here), ["ssh-22", "tunnel-tun0"]);
+        assert_eq!(lost("/usr/bin/sshd", &here), all);
         let of_charon = lost("/usr/lib/ipsec/charon", &here);
         assert_eq!(of_charon, ["tunnel-IPsec", "tunnel-tun0"]);
         // One of two programs that share the port can take the next call.
         let both = [of_root("/usr/bin/sshd"), of_root("/usr/bin/cupsd")];
         here.ssh.programs = [(22, both.into())].into();
-        assert_eq!(lost("/usr/bin/cupsd", &here), ["ssh-22", "tunnel-tun0"]);
+        assert_eq!(lost("/usr/bin/cupsd", &here), all);
 
         // An Allow for the program needs a daemon that finds it.
         let named = rule(Action::Allow, |scope| {
@@ -1204,14 +1333,16 @@ pub(crate) mod tests {
         let tunnel = |name: &str, ports: &[u16]| Tunnel {
             name: name.into(),
             ports: ports.iter().map(|port| (Udp, *port)).collect(),
+            ..Tunnel::default()
         };
         let mut here = seen(vec![]);
         here.tunnels = vec![
             tunnel("wg0", &[51820]),
             tunnel("tailscale0", &[]),
-            tunnel("IPsec", &[500, 4500]),
+            tunnel("wg1", &[51820, 51821]),
         ];
         let udp = |port, net| port_rule("x".into(), (Udp, port), net);
+        let ssh = || port_rule("ssh".into(), (Tcp, 22), None);
         let ids = |rules: Vec<Rule>, seen: &Reachable| -> Vec<(String, u32)> {
             let found = losses(&set(rules), seen);
             found.iter().map(|l| (l.id(), l.sessions)).collect()
@@ -1221,22 +1352,33 @@ pub(crate) mod tests {
             named.map(|(n, s)| (format!("tunnel-{n}"), *s)).collect()
         };
         // Nobody has to be connected.
-        let all = [("wg0", 0), ("tailscale0", 0), ("IPsec", 0)];
+        let all = [("wg0", 0), ("tailscale0", 0), ("wg1", 0)];
         assert_eq!(ids(suggested_rules(&here.ssh), &here), lost(&all));
-        assert_eq!(ids(vec![udp(51820, None)], &here), lost(&all[1..]));
-        assert_eq!(ids(vec![udp(500, None)], &here), lost(&all), "4500 too");
-        let both = vec![udp(500, None), udp(4500, None)];
-        assert_eq!(ids(both, &here), lost(&all[..2]));
+        assert_eq!(ids(vec![ssh(), udp(51820, None)], &here), lost(&all[1..]));
+        let one = vec![ssh(), udp(51821, None)];
+        assert_eq!(ids(one, &here), lost(&all), "51820 too");
+        let both = [udp(51820, None), udp(51821, None)];
+        let with = |ssh: &[Rule]| [ssh, &both].concat();
+        assert_eq!(ids(with(&[ssh()]), &here), lost(&all[1..2]));
         // The other end can be anywhere.
-        assert_eq!(
-            ids(vec![udp(51820, Some(SrcNet::Local))], &here),
-            lost(&all)
-        );
+        let local = vec![ssh(), udp(51820, Some(SrcNet::Local))];
+        assert_eq!(ids(local, &here), lost(&all));
+        // It comes with an address of the VPN, which is no local one.
+        let from_near = [None, from("local"), from("192.168.1.0/24")];
+        for near in from_near {
+            let ssh: Vec<Rule> = near
+                .map(|net| port_rule("ssh".into(), (Tcp, 22), Some(net)))
+                .into_iter()
+                .collect();
+            assert_eq!(ids(with(&ssh), &here), lost(&all), "{near:?}");
+        }
+        let of_the_vpn = port_rule("ssh".into(), (Tcp, 22), from("10.8.0.0/24"));
+        assert_eq!(ids(with(&[of_the_vpn]), &here), lost(&all[1..2]));
         // A session through one of them is counted there.
         let mut through = session("10.8.0.2", 22, 0);
         through.tunnel = Some("wg0".into());
         here.sessions = vec![through];
-        let counted = [("wg0", 1), ("tailscale0", 0), ("IPsec", 0)];
+        let counted = [("wg0", 1), ("tailscale0", 0), ("wg1", 0)];
         assert_eq!(ids(suggested_rules(&here.ssh), &here), lost(&counted));
         // In use on a port nobody found, and not in use at all.
         here.ssh = SshPorts {
@@ -1244,8 +1386,116 @@ pub(crate) mod tests {
             ..Default::default()
         };
         assert_eq!(ids(vec![], &here).len(), 4);
+        assert_eq!(ids(both.to_vec(), &here).len(), 2, "tailscale0");
         here.ssh.unknown = false;
         assert!(ids(vec![], &here).is_empty());
+    }
+
+    /// Without NAT, IPsec sends ESP, which no rule about a port lets in: SSH
+    /// was gone although both of its ports were open.
+    #[test]
+    fn what_carries_a_vpn_is_told_by_its_interface_or_its_server() {
+        let any = "0.0.0.0";
+        let sockets = [
+            open(any, (Udp, 51820), 0, Who::Kernel),
+            open(any, (Tcp, 2049), 0, Who::Kernel),
+            open(any, (Udp, 500), 0, one("/usr/lib/ipsec/charon")),
+            open(any, (Tcp, 443), 0, one("/usr/bin/ocserv")),
+        ];
+        let (listeners, _) = group(&sockets, |_, _| false);
+        let interfaces = ["wg0", "tun0", "IPsec", "OpenVPN"].map(String::from);
+        let found = tunnels(
+            interfaces.into(),
+            |name| name == "wg0",
+            &listeners,
+            &sockets,
+        );
+        let named: Vec<_> = found
+            .iter()
+            .map(|t| (t.name.as_str(), t.ports.as_slice()))
+            .collect();
+        let expected: [(&str, &[Port]); 5] = [
+            ("wg0", &[(Udp, 51820)]),
+            ("tun0", &[]),
+            ("IPsec", &[]),
+            ("OpenVPN", &[(Udp, 1194)]),
+            ("ocserv", &[(Tcp, 443)]),
+        ];
+        assert_eq!(named, expected);
+        let mut here = seen(vec![]);
+        here.tunnels = found;
+        let opened = [(Tcp, 22), (Udp, 500), (Udp, 4500), (Udp, 51820)];
+        let rules = opened.map(|port| port_rule("x".into(), port, None));
+        let lost = losses(&set(rules.into()), &here);
+        let lost: Vec<_> = lost.iter().map(Loss::id).collect();
+        let expected = ["tun0", "IPsec", "OpenVPN", "ocserv"].map(|n| format!("tunnel-{n}"));
+        assert_eq!(lost, expected);
+    }
+
+    /// sslh on port 443 connects to sshd from this computer. The port of sshd
+    /// had its rule, and the one everybody used closed.
+    #[test]
+    fn a_program_that_passes_ssh_on_is_a_way_in() {
+        let any = "0.0.0.0";
+        let sockets = [
+            open(any, (Tcp, 22), 0, one("/usr/bin/sshd")),
+            open(any, (Tcp, 443), 990, one("/usr/bin/sslh")),
+            open("::", (Tcp, 443), 990, one("/usr/bin/sslh")),
+            open(any, (Tcp, 80), 33, one("/usr/bin/httpd")),
+        ];
+        let mut here = seen(vec![]);
+        // Two through sslh, one jump over sshd, and `ssh localhost`.
+        let callers = [
+            "/usr/bin/sslh",
+            "/usr/bin/sshd",
+            "/usr/bin/ssh",
+            "/usr/bin/sslh",
+        ];
+        here.tunnels = relays(callers.map(PathBuf::from), &sockets, &here.ssh);
+        let sslh = Tunnel {
+            name: "sslh".into(),
+            ports: vec![(Tcp, 443)],
+            passed_on: 2,
+        };
+        assert_eq!(here.tunnels, [sslh]);
+        assert!(here.has_logins());
+        let lost = |rules: Vec<Rule>| -> Vec<_> {
+            let lost = losses(&set(rules), &here);
+            lost.iter().map(|l| (l.id(), l.sessions)).collect()
+        };
+        let https = port_rule("https".into(), (Tcp, 443), None);
+        assert_eq!(
+            lost(suggested_rules(&here.ssh)),
+            [("tunnel-sslh".into(), 2)]
+        );
+        // Whatever the rules say of port 22: sshd is called from here.
+        assert!(lost(vec![https]).is_empty());
+        here.tunnels.clear();
+        assert!(!here.has_logins());
+    }
+
+    /// The administrator has moved sshd from 22 to 2222, and their session is
+    /// still open on 22, where nothing listens and a rule lets everybody in.
+    #[test]
+    fn a_session_on_the_port_that_sshd_has_left_comes_back_on_another() {
+        let mut here = seen(vec![]);
+        here.ssh.ports = [2222, 2223].into();
+        here.sessions = vec![Session {
+            listener: None,
+            ..session(STRANGER, 22, 0)
+        }];
+        assert!(here.has_logins());
+        let lost = |open: &[(u16, Option<SrcNet>)]| -> Vec<_> {
+            let rules = open.iter();
+            let rules = rules.map(|(port, net)| port_rule("x".into(), (Tcp, *port), *net));
+            let lost = losses(&set(rules.collect()), &here);
+            lost.iter().map(|l| (l.id(), l.sessions)).collect()
+        };
+        let named = [("ssh-2222".to_string(), 1)];
+        assert_eq!(lost(&[(22, None)]), named);
+        assert_eq!(lost(&[(2222, from("local"))]), named);
+        assert!(lost(&[(2222, None)]).is_empty());
+        assert!(lost(&[(2223, from("203.0.113.0/24"))]).is_empty());
     }
 
     /// ocserv and the PPP servers make an interface when a client logs in. The
@@ -1296,7 +1546,8 @@ pub(crate) mod tests {
         let mut here = seen(vec![]);
         here.tunnels = vec![found[0].clone(), found[1].clone()];
         let open = |port: Port| port_rule("x".into(), port, None);
-        let lost = |rules: Vec<Rule>| -> Vec<String> {
+        let lost = |mut rules: Vec<Rule>| -> Vec<String> {
+            rules.extend(suggested_rules(&here.ssh));
             let lost = losses(&set(rules), &here);
             lost.iter().map(Loss::id).collect()
         };
@@ -1335,6 +1586,51 @@ pub(crate) mod tests {
         assert_eq!(without(vec![off]), [22, 2222]);
         assert_eq!(without(vec![open(22, None), refused]), [22, 2222]);
         assert!(without(vec![open(22, None), open(2222, None)]).is_empty());
+
+        // A rented server: its local network has nobody in it.
+        let rented = SshPorts {
+            nobody_near: true,
+            ..ssh.clone()
+        };
+        let rules = set(vec![
+            open(22, from("local")),
+            open(2222, from("10.0.0.0/8")),
+        ]);
+        assert_eq!(ssh_ports_without_rule(&rules, &rented), [22]);
+    }
+
+    /// This process in the place of sshd and of sslh.
+    #[test]
+    fn a_relay_is_found_by_its_connection_to_the_port_of_ssh() {
+        let bind = || std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = |s: &std::net::TcpListener| s.local_addr().unwrap().port();
+        let (sshd, relay) = (bind(), bind());
+        let _client = std::net::TcpStream::connect(("127.0.0.1", port(&sshd))).unwrap();
+        let _served = sshd.accept().unwrap();
+        let connections = match sock_diag::connections() {
+            Ok(connections) => connections,
+            Err(e) => {
+                eprintln!("skipped: sock_diag unavailable here ({e})");
+                return;
+            }
+        };
+        let ssh = SshPorts {
+            ports: [port(&sshd)].into(),
+            ..Default::default()
+        };
+        // SAFETY: getuid has no preconditions.
+        let scan = Scan::read_also(&[unsafe { libc::getuid() }], &connections).unwrap();
+        let me = std::env::current_exe().unwrap();
+        let callers: Vec<_> = callers(&scan, &connections, &ssh).collect();
+        assert_eq!(callers, std::slice::from_ref(&me));
+        let runs_me = Who::Programs(vec![program(me.to_str().unwrap())]);
+        let sockets = [&sshd, &relay].map(|s| open("0.0.0.0", (Tcp, port(s)), 0, runs_me.clone()));
+        let found = relays(callers, &sockets, &ssh);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (&*found[0].ports, found[0].passed_on),
+            (&[(Tcp, port(&relay))][..], 1)
+        );
     }
 
     /// Our own listener among the real ones, without root.

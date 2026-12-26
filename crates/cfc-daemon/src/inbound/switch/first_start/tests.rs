@@ -158,6 +158,7 @@ fn with_tunnels(names: &[&str]) -> Reachable {
     let tunnel = |name: &&str| Tunnel {
         name: name.to_string(),
         ports: vec![(cfc_core::Protocol::Udp, 51820)],
+        ..Tunnel::default()
     };
     Reachable {
         tunnels: names.iter().map(tunnel).collect(),

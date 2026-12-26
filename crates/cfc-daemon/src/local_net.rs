@@ -28,7 +28,8 @@ use tracing::warn;
 /// The UDP ports of the VPNs that can carry traffic without an interface that
 /// looks like a tunnel: IPsec in the kernel's policies, and OpenVPN on a tap
 /// that is the port of a bridge.
-const VPN_PORTS: [(u16, &str); 3] = [(500, "IPsec"), (4500, "IPsec"), (1194, "OpenVPN")];
+const VPN_PORTS: [(u16, &str); 3] = [(500, IPSEC), (4500, IPSEC), (1194, "OpenVPN")];
+const IPSEC: &str = "IPsec";
 
 /// The first uid of a person. Below it a service, which may be a VPN.
 pub(crate) const FIRST_PERSON: u32 = 1000;
@@ -124,6 +125,25 @@ pub fn networks() -> Vec<IpNet> {
     networks_of(&interfaces())
 }
 
+/// Whether this computer has an address of the internet on a card and no
+/// private one, like a rented server. [`peer`] then calls nobody local but its
+/// guests and link-local addresses. False without any address: a laptop that
+/// is offline at the moment.
+pub fn is_on_the_internet_only() -> bool {
+    has_public_addresses_only(&interfaces())
+}
+
+fn has_public_addresses_only(interfaces: &[Interface]) -> bool {
+    let cards = interfaces
+        .iter()
+        .filter(|i| !i.is_virtual && !is_guest_bridge(&i.name));
+    let mut addresses = cards
+        .flat_map(|i| &i.addresses)
+        .filter(|net| !is_link_local(net.addr()))
+        .peekable();
+    addresses.peek().is_some() && !addresses.any(is_private)
+}
+
 /// Every tunnel of this computer, whether or not a session is open through
 /// it: the interfaces [`tunnel_of`] would name, and "IPsec" or "OpenVPN" for
 /// a service that listens on their ports. A server whose only way in is a
@@ -180,10 +200,13 @@ pub fn is_wireguard(name: &str) -> bool {
     uevent.is_ok_and(|text| text.lines().any(|line| line == "DEVTYPE=wireguard"))
 }
 
-/// The UDP ports of a VPN that [`tunnels`] names after its service and not
-/// after an interface.
+/// The UDP ports that carry a VPN that [`tunnels`] names after its service and
+/// not after an interface. None for IPsec: unless one end is behind NAT, it
+/// sends ESP, which has no port, and the ports it is known by only carry the
+/// keys.
 pub fn vpn_ports(name: &str) -> impl Iterator<Item = u16> + '_ {
-    let named = VPN_PORTS.iter().filter(move |(_, vpn)| *vpn == name);
+    let named = VPN_PORTS.iter();
+    let named = named.filter(move |(_, vpn)| *vpn == name && *vpn != IPSEC);
     named.map(|(port, _)| *port)
 }
 
@@ -602,6 +625,30 @@ mod tests {
         // Carrier-grade NAT is the provider's network.
         let cgnat = [interface(2, "eth0", &["100.64.0.7/10"])];
         assert_eq!(from(&cgnat, 2, "100.64.0.8"), Peer::Outside);
+    }
+
+    /// SSH "for the local network" was called open on a server that has none.
+    #[test]
+    fn a_server_with_public_addresses_only_has_no_local_network() {
+        let public = || {
+            interface(
+                2,
+                "eth0",
+                &["203.0.113.10/24", "2001:db8:5::10/64", "fe80::1/64"],
+            )
+        };
+        let docker = || interface(5, "docker0", &["172.17.0.1/16"]);
+        let vpn = || Interface {
+            is_virtual: true,
+            ..interface(6, "wg0", &["10.8.0.1/24"])
+        };
+        assert!(has_public_addresses_only(&[public(), docker(), vpn()]));
+        let private = interface(3, "eth1", &["10.0.0.5/16"]);
+        assert!(!has_public_addresses_only(&[public(), private]));
+        // Not connected, which will change.
+        let unplugged = interface(2, "wlan0", &["fe80::1/64"]);
+        assert!(!has_public_addresses_only(&[unplugged, docker(), vpn()]));
+        assert!(!has_public_addresses_only(&[]));
     }
 
     #[test]

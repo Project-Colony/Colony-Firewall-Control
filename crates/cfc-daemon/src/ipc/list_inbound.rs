@@ -233,14 +233,14 @@ impl Lists {
 
     fn answer(&self, viewer: Viewer, rules: RuleSet, seen: &Reachable) -> ListInboundResponse {
         let rows = self.rows(viewer, &rules, seen);
-        let is_ssh = |s: &crate::reachable::Session| seen.ssh.has(s.port);
-        let (ssh, others): (Vec<_>, Vec<_>) = seen.sessions.iter().partition(|s| is_ssh(s));
+        let (ssh, others): (Vec<_>, Vec<_>) = seen.sessions.iter().partition(|s| seen.is_login(s));
         let sessions = ssh.into_iter().chain(others).take(MAX_SESSIONS);
         let listener_of = |session: &crate::reachable::Session| {
             let port = (cfc_core::Protocol::Tcp, session.port);
-            let row = rows
-                .iter()
-                .find(|row| row.ports.contains(&(session.listener, port)));
+            let mut rows = rows.iter();
+            let row = session
+                .listener
+                .and_then(|listener| rows.find(|row| row.ports.contains(&(listener, port))));
             row.map(|row| row.entry.id.clone()).unwrap_or_default()
         };
         let sessions = sessions
