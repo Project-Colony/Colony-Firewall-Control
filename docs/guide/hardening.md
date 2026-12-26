@@ -599,8 +599,10 @@ What the filter described in [Incoming connections](incoming.md) does not do:
   question comes before the handshake that would prove it.
 - **A program can lend its socket.** A program of yours can hand a listening
   socket to another program of yours that is allowed, and be reached under its
-  name. Several programs that hold the same socket all have to be allowed, and
-  the daemon looks again before it lets a held connection in, but a program that
+  name. Several programs that hold the same socket all have to be allowed. The daemon
+  looks for new holders every 10 seconds, so for up to that long after a socket was
+  handed over, the rule of the first program lets callers reach the second. For a
+  connection that waited behind a question it looks again at once. A program that
   hides its copy (in a message between processes, in an `io_uring` table, or in a
   descriptor table that one thread has for itself) leaves only the other holder
   visible.
