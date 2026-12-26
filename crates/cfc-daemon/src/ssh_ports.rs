@@ -4,7 +4,8 @@
 //! administrator of a server without a screen must not lose his only way in,
 //! so the SSH ports are looked for first. sshd's configuration is not read:
 //! it says nothing about `sshd -p 2022`, and an Include it cannot open is
-//! missing without a word. What listens is what counts.
+//! missing without a word. What listens is what counts, and who is logged in at
+//! this moment: that shows a server behind xinetd, or one that has moved.
 //!
 //! The list of what other machines can reach asks for them with a [`Scan`] it
 //! has made for itself.
