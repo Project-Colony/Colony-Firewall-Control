@@ -602,6 +602,8 @@ pub(crate) mod tests {
         };
         let said = warnings(true, &off).join("\n");
         assert!(said.contains("SSH may be reached through wg0"), "{said}");
+        // Its port can be open, and SSH for an office only.
+        assert!(said.contains("or let nobody behind it in to SSH"), "{said}");
         assert!(said.contains("firewalld"), "{said}");
         assert!(!said.contains("sshd") && !said.contains("Paused"), "{said}");
         for (reason, says) in [

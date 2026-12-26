@@ -651,8 +651,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "off_tunnel",
-        "Laissé désactivé à l'installation : SSH passe peut-être par {interface}, et aucune \
-         règle connue n'ouvre son port.",
+        "Laissé désactivé à l'installation : SSH passe peut-être par {interface}. Soit aucune \
+         règle connue n'ouvre son port, soit SSH n'est pas ouvert à ceux qui passent par lui.",
     ),
     ("off_failed", "Laissé désactivé à l'installation : {error}"),
     (

@@ -646,8 +646,8 @@ enum InboundOffReason {
   INBOUND_OFF_REASON_NONE = 0;
   // SSH is in use and its port was not found.
   INBOUND_OFF_REASON_SSH_PORT_UNKNOWN = 1;
-  // SSH may be reached through the VPN interface `off_detail`, and no rule
-  // opens the port of that VPN.
+  // SSH may be reached through `off_detail`, a VPN or several, and the rules do
+  // not open its port, or SSH to its addresses.
   INBOUND_OFF_REASON_TUNNEL = 2;
   // `off_detail` holds the error.
   INBOUND_OFF_REASON_FAILED = 3;

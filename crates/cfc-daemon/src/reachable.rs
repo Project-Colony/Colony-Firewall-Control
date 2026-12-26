@@ -764,7 +764,7 @@ pub enum LossKind {
     /// is stopped at this moment, or on loopback only.
     SshNotFound,
     /// SSH may be reached through this tunnel, and no rule is known to open
-    /// the port that carries it.
+    /// the port that carries it, or SSH to whoever is behind it.
     Tunnel(String),
 }
 

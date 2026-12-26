@@ -60,8 +60,8 @@ const REASON_CHECK: Duration = Duration::from_secs(60);
 pub enum OffReason {
     /// SSH is in use, and its port was not found.
     SshPortUnknown,
-    /// SSH may be reached through these interfaces, and no rule opens the port
-    /// that carries them.
+    /// SSH may be reached through these VPNs, and the rules do not open their
+    /// ports, or SSH to their addresses.
     Tunnel(String),
     /// Carries the error.
     Failed(String),

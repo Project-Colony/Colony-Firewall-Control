@@ -570,8 +570,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "off_tunnel",
-        "Left off at the installation: SSH may be reached through {interface}, and no rule is \
-         known to open its port.",
+        "Left off at the installation: SSH may be reached through {interface}, and the rules are \
+         not known to open its port, or let nobody behind it in to SSH.",
     ),
     ("off_failed", "Left off at the installation: {error}"),
     (

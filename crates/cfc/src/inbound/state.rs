@@ -68,7 +68,8 @@ pub fn warnings(inbound: &InboundStatus) -> Vec<String> {
             ),
             InboundOffReason::Tunnel => Some(format!(
                 "incoming connections were left unfiltered at the installation: SSH may be \
-                 reached through {detail}, and no rule is known to open its port"
+                 reached through {detail}, and the rules are not known to open its port, or they \
+                 let nobody behind it in to SSH"
             )),
             InboundOffReason::Failed => Some(format!(
                 "incoming connections were left unfiltered at the installation: {detail}"
@@ -277,7 +278,10 @@ mod tests {
         let off = |reason, detail| left_off(InboundState::Off, reason, detail);
         assert_eq!(off(InboundOffReason::None, ""), "");
         assert!(off(InboundOffReason::SshPortUnknown, "").contains("port was not found"));
-        assert!(off(InboundOffReason::Tunnel, "wg0").contains("through wg0"));
+        let tunnel = off(InboundOffReason::Tunnel, "wg0");
+        assert!(tunnel.contains("through wg0"), "{tunnel}");
+        // Its port can be open, and SSH for an office only.
+        assert!(tunnel.contains("or they let nobody behind it in to SSH"));
         assert!(off(InboundOffReason::Failed, "nft:\n syntax").contains("nft:\\n syntax"));
         assert!(off(InboundOffReason::BootNotFinished, "").contains("5 minutes"));
         let on = left_off(InboundState::On, InboundOffReason::Tunnel, "wg0");
