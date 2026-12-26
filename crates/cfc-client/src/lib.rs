@@ -105,6 +105,17 @@ impl ClientError {
         matches!(self, ClientError::Rpc(status) if status.code() == tonic::Code::Unimplemented)
     }
 
+    /// Why the daemon refused what was asked and changed nothing, when another
+    /// answer or another moment may do (FAILED_PRECONDITION). Display-safe.
+    pub fn refused_because(&self) -> Option<String> {
+        match self {
+            ClientError::Rpc(status) if status.code() == tonic::Code::FailedPrecondition => {
+                Some(convert::display_safe(status.message()))
+            }
+            _ => None,
+        }
+    }
+
     /// True when the daemon could not be reached at all, as opposed to the
     /// daemon answering with an error. Callers use this to distinguish
     /// "not running / no access" from "your request was bad".

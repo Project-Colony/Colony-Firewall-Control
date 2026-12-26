@@ -11,6 +11,7 @@ use crate::inbound;
 use crate::output::{self, opt, OutputFormat};
 use crate::tty::{self, Key, RawMode};
 use anyhow::Context;
+use cfc_client::incoming::{is_by_port, is_inbound};
 use cfc_client::{convert, proto, Client, ClientError, StreamItem};
 use futures::{Stream, StreamExt};
 use owo_colors::{OwoColorize, Stream::Stdout};
@@ -101,13 +102,6 @@ pub fn build_scope(
         }
     }
     Some(out)
-}
-
-/// Whether another machine connects to a program here. The answers are others
-/// then: they say who may connect, and the daemon writes the rule.
-fn is_inbound(ev: &proto::PromptEvent) -> bool {
-    let connection = ev.connection.as_ref();
-    connection.is_some_and(|c| c.direction() == proto::Direction::Inbound)
 }
 
 /// What the daemon does by itself when nobody answers. No policy lets an
@@ -1059,10 +1053,8 @@ fn settle(
             println!("  this session cannot answer prompts; watching only from now on");
             *terminal = None;
         }
-        Err(ClientError::Rpc(status))
-            if terminal.is_some() && status.code() == tonic::Code::FailedPrecondition =>
-        {
-            println!("  refused: {}", output::terminal_safe(status.message()));
+        Err(error) if terminal.is_some() && error.refused_because().is_some() => {
+            println!("  refused: {}", error.refused_because().unwrap_or_default());
             return Ok(Handled::AskAgain);
         }
         Err(error) if error.is_unreachable() => {
@@ -1183,13 +1175,13 @@ fn peer_lines(ev: &proto::PromptEvent) -> Vec<String> {
     };
     let service = ev.process.as_ref().and_then(|p| opt(&p.service));
     let service = service.map(|s| format!("  service  {}", output::terminal_safe(s)));
-    let covers = if !is_named(ev) || ev.cannot_block_program {
+    let covers = if is_by_port(ev, false) {
         format!(
             "  covers   no rule can name it: \"always\" is about port {}, whatever program \
              listens there",
             c.dst_port
         )
-    } else if ev.cannot_allow_program {
+    } else if is_by_port(ev, true) {
         format!(
             "  covers   its file could not be identified: \"always\" opens port {}, whatever \
              program listens there; a refusal is about the program",
@@ -1211,12 +1203,6 @@ fn peer_lines(ev: &proto::PromptEvent) -> Vec<String> {
         ])
         .chain([covers])
         .collect()
-}
-
-/// Whether the daemon found which program it is.
-fn is_named(ev: &proto::PromptEvent) -> bool {
-    let process = ev.process.as_ref();
-    process.is_some_and(|p| convert::exe_is_rule_scopable(&p.exe))
 }
 
 fn report(ev: &proto::PromptEvent, action: i32, accepted: bool, format: OutputFormat) -> CliResult {
@@ -1241,7 +1227,8 @@ fn print_prompt(ev: &proto::PromptEvent) {
     let proc = ev.process.as_ref();
     println!();
     if is_inbound(ev) {
-        let name = proc.filter(|_| is_named(ev)).map(convert::process_display);
+        let named = proc.filter(|p| convert::exe_is_rule_scopable(&p.exe));
+        let name = named.map(convert::process_display);
         println!(
             "prompt {}: {} is receiving a connection",
             ev.prompt_id,

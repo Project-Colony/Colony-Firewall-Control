@@ -12,6 +12,7 @@
 //! Every card carries the daemon's own deadline, so the countdown here is
 //! the same clock the daemon will act on - not a guess.
 
+pub use cfc_client::incoming::is_inbound;
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
 use iced::widget::{
@@ -102,13 +103,6 @@ pub fn view<'a>(
 /// predates it, which would not understand the answers that came with it.
 pub fn groups(status: Option<&proto::StatusResponse>) -> bool {
     status.is_some_and(|s| s.groups_prompts)
-}
-
-/// Whether another machine connects to a program here. The address on the card
-/// is the peer's then, and the port is one of this computer.
-pub fn is_inbound(ev: &proto::PromptEvent) -> bool {
-    let connection = ev.connection.as_ref();
-    connection.is_some_and(|c| c.direction() == proto::Direction::Inbound)
 }
 
 /// One row of the detail table.
@@ -676,12 +670,7 @@ fn inbound_verdict(choice: PromptAction) -> Option<Verdict> {
 /// Whether the lasting `choice` about an incoming connection is about the port
 /// on the card, whatever program listens there: no rule can name the program.
 pub fn is_by_port(choice: PromptAction, ev: &proto::PromptEvent) -> bool {
-    let refused = if choice.allows() {
-        ev.cannot_allow_program
-    } else {
-        ev.cannot_block_program
-    };
-    is_inbound(ev) && (refused || exe_scope(ev).is_none())
+    cfc_client::incoming::is_by_port(ev, choice.allows())
 }
 
 /// The port on the card.

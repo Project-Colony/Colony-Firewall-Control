@@ -1,12 +1,27 @@
-//! What other machines can reach here, as `ListInbound` lists it: what the app
-//! and the command line have to agree on before the filtering of incoming
-//! connections is switched on.
+//! Incoming connections: what the app, the tray and the command line have to
+//! agree on, about a question and before the filtering is switched on.
 
-use crate::proto;
+use crate::{convert, proto};
 use cfc_core::SrcNet;
 use proto::{InboundFrom, InboundListener, InboundSession};
 use std::ops::RangeInclusive;
 use std::sync::LazyLock;
+
+/// Whether another machine connects to a program here. The address of the
+/// question is the peer's then, and the port is one of this computer.
+pub fn is_inbound(ev: &proto::PromptEvent) -> bool {
+    let connection = ev.connection.as_ref();
+    connection.is_some_and(|c| c.direction() == proto::Direction::Inbound)
+}
+
+/// Whether a lasting answer about an incoming connection is about the port of
+/// the question, whatever program listens there: no rule can name the program.
+/// A refusal can name some that an Allow (`allow`) cannot.
+pub fn is_by_port(ev: &proto::PromptEvent, allow: bool) -> bool {
+    let process = ev.process.as_ref();
+    let named = process.is_some_and(|p| convert::exe_is_rule_scopable(&p.exe));
+    is_inbound(ev) && (!named || ev.cannot_block_program || allow && ev.cannot_allow_program)
+}
 
 /// The UDP ports the kernel hands out by itself, which belong to programs that
 /// called out. Read here because the daemon does not say it of a refusal.
