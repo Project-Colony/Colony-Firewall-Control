@@ -11,8 +11,8 @@
 [Desktop Entry]
 Type=Application
 Name=Colony Firewall
-Comment=Application-aware outbound firewall with per-app prompts
-Comment[fr]=Pare-feu sortant par application avec invites de decision par application
+Comment=Application-aware firewall with per-app prompts
+Comment[fr]=Pare-feu par application avec invites de decision par application
 Exec=colony-firewall
 Icon=colony-firewall
 Terminal=false
