@@ -6,14 +6,14 @@
 use super::state::{other_firewalls, state_cell, state_json, warnings};
 use super::{
     explain, is_refusal, losses_json, ports, print_losses, program, raw_program, session_line, uid,
-    whom, TOO_OLD,
+    whom, PUBLISHED, SAYS_NOTHING,
 };
 use crate::error::{CliError, CliResult};
 use crate::output::{self, OutputFormat};
 use anyhow::Context;
 use cfc_client::incoming::{
-    in_order, is_open_in_part, is_temporary, let_in_again, proposed, refusal_that_wins, refused,
-    Refused,
+    in_order, is_open_in_part, is_published, is_temporary, is_to_last, keep, let_in_again,
+    proposed, refusal_that_wins, refused, Refused,
 };
 use cfc_client::{convert, proto, Client, ClientError};
 use proto::{InboundFrom, InboundListener, InboundState, InboundStatus};
@@ -27,10 +27,11 @@ pub struct OnArgs {
     /// `/usr/bin/jellyfin` or `smb.service`, as `cfc inbound` lists them.
     /// Can be given several times.
     ///
-    /// `=local` lets the local network in (Wi-Fi or cable, without VPNs),
-    /// `=anywhere` any address, the internet included. With neither, nobody is
-    /// added where a rule says already who may connect. Elsewhere it is what
-    /// the daemon proposes, or `local` where it proposes nothing.
+    /// `=local` lets the local network in (Wi-Fi or cable, without VPNs, and
+    /// the virtual machines and containers of this computer), `=anywhere` any
+    /// address, the internet included. With neither, nobody is added where a
+    /// rule says already who may connect. Elsewhere it is what the daemon
+    /// proposes, or `local` where it proposes nothing.
     ///
     /// A program of a person gets one rule for all its ports. A service gets
     /// one for each port it listens on, whatever program listens there.
@@ -113,9 +114,10 @@ fn parse_keep(input: &str) -> Result<Keep, String> {
 struct Plan {
     /// By the id of the listener.
     from: HashMap<String, InboundFrom>,
-    /// The ids that --keep names. Their rule is stored although another one
-    /// lets the same machines in: that one can be about to end, or name the
-    /// program, which keeps nothing open while the daemon is down.
+    /// The ids that --keep names, and of the ways in that are open for now
+    /// only. Their rule is stored although another one lets the same machines
+    /// in: that one can be about to end, or name the program, which keeps
+    /// nothing open while the daemon is down.
     named: HashSet<String>,
 }
 
@@ -135,6 +137,9 @@ impl Plan {
             } else {
                 proposed(listener, rules)
             };
+            if !args.no_default_keep && is_to_last(listener, rules) {
+                plan.named.insert(listener.id.clone());
+            }
             plan.from.insert(listener.id.clone(), from);
         }
         let mut said: HashMap<&str, Option<InboundFrom>> = HashMap::new();
@@ -192,12 +197,7 @@ impl Plan {
         let kept = list.listeners.iter().filter(|l| self.adds(l));
         proto::SetInboundRequest {
             on: true,
-            keep: kept
-                .map(|l| proto::KeepOpen {
-                    listener_id: l.id.clone(),
-                    from: self.from(l) as i32,
-                })
-                .collect(),
+            keep: kept.map(|l| keep(l, self.from(l))).collect(),
             accept_loss,
         }
     }
@@ -217,8 +217,13 @@ impl Plan {
                 Refused::SomePorts => ", except where your own rules refuse",
                 _ => "",
             };
+            let why = if listener.allowed_for_now {
+                "; the rule it has ends, or needs Colony Firewall to run"
+            } else {
+                ""
+            };
             println!(
-                "  {}, uid {}, {}: open to {}{except} ({covers})",
+                "  {}, uid {}, {}: open to {}{except} ({covers}{why})",
                 program(listener),
                 uid(listener),
                 ports(listener, listener.by_port),
@@ -244,10 +249,10 @@ impl Plan {
         if !any {
             println!("  nothing");
         }
-        let closed: Vec<_> = listeners
+        let (published, closed): (Vec<_>, Vec<_>) = listeners
             .iter()
             .filter(|l| self.from(l) == InboundFrom::Unspecified && !is_open_in_part(l, rules))
-            .collect();
+            .partition(|l| is_published(l));
         if !closed.is_empty() {
             println!("what is blocked until you allow it:");
             for listener in closed {
@@ -264,6 +269,13 @@ impl Plan {
                 );
             }
         }
+        if !published.is_empty() {
+            println!("what other machines still reach, because Docker publishes it:");
+            for listener in published {
+                println!("  {}, {}", program(listener), ports(listener, false));
+            }
+        }
+        println!("{PUBLISHED}");
         let lost: Vec<_> = list
             .sessions
             .iter()
@@ -286,8 +298,8 @@ impl Plan {
         });
         if ssh_local {
             println!(
-                "note: with SSH open to the local network only, a return to version 0.11.1 \
-                 closes it"
+                "note: with SSH open to the local network only, nobody gets in through a VPN, \
+                 and a return to version 0.11.1 closes it"
             );
         }
     }
@@ -446,7 +458,7 @@ pub(super) async fn on(client: &mut Client, args: OnArgs, format: OutputFormat) 
         ));
     }
     if client.status().await?.inbound.is_none() {
-        return Err(CliError::runtime(TOO_OLD));
+        return Err(CliError::runtime(SAYS_NOTHING));
     }
     let list = client.list_inbound().await.map_err(explain)?;
     if list.incomplete {
@@ -614,9 +626,13 @@ fn switch_failed(error: ClientError) -> CliError {
     if error.is_unimplemented() || is_refusal(&error) {
         return explain(error);
     }
+    let why = match &error {
+        // Its own words, without those of the protocol around them.
+        ClientError::Rpc(status) if !status.message().is_empty() => status.message().to_string(),
+        _ => error.to_string(),
+    };
     let said = format!(
-        "the switch for incoming connections failed: {error}; cfc inbound says what is in force \
-         now"
+        "the switch for incoming connections failed: {why}; cfc inbound says what is in force now"
     );
     if error.is_unreachable() {
         CliError::Unreachable(said)

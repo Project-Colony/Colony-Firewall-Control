@@ -43,8 +43,9 @@ pub struct AddArgs {
     ///
     /// The inbound counterpart of --dst-net: "who may reach us". Inbound it
     /// also takes two words: `local`, the network this machine is on when the
-    /// packet arrives (to allow only; Wi-Fi or cable, without VPNs), and `any`,
-    /// the internet included.
+    /// packet arrives (to allow only; Wi-Fi or cable, without VPNs, and the
+    /// virtual machines and containers of this computer), and `any`, the
+    /// internet included.
     /// Neither word makes a rule more specific, as a network does: beside a
     /// refusal of the same port, `local` lets nobody in. Name the network
     /// there.

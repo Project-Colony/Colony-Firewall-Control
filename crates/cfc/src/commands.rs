@@ -105,8 +105,9 @@ enum Command {
     ///
     /// When another machine connects to a program here, the prompt says who
     /// connects and to which port. After a comes who is let in: 1=this
-    /// connection only, 2=the local network (Wi-Fi or cable, without VPNs),
-    /// 3=anywhere. The last two store a rule for the program on all its ports,
+    /// connection only, 2=the local network (Wi-Fi or cable, without VPNs, and
+    /// the virtual machines and containers of this computer), 3=anywhere. The
+    /// last two store a rule for the program on all its ports,
     /// or for the port when no rule can name the program. After d or r, 3
     /// stores a rule that refuses everybody. What b blocks stays blocked until
     /// the program restarts, and for the quiet period at least. No answer is a

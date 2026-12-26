@@ -407,22 +407,33 @@ impl Firewall for FakeDaemon {
         &self,
         _req: Request<pb::ListEventsRequest>,
     ) -> Result<Response<pb::ListEventsResponse>, Status> {
-        let events = vec![pb::Event {
-            ts_unix_ms: chrono::Utc::now().timestamp_millis(),
-            proto: "tcp".into(),
-            src_ip: "192.0.2.10".into(),
-            src_port: 5555,
-            dst_ip: "93.184.216.34".into(),
-            dst_port: 443,
-            dst_host: "example.com".into(),
-            exe: "/usr/bin/curl".into(),
-            pid: 4242,
-            uid: Some(1000),
-            action: pb::Action::Deny as i32,
-            source: "rule".into(),
-            rule_id: "r-7".into(),
-            ..Default::default()
-        }];
+        let events = vec![
+            pb::Event {
+                ts_unix_ms: chrono::Utc::now().timestamp_millis(),
+                proto: "tcp".into(),
+                src_ip: "192.0.2.10".into(),
+                src_port: 5555,
+                dst_ip: "93.184.216.34".into(),
+                dst_port: 443,
+                dst_host: "example.com".into(),
+                exe: "/usr/bin/curl".into(),
+                pid: 4242,
+                uid: Some(1000),
+                action: pb::Action::Deny as i32,
+                source: "rule".into(),
+                rule_id: "r-7".into(),
+                ..Default::default()
+            },
+            pb::Event {
+                // As the daemon writes it about a flood.
+                ts_unix_ms: chrono::Utc::now().timestamp_millis(),
+                dst_host: "1234 packets accepted without being recorded".into(),
+                action: pb::Action::Allow as i32,
+                source: "rule".into(),
+                direction: pb::Direction::Inbound as i32,
+                ..Default::default()
+            },
+        ];
         Ok(Response::new(pb::ListEventsResponse { events }))
     }
 
@@ -1350,11 +1361,13 @@ async fn log_renders_rows_in_both_modes() {
     assert!(text.contains("curl"), "no app column:\n{text}");
     assert!(text.contains("example.com:443"), "no hostname:\n{text}");
     assert!(text.contains("deny"), "no verdict:\n{text}");
+    let whole = "1234 packets accepted without being recorded";
+    assert!(text.contains(whole), "what is missing was cut:\n{text}");
 
     assert!(json.status.success());
     let v: serde_json::Value = serde_json::from_slice(&json.stdout).expect("log --json parses");
     let rows = v.as_array().expect("log --json is an array");
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["exe"], "/usr/bin/curl");
     assert_eq!(rows[0]["action"], "deny");
     assert_eq!(rows[0]["source"], "rule");
@@ -2281,14 +2294,16 @@ fn kept(request: &pb::SetInboundRequest) -> Vec<(&str, pb::InboundFrom)> {
     kept
 }
 
-// A daemon that was not restarted after the upgrade. Its silence must not read
-// as an answer.
+// A daemon that was not restarted after the upgrade, or one under --dry-run,
+// which a restart does not change. Its silence must not read as an answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_an_older_daemon_nothing_is_said_about_incoming_connections() {
     let (out, _) = run_against("in-old-status", FakeDaemon::default(), &["status"]).await;
     let (stdout, _) = texts(&out);
     assert!(
-        stdout.contains("inbound          unknown (this daemon is too old to say)"),
+        stdout.contains(
+            "inbound          unknown (this daemon is older than 0.12, or runs with --dry-run)"
+        ),
         "{stdout}"
     );
     let (out, _) = run_against(
@@ -2300,18 +2315,20 @@ async fn with_an_older_daemon_nothing_is_said_about_incoming_connections() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["inbound"], serde_json::Value::Null);
 
-    for args in [
-        &["inbound"][..],
-        &["inbound", "--json"],
-        &["inbound", "on", "--yes"],
-        &["inbound", "off"],
+    const EITHER: &str = "runs with --dry-run, or it is older than 0.12";
+    for (args, says) in [
+        (&["inbound"][..], EITHER),
+        (&["inbound", "--json"], EITHER),
+        (&["inbound", "on", "--yes"], EITHER),
+        // Only an older one does not know the call.
+        (&["inbound", "off"], "older than cfc"),
     ] {
         let (out, _) = run_against("in-old", FakeDaemon::default(), args).await;
         let (stdout, stderr) = texts(&out);
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert!(stdout.is_empty(), "{args:?}: {stdout}");
         assert!(
-            stderr.contains("older than cfc") && stderr.contains("restart colony-firewalld"),
+            stderr.contains(says) && stderr.contains("restart colony-firewalld"),
             "{args:?}: {stderr}"
         );
     }
@@ -2601,6 +2618,73 @@ async fn a_port_kept_by_its_number_alone_lets_nobody_in_whom_no_rule_lets_in() {
     }
 }
 
+// SSH was allowed for an hour, or by a rule that names sshd: the list said "open
+// to any address", nothing was stored, and it closed later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_way_in_that_is_open_for_now_gets_a_rule_that_stays() {
+    use pb::InboundFrom::{Anywhere, LocalNetwork};
+    let mdns = ("mdns", LocalNetwork);
+    let for_now = |ids: &[&str]| {
+        let mut fake = with_inbound();
+        for listener in &mut fake.listening.as_mut().unwrap().listeners {
+            if ids.contains(&listener.id.as_str()) {
+                listener.allowed_from = Anywhere as i32;
+                listener.allowed_for_now = true;
+            }
+        }
+        fake
+    };
+    let (asked, out) = switch_on("in-for-now", for_now(&["ssh", "smb"]), &["--yes"]).await;
+    let (stdout, _) = texts(&out);
+    assert_eq!(kept(&asked[0]), [mdns, ("ssh", Anywhere)], "not Samba");
+    assert!(stdout.contains("the rule it has ends"), "{stdout}");
+    // The ports go with the entry, as the list has them.
+    let ssh = asked[0].keep.iter().find(|k| k.listener_id == "ssh");
+    assert_eq!(ssh.unwrap().ports[0].port, 22);
+    let args = &["--yes", "--no-default-keep"];
+    let (asked, _) = switch_on("in-for-now-no", for_now(&["ssh"]), args).await;
+    assert_eq!(kept(&asked[0]), []);
+    let (out, _) = run_against("in-for-now-json", for_now(&["ssh"]), &["inbound", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let listeners = v["listeners"].as_array().unwrap();
+    let ssh = listeners.iter().find(|l| l["id"] == "ssh").unwrap();
+    assert_eq!(ssh["allowed_for_now"], true);
+}
+
+// "What is blocked until you allow it: docker-proxy, 8080 tcp", and everybody
+// still reached it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_that_docker_publishes_is_never_called_blocked() {
+    let docker = || {
+        let mut fake = with_inbound();
+        let proxy = listener(
+            "docker",
+            "/usr/bin/docker-proxy",
+            0,
+            &[(pb::Protocol::Tcp, 8080)],
+        );
+        fake.listening.as_mut().unwrap().listeners.push(proxy);
+        fake
+    };
+    let (asked, out) = switch_on("in-docker", docker(), &["--yes"]).await;
+    let (stdout, _) = texts(&out);
+    let (before, after) = stdout
+        .split_once("what other machines still reach, because Docker publishes it:")
+        .expect("a part of its own");
+    assert!(!before.contains("docker-proxy"), "{stdout}");
+    assert!(
+        after.contains("/usr/bin/docker-proxy, 8080 tcp"),
+        "{stdout}"
+    );
+    assert!(after.contains("Podman run as root"), "{stdout}");
+    assert!(!kept(&asked[0]).iter().any(|(id, _)| *id == "docker"));
+
+    let (out, _) = run_against("in-docker-list", docker(), &["inbound"]).await;
+    let (stdout, _) = texts(&out);
+    let row = stdout.lines().find(|l| l.contains("docker-proxy")).unwrap();
+    assert!(row.trim_start().starts_with("not filtered"), "{row}");
+}
+
 // A refusal of everything ranks below the rule that is proposed for SSH, which
 // opened it to every address. One of port 22 wins, and SSH was listed as open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2726,7 +2810,11 @@ async fn a_switch_that_failed_is_not_announced() {
     let (_, out) = switch_on("in-lost", lost, &["--yes"]).await;
     let (_, stderr) = texts(&out);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr.contains("what is in force now"), "{stderr}");
+    assert_eq!(
+        stderr.trim(),
+        "cfc: the switch for incoming connections failed: panicked; cfc inbound says what is in \
+         force now"
+    );
 
     // No error, and the kernel says something else.
     for (args, state, says) in [

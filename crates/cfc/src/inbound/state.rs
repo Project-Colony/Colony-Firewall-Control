@@ -12,7 +12,7 @@ use proto::{InboundOffReason, InboundState, InboundStatus};
 /// The cell of `cfc status`. `None` is a daemon that does not say.
 pub fn state_cell(inbound: Option<&InboundStatus>) -> &'static str {
     match inbound.map(|i| i.state()) {
-        None => "unknown (this daemon is too old to say)",
+        None => "unknown (this daemon is older than 0.12, or runs with --dry-run)",
         Some(InboundState::Unknown) => "unknown (the daemon could not read the kernel's rules)",
         Some(InboundState::Off) => "NOT filtered",
         Some(InboundState::On) => "filtered",
@@ -68,7 +68,7 @@ pub fn warnings(inbound: &InboundStatus) -> Vec<String> {
             ),
             InboundOffReason::Tunnel => Some(format!(
                 "incoming connections were left unfiltered at the installation: SSH may be \
-                 reached through {detail}, and no rule opens the port of that VPN"
+                 reached through {detail}, and no rule is known to open its port"
             )),
             InboundOffReason::Failed => Some(format!(
                 "incoming connections were left unfiltered at the installation: {detail}"
@@ -110,7 +110,8 @@ pub fn warnings(inbound: &InboundStatus) -> Vec<String> {
         for port in &inbound.ssh_ports_unprotected {
             lines.push(format!(
                 "SSH on port {port} closes if Colony Firewall stops: its rule is not a lasting \
-                 one for TCP and this port alone, or another rule could refuse it"
+                 one for TCP and this port alone, another rule could refuse it, or a VPN has \
+                 addresses of the local network it is open to"
             ));
         }
     }

@@ -11,7 +11,7 @@ pub use state::{
 
 use crate::error::{CliError, CliResult};
 use crate::output::{self, opt, OutputFormat};
-use cfc_client::incoming::{filters, in_order, is_open_in_part, is_temporary};
+use cfc_client::incoming::{filters, in_order, is_open_in_part, is_published, is_temporary};
 use cfc_client::{convert, proto, Client, ClientError};
 use proto::{InboundFrom, InboundListener, InboundLoss, InboundState};
 
@@ -39,6 +39,15 @@ pub enum InboundCmd {
 const TOO_OLD: &str = "this daemon is older than cfc and has no switch for incoming connections; \
                        restart it (sudo systemctl restart colony-firewalld)";
 
+/// Of a daemon that leaves incoming connections out of its status.
+const SAYS_NOTHING: &str =
+    "this daemon filters no incoming connections: it runs with --dry-run, or it is older than \
+     0.12 and has to be restarted (sudo systemctl restart colony-firewalld)";
+
+const PUBLISHED: &str = "Ports published by Docker, or by Podman run as root, are not filtered by \
+                         Colony Firewall. Containers run without root are: they appear as \
+                         rootlessport or pasta, and one rule covers them all.";
+
 pub async fn switch(client: &mut Client, cmd: InboundCmd, format: OutputFormat) -> CliResult {
     match cmd {
         InboundCmd::On(args) => switch::on(client, args, format).await,
@@ -51,7 +60,7 @@ pub async fn show(client: &mut Client, format: OutputFormat) -> CliResult {
     let inbound = status
         .inbound
         .as_ref()
-        .ok_or_else(|| CliError::runtime(TOO_OLD))?;
+        .ok_or_else(|| CliError::runtime(SAYS_NOTHING))?;
     let list = client.list_inbound().await.map_err(explain)?;
     let rules = client.list_rules().await?;
     if format.is_json() {
@@ -91,7 +100,9 @@ pub async fn show(client: &mut Client, format: OutputFormat) -> CliResult {
 
     println!("\nwhat listens here for other machines:");
     print_listeners(&list, |l| {
-        if is_open_in_part(l, &rules) {
+        if is_published(l) {
+            "not filtered"
+        } else if is_open_in_part(l, &rules) {
             "in part"
         } else {
             from_cell(l.allowed_from())
@@ -130,11 +141,7 @@ pub async fn show(client: &mut Client, format: OutputFormat) -> CliResult {
             inbound.closed_ports_refused
         );
     }
-    println!(
-        "Ports published by Docker, or by Podman run as root, are not filtered by Colony \
-         Firewall. Containers run without root are: they appear as rootlessport or pasta, and \
-         one rule covers them all."
-    );
+    println!("{PUBLISHED}");
     Ok(())
 }
 
@@ -278,12 +285,14 @@ fn loss_text(loss: &InboundLoss) -> String {
             .to_string()
     } else if loss.kind() == proto::InboundLossKind::Tunnel {
         format!(
-            "SSH through {} may be lost: no rule is known to open the port of that VPN. An open \
-             session stays up. It is lost when the VPN is silent for two minutes, or when the \
-             other machine changes address or port. With WireGuard, IPsec or a server such as \
-             ocserv, a rule for each of its ports avoids it: sudo cfc rules add --direction in \
-             --protocol udp --dst-port PORT --src-net any (--protocol tcp for a TCP port). With \
-             another VPN, such as Tailscale, OpenVPN or PPTP, the loss has to be accepted",
+            "SSH through {} may be lost: the rules are not known to open its port, or they let \
+             only the local network in to SSH. An open session stays up. Through a VPN it is lost \
+             when the VPN is silent for two minutes, or when the other machine changes address or \
+             port. With WireGuard, a server such as ocserv, or a program that passes SSH on, such \
+             as sslh, a rule for each of its ports avoids it: sudo cfc rules add --direction in \
+             --protocol udp --dst-port PORT --src-net any (--protocol tcp for a TCP port). A VPN \
+             needs SSH open to its addresses too. With another VPN, such as IPsec, Tailscale, \
+             OpenVPN or PPTP, the loss has to be accepted",
             output::terminal_safe(&loss.interface)
         )
     } else {
@@ -354,8 +363,12 @@ struct ListenerJson<'a> {
     /// Keeping it open is about its ports, whatever program listens there.
     by_port: bool,
     allowed_from: Option<&'static str>,
+    /// The rule ends, or needs the daemon where SSH or a VPN comes in.
+    allowed_for_now: bool,
     /// A rule lets in some addresses, or on some of the ports.
     allowed_in_part: bool,
+    /// By Docker, past this firewall: other machines reach it in any case.
+    published: bool,
     suggested: Option<&'static str>,
 }
 
@@ -430,6 +443,8 @@ fn listener_json<'a>(l: &'a InboundListener, rules: &[proto::RuleInfo]) -> Liste
             .collect(),
         by_port: l.by_port,
         allowed_from: from_word(l.allowed_from()),
+        allowed_for_now: l.allowed_for_now,
+        published: is_published(l),
         allowed_in_part: is_open_in_part(l, rules),
         suggested: from_word(l.suggested()),
     }

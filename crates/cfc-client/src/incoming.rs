@@ -6,6 +6,7 @@ use crate::{convert, proto};
 use cfc_core::{RuleScope, SrcNet};
 use proto::{InboundFrom, InboundListener, InboundSession, InboundState};
 use std::ops::RangeInclusive;
+use std::path::Path;
 use std::sync::LazyLock;
 
 /// Whether another machine connects to a program here. The address of the
@@ -98,11 +99,26 @@ pub fn proposed(listener: &InboundListener, rules: &[proto::RuleInfo]) -> Inboun
     }
 }
 
-/// Whether a rule is to be stored for `listener` although its rules let as
-/// many in already: they do for now only, and it is a way in that is proposed.
-/// Otherwise SSH would close with the end of a rule, or with the daemon.
-pub fn is_to_last(listener: &InboundListener) -> bool {
-    listener.allowed_for_now && listener.suggested() != InboundFrom::Unspecified
+/// Whether [`proposed`] is worth a rule although as many get in already. They do
+/// for now only: SSH would close when a rule ends, or with the daemon. Not where
+/// a lasting rule lets somebody in as well: "from my office, and from anywhere
+/// for an hour" would become "from anywhere".
+pub fn is_to_last(listener: &InboundListener, rules: &[proto::RuleInfo]) -> bool {
+    let stays = |rule: &proto::RuleInfo| {
+        let scope = opens(rule, listener).filter(|_| rule.duration() == proto::Duration::Always);
+        scope.is_some_and(|scope| scope.exe_path.is_empty() && scope.exe_sha256.is_empty())
+    };
+    listener.allowed_for_now
+        && listener.suggested() != InboundFrom::Unspecified
+        && !rules.iter().any(stays)
+}
+
+/// Whether Docker publishes the port of `listener`. Connections from other
+/// machines then go to the container and past this firewall, whatever the rules
+/// say. `docker-proxy` only takes the others, such as those from this computer.
+pub fn is_published(listener: &InboundListener) -> bool {
+    let process = listener.process.as_ref().filter(|p| p.uid == Some(0));
+    process.is_some_and(|p| Path::new(&p.exe).file_name() == Some("docker-proxy".as_ref()))
 }
 
 /// Keeps `listener` open to `from`, on the ports it has in the list.
@@ -376,6 +392,57 @@ mod tests {
         ] {
             assert_eq!(from(&[other]), (Refused::No, InboundFrom::Anywhere));
         }
+    }
+
+    /// SSH was open for an hour, and nothing said that it would close then.
+    #[test]
+    fn a_way_in_that_is_open_for_now_is_kept_unless_a_rule_stays() {
+        let open = |duration: proto::Duration, edit| proto::RuleInfo {
+            duration: duration as i32,
+            ..rule(proto::Action::Allow, edit)
+        };
+        use proto::Duration::{Always, Seconds};
+        let mut ssh = sshd();
+        ssh.allowed_from = InboundFrom::Anywhere as i32;
+        ssh.allowed_for_now = true;
+        let hour = open(Seconds, |s| tcp(s, 22));
+        let program = open(Always, of_sshd);
+        assert!(is_to_last(&ssh, &[hour.clone(), program]));
+        assert_eq!(
+            proposed(&ssh, std::slice::from_ref(&hour)),
+            InboundFrom::Anywhere
+        );
+        let office = open(Always, |s| {
+            tcp(s, 22);
+            s.src_net = "203.0.113.0/24".into();
+        });
+        assert!(!is_to_last(&ssh, &[hour.clone(), office]));
+        let other = open(Always, |s| tcp(s, 80));
+        assert!(is_to_last(&ssh, &[hour.clone(), other]));
+        // A program whose rule ends: somebody wanted that.
+        ssh.suggested = InboundFrom::Unspecified as i32;
+        assert!(!is_to_last(&ssh, std::slice::from_ref(&hour)));
+        ssh.suggested = InboundFrom::Anywhere as i32;
+        ssh.allowed_for_now = false;
+        assert!(!is_to_last(&ssh, &[hour]));
+    }
+
+    #[test]
+    fn a_port_of_docker_is_known_by_the_program_of_root() {
+        let held_by = |exe: &str, uid| {
+            let mut listener = sshd();
+            let process = listener.process.as_mut().unwrap();
+            (process.exe, process.uid) = (exe.into(), uid);
+            is_published(&listener)
+        };
+        assert!(held_by("/usr/bin/docker-proxy", Some(0)));
+        assert!(held_by("/usr/libexec/docker/docker-proxy", Some(0)));
+        assert!(
+            !held_by("/usr/bin/docker-proxy", Some(1000)),
+            "anybody can call one so"
+        );
+        assert!(!held_by("/usr/bin/docker-proxy", None));
+        assert!(!held_by("/usr/bin/dockerd", Some(0)));
     }
 
     #[test]

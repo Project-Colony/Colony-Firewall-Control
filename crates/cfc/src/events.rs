@@ -149,6 +149,12 @@ pub async fn run(client: &mut Client, args: LogArgs, format: OutputFormat) -> Cl
         "time", "action", "app", "pid", "to / from", "proto"
     );
     for e in &events {
+        // The daemon's own words about packets it has not seen say what is
+        // missing at their end, and only an address may be cut.
+        let remote = match e.src_ip.is_empty() && e.dst_ip.is_empty() {
+            true => output::terminal_safe(&remote(e)),
+            false => output::truncate(&remote(e), REMOTE_WIDTH),
+        };
         println!(
             "{:<19}  {:<7}  {:<18}  {:<7}  {:<REMOTE_WIDTH$}  {:<5}  {}",
             output::local_datetime(e.ts_unix_ms),
@@ -159,7 +165,7 @@ pub async fn run(client: &mut Client, args: LogArgs, format: OutputFormat) -> Cl
             } else {
                 e.pid.to_string()
             },
-            output::truncate(&remote(e), REMOTE_WIDTH),
+            remote,
             if e.proto.is_empty() { "?" } else { &e.proto },
             if e.source.is_empty() { "?" } else { &e.source },
         );
