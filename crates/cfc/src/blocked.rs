@@ -164,7 +164,7 @@ fn explain(error: ClientError) -> CliError {
 }
 
 pub async fn list(client: &mut Client, format: OutputFormat) -> CliResult {
-    let programs = client.list_blocked_programs().await.map_err(explain)?;
+    let programs = client.list_blocked_programs(false).await.map_err(explain)?;
     if format.is_json() {
         return output::print_json(&programs.iter().map(to_json).collect::<Vec<_>>());
     }
@@ -231,7 +231,7 @@ pub async fn decide(client: &mut Client, cmd: BlockedCmd, format: OutputFormat) 
         BlockedCmd::Allow(args) => (proto::Action::Allow, args),
         BlockedCmd::Block(args) => (proto::Action::Deny, args),
     };
-    let programs = client.list_blocked_programs().await.map_err(explain)?;
+    let programs = client.list_blocked_programs(false).await.map_err(explain)?;
     let program = find(&programs, &args.id)?;
     let (duration, duration_seconds) = match args.lifetime {
         // At most 30 days, checked by `rule_lifetime`.

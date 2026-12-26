@@ -1230,7 +1230,7 @@ fn asks_for_admin(rule: &proto::RuleInfo, uid: u32) -> bool {
 async fn fetch_blocked(path: PathBuf) -> Result<Vec<proto::BlockedProgram>, String> {
     let mut client = Client::connect(&path).await.map_err(|e| e.to_string())?;
     client
-        .list_blocked_programs()
+        .list_blocked_programs(false)
         .await
         .map_err(|e| e.to_string())
 }

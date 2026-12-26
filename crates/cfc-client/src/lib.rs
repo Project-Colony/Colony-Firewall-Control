@@ -362,15 +362,37 @@ impl Client {
     }
 
     /// The programs refused without a rule that this peer may see, last
-    /// refused first.
+    /// refused first. `inbound`: also what other machines were refused, which
+    /// only a client that can send `inbound_from` may offer to settle.
     pub async fn list_blocked_programs(
         &mut self,
+        inbound: bool,
     ) -> Result<Vec<proto::BlockedProgram>, ClientError> {
         let resp = self
             .inner
-            .list_blocked_programs(proto::ListBlockedProgramsRequest { inbound: false })
+            .list_blocked_programs(proto::ListBlockedProgramsRequest { inbound })
             .await?;
         Ok(resp.into_inner().programs)
+    }
+
+    /// What other machines can reach on this one, read from the kernel at each
+    /// call. A daemon older than 0.12 answers UNIMPLEMENTED.
+    pub async fn list_inbound(&mut self) -> Result<proto::ListInboundResponse, ClientError> {
+        let resp = self
+            .inner
+            .list_inbound(proto::ListInboundRequest {})
+            .await?;
+        Ok(resp.into_inner())
+    }
+
+    /// Switches the filtering of incoming connections on or off. It asks for a
+    /// password, so it needs [`Self::connect_interactive`]. An answer that
+    /// lists `losses` changed nothing.
+    pub async fn set_inbound(
+        &mut self,
+        req: proto::SetInboundRequest,
+    ) -> Result<proto::SetInboundResponse, ClientError> {
+        Ok(self.inner.set_inbound(req).await?.into_inner())
     }
 
     /// Stores the rule that settles one entry of

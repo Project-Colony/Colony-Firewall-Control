@@ -834,7 +834,7 @@ async fn a_blocked_program_is_listed_and_settled_over_the_socket() {
     ));
     let mut listed = Vec::new();
     for _ in 0..1000 {
-        listed = client.list_blocked_programs().await.expect("listing");
+        listed = client.list_blocked_programs(false).await.expect("listing");
         if !listed.is_empty() {
             break;
         }
@@ -863,7 +863,11 @@ async fn a_blocked_program_is_listed_and_settled_over_the_socket() {
         rules[0].scope.as_ref().expect("scope").exe_sha256,
         "ab".repeat(32)
     );
-    assert!(client.list_blocked_programs().await.unwrap().is_empty());
+    assert!(client
+        .list_blocked_programs(false)
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(d.verdicts.try_recv(), Ok(RouterMessage::LiftQuiet(program)));
     let again = client
         .decide_blocked_program(pb::DecideBlockedProgramRequest {
