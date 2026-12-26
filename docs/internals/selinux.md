@@ -31,10 +31,11 @@ sudo semodule -r colony_firewall
 sudo restorecon -RFi /usr/bin/colony-firewalld \
     /usr/lib/systemd/system/colony-firewall*.service \
     /etc/colony-firewall /var/lib/colony-firewall /run/colony-firewall
+sudo systemctl daemon-reload
 sudo systemctl restart colony-firewalld
 ```
 
-Without the second command the files have a label that no policy knows. systemd may
+Without `restorecon` the files have a label that no policy knows. systemd may
 not start the daemon then, and after the next boot nft may not read which ports stay
 open, so SSH is closed. The daemon runs unconfined from there on. `dnf remove` takes
 the module of the package and the firewall together. That module has another

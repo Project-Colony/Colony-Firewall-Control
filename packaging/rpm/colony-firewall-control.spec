@@ -297,6 +297,8 @@ if [ $1 -eq 0 ]; then
     if /usr/sbin/selinuxenabled 2>/dev/null; then
         /usr/sbin/restorecon -RFi /usr/bin/colony-firewalld %{_unitdir}/colony-firewall*.service \
             %{_sysconfdir}/colony-firewall /var/lib/colony-firewall /run/colony-firewall || :
+        # systemd remembers the label of a unit, and refuses to touch this one.
+        systemctl daemon-reload >/dev/null 2>&1 || :
         systemctl try-restart colony-firewalld.service >/dev/null 2>&1 || :
     fi
 fi
