@@ -47,12 +47,14 @@ lets SSH in is a rule that ends, or one that names `sshd` and so needs the daemo
 a lasting rule for the port and the same addresses is stored beside it. Everything
 else that listens is blocked until you allow it.
 
-An SSH server that is not the one of your system is only noticed while somebody is
-connected to it: one in a container or a folder of its own, one that `xinetd`
-starts, or one with another name than `sshd`, `dropbear` or `tinysshd`. Keep its
-port yourself, with `--keep 2222=anywhere`. Do the same for a relay such as sslh,
-haproxy or stunnel that takes SSH on a port of its own, 443 for example, and passes
-it on to `sshd`.
+An SSH server that is not the one of your system is not proposed. Keep its port
+yourself, with `--keep 2222=anywhere`. That is one in a container or a folder of its
+own, one that `xinetd` starts, or one with another name than `sshd`, `dropbear` or
+`tinysshd`. The last two kinds are noticed only while somebody is connected to them,
+and a server without `sshd` in its name, such as Teleport, never is. Do the same for
+a relay such as sslh, haproxy or stunnel that takes SSH on a port of its own, 443 for
+example, and passes it on to `sshd`: it is noticed while somebody is connected
+through it.
 
 `--keep` takes a port, the name or the path of a program, or a service, as
 `cfc inbound` lists them. `=local` and `=anywhere` say who may connect. Without
@@ -111,8 +113,8 @@ open, delete `/var/lib/colony-firewall/new-install` before the first start.
 The first start leaves them unfiltered in these cases, and does not try again:
 
 - SSH is in use and its port was not found, for example because its service is
-  enabled and does not run, or because somebody is connected to a server of the
-  kinds [listed above](#switching-it-on-and-off);
+  enabled and does not run, or because a server of the kinds [listed
+  above](#switching-it-on-and-off) was noticed;
 - SSH is in use and the computer has a VPN, which may be the only way to SSH, or
   somebody is connected through a relay such as sslh;
 - the computer had not finished starting after 5 minutes;
@@ -124,10 +126,10 @@ is not one of these cases: the next start begins again. When
 `/var/lib/colony-firewall` already exists, after a reinstall for example, the
 switch stays as it is and the message of the installation says so.
 
-The first start does not notice an SSH server of those kinds, or a relay, while
-nobody is connected to it. It filters then, and that way in is closed. On such a
-computer, delete the file named above before the first start, and switch the filter
-on yourself with `--keep`.
+Where `xinetd` starts the SSH server, where it has another name, or behind a relay,
+the first start can notice nothing while nobody is connected. It filters then, and
+that way in is closed. On such a computer, delete the file named above before the
+first start, and switch the filter on yourself with `--keep`.
 
 In an image, or with a script that enables `colony-firewall-nft-inbound` before the
 daemon has ever run, the first start finds the filter on. It then stores the rules
@@ -333,9 +335,12 @@ towards this computer is an incoming connection from the local network.
 Ports published by Docker, or by Podman run as root, are not filtered: they do
 not pass through the chain this firewall uses. The list shows a port of Docker as
 "not filtered", under `docker-proxy`, and offers no choice for it. Publish such
-ports on `127.0.0.1` when other machines should not reach them. Containers run without root are filtered.
-They appear as `rootlessport` or `pasta`, and one rule covers the ports of all
-of them.
+ports on `127.0.0.1` when other machines should not reach them. On a network where
+Docker does not use IPv6, connections over IPv6 end at `docker-proxy` instead. Those
+are filtered, and need a rule for the port.
+
+Containers run without root are filtered. They appear as `rootlessport` or `pasta`,
+and one rule covers the ports of all of them.
 
 ## Ping
 
