@@ -810,16 +810,13 @@ async fn a_switch_that_fails_from_off_leaves_everything_off() {
                       reset-failed colony-firewall-nft-inbound.service";
         assert!(commands.ends_with(undone), "{what}: {commands}");
         assert!(!world.checked().is_file(), "{what}");
-        // There is no room for the file in one of the cases.
-        if !says.contains("without it") {
-            assert!(world.bench.next_boot_opens(8080), "{what}");
-            assert!(!world.bench.next_boot_opens(22), "{what}");
-        }
+        assert!(world.bench.next_boot_opens(8080), "{what}");
+        assert!(!world.bench.next_boot_opens(22), "{what}");
     }
 }
 
-/// The reload has put the shipped text into the table by then, and deleted the
-/// file for the next boot.
+/// The reload has put the shipped text into the table by then, and the file for
+/// the next boot was set aside.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_switch_that_fails_over_a_table_that_filters_puts_it_back() {
     for Break { what, breaks, says } in all_breaks() {
@@ -835,10 +832,8 @@ async fn a_switch_that_fails_over_a_table_that_filters_puts_it_back() {
         );
         let commands = world.unit.lock().did().join("; ");
         assert!(!commands.contains("disable"), "{what}: {commands}");
-        if !says.contains("without it") {
-            assert!(world.bench.next_boot_opens(8080), "{what}");
-            assert!(!world.bench.next_boot_opens(22), "{what}");
-        }
+        assert!(world.bench.next_boot_opens(8080), "{what}");
+        assert!(!world.bench.next_boot_opens(22), "{what}");
     }
 }
 

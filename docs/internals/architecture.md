@@ -796,9 +796,15 @@ ports is written to the file and to the kernel first, then to the database, then
 to the kernel again, because until the database has it the daemon still accepts
 with the old rules. When nft refuses, or does not answer within five seconds,
 the rule stays and the client gets the error. Other changes are stored first.
-When the disk is too full for a new file and the rules have closed something,
-the old file is deleted, since it would open the port at the next boot, and the
-reply says so in `note`.
+When the disk is too full for the new file, the change is refused before anything
+is touched, and the error says that the disk is full. The old file is never
+deleted to make room. A full btrfs has no room for another one after that either,
+and the file is what keeps SSH open when the daemon does not start. When the
+database refuses a change whose file is written already, the old file comes back,
+which takes no room: until the change is stored it keeps a second name,
+`inbound-open.nft.before`. At a start the rules can differ from the file with
+nobody there to refuse. The old file then stays, the journal says that it may
+open a port that a rule closes now, and the daemon tries again every minute.
 
 `UpsertRule`, `ApplyRules`, `DeleteRule` and the answers to a prompt or in the
 blocked list compare the ways in to SSH under the rules before and after, on one
@@ -833,8 +839,8 @@ through `systemctl`, one switch at a time, in this order:
 2. Store the rules that keep things open, in one transaction with that check. The
    caller sends the ports it has shown, and a UDP port of the temporary range gets a
    rule only when it is among them.
-3. Write `/run/colony-firewall/inbound-checked` for the unit's guard and delete
-   `inbound-open.nft`, which would hide what the shipped file says.
+3. Write `/run/colony-firewall/inbound-checked` for the unit's guard and set
+   `inbound-open.nft` aside, which would hide what the shipped file says.
 4. `systemctl reload-or-restart`, then read the table back. It has to send new
    connections to the first queue. With another `queue_num` the unit needs a
    local copy of the shipped file, as the outbound one does.

@@ -177,7 +177,7 @@ fn refuse_timed_to_always(
 
 /// Changes the rules, with a failure as the client gets it.
 fn change_rules(engine: &Engine, store: &RuleStore, change: Change) -> Result<Changed, Status> {
-    let failed = |e| Status::internal(format!("nothing was changed: {e:#}"));
+    let failed = |e| Status::internal(rule_change::refusal(&e));
     rule_change::apply(engine, store, change).map_err(failed)
 }
 

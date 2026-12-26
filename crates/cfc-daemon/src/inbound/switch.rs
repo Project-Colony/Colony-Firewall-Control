@@ -383,6 +383,8 @@ impl Switch {
         let written = paused.write().await.ok_or(WRITER_GONE)?;
         match written.kernel {
             KernelWrite::Full | KernelWrite::Short(_) => {}
+            // Somebody else's change came in between. See the file below.
+            KernelWrite::NotTried => {}
             // A local copy of the file can lack the chain.
             KernelWrite::NoChain if report.judge.is_empty() => {}
             KernelWrite::NoChain => return Err("the table was removed meanwhile".into()),
@@ -496,7 +498,7 @@ impl Switch {
             said.push(format!("the rules it had added stay{why}"));
         }
         // The reload has put the queue number of the shipped file back, and the
-        // file for the next boot was deleted.
+        // file for the next boot was set aside.
         let written = match self.writer() {
             Ok(writer) => writer.write().await,
             Err(_) => None,

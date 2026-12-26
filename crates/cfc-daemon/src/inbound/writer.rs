@@ -23,7 +23,7 @@ use cfc_core::{Direction, Rule};
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -66,11 +66,12 @@ pub enum FileWrite {
     Written,
     /// Not written, and the old file stays: it opens nothing that must close.
     Kept(String),
-    /// Not written, and the old file is gone. Until there is room again, every
-    /// port is closed after a start in which the daemon fails.
+    /// Not written, and there was none. Every port is closed after a start in
+    /// which the daemon fails.
     Missing(String),
-    /// Neither written nor deleted: the next boot can open a port that a rule
-    /// closes now.
+    /// Not written, and the old file opens a port that must close. It stays all
+    /// the same: it is also all that keeps SSH open after a start in which the
+    /// daemon fails.
     Stale(String),
 }
 
@@ -81,6 +82,8 @@ pub enum KernelWrite {
     Idle,
     /// Somebody holds a [`Paused`].
     Paused,
+    /// The change is refused, because the file for it could not be written.
+    NotTried,
     /// Inbound filtering is off, or the table is a local copy without the
     /// chain `judge`. There is nothing to write.
     NoChain,
@@ -236,7 +239,7 @@ impl Writer {
         answer.await.ok()
     }
 
-    /// Deletes the file for the next boot and writes nothing more, for whoever
+    /// Sets the file for the next boot aside and writes nothing more, for whoever
     /// loads the shipped file and wants to read back what it says. Otherwise
     /// the unit loads the file on top of it, or the first packet on the first
     /// queue has the table rewritten, and a queue number that does not fit
@@ -288,37 +291,20 @@ impl Writer {
         };
         // From here on, leaving in any way tells the task to go by the
         // engine's rules again.
-        let mut closing = Closing {
-            writer: self,
-            note: None,
-        };
-        match written.kernel {
-            KernelWrite::Refused(error) => {
-                return Err(format!("the kernel refused the inbound rules: {error}"));
+        let closing = Closing { writer: self };
+        match (written.kernel, written.file) {
+            (KernelWrite::NotTried, FileWrite::Stale(error) | FileWrite::Missing(error)) => Err(
+                format!("{OPEN_FILE}, which the next start loads, could not be written: {error}"),
+            ),
+            (KernelWrite::Refused(error), _) => {
+                Err(format!("the kernel refused the inbound rules: {error}"))
             }
-            KernelWrite::Paused => {
-                return Err(
-                    "somebody is switching on the filtering of incoming connections at this \
-                     moment; try again when that is done"
-                        .into(),
-                );
-            }
-            _ => {}
-        }
-        match written.file {
-            FileWrite::Stale(error) => Err(format!(
-                "{OPEN_FILE}, which the next start loads, could be neither replaced nor \
-                 deleted: {error}"
-            )),
-            FileWrite::Missing(error) => {
-                closing.note = Some(format!(
-                    "{OPEN_FILE} could not be written ({error}). Until there is room on the \
-                     disk, every port, SSH included, stays closed after a start in which the \
-                     daemon fails"
-                ));
-                Ok(Some(closing))
-            }
-            FileWrite::Written | FileWrite::Kept(_) => Ok(Some(closing)),
+            (KernelWrite::Paused, _) => Err(
+                "somebody is switching on the filtering of incoming connections at this moment; \
+                 try again when that is done"
+                    .into(),
+            ),
+            _ => Ok(Some(closing)),
         }
     }
 
@@ -343,8 +329,31 @@ pub(crate) fn wait<T>(answer: impl Future<Output = T>, limit: Duration) -> Optio
 /// for 30 seconds.
 pub(crate) struct Closing<'a> {
     writer: &'a Writer,
-    /// For the user who asked for the change.
-    pub(crate) note: Option<String>,
+}
+
+impl Closing<'_> {
+    /// Gives the change up and waits until everything is as before. The error
+    /// says what is not. Blocks like [`Writer::close`].
+    pub(crate) fn undo(self) -> Result<(), String> {
+        let writer = self.writer;
+        drop(self);
+        let (reply, answer) = oneshot::channel();
+        writer.send(Request::Write(Some(reply)));
+        let written = wait(answer, CLOSE_TIMEOUT).and_then(Result::ok).flatten();
+        let written = written.ok_or("what it had closed already may stay closed for now")?;
+        if let KernelWrite::Refused(error) = written.kernel {
+            return Err(format!("what it closes stays closed for now: {error}"));
+        }
+        match written.file {
+            FileWrite::Written => Ok(()),
+            FileWrite::Kept(error) | FileWrite::Missing(error) | FileWrite::Stale(error) => {
+                Err(format!(
+                    "{OPEN_FILE} could not be put back ({error}), so what it closes is closed \
+                     after a start in which the daemon fails"
+                ))
+            }
+        }
+    }
 }
 
 impl Drop for Closing<'_> {
@@ -432,15 +441,18 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
                     look_now = true;
                 }
                 Some(Request::Pause(reply)) => {
-                    let deleted;
-                    (kernel, deleted) = on_a_thread(kernel, |kernel| {
-                        kernel.filed = None;
-                        delete_file(&kernel.tools.file).map_err(|e| {
-                            format!("{} could not be deleted: {e}", kernel.tools.file.display())
-                        })
+                    let is_aside;
+                    (kernel, is_aside) = on_a_thread(kernel, |kernel| {
+                        let file = &kernel.tools.file;
+                        match std::fs::rename(file, aside(file)) {
+                            Err(e) if e.kind() != ErrorKind::NotFound => {
+                                Err(format!("{} could not be set aside: {e}", file.display()))
+                            }
+                            _ => Ok(()),
+                        }
                     })
                     .await;
-                    paused = deleted.is_ok();
+                    paused = is_aside.is_ok();
                     // Whoever waits for a write holds the rules locked.
                     if paused {
                         for reply in waiting.drain(..) {
@@ -449,7 +461,7 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
                     }
                     // Made here: when nobody waits for the answer any more,
                     // it is dropped, and that resumes.
-                    let _ = reply.send(deleted.map(|()| Paused {
+                    let _ = reply.send(is_aside.map(|()| Paused {
                         writer: writer.clone(),
                     }));
                 }
@@ -663,13 +675,21 @@ impl Kernel {
                 .is_some_and(|filed| closes(filed, rules, &later))
     }
 
-    /// Writes the file, then the table.
+    /// Writes the file, then the table. Neither for a change that closes a port
+    /// and whose file cannot be written: that one is refused.
     fn write(&mut self) -> Written {
         let rules = self.rules();
         let host = self.host(&rules);
         let sets = Sets::of(&rules, &host, now_unix_ms());
+        let file = self.write_file(&rules, &host);
+        if self.pending.is_some() && matches!(file, FileWrite::Stale(_) | FileWrite::Missing(_)) {
+            return Written {
+                file,
+                kernel: KernelWrite::NotTried,
+            };
+        }
         let written = Written {
-            file: self.write_file(&rules, &host),
+            file,
             kernel: self.write_table(&sets, &host),
         };
         self.written_for = Some(inbound_part(&rules));
@@ -679,7 +699,13 @@ impl Kernel {
 
     /// The computer as the file has to know it, now that it looks like `host`.
     fn at_the_next_boot(&mut self, rules: &[Rule], host: &Host) -> Host {
-        let last_run = || std::fs::read_to_string(&self.tools.file).unwrap_or_default();
+        let file = &self.tools.file;
+        // The second when the daemon was killed during a pause.
+        let last_run = || {
+            let text = std::fs::read_to_string(file);
+            text.or_else(|_| std::fs::read_to_string(aside(file)))
+                .unwrap_or_default()
+        };
         let remembered = self
             .remembered
             .get_or_insert_with(|| Remembered::read(&last_run()));
@@ -707,33 +733,49 @@ impl Kernel {
         file == text::short(self.first_queue, &sets) + &then.to_text()
     }
 
+    /// Never without a file on the way, and never less than the old one when
+    /// the new one cannot be written.
     fn write_file(&mut self, rules: &[Rule], host: &Host) -> FileWrite {
         let path = self.tools.file.clone();
+        let before = aside(&path);
         let host = self.at_the_next_boot(rules, host);
         let text = self.file_text(rules, &host);
-        let old = std::fs::read_to_string(&path).ok();
-        if old.as_deref() != Some(text.as_str()) {
-            if let Err(error) = replace_file(&path, &text) {
-                // Only the rules can say that the old file opens too much. A
-                // network that is not there any more must not cost the file,
-                // and SSH with it.
-                let may_stay = match &self.filed {
-                    Some(filed) => path.exists() && !closes(filed, rules, &host),
-                    None => old.is_some_and(|old| self.is_made_from(&old, rules, &host)),
-                };
-                if may_stay {
-                    return FileWrite::Kept(error.to_string());
-                }
-                // The old file would open the port again at the next boot.
-                // Deleting it can also make the room that was missing.
-                self.filed = None;
-                if let Err(error) = delete_file(&path) {
-                    return FileWrite::Stale(error.to_string());
-                }
-                if let Err(error) = replace_file(&path, &text) {
-                    return FileWrite::Missing(error.to_string());
-                }
+        let holds = |path: &Path| std::fs::read_to_string(path).is_ok_and(|held| held == text);
+        if !holds(&path) {
+            // After a change that was given up, or a pause. It takes no room.
+            let is_back = holds(&before) && std::fs::rename(&before, &path).is_ok();
+            if self.pending.is_some() && !is_back {
+                let _ = std::fs::remove_file(&before);
+                // Without it a change that is given up needs room again.
+                let _ = std::fs::hard_link(&path, &before);
             }
+            let replaced = match is_back {
+                true => sync_folder(&path),
+                false => replace_file(&path, &text),
+            };
+            if let Err(error) = replaced {
+                let error = why(&error);
+                if !path.exists() {
+                    let _ = std::fs::rename(&before, &path);
+                }
+                let Ok(old) = std::fs::read_to_string(&path) else {
+                    return FileWrite::Missing(error);
+                };
+                // Only the rules can say that the old file opens too much. A
+                // network that is not there any more must not refuse a change.
+                let may_stay = match &self.filed {
+                    Some(filed) => !closes(filed, rules, &host),
+                    None => self.is_made_from(&old, rules, &host),
+                };
+                return if may_stay {
+                    FileWrite::Kept(error)
+                } else {
+                    FileWrite::Stale(error)
+                };
+            }
+        }
+        if self.pending.is_none() {
+            let _ = std::fs::remove_file(&before);
         }
         self.filed = Some(inbound_part(rules));
         FileWrite::Written
@@ -897,7 +939,7 @@ impl Kernel {
     }
 
     /// One text for the first queue, and no other work after it. The file as
-    /// well: a [`Paused`] has deleted it, and the next boot needs it. When the
+    /// well: a [`Paused`] has set it aside, and the next boot needs it. When the
     /// computer shuts down, sshd and the network have stopped by now, and the
     /// file stays as it is.
     fn stop(&mut self) {
@@ -931,16 +973,19 @@ impl Kernel {
             FileWrite::Written => {}
             FileWrite::Kept(error) => warn!("{path} could not be brought up to date: {error}"),
             FileWrite::Missing(error) => error!(
-                "{path} could not be written: {error}. Until there is room, every port, SSH \
-                 included, stays closed after a start in which the daemon fails"
+                "{path} could not be written: {error}. Until it is, every port, SSH included, \
+                 stays closed after a start in which the daemon fails"
             ),
             FileWrite::Stale(error) => error!(
-                "{path} could be neither replaced nor deleted: {error}. The next start may open \
-                 ports that a rule closes now"
+                "{path} could not be replaced: {error}. Until it is, a start in which the daemon \
+                 fails opens ports that a rule closes now"
             ),
         }
         match &written.kernel {
-            KernelWrite::Idle | KernelWrite::Paused | KernelWrite::NoChain => {}
+            KernelWrite::Idle
+            | KernelWrite::Paused
+            | KernelWrite::NotTried
+            | KernelWrite::NoChain => {}
             KernelWrite::Full => info!("the kernel filters inbound connections by itself first"),
             KernelWrite::Short(why) if why.is_empty() => {
                 info!("inbound connections go to the first queue");
@@ -973,18 +1018,36 @@ fn now_unix_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Why a file could not be written, for whoever has to do something about it.
+fn why(error: &std::io::Error) -> String {
+    match error.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "the disk is full".into(),
+        _ => error.to_string(),
+    }
+}
+
 /// The reason for a refusal. nft goes on with the text it refused.
 pub(super) fn first_line(failed: Failed) -> String {
     let message = format!("{:#}", failed.into_error("nft"));
     message.lines().next().unwrap_or_default().to_string()
 }
 
+/// Where the file for the next boot of before waits: during a [`Paused`], and
+/// until a change that closes a port is stored.
+fn aside(path: &Path) -> PathBuf {
+    with_ending(path, ".before")
+}
+
+fn with_ending(path: &Path, ending: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(ending);
+    name.into()
+}
+
 /// Puts `text` in `path` so that a power cut leaves the old file or the new
 /// one, whole.
 pub(super) fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
+    let temporary = with_ending(path, ".tmp");
     // Left by a daemon that was killed in the middle.
     let _ = std::fs::remove_file(&temporary);
     let write = || {
@@ -1007,7 +1070,7 @@ pub(super) fn delete_file(path: &Path) -> std::io::Result<()> {
     // Without the folder there is no file either.
     for step in [std::fs::remove_file(path), sync_folder(path)] {
         match step {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             done => done?,
         }
     }

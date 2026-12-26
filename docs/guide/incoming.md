@@ -411,7 +411,8 @@ it. This holds after a boot too, when the
 daemon does not start, because the unit loads the ports the daemon has saved in
 `/var/lib/colony-firewall/inbound-open.nft`. Everything else is refused, the
 programs you have allowed by name included. To close such a port, switch the
-rule off; stopping the daemon does not.
+rule off; stopping the daemon does not. When the disk is too full to save the
+ports again, a change that closes one of them is refused, and nothing changes.
 
 These rules do not keep their port open while the daemon is down:
 

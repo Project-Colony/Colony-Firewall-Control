@@ -854,8 +854,8 @@ async fn without_a_chain_to_write_to_a_removal_goes_on() {
     }
 }
 
-/// Makes every new file impossible while the old one can be deleted: what a
-/// full disk does.
+/// Makes every new file impossible while an old one can be renamed and deleted:
+/// what a full disk does.
 pub(crate) fn fill_the_disk(bench: &Bench) {
     fill_the_disk_beside(&bench.file());
 }
@@ -866,59 +866,125 @@ pub(crate) fn fill_the_disk_beside(file: &Path) {
     std::fs::write(in_the_way.join("full"), "").unwrap();
 }
 
+fn make_room(bench: &Bench) {
+    std::fs::remove_dir_all(bench.file().with_extension("nft.tmp")).unwrap();
+}
+
+/// The old file is the only thing that keeps SSH open when the daemon fails at
+/// the next start. It was deleted, so that it could not open the port again,
+/// and a full btrfs has no room for a new one after that either.
 #[tokio::test(flavor = "multi_thread")]
-async fn on_a_full_disk_the_old_file_goes_and_the_user_is_told() {
+async fn a_full_disk_refuses_what_closes_a_port_and_costs_no_file() {
     let web = web();
     let bench = Bench::wired(&[ssh(), web.clone()]).await;
-    bench.quiet().await;
+    let before = bench.quiet().await.len();
     fill_the_disk(&bench);
-    // One that opens a port leaves the old file: SSH keeps its protection.
+    // One that opens a port is stored, and the old file stays.
     let done = bench.change(Change::Upsert(vec![allow_port(Tcp, 443, None)]));
     assert_eq!(done.await.unwrap().note, "");
     bench.quiet().await;
-    assert!(opens(&bench.file_text(), 22) && !opens(&bench.file_text(), 443));
+    let file = bench.file_text();
+    assert!(opens(&file, 22) && opens(&file, 8080) && !opens(&file, 443));
 
-    let done = bench.change(Change::Delete(web.id)).await.unwrap();
-    assert_eq!(done.removed, 1);
-    assert!(done.note.contains("SSH included, stays closed"), "{done:?}");
-    assert!(!bench.file().exists(), "it would open the port again");
-    // Room again: any later write brings it back.
-    std::fs::remove_dir_all(bench.folder.path().join("inbound-open.nft.tmp")).unwrap();
-    assert_eq!(bench.write().await.file, FileWrite::Written);
-    assert!(opens(&bench.file_text(), 22) && !opens(&bench.file_text(), 8080));
+    let mut off = web.clone();
+    off.enabled = false;
+    let stored = vec![deny()];
+    let deleted = vec![web.id];
+    for change in [
+        Change::Delete(web.id),
+        Change::Upsert(vec![off]),
+        Change::Replace(vec![ssh()]),
+        Change::Settle { stored, deleted },
+    ] {
+        let error = bench.change(change.clone()).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("could not be written"), "{error}");
+        assert_eq!(bench.stored(), ["open 22", "open 443", "open 8080"]);
+        assert_eq!(bench.engine.rule_count(), 3, "{change:?}");
+        assert_eq!(bench.file_text(), file, "{change:?}");
+    }
+    for write in &bench.quiet().await[before..] {
+        assert!(opens(&write.text, 8080), "the kernel was not touched");
+    }
+
+    make_room(&bench);
+    bench.change(Change::Delete(web.id)).await.unwrap();
+    let file = bench.file_text();
+    assert!(opens(&file, 22) && opens(&file, 443) && !opens(&file, 8080));
 }
 
-/// The first removal has deleted the file, and nothing is known about it any
-/// more. The next one says the same.
+/// The same when nobody asks for it: the rules differ from those the file was
+/// made from, and no change is there to refuse. A port too many until there is
+/// room, and not SSH closed to everybody.
 #[tokio::test(flavor = "multi_thread")]
-async fn each_removal_on_a_full_disk_tells_the_user() {
-    let (web, dns) = (web(), allow_port(Udp, 53, None));
-    let bench = Bench::new(&[ssh(), web.clone(), dns.clone()], Loaded::Missing, NEVER);
-    bench.quiet().await;
+async fn a_full_disk_costs_no_file_without_a_user_either() {
+    let web = web();
+    let bench = Bench::wired(&[ssh(), web.clone()]).await;
     fill_the_disk(&bench);
-    for rule in [web, dns] {
-        let done = bench.change(Change::Delete(rule.id)).await.unwrap();
-        assert!(done.note.contains("SSH included"), "{done:?}");
+    let file = bench.file_text();
+    bench.engine.remove_rule(web.id);
+    assert!(matches!(bench.write().await.file, FileWrite::Stale(_)));
+    assert_eq!(bench.file_text(), file);
+    assert!(!bench.kernel_opens(8080), "the table follows the rules");
+    make_room(&bench);
+    assert_eq!(bench.write().await.file, FileWrite::Written);
+    assert!(bench.next_boot_opens(22) && !bench.next_boot_opens(8080));
+}
+
+/// There is room for the new file and then none for the database, as on a btrfs
+/// that is full of data only. "Nothing was changed" has to be true of the file
+/// as well, and it goes back without any room.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_the_store_refuses_on_a_full_disk_puts_the_file_back() {
+    for is_lost in [false, true] {
+        let (_, engine, store) = daemon(&[ssh()]);
+        let bench = Bench::prepared(
+            &engine,
+            &store,
+            Loaded::Shipped(Q),
+            NEVER,
+            move |tools, _| {
+                let file = tools.file.clone();
+                let nft = std::mem::replace(&mut tools.nft, Box::new(|_, _| unreachable!()));
+                tools.nft = Box::new(move |args, input| {
+                    let closes = args == ["-f", "-"] && !opens(input, 22);
+                    if closes && !file.with_extension("nft.tmp").exists() {
+                        fill_the_disk_beside(&file);
+                        if is_lost {
+                            std::fs::remove_file(aside(&file)).unwrap();
+                        }
+                    }
+                    nft(args, input)
+                });
+            },
+        );
+        bench.writer().queue_bound();
+        bench.write().await;
+        let file = bench.file_text();
+        assert!(opens(&file, 22));
+        let mut named = deny();
+        named.scope.dst_host = Some("example.org".into());
+        named.scope.dst_port = Some(22);
+        named.scope.protocol = Some(Protocol::Tcp);
+        let error = bench.change(Change::Upsert(vec![named])).await.unwrap_err();
+        let error = crate::rule_change::refusal(&error);
+        let what = if is_lost { "no rule" } else { "nothing" };
+        let start = format!("{what} was changed: storage: ");
+        assert!(error.starts_with(&start), "{error}");
+        // At once, and not some time after the answer.
+        assert_eq!(bench.file_text() == file, !is_lost);
+        assert_eq!(error.contains("could not be put back"), is_lost, "{error}");
+        assert!(bench.kernel_opens(22));
+        assert!(!aside(&bench.file()).exists() || is_lost);
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_file_that_cannot_be_deleted_refuses_the_removal() {
-    let web = web();
-    let bench = Bench::wired(&[ssh(), web.clone()]).await;
-    bench.quiet().await;
-    // A folder in its place can be neither replaced nor deleted as a file.
-    std::fs::remove_file(bench.file()).unwrap();
-    std::fs::create_dir(bench.file()).unwrap();
-    let error = bench.change(Change::Delete(web.id)).await.unwrap_err();
-    assert!(format!("{error:#}").contains("neither replaced nor"));
-    assert_eq!(bench.stored(), ["open 22", "open 8080"]);
-    bench
-        .wait_for(
-            "the kernel goes back too",
-            |b| matches!(&b.fake.lock().loaded, Loaded::Long(N, text) if opens(text, 8080)),
-        )
-        .await;
+#[test]
+fn a_full_disk_is_called_by_its_name() {
+    let error = |code| why(&std::io::Error::from_raw_os_error(code));
+    assert_eq!(error(libc::ENOSPC), "the disk is full");
+    assert_eq!(error(libc::EDQUOT), "the disk is full");
+    assert!(error(libc::EROFS).contains("ead-only file system"));
 }
 
 /// Loading the shipped file while the daemon runs: what it says must be
@@ -960,10 +1026,20 @@ async fn a_pause_leaves_the_shipped_file_to_be_read_back() {
     assert!(!bench.file().exists(), "written during the pause");
     assert_eq!(paused.write().await.unwrap().kernel, KernelWrite::Full);
     assert!(bench.kernel_opens(22) && bench.kernel_opens(8080));
+    // Without room for a new file, the old one comes back.
+    let file = bench.file_text();
+    let paused = bench.writer().pause().await.unwrap();
+    bench
+        .change(Change::Upsert(vec![allow_port(Tcp, 443, None)]))
+        .await
+        .unwrap();
+    fill_the_disk(&bench);
+    let written = paused.write().await.unwrap().file;
+    assert!(matches!(written, FileWrite::Kept(_)), "{written:?}");
+    assert_eq!(bench.file_text(), file);
     // Nothing to read back while the file stays.
     bench.quiet().await;
-    std::fs::remove_file(bench.file()).unwrap();
-    std::fs::create_dir(bench.file()).unwrap();
+    std::fs::create_dir_all(aside(&bench.file()).join("in the way")).unwrap();
     assert!(bench.writer().pause().await.is_err());
     assert_eq!(bench.write().await.kernel, KernelWrite::Full);
 }
@@ -1200,10 +1276,25 @@ async fn a_start_before_the_network_keeps_the_file_of_the_last_run() {
     let bench = start(&rules, elsewhere, true);
     assert!(matches!(bench.write().await.file, FileWrite::Kept(_)));
     assert_eq!(bench.file_text(), file);
-    // A rule that is gone is another matter.
+    // A rule that is gone is another matter, and the file still stays.
     let bench = start(&rules[..1], vec![], true);
-    assert!(matches!(bench.write().await.file, FileWrite::Missing(_)));
-    assert!(!bench.file().exists());
+    assert!(matches!(bench.write().await.file, FileWrite::Stale(_)));
+    assert_eq!(bench.file_text(), file);
+    // The daemon was killed while the file was set aside.
+    for full in [false, true] {
+        let (_, engine, store) = daemon(&rules);
+        let aside_text = file.clone();
+        let bench = Bench::prepared(&engine, &store, Loaded::Missing, NEVER, |tools, host| {
+            std::fs::write(aside(&tools.file), aside_text).unwrap();
+            (host.sockets, host.networks) = (Some(vec![]), vec![]);
+            if full {
+                fill_the_disk_beside(&tools.file);
+            }
+        });
+        assert_eq!(bench.write().await.file, FileWrite::Written);
+        assert_eq!(bench.file_text(), file, "{full}");
+        assert!(!aside(&bench.file()).exists());
+    }
 }
 
 /// The same while it runs.

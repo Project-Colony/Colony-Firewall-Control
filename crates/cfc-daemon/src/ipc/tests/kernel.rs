@@ -76,10 +76,14 @@ async fn a_removal_the_kernel_refuses_is_refused_to_the_client() {
     let reply = svc.apply_rules(request(import(), ROOT)).await.unwrap();
     assert_eq!((reply.get_ref().removed, &*reply.get_ref().note), (1, ""));
     assert!(!bench.kernel_opens(8080), "before the client is told");
+    bench.quiet().await;
     fill_the_disk(&bench);
-    let reply = delete(&svc, &ssh).await.unwrap();
-    assert!(reply.deleted && !bench.kernel_opens(22));
-    assert!(reply.note.contains("every port, SSH included"), "{reply:?}");
+    let refused = delete(&svc, &ssh).await.unwrap_err();
+    let said = refused.message();
+    assert!(said.starts_with("nothing was changed: "), "{said}");
+    assert!(said.contains("could not be written"), "{said}");
+    assert!(bench.kernel_opens(22) && bench.next_boot_opens(22));
+    assert_eq!(rules(&svc).len(), 1);
 }
 
 /// "Block" for a program that can also be behind a port that a rule opens to
@@ -131,7 +135,6 @@ async fn a_block_takes_back_the_port_its_allow_has_opened() {
     drop(ui);
 
     let _ui = asked(&svc, game()).await;
-    fill_the_disk(&bench);
     let reply = submit(&svc, button(pb::Action::Deny, Anywhere)).await;
     assert_eq!(
         names(&rules(&svc)),
@@ -139,8 +142,7 @@ async fn a_block_takes_back_the_port_its_allow_has_opened() {
     );
     assert!(!bench.kernel_opens(8000) && !bench.next_boot_opens(8000));
     let note = reply.persist_note;
-    let parts = ["\"button-in-tcp-8000\"", "every port, SSH included"];
-    assert!(parts.iter().all(|part| note.contains(part)), "{note}");
+    assert!(note.contains("\"button-in-tcp-8000\""), "{note}");
 }
 
 /// The daemon lets the connection in by the new rule. That the kernel cannot

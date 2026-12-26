@@ -5,11 +5,12 @@
 //! The kernel lets some ports in by itself when the daemon cannot answer (see
 //! [`crate::inbound`]). A change that closes one of them goes to the file the
 //! next boot loads and to the kernel first, then to the store, then to the
-//! kernel again. When the kernel refuses, the change is refused. Every other
-//! change is stored first, and the writer follows the engine by itself.
+//! kernel again. When the file cannot be written or the kernel refuses, the
+//! change is refused. Every other change is stored first, and the writer
+//! follows the engine by itself.
 
 use crate::decision::Engine;
-use crate::inbound::writer::{changes_inbound, wait};
+use crate::inbound::writer::{changes_inbound, wait, Closing};
 use crate::reachable::port_rule_name;
 use crate::storage::RuleStore;
 use anyhow::Context as _;
@@ -45,6 +46,21 @@ pub struct Changed {
     pub note: String,
 }
 
+/// The error of a change that no rule shows, and that is not undone in full.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct HalfUndone(String);
+
+/// An error of [`apply`], for the user who asked for the change.
+pub fn refusal(error: &anyhow::Error) -> String {
+    let what = if error.is::<HalfUndone>() {
+        "no rule was changed"
+    } else {
+        "nothing was changed"
+    };
+    format!("{what}: {error:#}")
+}
+
 /// Applies `change` to the store and to the engine. Every rule in it must have
 /// passed [`Engine::preserve_server_owned`].
 ///
@@ -75,7 +91,7 @@ pub fn apply(engine: &Engine, store: &RuleStore, change: Change) -> anyhow::Resu
         }
         _ => None,
     };
-    let removed = match &change {
+    let stored = match &change {
         Change::Upsert(rules) => store.apply_rules(rules, false),
         Change::Settle { stored, deleted } => {
             store.change_rules(stored, deleted).map(|()| deleted.len())
@@ -83,23 +99,28 @@ pub fn apply(engine: &Engine, store: &RuleStore, change: Change) -> anyhow::Resu
         Change::Replace(rules) => store.apply_rules(rules, true),
         Change::Delete(id) => store.delete(*id).map(usize::from),
         Change::Expire => unreachable!("returned above"),
-    }
-    .context("storage")?;
+    };
+    let removed = match stored.context("storage") {
+        Ok(removed) => removed,
+        Err(error) => {
+            return Err(match closing.map_or(Ok(()), Closing::undo) {
+                Ok(()) => error,
+                Err(left) => HalfUndone(format!("{error:#}; {left}")).into(),
+            });
+        }
+    };
     // A row that the engine did not load can be deleted, and a rule without a
     // row stays loaded.
     if !matches!(change, Change::Delete(_)) || removed > 0 {
         engine.replace_rules(after);
     }
-    let mut note = closing.and_then(|mut c| c.note.take()).unwrap_or_default();
+    let mut note = String::new();
     let stored = match &change {
         Change::Upsert(rules) | Change::Replace(rules) => rules.as_slice(),
         Change::Settle { stored, .. } => stored,
         Change::Delete(_) | Change::Expire => &[],
     };
     if stored.iter().any(refuses_a_program_of_root) && arrives_on_the_first_queue(engine) {
-        if !note.is_empty() {
-            note.push_str("; ");
-        }
         note.push_str(
             "incoming connections are not matched with programs at the moment, so a refusal that \
              names a program of root blocks nothing",
