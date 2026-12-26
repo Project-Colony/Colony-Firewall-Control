@@ -77,6 +77,26 @@ expect_knock() {
     [[ "${got}" == "$2" ]] || fail "port $1 from outside: got ${got}, expected $2"
 }
 
+# curl from inside FW as the unprivileged runner user. Prints the HTTP code
+# and returns curl's exit status.
+probe() {
+    in_fw setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+        curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' \
+        --connect-timeout 3 --max-time 6 "http://${SRV_IP}:$1/"
+}
+expect_200() {
+    local code
+    code="$(probe "$1")" || fail "port $1: curl failed, expected HTTP 200"
+    [[ "${code}" == 200 ]] || fail "port $1: got HTTP ${code}, expected 200"
+}
+# 28 = connect timeout: the SYN vanished. 7 (refused) would mean an RST came
+# back, i.e. something answered instead of dropping.
+expect_drop() {
+    local rc=0
+    probe "$1" >/dev/null 2>&1 || rc=$?
+    [[ "${rc}" -eq 28 ]] || fail "port $1: curl exit ${rc}, expected 28 (silently dropped)"
+}
+
 start_daemon() {
     # The inner sh writes its own PID and then execs the daemon, so the file
     # names the daemon itself (pkill -x cannot: comm is cut to 15 characters).
