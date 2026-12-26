@@ -202,9 +202,10 @@ sudo ./install.sh      # then First run
 
 On a computer that never had Colony Firewall, only SSH and `.local` names get in
 from the first start on. A web server, Samba and any other server stop answering
-other machines until you allow them with `cfc inbound`. To keep incoming
-connections open, run `sudo rm /var/lib/colony-firewall/new-install` between
-`install.sh` and the first start.
+other machines until you allow them, in the app or with a command such as
+`sudo cfc inbound on --keep nginx=anywhere`. To keep incoming connections open,
+run `sudo rm /var/lib/colony-firewall/new-install` between `install.sh` and the
+first start.
 
 `sudo ./uninstall.sh` from the same directory removes it again. What the
 tarball contains and how its scripts are generated:

@@ -29,8 +29,10 @@ if [ -e /var/lib/colony-firewall/new-install ]; then
     cat <<'EOF'
 Incoming connections: from the first start of the daemon on, only SSH and .local
 names get in. A server on this machine stops answering until you allow it, in
-the app or with 'cfc inbound'. To leave incoming connections open, delete this
-file before the first start: /var/lib/colony-firewall/new-install
+the app or with
+    sudo cfc inbound on --keep NAME=anywhere
+To leave incoming connections open, delete this file before the first start:
+/var/lib/colony-firewall/new-install
 EOF
 elif ! systemctl is-enabled --quiet colony-firewall-nft-inbound.service; then
     echo "Incoming connections are not filtered. To filter them: sudo cfc inbound on"

@@ -40,6 +40,10 @@ sudo cfc inbound on --keep jellyfin --keep 8080=anywhere
 sudo cfc inbound off
 ```
 
+While the filter is on, "Allow more..." in the tab opens the same choices and proposes
+nothing. In a terminal, `sudo cfc inbound on --no-default-keep --keep nginx=anywhere`
+lets that program in and changes nothing else.
+
 Two things are proposed: SSH from anywhere, on the ports it listens on, and
 `.local` names (UDP port 5353) from the local network. Neither is proposed where
 a rule of yours already says who may connect, or refuses everybody. When all that

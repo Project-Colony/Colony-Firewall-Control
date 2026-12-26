@@ -23,7 +23,8 @@ UNIT = "usr/lib/systemd/system/colony-firewalld.service"
 NFT_UNIT = "usr/lib/systemd/system/colony-firewall-nft-inbound.service"
 SHIPPED_NFT_UNIT = (ROOT / "packaging/systemd/colony-firewall-nft-inbound.service").read_text()
 WILL_FILTER = "only SSH and .local names get in"
-NOT_FILTERED = "Incoming connections are not filtered."
+HOW_TO_OPEN = "sudo cfc inbound on --keep NAME=anywhere"
+NOT_FILTERED = "Incoming connections are not filtered. To filter them: sudo cfc inbound on"
 
 assert os.geteuid() != 0, "root would reach any path that is not replaced below"
 
@@ -152,7 +153,7 @@ def check(package, computer):
         said, commands = package.install()
         assert computer.has(MARKER) == is_first, said
         assert (WILL_FILTER in said, NOT_FILTERED in said) == (is_first, not is_first), said
-        assert ("sudo cfc inbound on" in said) != is_first, said
+        assert (HOW_TO_OPEN in said) == is_first, said
         assert " enable" not in commands, commands
 
     def removed():

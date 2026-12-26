@@ -113,6 +113,16 @@ pub async fn show(client: &mut Client, format: OutputFormat) -> CliResult {
     if list.incomplete {
         println!("  the list could not be read in full; more may listen");
     }
+    let has_no_rule = |l: &InboundListener| {
+        l.allowed_from() == InboundFrom::Unspecified
+            && !(is_open_in_part(l, &rules) || is_published(l) || is_temporary(l))
+    };
+    if filters(inbound) && list.listeners.iter().any(has_no_rule) {
+        println!(
+            "  to open one that has \"-\": sudo cfc inbound on --no-default-keep --keep \
+             NAME=anywhere (or =local)"
+        );
+    }
 
     if !list.sessions.is_empty() {
         println!("\nconnected from another machine now:");

@@ -110,8 +110,9 @@ profile default). Do these three things, in order:
 **1. Enable enforcement persistently.** On a computer that never had Colony
 Firewall, this start also filters incoming connections: only SSH and `.local`
 names get in, and a web server, Samba or any other server here stops answering
-other machines until you allow it with `cfc inbound`. To keep incoming
-connections open, run this first:
+other machines until you allow it, in the app or with a command such as
+`sudo cfc inbound on --keep nginx=anywhere`. To keep incoming connections open, run
+this first:
 
 ```sh
 sudo rm -f /var/lib/colony-firewall/new-install

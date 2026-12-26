@@ -209,7 +209,8 @@ if [ $1 -eq 1 ]; then
         # systemd's. With another label the daemon cannot open its database.
         [ ! -x /usr/sbin/restorecon ] || /usr/sbin/restorecon -R /var/lib/colony-firewall || :
         echo "Incoming connections: from the first start of the daemon on, only SSH and .local names get in."
-        echo "A server on this machine stops answering until you allow it, in the app or with 'cfc inbound'."
+        echo "A server on this machine stops answering until you allow it, in the app or with"
+        echo "sudo cfc inbound on --keep NAME=anywhere"
         echo "To leave incoming connections open, delete /var/lib/colony-firewall/new-install before the first start."
     else
         echo "Incoming connections are not filtered. To filter them: sudo cfc inbound on"

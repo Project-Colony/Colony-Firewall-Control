@@ -2365,6 +2365,8 @@ async fn inbound_shows_what_listens_who_is_connected_and_what_is_wrong() {
     // Everything is open: a list of what is open "without a rule" would read
     // as if the rest was not.
     assert!(!stdout.contains("open without a rule"), "{stdout}");
+    let to_open = "sudo cfc inbound on --no-default-keep --keep NAME=anywhere";
+    assert!(!stdout.contains(to_open), "{stdout}");
 
     let mut fake = with_inbound();
     fake.inbound = Some(pb::InboundStatus {
@@ -2386,6 +2388,7 @@ async fn inbound_shows_what_listens_who_is_connected_and_what_is_wrong() {
         "firewalld also filters incoming connections on this computer",
         "open without a rule",
         "12 connections to closed ports",
+        to_open,
     ] {
         assert!(stdout.contains(line), "{line:?} in:\n{stdout}");
     }

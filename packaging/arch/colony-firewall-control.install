@@ -41,8 +41,10 @@ EOF
         cat <<'EOF'
 ==> Incoming connections: from the first start of the daemon on, only SSH and
     .local names get in. A server on this machine stops answering until you
-    allow it, in the app or with 'cfc inbound'. To leave incoming connections
-    open, delete this file before the first start:
+    allow it, in the app or with
+           sudo cfc inbound on --keep NAME=anywhere
+    To leave incoming connections open, delete this file before the first
+    start:
            /var/lib/colony-firewall/new-install
 EOF
     else
