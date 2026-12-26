@@ -751,20 +751,28 @@ impl RuleStore {
     /// Deletes the oldest events beyond `max_rows`, keeping the newest. First
     /// those about incoming connections beyond a quarter of it: other machines
     /// choose how many of them there are, and a scan at the recording budget
-    /// would otherwise replace the whole log in 83 minutes. Returns the number
-    /// deleted.
+    /// would otherwise replace the whole log in 83 minutes. Refused ones get
+    /// half of that quarter, or somebody who got in could have the row about
+    /// it pushed out within 21 minutes by knocking on another port. Returns
+    /// the number deleted.
     pub fn prune_events(&self, max_rows: u32) -> anyhow::Result<usize> {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
+        let inbound = crate::convert::direction_db_str(cfc_core::Direction::Inbound);
+        let allowed = crate::convert::action_db_str(cfc_core::Action::Allow);
+        let refused = tx.execute(
+            "DELETE FROM events WHERE id IN ( \
+                 SELECT id FROM events WHERE direction = ?2 AND action <> ?3 \
+                 ORDER BY ts_unix_ms DESC, id DESC LIMIT -1 OFFSET ?1 \
+             )",
+            rusqlite::params![max_rows / 8, inbound, allowed],
+        )?;
         let incoming = tx.execute(
             "DELETE FROM events WHERE id IN ( \
                  SELECT id FROM events WHERE direction = ?2 \
                  ORDER BY ts_unix_ms DESC, id DESC LIMIT -1 OFFSET ?1 \
              )",
-            rusqlite::params![
-                max_rows / 4,
-                crate::convert::direction_db_str(cfc_core::Direction::Inbound)
-            ],
+            rusqlite::params![max_rows / 4, inbound],
         )?;
         let oldest = tx.execute(
             "DELETE FROM events WHERE id IN ( \
@@ -774,7 +782,7 @@ impl RuleStore {
             rusqlite::params![max_rows],
         )?;
         tx.commit()?;
-        Ok(incoming + oldest)
+        Ok(refused + incoming + oldest)
     }
 }
 
@@ -2330,7 +2338,7 @@ mod tests {
         let store = RuleStore::open_in_memory().unwrap();
         let event = |at, direction: Option<&str>| EventRow {
             direction: direction.map(str::to_string),
-            ..sample_event(at, "/usr/bin/curl", "Deny")
+            ..sample_event(at, "/usr/bin/curl", "Allow")
         };
         // Six old ones of ours, one of them from before the column, and a
         // flood after them.
@@ -2354,6 +2362,36 @@ mod tests {
         let left = store.query_events(100, 0, EventFilter::default()).unwrap();
         assert_eq!(left.len(), 8);
         assert_eq!(left[7].ts_unix_ms, 202);
+    }
+
+    /// Whoever got in must not be able to have the row about it pushed out by
+    /// connections that are refused.
+    #[test]
+    fn refused_connections_do_not_push_out_who_got_in() {
+        let store = RuleStore::open_in_memory().unwrap();
+        let event = |at, action: &str| EventRow {
+            direction: Some("in".into()),
+            ..sample_event(at, "/usr/bin/sshd", action)
+        };
+        let actions_left = |max_rows| {
+            store.prune_events(max_rows).unwrap();
+            let left = store.query_events(1000, 0, EventFilter::default());
+            let left = left.unwrap().into_iter();
+            left.fold((0, 0), |(allowed, refused), event| {
+                match event.action.as_str() {
+                    "Allow" => (allowed + 1, refused),
+                    _ => (allowed, refused + 1),
+                }
+            })
+        };
+        let mut batch = vec![event(1, "Allow")];
+        batch.extend((2..500).map(|at| event(at, if at % 2 == 0 { "Deny" } else { "Reject" })));
+        store.insert_events(&batch).unwrap();
+        assert_eq!(actions_left(80), (1, 10));
+        // Both kinds together keep to the quarter.
+        let batch: Vec<EventRow> = (500..600).map(|at| event(at, "Allow")).collect();
+        store.insert_events(&batch).unwrap();
+        assert_eq!(actions_left(80), (20, 0));
     }
 
     #[test]
