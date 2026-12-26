@@ -128,6 +128,30 @@ pub(crate) fn rooms() -> Vec<f32> {
     windows.iter().map(|window| window - around).collect()
 }
 
+/// The texts of `element`, one per line.
+#[cfg(test)]
+pub(crate) fn texts<Message>(mut element: iced::Element<'_, Message>) -> String {
+    use iced::advanced::widget::{operation::Operation, Id, Tree};
+    use iced::advanced::{layout::Limits, Layout};
+    struct Texts(Vec<String>);
+    impl Operation for Texts {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn text(&mut self, _: Option<&Id>, _: iced::Rectangle, text: &str) {
+            self.0.push(text.to_string());
+        }
+    }
+    let renderer = renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let limits = Limits::new(iced::Size::ZERO, iced::Size::new(760.0, 20_000.0));
+    let widget = element.as_widget_mut();
+    let node = widget.layout(&mut tree, &renderer, &limits);
+    let mut texts = Texts(Vec::new());
+    widget.operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+    texts.0.join("\n")
+}
+
 /// Checks that `element`, laid out in `width`, shows each of its texts whole:
 /// inside its own place, inside everything around it, and inside `width`.
 #[cfg(test)]

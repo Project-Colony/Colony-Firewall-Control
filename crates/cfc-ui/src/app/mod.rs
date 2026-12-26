@@ -853,11 +853,13 @@ impl App {
     pub fn view(&self) -> Element<'_, Message> {
         let paused = self.status.as_ref().map(|s| s.paused).unwrap_or(false);
 
+        let target = self.key_target_card();
         let sidebar = views::sidebar::view(
             self.tab,
             self.prompts.iter().filter(|card| !card.resolved).count(),
             self.blocked_badge(),
             self.prefs_open,
+            target.is_some_and(|card| views::prompts::is_inbound(&card.event)),
         );
         if self.prefs_open {
             let page = views::preferences::view(views::preferences::Args {

@@ -21,12 +21,14 @@ const APP_NAME: &str = "Colony Firewall";
 /// the blocked programs. `blocked` is `None` with a daemon that keeps no such
 /// list and asks per connection: the entry is hidden, and the hints say what
 /// the keys do there. While Preferences are open no tab is marked, and the
-/// app name is.
+/// app name is. `incoming` says that the top prompt is about an incoming
+/// connection, for which the keys mean something else.
 pub fn view<'a>(
     tab: Tab,
     pending_prompts: usize,
     blocked: Option<u64>,
     prefs_open: bool,
+    incoming: bool,
 ) -> Element<'a, Message> {
     let typo = Typography::current();
     let title_block = container(widgets::identity_button(
@@ -40,9 +42,25 @@ pub fn view<'a>(
     // No tab reads as current while Preferences cover them.
     let tab = (!prefs_open).then_some(tab);
 
-    let (switch_hint, block_hint) = match blocked {
-        Some(_) => ("hint_switch_tab_blocked", "hint_deny_once"),
-        None => ("hint_switch_tab", "hint_block_once"),
+    let switch_hint = match blocked {
+        Some(_) => "hint_switch_tab_blocked",
+        None => "hint_switch_tab",
+    };
+    let answers: &[&str] = match blocked {
+        // No key lets another machine in.
+        _ if incoming => &["hint_not_now", "hint_block_program"],
+        Some(_) => &[
+            "hint_allow_once",
+            "hint_deny_once",
+            "hint_allow_program",
+            "hint_block_program",
+        ],
+        None => &[
+            "hint_allow_once",
+            "hint_block_once",
+            "hint_allow_program",
+            "hint_block_program",
+        ],
     };
 
     let nav = column![
@@ -65,16 +83,10 @@ pub fn view<'a>(
     // open, only these lines say what the keys do.
     let ink = theme::hint_on(Palette::BG_SIDEBAR());
     let hint = |text: &'static str| ui_text(text).size(typo.sz(10)).color(ink);
-    let hints = column![
-        hint(t(switch_hint)),
-        hint(t("hint_keys_title")),
-        hint(t("hint_allow_once")),
-        hint(t(block_hint)),
-        hint(t("hint_allow_program")),
-        hint(t("hint_block_program")),
-        hint(concat!("v", env!("CARGO_PKG_VERSION"))),
-    ]
-    .spacing(1);
+    let hints = column![hint(t(switch_hint)), hint(t("hint_keys_title"))]
+        .extend(answers.iter().map(|key| hint(t(key)).into()))
+        .push(hint(concat!("v", env!("CARGO_PKG_VERSION"))))
+        .spacing(1);
 
     let inner = column![
         title_block,
@@ -140,8 +152,8 @@ pub(crate) mod tests {
     /// for every language, font and text size.
     pub(crate) fn check_names(case: &str) {
         let width = SIDEBAR_WIDTH * colony_ui::font_scale();
-        for blocked in [None, Some(120)] {
-            let sidebar = view(Tab::Incoming, 120, blocked, false);
+        for (blocked, incoming) in [(None, false), (Some(120), false), (Some(120), true)] {
+            let sidebar = view(Tab::Incoming, 120, blocked, false, incoming);
             crate::views::check_texts(sidebar, width, case);
         }
     }

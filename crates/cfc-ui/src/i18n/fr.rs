@@ -16,6 +16,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("hint_allow_once", "A  autoriser une fois"),
     ("hint_block_once", "D  bloquer pour l'instant"),
     ("hint_deny_once", "D  bloquer une fois"),
+    ("hint_not_now", "D  pas maintenant"),
     ("hint_allow_program", "Maj+A deux fois  toujours autoriser"),
     ("hint_block_program", "Maj+D deux fois  toujours bloquer"),
     // Header and status log

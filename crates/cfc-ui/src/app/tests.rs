@@ -1508,6 +1508,28 @@ fn no_key_lets_another_machine_in() {
     assert_eq!(answer(block), (proto::InboundFrom::Anywhere, false));
 }
 
+/// The sidebar said "D  block once" beside a card where D refuses the program
+/// until it restarts, and "A  allow once" where A does nothing.
+#[test]
+fn the_sidebar_says_what_the_keys_do_for_the_top_card() {
+    let mut app = app_with_an_incoming_card();
+    let texts = views::texts(app.view());
+    assert!(texts.contains("D  not now"), "{texts}");
+    assert!(texts.contains("Shift+D twice  always block"), "{texts}");
+    for wrong in ["allow once", "block once", "Shift+A"] {
+        assert!(!texts.contains(wrong), "{wrong}: {texts}");
+    }
+    // The keys go to the next card while the answer to the first is sent.
+    let outgoing = prompt("next", "/usr/bin/curl");
+    app.prompts.push(PromptCard::new(outgoing, 0));
+    app.prompts[0].submitting = true;
+    let texts = views::texts(app.view());
+    assert!(
+        texts.contains("A  allow once") && !texts.contains("D  not now"),
+        "{texts}"
+    );
+}
+
 #[test]
 fn text_about_an_incoming_prompt_names_the_caller_first() {
     let ev = views::prompts::tests::inbound_event();
