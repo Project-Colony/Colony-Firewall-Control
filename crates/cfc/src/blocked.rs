@@ -534,7 +534,7 @@ mod tests {
         service.process.as_mut().unwrap().service = "smb.service".into();
         assert_eq!(subject(&service), "/usr/bin/smbd (smb.service) (by port)");
 
-        // An AppImage: the refusal can name it.
+        // A file over 64 MiB: the refusal can name it.
         let mut image = incoming(Self_, "/tmp/.mount_x/app", 9000);
         image.cannot_allow_program = true;
         assert!(subject(&image).contains("(allow by port: "));

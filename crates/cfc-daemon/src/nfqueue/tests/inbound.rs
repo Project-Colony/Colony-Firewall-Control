@@ -588,7 +588,7 @@ fn an_answer_for_the_local_network_leaves_the_stranger_outside() {
     assert_eq!(gate.reported(), [(program, BlockedReason::OutsideRule)]);
 }
 
-/// The same for a program that no Allow can name, an AppImage for example:
+/// The same for a program that no Allow can name, one over 64 MiB for example:
 /// its answer is stored as a rule about the port.
 #[test]
 fn an_answer_about_the_port_leaves_the_stranger_outside_too() {

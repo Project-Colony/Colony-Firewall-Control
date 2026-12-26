@@ -750,8 +750,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "in_losses_intro",
         "Rien n'a changé. Ces accès se fermeraient. Acceptez chacun d'eux, ou gardez son port \
-         ouvert plus bas. Un VPN a besoin de tous ses ports, ouverts partout, et cela ne marche \
-         qu'avec WireGuard, IPsec et des serveurs comme ocserv : avec Tailscale, OpenVPN ou PPTP, \
+         ouvert plus bas.",
+    ),
+    (
+        "in_losses_vpn",
+        "Pour un VPN, choisissez « Partout » pour tous ses ports. Cela ne marche qu'avec \
+         WireGuard, IPsec et des serveurs comme ocserv : avec Tailscale, OpenVPN ou PPTP, \
          acceptez la perte.",
     ),
     ("in_accept", "Accepter"),

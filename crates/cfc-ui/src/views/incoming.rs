@@ -426,10 +426,13 @@ fn losses<'a>(setup: &Setup, held: bool) -> Element<'a, Message> {
         .align_y(iced::Alignment::Center)
         .into()
     });
-    let intro = small(t("in_losses_intro")).into();
+    let of_a_vpn = |loss: &proto::InboundLoss| loss.kind() == proto::InboundLossKind::Tunnel;
+    let vpn = setup.losses.iter().any(of_a_vpn).then_some("in_losses_vpn");
+    let intro = ["in_losses_intro"].into_iter().chain(vpn);
     let rows = column(rows).spacing(10).padding([4, 0]).into();
+    let lines = intro.map(|key| small(t(key)).into()).chain([rows]);
     boxed(
-        section("in_losses_title", vec![intro, rows]),
+        section("in_losses_title", lines.collect()),
         theme::banner_warn,
     )
 }
