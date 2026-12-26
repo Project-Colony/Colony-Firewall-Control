@@ -650,10 +650,40 @@ pub fn allowed_from(
     ports: &[Port],
     networks: &[IpNet],
 ) -> Option<SrcNet> {
+    allowed_among(rules, listener, ports, networks, |_| true)
+}
+
+/// The same tomorrow: without the Allows that end, and for a way in to SSH
+/// without those that need the daemon.
+pub fn allowed_for_good(
+    rules: &RuleSet,
+    listener: &Listener,
+    ports: &[Port],
+    seen: &Reachable,
+) -> Option<SrcNet> {
+    let is_way_in = seen.suggested(listener).is_some()
+        || ports.iter().any(|port| {
+            seen.tunnels
+                .iter()
+                .any(|tunnel| tunnel.ports.contains(port))
+        });
+    allowed_among(rules, listener, ports, &seen.networks, |rule| {
+        let ends = rule.action == Action::Allow && rule.duration != Duration::Always;
+        !ends && (!is_way_in || is_lasting(rule))
+    })
+}
+
+fn allowed_among(
+    rules: &RuleSet,
+    listener: &Listener,
+    ports: &[Port],
+    networks: &[IpNet],
+    considered: impl Fn(&Rule) -> bool,
+) -> Option<SrcNet> {
     let admits = |peer: IpAddr, is_local: bool| {
         ports.iter().all(|port| {
             let call = next_call(*port, peer, is_local);
-            lets_in_to(rules, listener, &call, |_| true)
+            lets_in_to(rules, listener, &call, &considered)
         })
     };
     if ports.is_empty() {

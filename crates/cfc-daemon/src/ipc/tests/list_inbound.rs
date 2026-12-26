@@ -333,15 +333,16 @@ async fn an_id_stands_for_the_program_and_its_lasting_ports() {
         rows.iter().find(has).expect("listed").entry.id.clone()
     };
     let svc = service(true);
-    let id = id_of(&svc, desktop(), 8000);
-    assert_eq!(id.len(), 32);
-    assert_eq!(id_of(&svc, desktop(), 8000), id);
     let changed = |change: fn(&mut Listener)| {
         let mut machine = desktop();
+        machine.listeners[3].programs[0].sha256 = Some("cd".repeat(32));
         change(&mut machine.listeners[3]);
         machine
     };
-    // Ports that come and go, another process, a digest that was read late.
+    let id = id_of(&svc, changed(|_| {}), 8000);
+    assert_eq!(id.len(), 32);
+    assert_eq!(id_of(&svc, changed(|_| {}), 8000), id);
+    // Ports that come and go, another process, a program that was built again.
     let same = [
         changed(|l| l.ports = vec![(Tcp, 8000)]),
         changed(|l| l.ports = vec![(Udp, 40_001), (Tcp, 8000), (Udp, 50_000)]),
@@ -354,6 +355,8 @@ async fn an_id_stands_for_the_program_and_its_lasting_ports() {
         assert_eq!(id_of(&svc, machine, 8000), id);
     }
     let other = [
+        // Then no rule can name it, and keeping it opens its ports.
+        changed(|l| l.programs[0].sha256 = None),
         changed(|l| l.programs[0].exe = "/home/a/other".into()),
         changed(|l| l.ports = vec![(Udp, 8000)]),
         changed(|l| l.ports = vec![(Tcp, 8000), (Tcp, 8005)]),

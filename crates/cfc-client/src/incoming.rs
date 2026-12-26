@@ -98,6 +98,22 @@ pub fn proposed(listener: &InboundListener, rules: &[proto::RuleInfo]) -> Inboun
     }
 }
 
+/// Whether a rule is to be stored for `listener` although its rules let as
+/// many in already: they do for now only, and it is a way in that is proposed.
+/// Otherwise SSH would close with the end of a rule, or with the daemon.
+pub fn is_to_last(listener: &InboundListener) -> bool {
+    listener.allowed_for_now && listener.suggested() != InboundFrom::Unspecified
+}
+
+/// Keeps `listener` open to `from`, on the ports it has in the list.
+pub fn keep(listener: &InboundListener, from: InboundFrom) -> proto::KeepOpen {
+    proto::KeepOpen {
+        listener_id: listener.id.clone(),
+        from: from as i32,
+        ports: listener.ports.clone(),
+    }
+}
+
 /// Whether the other end of `session`, which is connected to `listener`, can
 /// connect again once `listener` is open to `from` besides what `rules` say.
 pub fn let_in_again(

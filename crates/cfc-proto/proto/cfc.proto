@@ -725,7 +725,8 @@ message ListInboundResponse {
 // one uid has more than 64.
 message InboundListener {
   // Stands for this program with these ports, except those that are
-  // maybe_temporary. Another one once either changes, or the daemon restarts.
+  // maybe_temporary, and for `by_port`. Another one once any of it changes, or
+  // the daemon restarts.
   string id = 1;
   ProcessInfo process = 2;
   ListenerOwner owner = 3;
@@ -738,6 +739,11 @@ message InboundListener {
   // What to propose: ANYWHERE for SSH, LOCAL_NETWORK for UDP port 5353,
   // UNSPECIFIED for everything else.
   InboundFrom suggested = 7;
+  // `allowed_from` holds for now: its rule ends, or it names a program where
+  // SSH or a VPN comes in, and so needs the daemon. In
+  // SetInboundRequest.keep, with the same `allowed_from`, this entry gets a
+  // rule that stays.
+  bool allowed_for_now = 8;
 }
 message ListeningPort {
   Protocol protocol = 1;
@@ -764,8 +770,9 @@ enum InboundLossKind {
   // again. Without a port: SSH is in use, and nothing listens for it that other
   // machines can reach, so nobody knows which port to keep open.
   INBOUND_LOSS_KIND_SSH_PORT = 1;
-  // SSH may be reached through the VPN interface `interface`, and no rule opens
-  // the port of that VPN.
+  // SSH may be reached through `interface`, and the rules do not open its port,
+  // or SSH to its addresses. A VPN interface, a VPN server, or a program that
+  // passes SSH on, such as sslh.
   INBOUND_LOSS_KIND_TUNNEL = 2;
 }
 
@@ -795,6 +802,10 @@ message KeepOpen {
   // InboundListener.id.
   string listener_id = 1;
   InboundFrom from = 2;
+  // InboundListener.ports, as they were shown. Of an entry with `by_port`, a
+  // port that is maybe_temporary gets a rule only when it is here and still
+  // listens: nobody has agreed to the others.
+  repeated ListeningPort ports = 3;
 }
 message SetInboundResponse {
   // Read from the kernel after the change, or as it was when `losses` is not

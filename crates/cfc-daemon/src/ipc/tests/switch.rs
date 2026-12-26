@@ -7,7 +7,7 @@ use crate::inbound::switch::first_start::OffReason;
 use crate::inbound::switch::tests::{Fault, World};
 use crate::inbound::writer::tests::Loaded;
 use crate::reachable::tests::{listener, rule, seen, session};
-use crate::reachable::{Kind, Reachable, Tunnel};
+use crate::reachable::{Kind, Port, Reachable, Tunnel};
 use cfc_core::{Action, Protocol, Rule, SrcNet};
 use cfc_proto::v1 as pb;
 use cfc_proto::v1::InboundFrom::{Anywhere, LocalNetwork, Unspecified};
@@ -68,12 +68,12 @@ fn computer() -> Reachable {
     seen
 }
 
-/// The id of the entry with this port, as `who` has it on screen.
-async fn id_of(svc: &FirewallService, who: PeerId, port: u32) -> String {
+/// The entry with this port, as `who` has it on screen.
+async fn entry_of(svc: &FirewallService, who: PeerId, port: u32) -> pb::InboundListener {
     let listed = svc.list_inbound(request(ListInboundRequest {}, who)).await;
     let listed = listed.unwrap().into_inner().listeners;
     let on_port = |l: &pb::InboundListener| l.ports.iter().any(|p| p.port == port);
-    listed.into_iter().find(on_port).expect("listed").id
+    listed.into_iter().find(on_port).expect("listed")
 }
 
 async fn keep(
@@ -83,10 +83,8 @@ async fn keep(
 ) -> Vec<pb::KeepOpen> {
     let mut kept = Vec::new();
     for (port, from) in ports {
-        kept.push(pb::KeepOpen {
-            listener_id: id_of(svc, who, *port).await,
-            from: *from as i32,
-        });
+        let entry = entry_of(svc, who, *port).await;
+        kept.push(cfc_client::incoming::keep(&entry, *from));
     }
     kept
 }
@@ -287,6 +285,155 @@ async fn a_list_that_is_out_of_date_switches_nothing() {
     );
     assert!(rules(&svc).is_empty());
     assert_eq!(world.bench.fake.lock().loaded, Loaded::Missing);
+}
+
+/// A server that has a port of its own for each question it asks. Between the
+/// list and the password it closed one and opened two, and rules for those two
+/// were stored, for everybody and for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_nobody_has_seen_gets_no_rule() {
+    let dns = |ports: &[Port]| {
+        let mut server = listener(Kind::Programs, 980, "/usr/bin/named", ports);
+        server.programs[0].service = Some("named.service".into());
+        let mut wireguard: Vec<_> = ports
+            .iter()
+            .filter(|port| port.1 > 50_000)
+            .map(|port| listener(Kind::Kernel, 0, "", &[*port]))
+            .collect();
+        let mut seen = computer();
+        seen.listeners.truncate(1);
+        seen.listeners.push(server);
+        seen.listeners.append(&mut wireguard);
+        seen
+    };
+    let shown = [(Udp, 53), (Udp, 41_000), (Udp, 41_001), (Udp, 51_820)];
+    let (svc, _world, machine) = with_machine(polkit_allows, dns(&shown), false).await;
+    let accept = &["ssh-22"];
+    let kept = keep(&svc, ROOT, &[(53, Anywhere)]).await;
+    let of_the_kernel = async |svc: &FirewallService| {
+        let listed = svc.list_inbound(request(ListInboundRequest {}, ROOT)).await;
+        let listed = listed.unwrap().into_inner().listeners;
+        let nameless = listed.iter().find(|l| l.owner() == pb::ListenerOwner::None);
+        cfc_client::incoming::keep(nameless.expect("listed"), Anywhere)
+    };
+    let kernel = of_the_kernel(&svc).await;
+    let now = [(Udp, 53), (Udp, 41_001), (Udp, 52_222), (Udp, 53_333)];
+    machine.0.lock().seen = Some(dns(&now));
+    // The one that was shown is gone.
+    let status = set(&svc, ROOT, on(vec![kernel.clone()], accept)).await;
+    let status = status.unwrap_err();
+    assert!(status.message().contains("look at the list again"));
+    assert!(rules(&svc).is_empty());
+    set(&svc, ROOT, on(kept.clone(), accept)).await.unwrap();
+    let ports = |svc| -> Vec<_> { rules(svc).into_iter().filter_map(|r| r.3).collect() };
+    assert_eq!(ports(&svc), [41_001, 53]);
+
+    let (svc, _world, machine) = with_machine(polkit_allows, dns(&shown), false).await;
+    let kernel = of_the_kernel(&svc).await;
+    let more = [(Udp, 53), (Udp, 51_820), (Udp, 52_222)];
+    machine.0.lock().seen = Some(dns(&more));
+    set(&svc, ROOT, on(vec![kernel], accept)).await.unwrap();
+    assert_eq!(ports(&svc), [51_820]);
+    // From a client that does not say what it has shown.
+    let (svc, _world, _) = with_machine(polkit_allows, dns(&shown), false).await;
+    let mut kept = keep(&svc, ROOT, &[(53, Anywhere)]).await;
+    kept[0].ports.clear();
+    set(&svc, ROOT, on(kept, accept)).await.unwrap();
+    assert_eq!(ports(&svc), [53]);
+}
+
+/// The list said "one rule for this program", and its file changed before the
+/// switch: rules for its ports opened them to every program.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_can_no_more_be_named_is_not_kept_by_its_ports() {
+    let (svc, _world, machine) = with_machine(polkit_allows, computer(), false).await;
+    let kept = keep(&svc, OFFICIAL, &[(8000, Anywhere)]).await;
+    let mut changed = computer();
+    changed.listeners[3].programs[0].sha256 = None;
+    machine.0.lock().seen = Some(changed);
+    let status = set(&svc, OFFICIAL, on(kept, &["ssh-22"]))
+        .await
+        .unwrap_err();
+    assert!(status.message().contains("look at the list again"));
+    assert!(rules(&svc).is_empty());
+}
+
+/// A rule for an hour, and one for the program sshd. The list called both
+/// "anywhere", so the clients kept nothing, and SSH closed later or stopped the
+/// switch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_that_does_not_last_is_told_and_can_be_kept() {
+    let hour = Rule {
+        duration: cfc_core::Duration::Seconds(3600),
+        ..ssh_rule(22)
+    };
+    let of_sshd = rule(Action::Allow, |scope| {
+        scope.exe_path = Some("/usr/bin/sshd".into());
+        scope.uid = Some(0);
+        scope.src_net = Some(SrcNet::Any);
+    });
+    let of_wireguard = Rule {
+        duration: cfc_core::Duration::UntilRestart,
+        ..rule(Action::Allow, |scope| {
+            scope.protocol = Some(Udp);
+            scope.dst_port = Some(51_820);
+        })
+    };
+    let of_game = rule(Action::Allow, |scope| {
+        scope.exe_path = Some("/home/u/game".into());
+        scope.uid = Some(1000);
+        scope.src_net = Some(SrcNet::Local);
+    });
+    let mut machine = computer();
+    for listener in &mut machine.listeners {
+        for program in &mut listener.programs {
+            program.uid = Some(listener.uid);
+        }
+    }
+    machine.ssh.programs = [(22, machine.listeners[0].programs.clone())].into();
+    machine.tunnels = vec![Tunnel {
+        name: "wg0".into(),
+        ports: vec![(Udp, 51_820)],
+        ..Tunnel::default()
+    }];
+    // For a program that is no way in, its rule need not outlive the daemon.
+    let game_for_now = Rule {
+        duration: cfc_core::Duration::Seconds(3600),
+        ..of_game.clone()
+    };
+    for (ssh, of_game, game_ends) in [(hour, of_game, false), (of_sshd, game_for_now, true)] {
+        let (svc, _world) = with(polkit_allows, machine.clone(), false).await;
+        for rule in [&ssh, &of_wireguard, &of_game] {
+            has(&svc, rule);
+        }
+        let mut kept = Vec::new();
+        for (port, from, for_now) in [
+            (22, Anywhere, true),
+            (51_820, Anywhere, true),
+            (8000, LocalNetwork, game_ends),
+            (80, Unspecified, false),
+        ] {
+            let entry = entry_of(&svc, OFFICIAL, port).await;
+            let found = (entry.allowed_from(), entry.allowed_for_now);
+            assert_eq!(found, (from, for_now), "{port}");
+            if for_now {
+                kept.push(cfc_client::incoming::keep(&entry, from));
+            }
+        }
+        let reply = set(&svc, OFFICIAL, on(vec![], &[])).await.unwrap();
+        let lost: Vec<_> = reply.losses.iter().map(|l| &*l.id).collect();
+        assert_eq!(lost, ["ssh-22", "tunnel-wg0"]);
+        let reply = set(&svc, OFFICIAL, on(kept, &[])).await.unwrap();
+        assert!(reply.losses.is_empty());
+        for port in [22, 51_820] {
+            let entry = entry_of(&svc, OFFICIAL, port).await;
+            assert_eq!(
+                (entry.allowed_from(), entry.allowed_for_now),
+                (Anywhere, false)
+            );
+        }
+        assert!(status(&svc).await.ssh_ports_unprotected.is_empty());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -13,7 +13,8 @@ use super::*;
 use crate::prompts::compute_binding;
 use crate::question::is_person;
 use crate::reachable::{
-    allowed_from, losses, suggested_rules, Kind, Listener, LossKind, Machine, Port, Reachable,
+    allowed_for_good, allowed_from, losses, suggested_rules, Kind, Listener, LossKind, Machine,
+    Port, Reachable,
 };
 use cfc_core::{RuleSet, SrcNet};
 use cfc_proto::v1 as pb;
@@ -175,13 +176,18 @@ impl Lists {
         let allowed = ports.chunk_by(|a, b| a.0 == b.0).map(|of_one| {
             let listener = &seen.listeners[of_one[0].0];
             let ports: Vec<Port> = of_one.iter().map(|(_, port)| *port).collect();
-            allowed_from(rules, listener, &ports, &seen.networks)
+            [
+                allowed_from(rules, listener, &ports, &seen.networks),
+                allowed_for_good(rules, listener, &ports, seen),
+            ]
         });
-        let allowed = allowed.reduce(|a, b| match (a, b) {
+        let narrower = |a, b| match (a, b) {
             (Some(SrcNet::Any), other) | (other, Some(SrcNet::Any)) => other,
             (Some(_), Some(_)) => Some(SrcNet::Local),
             _ => None,
-        });
+        };
+        let allowed = allowed.reduce(|a, b| [narrower(a[0], b[0]), narrower(a[1], b[1])]);
+        let [allowed, for_good] = allowed.unwrap_or_default();
         let first = &seen.listeners[ports[0].0];
         let suggested = seen.suggested(first);
         let by_port = suggested.is_some()
@@ -190,7 +196,7 @@ impl Lists {
             || !can_be_named(first);
         Row {
             entry: pb::InboundListener {
-                id: self.id(seen, &process, &distinct),
+                id: self.id(seen, &process, &distinct, by_port),
                 process: Some(process),
                 owner: owner as i32,
                 ports: distinct
@@ -202,16 +208,24 @@ impl Lists {
                     })
                     .collect(),
                 by_port,
-                allowed_from: from_to_pb(allowed.flatten()) as i32,
+                allowed_from: from_to_pb(allowed) as i32,
                 suggested: from_to_pb(suggested) as i32,
+                allowed_for_now: allowed != for_good,
             },
             ports,
         }
     }
 
-    /// Of the program and its ports, as shown. Not its digest, which cannot
-    /// always be read, nor the ports that come and go by themselves.
-    fn id(&self, seen: &Reachable, process: &pb::ProcessInfo, ports: &[Port]) -> String {
+    /// Of the program and its ports, as shown, and of what a rule to keep it
+    /// open would be about. Not its digest, which cannot always be read, nor
+    /// the ports that come and go by themselves: see [`pb::KeepOpen`].
+    fn id(
+        &self,
+        seen: &Reachable,
+        process: &pb::ProcessInfo,
+        ports: &[Port],
+        by_port: bool,
+    ) -> String {
         let mut fixed: Vec<String> = ports
             .iter()
             .filter(|port| !seen.is_temporary(**port))
@@ -219,7 +233,14 @@ impl Lists {
             .collect();
         fixed.sort_unstable();
         let uid = process.uid.map(|uid| uid.to_string()).unwrap_or_default();
-        let parts = [&uid, &process.exe, &process.service, &fixed.join(",")];
+        let about = if by_port { "port" } else { "program" };
+        let parts = [
+            &uid,
+            &process.exe,
+            &process.service,
+            &fixed.join(","),
+            about,
+        ];
         let mut hash = Sha256::new();
         hash.update(self.secret[0]);
         hash.update(self.secret[1]);

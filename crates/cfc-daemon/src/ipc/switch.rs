@@ -130,18 +130,35 @@ fn rules_to_keep(
 ) -> Result<Vec<Rule>, String> {
     let rows = lists.rows(viewer, rules, seen);
     let mut wanted = Vec::new();
-    for pb::KeepOpen { listener_id, from } in kept {
-        let row = rows.iter().find(|row| row.entry.id == *listener_id).ok_or(
-            "a program of the list is gone, or listens on other ports now; look at the list again",
-        )?;
+    for pb::KeepOpen {
+        listener_id,
+        from,
+        ports: shown,
+    } in kept
+    {
+        let gone =
+            "a program of the list is gone, or listens on other ports now; look at the list again";
+        let row = rows.iter().find(|row| row.entry.id == *listener_id);
+        let row = row.ok_or(gone)?;
         let (first, port) = row.ports[0];
         if row.entry.by_port {
             let source = convert::src_net_from_pb(*from)?;
+            let was_shown = |(protocol, port): Port| {
+                let protocol = convert::protocol_to_pb(protocol) as i32;
+                let mut shown = shown.iter();
+                shown.any(|p| (p.protocol, p.port) == (protocol, port.into()))
+            };
+            // The others stand in the id.
+            let is_agreed = |port: Port| !seen.is_temporary(port) || was_shown(port);
             let mut listed = HashSet::new();
-            let ports = row.ports.iter().filter(|(_, port)| listed.insert(*port));
+            let ports = row.ports.iter().filter(|(_, port)| is_agreed(*port));
+            let ports: Vec<_> = ports.filter(|(_, port)| listed.insert(*port)).collect();
+            if ports.is_empty() {
+                return Err(gone.into());
+            }
             let rule =
                 |(at, port): &(usize, Port)| seen.rule_to_keep(&seen.listeners[*at], *port, source);
-            wanted.extend(ports.map(rule));
+            wanted.extend(ports.into_iter().map(rule));
         } else {
             wanted.push(rule_for_program(&seen.listeners[first], port, *from)?);
         }
@@ -181,7 +198,10 @@ fn check_request(req: &SetInboundRequest) -> Result<(), &'static str> {
         return Err("`keep` and `accept_loss` are for switching on");
     }
     let mut ids = HashSet::new();
-    for pb::KeepOpen { listener_id, from } in &req.keep {
+    for pb::KeepOpen {
+        listener_id, from, ..
+    } in &req.keep
+    {
         if convert::src_net_from_pb(*from).is_err() {
             return Err("each entry of `keep` must say who may connect");
         }
