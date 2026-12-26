@@ -12,6 +12,7 @@ use crate::rule_change::Change;
 use crate::sock_diag::{LocalSocket, Lookup, SockInfo};
 use cfc_proto::v1::{PromptState, SubscribeRequest};
 use std::ops::{Deref, DerefMut, RangeInclusive};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 /// This computer, on 192.168.1.0/24 behind interface 2.
@@ -579,6 +580,46 @@ fn an_answer_for_the_local_network_leaves_the_stranger_outside() {
     assert_eq!(gate.dropped(), [1, 3]);
     gate.assert_not_asked();
     assert_eq!(gate.reported(), [(program, BlockedReason::OutsideRule)]);
+}
+
+/// The same for a program that no Allow can name, an AppImage for example:
+/// its answer is stored as a rule about the port.
+#[test]
+fn an_answer_about_the_port_leaves_the_stranger_outside_too() {
+    let mut unnamed = test_process(77, SERVER);
+    unnamed.sha256 = None;
+    let mut odd_path = test_process(77, SERVER);
+    let name = std::ffi::OsStr::from_bytes(b"/home/u/\xff");
+    odd_path.exe = name.into();
+    for process in [unnamed, odd_path] {
+        let mut gate = Gate::new(vec![], everything_open());
+        gate.world
+            .listen(PORT, 1000, Who::Programs(vec![process.clone()]));
+        gate.receive(1, call(STRANGER, 1, PORT));
+        gate.receive(2, call(LAN, 1, PORT));
+        let req = gate.only_prompt();
+        let mut local = port_rule(Action::Allow, PORT);
+        local.scope.protocol = Some(Protocol::Tcp);
+        local.scope.src_net = Some(cfc_core::SrcNet::Local);
+        gate.worker().engine.upsert_rule(local);
+        gate.end(req.prompt_id, PromptOutcome::Rejudge { shown: None });
+        assert_eq!((gate.accepted(), gate.dropped()), (vec![2], vec![1]));
+        gate.assert_not_asked();
+        gate.receive(3, call(STRANGER, 2, PORT));
+        gate.assert_not_asked();
+        let reasons = gate.reported().into_iter().map(|(_, reason)| reason);
+        assert_eq!(
+            reasons.collect::<Vec<_>>(),
+            [BlockedReason::OutsideRule; 2],
+            "{process:?}"
+        );
+    }
+    // One that can be named has had no answer: the rule is somebody else's.
+    let mut local = port_rule(Action::Allow, PORT);
+    local.scope.src_net = Some(cfc_core::SrcNet::Local);
+    let mut gate = Gate::with_server(vec![local], dp_deny());
+    gate.receive(1, call(STRANGER, 1, PORT));
+    gate.only_prompt();
 }
 
 /// No answer replaces a rule that arrived meanwhile and may be against it.

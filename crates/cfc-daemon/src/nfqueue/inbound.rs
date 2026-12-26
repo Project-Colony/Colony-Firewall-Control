@@ -28,7 +28,8 @@
 
 use super::*;
 use crate::local_net::{self, Peer};
-use crate::question::is_person;
+use crate::prompts::can_be_named;
+use crate::question::{is_person, Origin};
 use crate::receivers::{Receiver, Receivers, Who};
 use crate::sock_diag::{self, LocalSocket, Lookup, SockInfo};
 use std::cell::RefCell;
@@ -284,6 +285,13 @@ impl<M> ParkedPacket<M> {
         }
     }
 
+    /// Whether an Allow for the program is a rule about its port: the answer
+    /// of [`crate::prompts::PromptBinding::cannot_allow`].
+    fn is_allowed_by_port(&self) -> bool {
+        matches!(self.flow.program.origin, Origin::Process { .. })
+            || !can_be_named(&self.process.exe)
+    }
+
     /// Whether `program` is all there is behind the socket. Its digest may
     /// have become known since the question.
     fn is_only_for(&self, program: &ProgramKey) -> bool {
@@ -313,7 +321,7 @@ fn program_of_a_person(conn: &Connection, receiver: &Receiver) -> Option<Program
         .into_iter()
         .map(|process| FlowKey::for_flow(conn, &process).program);
     let key = keys.next()?;
-    let known = !matches!(key.origin, crate::question::Origin::Unknown { .. });
+    let known = !matches!(key.origin, Origin::Unknown { .. });
     (known && keys.all(|other| other == key)).then_some(key)
 }
 
@@ -785,11 +793,13 @@ impl<Q: PacketQueue> Worker<Q> {
             return self.refuse_counted(packet.message);
         }
         // The user has said who may reach this program, and this is somebody
-        // else.
+        // else. When no rule can name it, the answer was about its port, and
+        // asking again would only bring the same answer.
         let answered = receiver
             .programs()
             .iter()
-            .any(|program| self.engine.admits_other_peers(conn, program));
+            .any(|program| self.engine.admits_other_peers(conn, program))
+            || packet.is_allowed_by_port() && self.engine.opens_port_to_others(conn);
         if answered {
             return self.refuse_unasked(packet, BlockedReason::OutsideRule, None);
         }

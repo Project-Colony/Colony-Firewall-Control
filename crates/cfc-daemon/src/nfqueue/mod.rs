@@ -1153,7 +1153,9 @@ impl<Q: PacketQueue> Worker<Q> {
     ///
     /// The rules are read again for every packet, so a rule stored just
     /// before this message covers what waits. Asking again ends: a prompt
-    /// that is answered always loses its shown flow.
+    /// that is answered loses its shown flow. Only an incoming connection for
+    /// which the user wrote a rule about something else is asked about again,
+    /// once for each such answer.
     fn resolve_prompt(&mut self, prompt_id: u64, outcome: PromptOutcome) -> anyhow::Result<()> {
         let outcome = match self.inbound {
             Some(_) => outcome.closed(),

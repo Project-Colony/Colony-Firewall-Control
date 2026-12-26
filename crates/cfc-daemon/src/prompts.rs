@@ -53,6 +53,7 @@ use cfc_core::{Action, Connection, Direction, Process, Verdict};
 use cfc_proto::v1 as pb;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
@@ -162,18 +163,20 @@ pub struct PromptBinding {
     pub sha256: Option<String>,
 }
 
+/// Whether a rule can carry this path: the wire holds UTF-8 only, and
+/// `reject_unmatchable_exe` has the rest.
+pub(crate) fn can_be_named(exe: &Path) -> bool {
+    let scope = cfc_core::RuleScope {
+        exe_path: Some(exe.to_path_buf()),
+        ..cfc_core::RuleScope::any()
+    };
+    exe.to_str().is_some() && scope.reject_unmatchable_exe().is_ok()
+}
+
 impl PromptBinding {
-    /// No rule can name the program: no path, or one a rule cannot carry (the
-    /// wire holds UTF-8 only, and `reject_unmatchable_exe` has the rest).
+    /// No rule can name the program.
     pub fn cannot_block(&self) -> bool {
-        let nameable = self.exe.as_ref().is_some_and(|exe| {
-            let scope = cfc_core::RuleScope {
-                exe_path: Some(exe.clone()),
-                ..cfc_core::RuleScope::any()
-            };
-            exe.to_str().is_some() && scope.reject_unmatchable_exe().is_ok()
-        });
-        !nameable
+        !self.exe.as_ref().is_some_and(|exe| can_be_named(exe))
     }
 
     /// No standing Allow can be stored for the program: it cannot be named,
