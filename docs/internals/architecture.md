@@ -1008,7 +1008,10 @@ addresses, ports, protocol, verdict and owner uid, with the process shown as
 `<unknown>`, pid 0, and no command line, working directory, digest, package,
 host name or rule id. A non-root executable filter searches only the caller's
 own rows. `ListBlockedPrograms` returns the caller's own programs only, and
-`GetStatus` counts the same ones; root sees every user's.
+`GetStatus` counts the same ones; root sees every user's. A client that asks for
+the entries about incoming connections also gets the system services and the ports
+without a program that other machines were refused, which `GetStatus` counts apart
+in `inbound.blocked`.
 
 Resource limits apply to non-root peers only (root and the daemon's own uid
 take no share): 32 connections, 16 `StreamPrompts`/`StreamConnections`

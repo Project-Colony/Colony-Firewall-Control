@@ -1697,11 +1697,10 @@ fn enforcing_heuristic(
         // removed under a running daemon.
         TablePresence::Present => true,
         // Also evidence, but only once the machine has had time to load it.
-        // The shipped unit ordering starts this daemon *first* and
-        // `colony-firewall-nft.service` after it, so an absent table is the
-        // expected state for the first moments of every boot - and saying
-        // "not enforcing" then would be a false alarm on every start, in the
-        // field people are told to read.
+        // The shipped units load the table before this daemon starts. Somebody
+        // who starts the two by hand can do it the other way round, and "not
+        // enforcing" would then be a false alarm in the field people are told
+        // to read.
         TablePresence::Absent => starting,
         // The probe has not run yet, or could not run at all - no nft binary,
         // no permission, the transaction lock held. Fall back to what the

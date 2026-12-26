@@ -134,9 +134,9 @@ covers what the program runs: allowing `python3` allows every Python script you
 start. Customize, in the app, narrows it to a port, an address or a time, or
 allows this connection only.
 
-When no rule can name the program (a file over 64 MiB outside the system
-folders, an AppImage), the two Allow answers open the port instead, for any
-program that listens there, and ask for an administrator password.
+When no lasting Allow can name the program (a file over 64 MiB outside the system
+folders), the two Allow answers open the port instead, for any program that
+listens there, and ask for an administrator password.
 
 No key of the app lets another machine in, since the other machine chooses when
 the card appears: `D` is "Not now", and `Shift+D` pressed twice blocks. In
@@ -182,6 +182,10 @@ administrator password.
 Nobody is asked either about a port that several programs of yours share. Allow
 and Block are about that port then, whatever program listens there, and the list
 says so.
+
+Nor is anybody asked about a program whose file is on a network drive or on FUSE,
+an AppImage for example: to read such a file can take for ever, and the search for
+all other programs with it. It is listed by its port as well.
 
 A Block that is about a port is refused when a rule lets some machines reach that
 port. All others are refused already, and the Block would shut those machines out

@@ -601,8 +601,9 @@ What the filter described in [Incoming connections](incoming.md) does not do:
   socket to another program of yours that is allowed, and be reached under its
   name. Several programs that hold the same socket all have to be allowed, and
   the daemon looks again before it lets a held connection in, but a program that
-  hides its copy (in a message between processes, or in an `io_uring` table)
-  leaves only the other holder visible.
+  hides its copy (in a message between processes, in an `io_uring` table, or in a
+  descriptor table that one thread has for itself) leaves only the other holder
+  visible.
 - **A listener kept only in `io_uring` has no name.** `/proc` does not show who
   holds it, so nobody is asked and no rule about the program matches. A rule
   about the port opens it, unless a refusal could be about its program.
