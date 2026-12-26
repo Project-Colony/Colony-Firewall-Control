@@ -54,6 +54,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "log_decide_blocked_failed",
         "no rule was saved for the blocked program: {error}",
     ),
+    ("log_in_allowed_local", "rule saved: the local network can reach {name}"),
+    ("log_in_allowed_anywhere", "rule saved: any address can reach {name}"),
+    ("log_in_blocked", "rule saved: incoming connections to {name} are refused"),
     ("log_rule_deleted", "rule deleted"),
     (
         "log_rule_already_gone",
@@ -419,13 +422,22 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("blocked_empty_title", "No blocked programs"),
     (
         "blocked_empty_body",
-        "A program is listed here when its connections were refused without a rule: blocked for \
-         now, not answered in time, or asked about while no app or tray was running.",
+        "A program is listed here when its connections, or connections to it, were refused \
+         without a rule: blocked for now, not answered in time, asked about while no app or \
+         tray was running, or a system service, which is never asked about.",
     ),
     (
         "blocked_intro",
-        "Refused without a rule. Allow and Block store a lasting rule for the program. The \
-         daemon forgets this list when it restarts.",
+        "Refused without a rule. Allow and Block store a lasting rule. The daemon forgets this \
+         list when it restarts.",
+    ),
+    ("blocked_section_out", "Outgoing"),
+    ("blocked_section_in", "Incoming, your programs"),
+    ("blocked_section_system", "Incoming, system services"),
+    (
+        "blocked_system_intro",
+        "Services of the whole computer, and ports whose program was not found. Allowing one \
+         needs an administrator password.",
     ),
     ("blocked_reason_for_now", "Blocked for now"),
     ("blocked_reason_unanswered", "Not answered in time"),
@@ -435,13 +447,30 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("blocked_reason_unspecified", "No rule"),
     ("blocked_refused", "{reason}. Refusals: {count}"),
     ("blocked_last_target", "Last destination: {target}"),
+    ("blocked_last_peer", "Last address: {peer}, to port {port}"),
     ("blocked_last_time", "Last refused: {time}"),
     ("blocked_quiet", "Refused without asking until {time}"),
+    (
+        "blocked_quiet_restart",
+        "Refused without asking until it restarts, and at least until {time}",
+    ),
+    ("blocked_quiet_until_restart", "Refused without asking until it restarts"),
+    ("blocked_never_asks", "Colony Firewall does not ask about this one"),
     ("blocked_asks_again", "Its next connection asks again"),
+    ("blocked_asks_again_in", "The next connection to it asks again"),
     (
         "blocked_cannot_allow",
         "This program's file could not be identified, so it can only be blocked here.",
     ),
+    ("blocked_by_port", "Allow and Block are about port {port}, whatever program listens there."),
+    (
+        "blocked_leftover",
+        "Refused without asking: usually a leftover of a call or a web page, nothing to allow \
+         unless you run a server on port {port}.",
+    ),
+    ("blocked_port", "port {port}"),
+    ("receiver_other_user", "A program of another user (uid {uid})"),
+    ("receiver_none", "No program found (WireGuard, for example, runs in the kernel)"),
     ("blocked_allow", "Allow"),
     ("blocked_block", "Block"),
     // Rule editor

@@ -16,7 +16,7 @@ use crate::editor::{
 };
 use crate::format;
 use crate::i18n::{t, t_fmt};
-use crate::views::{self, prompts::PromptAction};
+use crate::views::{self, blocked::Section, prompts::PromptAction};
 use colony_ui::preferences::Change;
 
 impl App {
@@ -365,7 +365,9 @@ impl App {
                     self.log.info(note, self.now_ms);
                 }
                 if let_in {
-                    self.name_other_firewalls();
+                    for line in self.other_firewalls() {
+                        self.log.warn(line, self.now_ms);
+                    }
                 }
                 if !done.wanted_rule {
                     return Task::none();
@@ -737,33 +739,51 @@ impl App {
                 );
                 Task::none()
             }
-            Message::DecideBlocked { id, action } => {
-                let Some(exe) = self
-                    .blocked
-                    .iter()
-                    .flatten()
-                    .find(|p| p.id == id)
-                    .map(views::blocked::path_label)
-                else {
+            Message::DecideBlocked {
+                id,
+                action,
+                inbound_from,
+            } => {
+                let Some(program) = self.blocked.iter().flatten().find(|p| p.id == id) else {
                     return Task::none();
                 };
                 if !self.blocked_deciding.insert(id.clone()) {
                     return Task::none();
                 }
-                let saved = t_fmt(
-                    "log_rule_saved",
-                    &[
-                        (
-                            "summary",
-                            &format!("{} {exe}", format::action_label(action as i32)),
-                        ),
-                        ("duration", t("duration_always")),
-                    ],
-                );
+                let allows = action == proto::Action::Allow;
+                let inbound = views::blocked::section(program) != Section::Outgoing;
+                let saved = if inbound {
+                    let name = views::blocked::receiver_label(program, action);
+                    let key = match (allows, inbound_from) {
+                        (true, proto::InboundFrom::LocalNetwork) => "log_in_allowed_local",
+                        (true, _) => "log_in_allowed_anywhere",
+                        (false, _) => "log_in_blocked",
+                    };
+                    t_fmt(key, &[("name", &name)])
+                } else {
+                    let exe = views::blocked::path_label(program);
+                    let summary = format!("{} {exe}", format::action_label(action as i32));
+                    let duration = t("duration_always");
+                    t_fmt(
+                        "log_rule_saved",
+                        &[("summary", &summary), ("duration", duration)],
+                    )
+                };
+                if allows && views::blocked::asks_for_admin(program) {
+                    self.log.info(t("log_waiting_for_admin"), self.now_ms);
+                }
+                let others = if allows && inbound {
+                    self.other_firewalls()
+                } else {
+                    Vec::new()
+                };
                 let socket = self.socket_path.clone();
                 Task::perform(
-                    decide_blocked(socket, id.clone(), action, saved),
-                    move |result| Message::BlockedDecided(id.clone(), result),
+                    decide_blocked(socket, id.clone(), action, inbound_from, saved),
+                    move |result| {
+                        let lines = result.map(|lines| [lines, others.clone()].concat());
+                        Message::BlockedDecided(id.clone(), lines)
+                    },
                 )
             }
             Message::BlockedDecided(id, result) => {
@@ -872,16 +892,16 @@ impl App {
         }
     }
 
-    /// After an Allow about an incoming connection: another firewall may still
-    /// refuse what the user was just told is allowed.
-    fn name_other_firewalls(&mut self) {
+    /// Said after an Allow about an incoming connection: another firewall may
+    /// still refuse what the user was just told is allowed.
+    fn other_firewalls(&self) -> Vec<String> {
         let inbound = self.status.as_ref().and_then(|s| s.inbound.as_ref());
-        let names = inbound.map_or_else(Vec::new, |i| i.other_input_filters.clone());
-        for name in names {
-            let name = cfc_client::convert::display_safe(&name);
-            let line = t_fmt("incoming_other_firewall", &[("name", &name)]);
-            self.log.warn(line, self.now_ms);
-        }
+        let names = inbound.into_iter().flat_map(|i| &i.other_input_filters);
+        let say = |name: &String| {
+            let name = cfc_client::convert::display_safe(name);
+            t_fmt("incoming_other_firewall", &[("name", &name)])
+        };
+        names.map(say).collect()
     }
 
     fn fetch_blocked_task(&self) -> Task<Message> {

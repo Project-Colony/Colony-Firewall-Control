@@ -58,6 +58,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "log_decide_blocked_failed",
         "aucune règle n'a été enregistrée pour le programme bloqué : {error}",
     ),
+    ("log_in_allowed_local", "règle enregistrée : le réseau local peut joindre {name}"),
+    ("log_in_allowed_anywhere", "règle enregistrée : toute adresse peut joindre {name}"),
+    ("log_in_blocked", "règle enregistrée : les connexions entrantes vers {name} sont refusées"),
     ("log_rule_deleted", "règle supprimée"),
     (
         "log_rule_already_gone",
@@ -475,14 +478,23 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("blocked_empty_title", "Aucun programme bloqué"),
     (
         "blocked_empty_body",
-        "Un programme apparaît ici quand ses connexions ont été refusées sans règle : bloqué \
-         pour l'instant, demande restée sans réponse, ou aucune application ni icône lancée \
-         pour demander.",
+        "Un programme apparaît ici quand ses connexions, ou des connexions vers lui, ont été \
+         refusées sans règle : bloqué pour l'instant, demande restée sans réponse, aucune \
+         application ni icône lancée pour demander, ou service système, pour lequel rien n'est \
+         demandé.",
     ),
     (
         "blocked_intro",
-        "Refusés sans règle. Autoriser et Bloquer enregistrent une règle durable pour le \
-         programme. Le démon oublie cette liste à son redémarrage.",
+        "Refusés sans règle. Autoriser et Bloquer enregistrent une règle durable. Le démon \
+         oublie cette liste à son redémarrage.",
+    ),
+    ("blocked_section_out", "Sortant"),
+    ("blocked_section_in", "Entrant, vos programmes"),
+    ("blocked_section_system", "Entrant, services système"),
+    (
+        "blocked_system_intro",
+        "Services de tout l'ordinateur, et ports dont le programme n'a pas été trouvé. En \
+         autoriser un demande un mot de passe administrateur.",
     ),
     ("blocked_reason_for_now", "Bloqué pour l'instant"),
     ("blocked_reason_unanswered", "Demande restée sans réponse"),
@@ -492,17 +504,38 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("blocked_reason_unspecified", "Aucune règle"),
     ("blocked_refused", "{reason}. Refus : {count}"),
     ("blocked_last_target", "Dernière destination : {target}"),
+    ("blocked_last_peer", "Dernière adresse : {peer}, vers le port {port}"),
     ("blocked_last_time", "Dernier refus : {time}"),
     ("blocked_quiet", "Refusé sans demander jusqu'au {time}"),
+    (
+        "blocked_quiet_restart",
+        "Refusé sans demander jusqu'à sa relance, et au moins jusqu'au {time}",
+    ),
+    ("blocked_quiet_until_restart", "Refusé sans demander jusqu'à sa relance"),
+    ("blocked_never_asks", "Colony Firewall ne pose pas la question pour celui-ci"),
     (
         "blocked_asks_again",
         "Sa prochaine connexion fera l'objet d'une demande",
     ),
+    ("blocked_asks_again_in", "La prochaine connexion vers lui fera l'objet d'une demande"),
     (
         "blocked_cannot_allow",
         "Le fichier de ce programme n'a pas pu être identifié : il peut seulement être bloqué \
          ici.",
     ),
+    (
+        "blocked_by_port",
+        "Autoriser et Bloquer portent sur le port {port}, quel que soit le programme qui y \
+         écoute.",
+    ),
+    (
+        "blocked_leftover",
+        "Refusé sans demander : en général le reste d'un appel ou d'une page web, rien à \
+         autoriser sauf si vous faites tourner un serveur sur le port {port}.",
+    ),
+    ("blocked_port", "le port {port}"),
+    ("receiver_other_user", "Programme d'un autre utilisateur (uid {uid})"),
+    ("receiver_none", "Aucun programme trouvé (WireGuard, par exemple, est dans le noyau)"),
     ("blocked_allow", "Autoriser"),
     ("blocked_block", "Bloquer"),
     // Rule editor

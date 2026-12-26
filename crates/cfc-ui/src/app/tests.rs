@@ -1363,6 +1363,7 @@ fn a_blocked_program_is_decided_once() {
     let decide = |id: &str| Message::DecideBlocked {
         id: id.into(),
         action: proto::Action::Allow,
+        inbound_from: proto::InboundFrom::Unspecified,
     };
     assert_eq!(app.update(decide("gone")).units(), 0);
     assert_eq!(app.update(decide("a")).units(), 1);
@@ -1618,4 +1619,93 @@ fn a_rule_that_lets_other_machines_in_is_switched_on_with_two_clicks() {
     assert_eq!(app.update(toggle("opens")).units(), 0);
     assert_eq!(app.update(toggle("opens")).units(), 1);
     assert!(app.rules[0].enabled);
+}
+
+/// The rows of the other sections stand below: one more line above them slid
+/// Allow under a cursor that was about to click Block.
+#[test]
+fn a_row_that_grows_or_comes_above_another_disarms_the_list() {
+    use views::blocked::tests::{incoming, service};
+    let (mut app, _) = App::new(Startup::default());
+    app.status = Some(grouping_status());
+    let load = |app: &mut App, programs: Vec<proto::BlockedProgram>| {
+        app.blocked_armed_at_ms = 0;
+        let _ = app.update(Message::BlockedLoaded(Ok(programs)));
+        app.now_ms < app.blocked_armed_at_ms
+    };
+    assert!(load(&mut app, vec![service("s"), incoming("i")]));
+    assert_eq!(blocked_ids(&app), ["i", "s"], "the user's own come first");
+    assert_eq!(app.status.as_ref().unwrap().blocked_programs, 0);
+
+    let mut knocked = incoming("i");
+    knocked.refused = 7;
+    knocked.targets[0].ip = "2001:db8::1".into();
+    assert!(!load(&mut app, vec![knocked.clone(), service("s")]));
+    knocked.quiet_until_restart = true;
+    assert!(load(&mut app, vec![knocked.clone(), service("s")]));
+
+    let below = vec![service("t"), knocked.clone(), service("s")];
+    assert!(!load(&mut app, below), "it goes below the others");
+    assert_eq!(blocked_ids(&app), ["i", "s", "t"]);
+    let mut programs = vec![knocked, service("s"), service("t")];
+    programs.extend(blocked(&["o"]));
+    assert!(load(&mut app, programs));
+    assert_eq!(blocked_ids(&app), ["o", "i", "s", "t"]);
+    assert_eq!(app.status.as_ref().unwrap().blocked_programs, 1);
+}
+
+#[test]
+fn deciding_an_incoming_entry_says_who_may_connect() {
+    use proto::Action::{Allow, Deny};
+    use proto::InboundFrom::{Anywhere, LocalNetwork};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cfc.sock");
+    let daemon = crate::prompt_window::tests::daemon::Daemon::default();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let lines = runtime.block_on(async {
+        daemon.serve(&socket);
+        decide_blocked(socket, "i".into(), Allow, LocalNetwork, "saved".into()).await
+    });
+    assert_eq!(lines.unwrap(), ["saved", "a note"]);
+    let decided = &daemon.0.lock().unwrap().decided[0];
+    assert_eq!(decided.inbound_from(), LocalNetwork);
+    assert_eq!(decided.duration(), proto::Duration::Always);
+
+    let waits = |program: proto::BlockedProgram, action, inbound_from| {
+        let (mut app, _) = App::new(Startup::default());
+        app.blocked = Some(vec![program]);
+        let decide = Message::DecideBlocked {
+            id: "x".into(),
+            action,
+            inbound_from,
+        };
+        assert_eq!(app.update(decide).units(), 1);
+        logged(&app, "administrator authorization")
+    };
+    use views::blocked::tests::{incoming, service};
+    assert!(waits(service("x"), Allow, LocalNetwork));
+    assert!(!waits(service("x"), Deny, Anywhere));
+    assert!(!waits(incoming("x"), Allow, Anywhere));
+}
+
+#[test]
+fn the_badge_counts_what_was_refused_both_ways() {
+    let (mut app, _) = App::new(Startup::default());
+    let mut status = grouping_status();
+    status.blocked_programs = 2;
+    let shown = |app: &App| app.blocked_badge();
+    app.status = Some(status.clone());
+    assert_eq!(
+        shown(&app),
+        Some(2),
+        "a daemon that says nothing of incoming"
+    );
+    status.inbound = Some(proto::InboundStatus {
+        blocked: 3,
+        ..Default::default()
+    });
+    app.status = Some(status);
+    assert_eq!(shown(&app), Some(5));
+    app.status = Some(proto::StatusResponse::default());
+    assert_eq!(shown(&app), None, "a daemon without the list");
 }

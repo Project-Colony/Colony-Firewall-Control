@@ -23,6 +23,7 @@ use crate::preferences::{Config, Language};
 use crate::session_stats::SessionStats;
 use crate::status_log::{LogEntry, StatusLog};
 use crate::theme::{sz, ui_text, ui_text_bold};
+use crate::views::blocked::Section;
 use crate::views::live::VerdictFilter;
 use crate::views::prompts::PromptAction;
 use crate::views::rules::RuleSort;
@@ -370,6 +371,8 @@ pub enum Message {
     DecideBlocked {
         id: String,
         action: proto::Action,
+        /// Who may connect, for an entry about incoming connections.
+        inbound_from: proto::InboundFrom,
     },
     /// The entry's id, and the lines that say what was stored.
     BlockedDecided(String, Result<Vec<String>, String>),
@@ -482,6 +485,15 @@ impl App {
         views::prompts::groups(self.status.as_ref())
     }
 
+    /// What the sidebar counts beside the blocked programs; `None` with a
+    /// daemon that keeps no such list. Of the incoming entries, those that
+    /// probably need the user, which the daemon decides.
+    fn blocked_badge(&self) -> Option<u64> {
+        let status = self.status.as_ref().filter(|s| s.groups_prompts)?;
+        let incoming = status.inbound.as_ref().map_or(0, |i| i.blocked);
+        Some(status.blocked_programs + incoming)
+    }
+
     fn set_status(&mut self, status: proto::StatusResponse) {
         self.status = Some(status);
         // The daemon may have been replaced by one that has no such list.
@@ -493,24 +505,30 @@ impl App {
     /// Shows the list the daemon sent. It comes sorted by last refusal, which
     /// changes all the time: a row that moved under the cursor would turn a
     /// click on Allow into an Allow for another program. So the rows on
-    /// screen keep their place and new ones go below them. When a row is
-    /// gone, the last one included (see [`App::retire_cards`]), the buttons
-    /// are disarmed as they are when the list first appears.
+    /// screen keep their place and new ones go below them, in their section.
+    /// When a row moves all the same, because one is gone, the last one
+    /// included (see [`App::retire_cards`]), or because something above it
+    /// came or takes another height, the buttons are disarmed as they are when
+    /// the list first appears.
     fn show_blocked(&mut self, mut programs: Vec<proto::BlockedProgram>) {
+        use views::blocked::{section, shape};
         let shown = self.blocked.take().unwrap_or_default();
         // A stable sort: the new ones stay in the daemon's order.
         programs.sort_by_key(|new| {
-            shown
-                .iter()
-                .position(|old| old.id == new.id)
-                .unwrap_or(usize::MAX)
+            let place = shown.iter().position(|old| old.id == new.id);
+            (section(new), place.unwrap_or(usize::MAX))
         });
-        let gone = |old: &proto::BlockedProgram| !programs.iter().any(|new| new.id == old.id);
-        if shown.is_empty() || shown.iter().any(gone) {
+        let stays = |(old, new): (&proto::BlockedProgram, &proto::BlockedProgram)| {
+            old.id == new.id && section(old) == section(new) && shape(old) == shape(new)
+        };
+        let moved = shown.len() > programs.len() || !shown.iter().zip(&programs).all(stays);
+        if shown.is_empty() || moved {
             self.disarm_buttons();
         }
         if let Some(status) = &mut self.status {
-            status.blocked_programs = programs.len() as u64;
+            // How many of the others need the user is for the daemon to say.
+            let outgoing = |p: &&proto::BlockedProgram| section(p) == Section::Outgoing;
+            status.blocked_programs = programs.iter().filter(outgoing).count() as u64;
         }
         self.blocked = Some(programs);
     }
@@ -774,10 +792,7 @@ impl App {
         let sidebar = views::sidebar::view(
             self.tab,
             self.prompts.iter().filter(|card| !card.resolved).count(),
-            self.status
-                .as_ref()
-                .filter(|s| s.groups_prompts)
-                .map(|s| s.blocked_programs),
+            self.blocked_badge(),
             self.prefs_open,
         );
         if self.prefs_open {
@@ -1245,7 +1260,7 @@ fn asks_for_admin(rule: &proto::RuleInfo, uid: u32) -> bool {
 async fn fetch_blocked(path: PathBuf) -> Result<Vec<proto::BlockedProgram>, String> {
     let mut client = Client::connect(&path).await.map_err(|e| e.to_string())?;
     client
-        .list_blocked_programs(false)
+        .list_blocked_programs(true)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1266,10 +1281,12 @@ async fn decide_blocked(
     path: PathBuf,
     id: String,
     action: proto::Action,
+    inbound_from: proto::InboundFrom,
     saved: String,
 ) -> Result<Vec<String>, String> {
-    // Not for a password: reading the program's file and writing the rule may
-    // each take the daemon 10 s, longer than an ordinary call waits.
+    // Reading the program's file and writing the rule may each take the
+    // daemon 10 s, longer than an ordinary call waits, and a service that
+    // other machines may reach needs an administrator's password.
     let mut client = Client::connect_interactive(&path)
         .await
         .map_err(|e| e.to_string())?;
@@ -1279,7 +1296,7 @@ async fn decide_blocked(
             action: action as i32,
             duration: proto::Duration::Always as i32,
             duration_seconds: 0,
-            ..Default::default()
+            inbound_from: inbound_from as i32,
         })
         .await
         .map_err(reason)?;

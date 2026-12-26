@@ -846,8 +846,8 @@ fn a_hovered_button_is_drawn_again_and_shows_a_hand() {
     assert!(changed);
 }
 
-mod daemon {
-    //! As much of the daemon as the window talks to.
+pub(crate) mod daemon {
+    //! As much of the daemon as the window and the app's switch talk to.
 
     use super::proto::firewall_server::{Firewall, FirewallServer};
     use super::*;
@@ -863,6 +863,7 @@ mod daemon {
         pub answers: Vec<proto::VerdictRequest>,
         /// Why it stores no rule.
         pub persist_error: String,
+        pub decided: Vec<proto::DecideBlockedProgramRequest>,
         client: Option<UnboundedSender<Result<proto::PromptEvent, Status>>>,
     }
 
@@ -994,9 +995,13 @@ mod daemon {
 
         async fn decide_blocked_program(
             &self,
-            _: Request<proto::DecideBlockedProgramRequest>,
+            request: Request<proto::DecideBlockedProgramRequest>,
         ) -> Result<Response<proto::DecideBlockedProgramResponse>, Status> {
-            unreachable!()
+            self.0.lock().unwrap().decided.push(request.into_inner());
+            Ok(Response::new(proto::DecideBlockedProgramResponse {
+                rule_id: "rule".into(),
+                note: "a note".into(),
+            }))
         }
 
         async fn list_inbound(
@@ -1162,6 +1167,7 @@ fn every_card_fits_in_every_language_font_and_text_size() {
                     card::tests::check_every_card(&case);
                     crate::views::prompts::tests::check_incoming_cards(&case);
                     crate::views::rules::tests::check_incoming_forms(&case);
+                    crate::views::blocked::tests::check_incoming_rows(&case);
                     crate::views::stats::tests::check_policy(&case);
                     crate::views::preferences::tests::check_unanswered(&case);
                 }
