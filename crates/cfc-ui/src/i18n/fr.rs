@@ -534,7 +534,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          moment. Autoriser et Bloquer enregistrent des règles qui compteront une fois le filtrage \
          actif.",
     ),
-    ("blocked_refused_before", "Refus tant que le filtrage était actif : {count}"),
+    ("blocked_refused_before", "Refus quand le filtrage était actif : {count}"),
     ("blocked_open_now", "Pas refusé en ce moment"),
     (
         "blocked_system_intro",
