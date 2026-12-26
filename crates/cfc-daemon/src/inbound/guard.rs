@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::reachable::{is_connected, losses, Loss, LossKind, Machine, System};
 use crate::storage::RuleStore;
 use cfc_core::RuleSet;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
@@ -59,14 +59,22 @@ fn verdict(
     match found {
         Ok(lost) if lost.is_empty() => 0,
         Ok(lost) => {
-            eprint!("{}", refusal(&lost));
+            say(&refusal(&lost));
             LOSS
         }
         Err(why) => {
-            eprintln!("cannot tell whether the inbound rules cut anybody off: {why}");
+            say(&format!(
+                "cannot tell whether the inbound rules cut anybody off: {why}\n"
+            ));
             UNKNOWN
         }
     }
+}
+
+/// Not `eprint!`, which panics when nobody reads: a journal that has gone away
+/// must not turn a loss into another exit code.
+fn say(text: &str) {
+    let _ = io::stderr().write_all(text.as_bytes());
 }
 
 /// The ways in that somebody uses at this moment and that would close.
@@ -448,6 +456,31 @@ mod tests {
         assert_eq!(old(std::slice::from_ref(&of_root)).check(in_use()), lost(2));
         // The same rule counts once this version has written it.
         assert_eq!(Disk::with(&[of_root]).check(in_use()), Ok(vec![]));
+    }
+
+    /// The journal has gone away: the write gives EPIPE. Runs itself, for a
+    /// standard error of its own.
+    #[test]
+    fn a_loss_is_a_loss_when_nobody_reads_about_it() {
+        const CHILD: &str = "CFC_TEST_GUARD_WITHOUT_A_READER";
+        if std::env::var_os(CHILD).is_some() {
+            let lost = vec![Loss {
+                kind: LossKind::SshPort(22),
+                sessions: 1,
+            }];
+            std::process::exit(verdict(LIMIT, move || Ok(lost)));
+        }
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        let name = "inbound::guard::tests::a_loss_is_a_loss_when_nobody_reads_about_it";
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(writer)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(LOSS));
     }
 
     /// Nothing but a loss keeps the table out, and nothing takes long.
