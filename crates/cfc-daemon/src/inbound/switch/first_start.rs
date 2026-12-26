@@ -294,8 +294,8 @@ impl Switch {
             return;
         }
         info!(
-            "first start after the installation: incoming connections will be filtered once the \
-             computer has been up for a minute"
+            "first start after the installation: a minute after the end of the boot, incoming \
+             connections will be filtered unless that could lock somebody out"
         );
         let boot = self.wait_for_the_boot().await;
         let this = self.clone();

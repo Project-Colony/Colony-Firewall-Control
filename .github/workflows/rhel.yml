@@ -139,6 +139,10 @@ jobs:
             need colony_firewalld_t init_t system "$perm"
           done
           need colony_firewalld_t systemd_unit_file_t dir open
+          # What a socket unit starts, whoever has labelled it.
+          for target in systemd_unit_file_t sshd_unit_file_t; do
+            need colony_firewalld_t "$target" service status
+          done
           for perm in open read; do
             need iptables_t colony_firewall_var_lib_t file "$perm"
           done

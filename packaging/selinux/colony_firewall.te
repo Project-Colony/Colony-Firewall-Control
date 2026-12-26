@@ -237,6 +237,11 @@ optional_policy(`
 # units of SSH, and nothing is switched on when it does not answer. Filtering
 # that is on already does not depend on it.
 #
+# It also asks what a waiting socket would start (cockpit.socket on a Fedora
+# server), which systemd checks against the label of that unit. Without an
+# answer the socket counts as SSH on an unknown port, and a new installation
+# never filters. So it may look at every unit, and at nothing more.
+#
 # Not tried on an enforcing host, see docs/internals/selinux.md. The classes
 # are required by name: they belong to systemd and not to the kernel.
 #
@@ -252,6 +257,12 @@ gen_require(`
 ')
 allow colony_firewalld_t init_t:system { reload status };
 allow colony_firewalld_t colony_firewall_unit_file_t:service { start stop status reload enable disable };
+optional_policy(`
+	gen_require(`
+		attribute systemd_unit_file_type;
+	')
+	allow colony_firewalld_t systemd_unit_file_type:service status;
+')
 
 # After `systemctl enable`, syncfs(2) on /etc/systemd/system: the links are
 # lost in a power cut otherwise. It takes an open folder.
