@@ -334,11 +334,12 @@ impl Bench {
         panic!("{what}: {:#?}", self.fake.lock());
     }
 
-    /// Waits until nothing has been written for half a second.
+    /// Waits until nothing has been written for longer than a write can be put
+    /// off: the fifth of a second waits until that second is over.
     pub(crate) async fn quiet(&self) -> Vec<Seen> {
         loop {
             let before = self.writes().len();
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(1300)).await;
             if self.writes().len() == before {
                 return self.writes();
             }
