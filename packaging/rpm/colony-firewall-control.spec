@@ -97,8 +97,8 @@ SELinux policy module for Colony Firewall Control.
 Confines the daemon to what it actually needs: netlink_netfilter and raw
 sockets, bpf() and perf_event_open(), the bpffs pin directory, other domains'
 /proc entries for attribution, read access to program images for hashing
-(executables, /opt, /tmp and home directories), a read-only rpm query for
-package provenance,
+(executables, /opt, /var/lib, /tmp, mounted disks and home directories), a
+read-only rpm query for package provenance,
 running nft(8) to probe the tables, write the inbound chain and flush the
 legacy Fast Allow set,
 and running systemctl(1) to switch this package's own inbound unit.

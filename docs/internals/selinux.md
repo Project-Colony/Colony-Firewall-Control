@@ -121,32 +121,32 @@ like a policy while behaving like `setenforce 0` for one domain.
 
 ## Status
 
-The module builds against `selinux-policy-devel` in CI (`.github/workflows/rhel.yml`,
-Rocky 9 and Fedora containers), which proves the syntax is right and every type
-and interface it names exists on those releases. The same job installs
-`selinux-policy-targeted`, links the module into that store with
-`semodule -n` (built, not loaded), and checks with `sesearch` that
-`colony_firewalld_t` may open and read files labelled `bin_t`,
-`chronyd_exec_t`, `NetworkManager_exec_t`, `usr_t`, `user_home_t`,
-`home_bin_t`, `user_tmp_t`, `tmp_t`, `data_home_t`, `cache_home_t`,
-`gconf_home_t` and `var_run_t`, and that it has the permissions for the inbound
-switch. Which permissions systemd checks was read, not observed. Loading the
-module and its behaviour under AVCs are still untested.
+**Fedora 45: tried, enforcing.** With `selinux-policy-targeted` 45.35 and kernel 7.2,
+the dontaudit rules off, a second machine as the peer and login sessions in
+`unconfined_t`, the package went through Step 3 below. It also went through upgrades
+from 0.11.1 and back, the removal, a power cut in the middle of the switch, firewalld,
+WireGuard, rootless Podman, Flatpak and a full relabel. The only denials left were
+those that Step 3 calls expected. The eBPF object was put in by hand, as Step 3 says.
 
-It has **not** been exercised against a running enforcing system with the daemon
-under load. Expect a round of `audit2allow -w` on first deployment, and please
-report what it asks for rather than adding it locally - a missing rule here is a
-bug in `colony_firewall.te`. The protocol below is how to run that check.
+Of the graphical clients, the tray and its question window were used, on X11. The tabs
+of the app and a Wayland session were not.
+
+**Rocky, AlmaLinux and RHEL: not tried.** The workflow `.github/workflows/rhel.yml`
+builds the module against the `selinux-policy-devel` of Rocky 9 and of Fedora, which
+proves that the syntax is right and that every type and interface it names exists
+there. It then links the module into `selinux-policy-targeted` with `semodule -n`
+(built, not loaded) and asks `sesearch` for the rights this page names: the change
+into the domain, the labels a program may have, the rpm database, user namespaces and
+the inbound switch. That finds a right that is gone, not one that nobody thought of.
+
+A person with a confined SELinux user (`staff_u`, `user_u`) was not tried either. The
+module lets `unconfined_t` connect to the daemon and nobody else.
 
 ## Validating the policy on an enforcing host
 
-CI proves this module *compiles* against the real `selinux-policy-devel` of
-Rocky 9 and Fedora, and the `rpm end to end` job proves the package that
-carries it builds and installs. Neither proves the rules are **sufficient**,
-and nothing that runs in a container can: sufficiency is a property of the
-daemon under real load on a kernel with SELinux enforcing. This file is the
-protocol for whoever has such a host. Run it once, report what you see, and
-the item on the [roadmap](../project/roadmap.md) closes.
+On Fedora the module had compiled for four months when its first run on an enforcing
+system showed that the daemon did not start with it. So a change of the policy, and a
+distribution that nobody has tried, need this pass. Please report what you see.
 
 ### What you need
 
