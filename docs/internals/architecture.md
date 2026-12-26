@@ -1035,9 +1035,18 @@ drop these lines. See [hardening](../guide/hardening.md).
 
 `colony-firewalld` runs on a multi-threaded tokio runtime:
 
-- **nfqueue worker** - a blocking thread owning the NFQUEUE recv loop, the
-  parked-packet maps, and the reject injector. Everything on the packet path
-  is synchronous; nothing here awaits.
+- **nfqueue workers** - two blocking threads, one for each queue, each with its
+  own netlink socket, recv loop, parked-packet maps and reject injector. The
+  first queue is for outgoing connections, the second (`queue_num` + 3324) for
+  incoming ones. Everything on the packet path is synchronous; nothing here
+  awaits. When either ends, the daemon does.
+- **receiver search** (`receivers.rs`, thread `cfc-receivers`) - reads the
+  descriptors of every process to find who holds a listening socket. The inbound
+  worker keeps the packet meanwhile and looks at the answer on its beat.
+- **inbound writer** (`inbound/writer.rs`) - the one task that writes the inbound
+  table and `inbound-open.nft`. nft runs on a thread of its own, not on the
+  blocking pool, where rule changes wait for this task. When the task ends, the
+  daemon does: nothing else repairs the table.
 - **decision engine** - sync, hot path. Rule lookup under a
   `parking_lot::RwLock`; hit counts accumulate in memory and are flushed
   every 30s.
@@ -1058,20 +1067,26 @@ drop these lines. See [hardening](../guide/hardening.md).
 
 ## Lifecycle and systemd integration
 
-The unit is `Type=notify`. `READY=1` is sent only once **both** the NFQUEUE
+The unit is `Type=notify`. `READY=1` is sent only once **both** the first queue
 and the control socket are bound, so "started" means "actually filtering".
-A bind failure propagates and the process exits non-zero *before* READY, so
-systemd marks the unit failed and `Restart=on-failure` retries - it used to
-exit 0, which under the shipped fail-closed nftables rule meant a healthy
+A failure to bind one of them propagates and the process exits non-zero *before*
+READY, so systemd marks the unit failed and `Restart=on-failure` retries - it
+used to exit 0, which under the shipped fail-closed nftables rule meant a healthy
 looking unit and a blackholed machine.
 
+The second queue is not needed for READY. When its number is taken, or when the
+receiver search cannot be started, the daemon warns and goes on without an
+inbound worker. The writer then sends incoming connections to the first queue,
+where only rules decide: nobody is asked about them, a rule that names a program
+lets nothing in, and `GetStatus` says why in `cannot_ask_reason`.
+
 `WatchdogSec=30` is backed by a real liveness signal rather than a timer
-that always fires. The worker stamps the time on every turn of its loop, and
+that always fires. Each worker stamps the time on every turn of its loop, and
 no turn blocks for more than a few milliseconds (the idle wait is
-`RECV_POLL_INTERVAL`), so an idle machine keeps the stamp fresh and is never
+`RECV_POLL_INTERVAL`), so an idle machine keeps the stamps fresh and is never
 mistaken for a stall. The main task heartbeats `WATCHDOG=1` every 10s and
-withholds it once the stamp is 60s old, which bounds detection of a wedged
-daemon at about 90 seconds.
+withholds it once the older of the two stamps is 60s old, which bounds detection
+of a wedged daemon at about 90 seconds.
 
 Signals:
 

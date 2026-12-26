@@ -13,9 +13,9 @@
 #         where `inet colony_firewall` queues `ct state new` to the daemon.
 #         This is the direction that meets the queue.
 #   in    namespace -> host. The SYN arrives on the host's input path, which
-#         `inet colony_firewall_inbound` filters only where that opt-in unit
-#         is loaded. With it absent, this direction never meets a queue - but
-#         it still runs CFC's connect hooks, which are attached to the cgroup
+#         `inet colony_firewall_inbound` filters only where that unit is
+#         loaded (see `cfc inbound`). With it absent, this direction never
+#         meets a queue - but it still runs CFC's connect hooks, which are attached to the cgroup
 #         and not to a network namespace, so the namespace client pays the
 #         eBPF per-connect cost exactly as the host client does. `out - in`
 #         therefore isolates the NFQUEUE round trip alone; the eBPF cost is

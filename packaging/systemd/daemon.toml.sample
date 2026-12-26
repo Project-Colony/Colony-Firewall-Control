@@ -311,10 +311,13 @@ reverse_lookups = false
 #      chmods it 0660, so the kernel refuses connect(2) to anyone outside
 #      the group. Membership is what lets a process connect at all.
 #   2. Peer identity. Every connection carries SO_PEERCRED. Read-only RPCs
-#      (ListRules, GetStatus, ListEvents, ListBlockedPrograms,
+#      (ListRules, GetStatus, ListEvents, ListBlockedPrograms, ListInbound,
 #      StreamConnections, StreamPrompts) are open to any peer that got through
-#      layer 1. Changes (SubmitVerdict, UpsertRule, DeleteRule, SetPaused,
-#      ApplyRules, DecideBlockedProgram) are accepted only from:
+#      layer 1. ListInbound tells every member which services listen here, on
+#      which ports, and the addresses of the machines connected to them; of
+#      another person's programs it shows the uid and the ports only. Changes
+#      (SubmitVerdict, UpsertRule, DeleteRule, SetPaused, ApplyRules,
+#      DecideBlockedProgram, SetInbound) are accepted only from:
 #        - root (sudo cfc ...);
 #        - the installed Colony Firewall app and tray (official_clients
 #          below), run by a member of the group: the daemon checks that the
