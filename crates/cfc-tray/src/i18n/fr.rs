@@ -34,7 +34,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     // Incoming connections, when something is wrong
     (
         "status_in_not_filtered",
-        "Connexions entrantes NON filtrées, alors que c'est activé",
+        "Connexions entrantes NON filtrées malgré le réglage",
     ),
     ("status_in_left_off", "Connexions entrantes non filtrées"),
     (
@@ -127,7 +127,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     // Prompt bubbles about incoming connections
     ("action_allow_local", "Autoriser réseau local"),
-    ("action_allow_anywhere", "Autoriser partout"),
+    ("action_allow_anywhere", "Autoriser depuis partout"),
     ("notify_receives", "{name} reçoit une connexion"),
     (
         "notify_from_local",

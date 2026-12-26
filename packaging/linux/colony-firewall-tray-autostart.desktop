@@ -23,7 +23,7 @@
 Type=Application
 Name=Colony Firewall Tray
 Comment=System tray icon for the Colony Firewall (pause, prompts, status)
-Comment[fr]=Icone de barre systeme pour le pare-feu Colony (pause, invites, etat)
+Comment[fr]=Icône du pare-feu Colony Firewall (pause, demandes, état)
 Exec=colony-firewall-tray
 Icon=colony-firewall
 Terminal=false

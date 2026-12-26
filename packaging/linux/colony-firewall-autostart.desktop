@@ -12,7 +12,7 @@
 Type=Application
 Name=Colony Firewall
 Comment=Application-aware firewall with per-app prompts
-Comment[fr]=Pare-feu par application avec invites de decision par application
+Comment[fr]=Pare-feu qui demande une décision pour chaque programme
 Exec=colony-firewall
 Icon=colony-firewall
 Terminal=false
