@@ -483,12 +483,14 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
             }
             () = tokio::time::sleep_until(next_write), if must_write && !paused => {
                 must_write = false;
+                let written;
+                (kernel, written) = on_a_thread(kernel, Kernel::write).await;
+                // Its end, not its start: after a write that was held up, the
+                // fifth would reach the kernel right behind it.
                 if recent.len() == WRITES_PER_SECOND {
                     recent.pop_front();
                 }
                 recent.push_back(Instant::now());
-                let written;
-                (kernel, written) = on_a_thread(kernel, Kernel::write).await;
                 for reply in waiting.drain(..) {
                     let _ = reply.send(Some(written.clone()));
                 }

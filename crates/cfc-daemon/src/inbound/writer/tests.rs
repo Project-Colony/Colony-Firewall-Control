@@ -238,6 +238,8 @@ impl Bench {
         let nft = {
             let (fake, store, file) = (fake.clone(), store.clone(), file.clone());
             move |args: &[&str], input: &str| {
+                let takes = fake.lock().takes;
+                std::thread::sleep(takes);
                 let stored = store.snapshot().unwrap().rules.into_iter();
                 let mut stored: Vec<String> = stored.map(|r| r.name).collect();
                 stored.sort();
@@ -247,8 +249,6 @@ impl Bench {
                     file: std::fs::read_to_string(&file).ok(),
                     stored,
                 };
-                let takes = fake.lock().takes;
-                std::thread::sleep(takes);
                 fake.lock().run(args, input, seen)
             }
         };
@@ -968,23 +968,26 @@ async fn a_pause_leaves_the_shipped_file_to_be_read_back() {
     assert_eq!(bench.write().await.kernel, KernelWrite::Full);
 }
 
-/// Each write gives the flood limits a fresh burst.
+/// Each write gives the flood limits a fresh burst, at the moment the kernel
+/// takes it. The first one here is held up on its way there.
 #[tokio::test(flavor = "multi_thread")]
 async fn there_are_four_writes_a_second_at_most() {
     let bench = Bench::wired(&[ssh()]).await;
+    bench.fake.lock().takes = Duration::from_millis(300);
     for port in 1000..1030 {
         bench
             .change(Change::Upsert(vec![allow_port(Tcp, port, None)]))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
+        bench.fake.lock().takes = Duration::ZERO;
     }
     let writes = bench.quiet().await;
     assert!(opens(&writes.last().unwrap().text, 1029));
-    assert!(writes.len() < 20, "{} writes", writes.len());
+    assert!(writes.len() > 4, "{} writes", writes.len());
     for five in writes.windows(5) {
         let spread = five[4].at - five[0].at;
-        assert!(spread > Duration::from_millis(900), "{spread:?}");
+        assert!(spread >= Duration::from_secs(1), "{spread:?}");
     }
 }
 
