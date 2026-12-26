@@ -386,6 +386,7 @@ impl Drop for Paused {
 }
 
 async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>, writer: Writer) {
+    let jobs = start_thread();
     let mut changes = kernel.engine.changes();
     let started = Instant::now();
     let mut first_looks = kernel.tools.first_looks.clone().into_iter();
@@ -417,7 +418,7 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
                 }
                 Some(Request::Close(rules, reply)) => {
                     let closes;
-                    (kernel, closes) = on_a_thread(kernel, move |kernel| {
+                    (kernel, closes) = on_the_thread(&jobs, kernel, move |kernel| {
                         let closes = kernel.is_closed_by(&rules);
                         kernel.pending = (closes && !paused).then_some(rules);
                         closes
@@ -442,7 +443,7 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
                 }
                 Some(Request::Pause(reply)) => {
                     let is_aside;
-                    (kernel, is_aside) = on_a_thread(kernel, |kernel| {
+                    (kernel, is_aside) = on_the_thread(&jobs, kernel, |kernel| {
                         let file = &kernel.tools.file;
                         match std::fs::rename(file, aside(file)) {
                             Err(e) if e.kind() != ErrorKind::NotFound => {
@@ -470,7 +471,7 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
                     must_write = true;
                 }
                 Some(Request::Stop(reply)) => {
-                    let _ = on_a_thread(kernel, Kernel::stop).await;
+                    let _ = on_the_thread(&jobs, kernel, Kernel::stop).await;
                     let _ = reply.send(());
                     return;
                 }
@@ -496,7 +497,7 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
             () = tokio::time::sleep_until(next_write), if must_write && !paused => {
                 must_write = false;
                 let written;
-                (kernel, written) = on_a_thread(kernel, Kernel::write).await;
+                (kernel, written) = on_the_thread(&jobs, kernel, Kernel::write).await;
                 // Its end, not its start: after a write that was held up, the
                 // fifth would reach the kernel right behind it.
                 if recent.len() == WRITES_PER_SECOND {
@@ -510,7 +511,7 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
         }
         if look_now {
             let (report, differs);
-            (kernel, (report, differs)) = on_a_thread(kernel, Kernel::look).await;
+            (kernel, (report, differs)) = on_the_thread(&jobs, kernel, Kernel::look).await;
             must_write |= differs;
             let before = writer.last.lock().replace(report.clone());
             if let State::Unknown(why) = &report.state {
@@ -525,21 +526,36 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
     }
 }
 
-/// Runs `work` on a thread of its own and hands `kernel` back. Not the
-/// blocking pool: rule changes wait there for this very task, and enough of
-/// them would leave it no thread. A panic ends the task.
-async fn on_a_thread<T: Send + 'static>(
+/// A piece of work for the thread of the task.
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The thread that does the work of the task, one piece after the other. The
+/// same for as long as the daemon runs: the computer may have none left when the
+/// next piece comes. Not the blocking pool: rule changes wait there for this very
+/// task, and enough of them would leave it no thread.
+fn start_thread() -> std::sync::mpsc::Sender<Job> {
+    let (jobs, incoming) = std::sync::mpsc::channel::<Job>();
+    std::thread::Builder::new()
+        .name("cfc-inbound".into())
+        .spawn(move || incoming.into_iter().for_each(|job| job()))
+        .expect("starting the thread for the inbound rules");
+    jobs
+}
+
+/// Has the thread behind `jobs` do `work`, and hands `kernel` back. A panic
+/// ends the task.
+async fn on_the_thread<T: Send + 'static>(
+    jobs: &std::sync::mpsc::Sender<Job>,
     mut kernel: Kernel,
     work: impl FnOnce(&mut Kernel) -> T + Send + 'static,
 ) -> (Kernel, T) {
     let (done, result) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("cfc-inbound".into())
-        .spawn(move || {
-            let answer = work(&mut kernel);
-            let _ = done.send((kernel, answer));
-        })
-        .expect("starting a thread for the inbound rules");
+    let job = move || {
+        let answer = work(&mut kernel);
+        let _ = done.send((kernel, answer));
+    };
+    // The thread is there: the panic that ends it ends the task as well.
+    let _ = jobs.send(Box::new(job));
     result.await.expect("writing the inbound rules panicked")
 }
 
@@ -605,7 +621,7 @@ pub(crate) fn changes_inbound(before: &[Rule], after: &[Rule]) -> bool {
     inbound_part(before) != inbound_part(after)
 }
 
-/// What the task knows. Moves to a thread for each piece of work.
+/// What the task knows. Moves to its thread and back for each piece of work.
 struct Kernel {
     tools: Tools,
     engine: Engine,

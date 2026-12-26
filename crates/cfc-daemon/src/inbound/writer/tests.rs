@@ -1234,6 +1234,29 @@ async fn the_table_stays_closed_to_a_vpn_that_is_down() {
     assert_eq!(opens(office), [0, 0]);
 }
 
+/// Each look and each write started a thread. When the computer had none left for
+/// a moment, the daemon ended, also where the filter was off.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_thread_does_all_the_work() {
+    let web = web();
+    let (_, engine, store) = daemon(&[ssh(), web.clone()]);
+    let threads = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let seen = threads.clone();
+    let bench = Bench::prepared(&engine, &store, Loaded::Shipped(Q), NEVER, |tools, host| {
+        let host = host.clone();
+        tools.host = Box::new(move || {
+            seen.lock().insert(std::thread::current().id());
+            host.clone()
+        });
+    });
+    bench.writer().queue_bound();
+    assert_eq!(bench.write().await.kernel, KernelWrite::Full);
+    bench.writer().look().await.unwrap();
+    bench.change(Change::Delete(web.id)).await.unwrap();
+    bench.writer().stop().await;
+    assert_eq!(threads.lock().len(), 1);
+}
+
 /// The file belongs to the rules all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_that_goes_during_a_shutdown_leaves_the_file() {

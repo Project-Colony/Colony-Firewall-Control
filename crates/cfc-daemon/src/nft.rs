@@ -106,16 +106,26 @@ fn run_program(
     // would never end while the daemon waits on another. Killing the child
     // closes all three, which ends the threads.
     let mut stdin = child.stdin.take().expect("stdin was piped");
+    let stdout = child.stdout.take().expect("stdout was piped");
+    let stderr = child.stderr.take().expect("stderr was piped");
     let input = input.to_owned();
-    std::thread::spawn(move || {
-        // An error means that nft stopped reading. It says why itself.
-        let _ = stdin.write_all(input.as_bytes());
-    });
-    let stdout = collect(child.stdout.take().expect("stdout was piped"));
-    let stderr = collect(child.stderr.take().expect("stderr was piped"));
+    let start = || {
+        let (stdout, stderr) = (collect(stdout)?, collect(stderr)?);
+        // Last, so that nft has read nothing when one could not be started.
+        std::thread::Builder::new().spawn(move || {
+            // An error means that nft stopped reading. It says why itself.
+            let _ = stdin.write_all(input.as_bytes());
+        })?;
+        Ok((stdout, stderr))
+    };
+    let (stdout, stderr) = start().map_err(|e: std::io::Error| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Failed::Run(anyhow::Error::new(e).context("starting a thread for the output of nft"))
+    })?;
 
     let status = wait(&mut child, timeout).map_err(Failed::Run)?;
-    let read = |pipe: std::thread::JoinHandle<std::io::Result<String>>| {
+    let read = |pipe: Collected| {
         pipe.join()
             .map_err(|_| anyhow!("nft output reader panicked"))
             .and_then(|read| read.context("reading the output of nft"))
@@ -140,10 +150,10 @@ fn wait(child: &mut Child, timeout: Duration) -> anyhow::Result<ExitStatus> {
         })
 }
 
-fn collect(
-    mut pipe: impl Read + Send + 'static,
-) -> std::thread::JoinHandle<std::io::Result<String>> {
-    std::thread::spawn(move || {
+type Collected = std::thread::JoinHandle<std::io::Result<String>>;
+
+fn collect(mut pipe: impl Read + Send + 'static) -> std::io::Result<Collected> {
+    std::thread::Builder::new().spawn(move || {
         let mut buf = Vec::new();
         pipe.read_to_end(&mut buf)?;
         Ok(String::from_utf8_lossy(&buf).into_owned())
@@ -217,6 +227,34 @@ mod tests {
         let failed = run_program("/bin/sleep", &["60"], "", Duration::from_millis(100));
         assert!(matches!(failed, Err(Failed::Run(_))));
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// The computer has no thread left. That was a panic, which ended the daemon.
+    /// Runs itself, where a thread would need more memory than there can be.
+    #[test]
+    fn a_thread_that_cannot_be_started_is_an_error() {
+        const CHILD: &str = "CFC_TEST_NFT_WITHOUT_A_THREAD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(std::thread::Builder::new().spawn(|| ()).is_err());
+            let failed = run_program("/bin/cat", &[], "text", LONG).unwrap_err();
+            let error = format!("{:#}", failed.into_error("nft"));
+            assert!(error.contains("starting a thread"), "{error}");
+            // SAFETY: waitpid takes a null pointer when nobody wants the status.
+            let left = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+            assert_eq!(left, -1, "a child is left");
+            println!("no thread, no panic");
+            return;
+        }
+        let name = "nft::tests::a_thread_that_cannot_be_started_is_an_error";
+        let done = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("RUST_MIN_STACK", (1u64 << 60).to_string())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&done.stdout);
+        assert!(said.contains("no thread, no panic"), "{done:?}");
+        assert!(done.status.success(), "{done:?}");
     }
 
     #[test]

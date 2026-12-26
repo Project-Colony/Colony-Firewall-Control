@@ -1101,9 +1101,9 @@ drop these lines. See [hardening](../guide/hardening.md).
   answer on its beat. After an Allow it waits for a search that began after the
   click.
 - **inbound writer** (`inbound/writer.rs`) - the one task that writes the inbound
-  table and `inbound-open.nft`. nft runs on a thread of its own, not on the
-  blocking pool, where rule changes wait for this task. When the task ends, the
-  daemon does: nothing else repairs the table.
+  table and `inbound-open.nft`. nft runs on the one thread of this task
+  (`cfc-inbound`), not on the blocking pool, where rule changes wait for it. When
+  the task ends, the daemon does: nothing else repairs the table.
 - **decision engine** - sync, hot path. Rule lookup under a
   `parking_lot::RwLock`; hit counts accumulate in memory and are flushed
   every 30s.
