@@ -56,7 +56,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
@@ -387,16 +387,14 @@ pub struct Running {
 
 impl Running {
     /// `process` is the directory of `pid` in /proc. `None` when it is gone.
-    /// `remote` keeps the answers of [`is_remote_mount`] by mount id.
+    /// `remote` keeps the answers of [`is_remote_image`] by mount id.
     pub fn read(process: &Path, pid: u32, remote: &mut HashMap<u64, bool>) -> Option<Self> {
         let starttime = starttime_in(process)?;
         let exe = process.join("exe");
-        let path = fs::read_link(&exe).ok().map(Arc::from);
+        let path: Option<Arc<Path>> = fs::read_link(&exe).ok().map(Arc::from);
         let (image, mount) = stat_in_memory(&exe).unzip();
         let is_remote = mount.zip(image).is_some_and(|(mount, image)| {
-            *remote
-                .entry(mount)
-                .or_insert_with(|| is_remote_mount(process, mount, image.0))
+            is_remote_image(process, path.as_deref(), &image, mount, remote)
         });
         Some(Self {
             pid,
@@ -514,19 +512,81 @@ fn stat_in_memory(path: &Path) -> Option<(ImageKey, u64)> {
     Some((key, stat.stx_mnt_id))
 }
 
+/// Whether the image of `process`, a directory in /proc, may be on a
+/// filesystem that a server or another process answers for. `path` is what
+/// the kernel calls it and `mount` the id of the mount it is on.
+fn is_remote_image(
+    process: &Path,
+    path: Option<&Path>,
+    image: &ImageKey,
+    mount: u64,
+    remote: &mut HashMap<u64, bool>,
+) -> bool {
+    let known = remote.get(&mount).copied();
+    let is_remote = known
+        .or_else(|| is_remote_mount(process, mount))
+        .or_else(|| {
+            let mounts = fs::read("/proc/self/mountinfo").ok()?;
+            let mounts = String::from_utf8_lossy(&mounts);
+            is_local_file(path?, image, &mounts).then_some(false)
+        });
+    // Not when it stays open: the next image on this mount can settle it.
+    remote.extend(is_remote.map(|is_remote| (mount, is_remote)));
+    // Only a file on a block device is then taken for local.
+    is_remote.unwrap_or(libc::major(image.0) == 0)
+}
+
 /// Whether the mount `id`, seen from the process whose directory in /proc is
 /// `process`, is of a filesystem that a server or another process answers
-/// for. `dev` is the device of a file on it.
+/// for.
 ///
-/// A mount in neither table was detached, as administrators do to a dead
-/// NFS, or is hidden from a process that called chroot. Only a file on a
-/// block device is then taken for local.
-fn is_remote_mount(process: &Path, id: u64, dev: u64) -> bool {
+/// `None` for a mount in neither table. It was detached, as administrators do
+/// to a dead NFS, or is hidden from a process that called chroot, or belongs
+/// to a third namespace: pasta leaves the one in which rootless podman starts
+/// it.
+fn is_remote_mount(process: &Path, id: u64) -> Option<bool> {
     let host = Path::new(cfc_core::exe_path::HOST_MOUNTINFO);
     [process.join("mountinfo").as_path(), host]
         .iter()
         .find_map(|table| is_remote_in(&String::from_utf8_lossy(&fs::read(table).ok()?), id))
-        .unwrap_or(libc::major(dev) == 0)
+}
+
+/// Whether `path` names the file `image` here too, on filesystems of this
+/// computer alone. `mounts` is the `mountinfo` of the daemon.
+///
+/// The device of `image` cannot tell: Btrfs gives each subvolume a number
+/// without a disk, as NFS and FUSE have, and no table has that number. Nor
+/// may `/proc/<pid>/maps`, where a process can put another file in the place
+/// of its image. A look at `path` is safe once no mount on the way to it is
+/// remote or would be mounted by the look, and without symbolic links, which
+/// could lead elsewhere.
+fn is_local_file(path: &Path, image: &ImageKey, mounts: &str) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let is_on_the_way = |line: &&str| {
+        let point = line.split(' ').nth(4);
+        point.is_some_and(|point| path.starts_with(cfc_core::exe_path::unescape_mount_field(point)))
+    };
+    let mut way = mounts.lines().filter(is_on_the_way).peekable();
+    if way.peek().is_none() || way.any(|line| kind_of(line).is_none_or(is_remote_kind)) {
+        return false;
+    }
+    let held = |file: &fs::File| PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    // One name at a time, from a folder that is held open. What is below a link
+    // is not found then. openat2(2) does it in one call, but the unit has
+    // RestrictSUIDSGID=, which refuses that call.
+    let open = |path: &Path| {
+        fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(path)
+    };
+    let mut names = path.iter();
+    let root = names.next().map(Path::new).map(open);
+    let Some(Ok(root)) = root else {
+        return false;
+    };
+    let file = names.try_fold(root, |folder, name| open(&held(&folder).join(name)));
+    file.is_ok_and(|file| stat_in_memory(&held(&file)).is_some_and(|(here, _)| here == *image))
 }
 
 /// [`is_remote_mount`] by the text of one `mountinfo`. `None` when it has no
@@ -536,13 +596,23 @@ fn is_remote_in(mountinfo: &str, id: u64) -> Option<bool> {
     let line = mountinfo
         .lines()
         .find(|line| line.split(' ').next() == Some(&id))?;
-    let kind = line.split_once(" - ")?.1.split(' ').next()?;
+    kind_of(line).map(is_remote_kind)
+}
+
+/// The type of the filesystem in one line of a `mountinfo`.
+fn kind_of(line: &str) -> Option<&str> {
+    line.split_once(" - ")?.1.split(' ').next()
+}
+
+/// A program on `autofs` is on what gets mounted there, so only the way to a
+/// file meets that one, and the look that mounts it can wait for a server.
+fn is_remote_kind(kind: &str) -> bool {
     let is_fuse = kind == "fuse" || kind == "fuseblk" || kind.starts_with("fuse.");
     let is_network = matches!(
         kind,
         "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "afs" | "lustre" | "gfs2" | "ocfs2"
     );
-    Some(is_fuse || is_network)
+    is_fuse || is_network || kind == "autofs"
 }
 
 /// The table is a parameter rather than a reach into
@@ -2591,14 +2661,56 @@ mod tests {
 
         let process = tempfile::tempdir().unwrap();
         fs::write(process.path().join("mountinfo"), table).unwrap();
-        let (disk, no_disk) = (libc::makedev(8, 1), libc::makedev(0, 70));
-        let is_remote = |id, dev| is_remote_mount(process.path(), id, dev);
-        assert!(is_remote(92, no_disk) && is_remote(94, disk));
-        assert!(!is_remote(33, no_disk));
-        // Detached: only what is on a disk is known to be here.
+        let is_remote = |id| is_remote_mount(process.path(), id);
+        assert_eq!([92, 94, 33].map(is_remote), [true, true, false].map(Some));
+        assert_eq!(is_remote(u64::MAX), None, "detached");
+    }
+
+    /// pasta serves the ports of a rootless container and leaves the mount
+    /// namespace it was started in. On Btrfs it counted as a program on a
+    /// network drive: its ports had no name, and nobody was asked.
+    #[test]
+    fn an_image_on_a_mount_of_nobody_is_looked_for_at_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        // Resolved, or a link in it would have the last word.
+        let at = fs::canonicalize(dir.path()).unwrap();
+        let (program, other, alias) = (at.join("pasta"), at.join("other"), at.join("alias"));
+        fs::write(&program, "the same bytes").unwrap();
+        fs::write(&other, "the same bytes").unwrap();
+        std::os::unix::fs::symlink(&at, &alias).unwrap();
+        let (image, _) = stat_in_memory(&program).unwrap();
+
+        const ROOT: &str = "33 2 0:33 /root / rw,relatime shared:1 - btrfs /dev/vda3 rw\n";
+        let mounted = |kind: &str| {
+            let point = at.display();
+            format!("{ROOT}92 33 0:70 / {point} rw,nosuid - {kind} x rw\n")
+        };
+        assert!(is_local_file(&program, &image, ROOT));
+        assert!(is_local_file(&program, &image, &mounted("tmpfs")));
+        // To look there could take for ever.
+        for kind in ["nfs4", "fuse.sshfs", "autofs"] {
+            assert!(!is_local_file(&program, &image, &mounted(kind)), "{kind}");
+        }
+        assert!(!is_local_file(&alias.join("pasta"), &image, ROOT), "a link");
+        assert!(!is_local_file(&other, &image, ROOT), "another file");
+        assert!(!is_local_file(&program, &image, ""), "an unknown table");
+
+        // The whole answer, with a mount that no table has. What is not at
+        // its path is remote, unless it is on a disk.
         const DETACHED: u64 = u64::MAX;
-        assert!(is_remote(DETACHED, no_disk));
-        assert!(!is_remote(DETACHED, disk));
+        let mut remote = HashMap::new();
+        let mut is_remote = |path: &Path| {
+            is_remote_image(
+                Path::new("/proc/self"),
+                Some(path),
+                &image,
+                DETACHED,
+                &mut remote,
+            )
+        };
+        assert_eq!(is_remote(&other), libc::major(image.0) == 0);
+        assert!(!is_remote(&program));
+        assert!(!is_remote(&other), "the mount is known by now");
     }
 
     #[test]
