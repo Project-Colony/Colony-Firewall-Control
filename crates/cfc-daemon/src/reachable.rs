@@ -924,7 +924,12 @@ fn named_by(from: Option<SrcNet>) -> Vec<(IpAddr, bool)> {
     match from {
         None | Some(SrcNet::Any) => STRANGERS.map(|ip| (ip, false)).into(),
         Some(SrcNet::Local) => vec![(Ipv4Addr::new(169, 254, 0, 1).into(), true)],
-        Some(SrcNet::Net(net)) => vec![(net.addr(), false)],
+        Some(SrcNet::Net(net)) => {
+            // Lists of bogus networks have 0.0.0.0, the first of 0.0.0.0/0.
+            let mut strangers = STRANGERS.into_iter().filter(|_| !is_small(&net));
+            let stranger = strangers.find(|ip| net.contains(ip));
+            vec![(stranger.unwrap_or(net.addr()), false)]
+        }
     }
 }
 
@@ -2078,6 +2083,10 @@ pub(crate) mod tests {
         }
         let (without, _) = closes(&["0.0.0.0/0", "2000::/3"]);
         assert_eq!(without, [22]);
+        // Open to all of IPv4, which 0.0.0.0 stands for as little.
+        let open = port_rule("ssh".into(), (Tcp, 22), from("0.0.0.0/0"));
+        let rules = set(vec![open, refuse("0.0.0.0/8"), refuse("192.0.2.0/24")]);
+        assert!(ssh_ports_without_rule(&rules, &here.ssh).is_empty());
     }
 
     /// This process in the place of sshd and of sslh.
