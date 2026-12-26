@@ -250,7 +250,7 @@ fi
 
 %preun
 if [ $1 -eq 0 ]; then
-    # Disable with a daemon reload before the stop. %systemd_preun stops with
+    # Disable with a daemon reload before the stop. %%systemd_preun stops with
     # --no-reload, so the network managers' Requires= on the nft units is
     # still loaded and the stop would take NetworkManager or systemd-networkd
     # down with them, with nothing to start them again.
