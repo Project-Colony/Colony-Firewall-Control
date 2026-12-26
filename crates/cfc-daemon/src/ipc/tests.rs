@@ -6,6 +6,7 @@ mod incoming;
 mod kernel;
 mod list_inbound;
 mod switch;
+mod together;
 
 #[tokio::test]
 async fn executable_policy_validation_refuses_alias_without_rewriting_scope() {
