@@ -418,7 +418,7 @@ seconds at most.
 The kernel drops connections to ports where nothing listens and does not pass
 them on: they raise no question and have no line in the log, only a count. For
 the others it passes on 1,000 new connections a second from one address (one /64
-network in IPv6), 5,000 to one port and 20,000 in all. Above that, a port that a
+network in IPv6), 5,000 to one port and 10,000 in all. Above that, a port that a
 rule opens by its protocol and number still gets its connections, without a
 record of who connected. Any other port is closed to everybody while the flood
 lasts. `cfc status` shows how many packets were dropped, and how many were let

@@ -89,11 +89,14 @@ table inet colony_firewall_inbound {
     chain ask {
         # Against floods, and high on purpose: a reverse proxy sends all its
         # connections from one address. The total comes after the limit per
-        # port, so that one flooded port cannot use it up.
+        # port, so that one flooded port cannot use it up. It must stay below
+        # what the daemon can judge: once its queue is full, `bypass` does not
+        # help the open ports either. With a quarter of a core for the daemon,
+        # 20000 a second cost SSH 28 first packets in 100, and 10000 none.
         update @by_source4 { ip saddr limit rate over 1000/second burst 2000 packets } goto excess
         update @by_source6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 1000/second burst 2000 packets } goto excess
         update @by_port { meta l4proto . th dport limit rate over 5000/second burst 5000 packets } goto excess
-        limit rate over 20000/second burst 2000 packets goto excess
+        limit rate over 10000/second burst 2000 packets goto excess
         meta l4proto . th dport . ip saddr @shut4 queue num @QUEUE@
         meta l4proto . th dport . ip6 saddr @shut6 queue num @QUEUE@
         # With nobody on the queue, `bypass` accepts. A daemon that is alive
