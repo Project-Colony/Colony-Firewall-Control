@@ -11,7 +11,8 @@ use super::{
     RULES_REFRESH_EVERY_TICKS, STATUS_FAILURES_BEFORE_DEAD,
 };
 use crate::editor::{
-    build_rule_from_editor, prompt_answer, scope_covers_prompt, toggled_rule, RuleEditor,
+    build_rule_from_editor, prompt_answer, saved_rule_summary, scope_covers_prompt, toggled_rule,
+    RuleEditor, Source,
 };
 use crate::format;
 use crate::i18n::{t, t_fmt};
@@ -408,10 +409,22 @@ impl App {
                 Task::none()
             }
             Message::ToggleRuleEnabled(id) => {
+                let confirmed = self.pending_enable.take().is_some_and(|(pending, at)| {
+                    pending == id && self.now_ms.saturating_sub(at) <= CONFIRM_MS
+                });
                 let Some(rule) = self.rules.iter_mut().find(|r| r.id == id) else {
                     return Task::none();
                 };
                 let updated = toggled_rule(rule);
+                // The rows move when the list is read again, and a click meant
+                // for another rule must not let other machines in.
+                if RuleEditor::from_existing(&updated).lets_a_machine_in() && !confirmed {
+                    let summary = saved_rule_summary(&updated);
+                    let line = t_fmt("log_in_confirm_enable", &[("summary", &summary)]);
+                    self.log.info(line, self.now_ms);
+                    self.pending_enable = Some((id, self.now_ms));
+                    return Task::none();
+                }
                 // Optimistic: the row flips now, the next RulesLoaded (or
                 // the RuleToggled result) re-reads the daemon's truth.
                 rule.enabled = updated.enabled;
@@ -446,6 +459,7 @@ impl App {
             }
             Message::MakeRuleFromEvent {
                 exe,
+                uid,
                 src_ip,
                 dst_ip,
                 dst_port,
@@ -453,7 +467,7 @@ impl App {
                 direction,
             } => {
                 self.editor = Some(RuleEditor::from_observed(
-                    &exe, &src_ip, &dst_ip, dst_port, protocol, direction,
+                    &exe, uid, &src_ip, &dst_ip, dst_port, protocol, direction,
                 ));
                 self.tab = Tab::Rules;
                 Task::none()
@@ -558,6 +572,19 @@ impl App {
             Message::EditorDstNet(s) => {
                 if let Some(ed) = &mut self.editor {
                     ed.dst_net = s;
+                }
+                Task::none()
+            }
+            Message::EditorSource(source) => {
+                if let Some(ed) = &mut self.editor {
+                    ed.source = source;
+                }
+                Task::none()
+            }
+            Message::EditorSrcNet(s) => {
+                if let Some(ed) = &mut self.editor {
+                    ed.source = Source::Net;
+                    ed.src_net = s;
                 }
                 Task::none()
             }
@@ -922,6 +949,10 @@ impl App {
             let armed = self.now_ms >= editor.armed_at_ms;
             return match kp.key {
                 keyboard::Key::Named(Named::Escape) => self.update(Message::CloseEditor),
+                keyboard::Key::Named(Named::Enter) if editor.lets_a_machine_in() => {
+                    self.log.info(t("log_in_keys_cannot_save"), self.now_ms);
+                    Task::none()
+                }
                 keyboard::Key::Named(Named::Enter) if armed => self.update(Message::SaveRule),
                 _ => Task::none(),
             };

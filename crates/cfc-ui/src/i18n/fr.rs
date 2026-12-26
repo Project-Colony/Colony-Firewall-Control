@@ -94,6 +94,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "log_in_keys_cannot_allow",
         "aucune touche ne laisse entrer une autre machine : utilisez les boutons de la carte",
     ),
+    (
+        "log_in_keys_cannot_save",
+        "aucune touche ne laisse entrer une autre machine : cliquez sur Enregistrer",
+    ),
+    (
+        "log_in_confirm_enable",
+        "cliquez à nouveau pour laisser entrer d'autres machines : {summary}",
+    ),
     ("log_enforcement_paused", "filtrage en pause : {resume}"),
     ("log_enforcement_resumed", "filtrage repris"),
     ("log_pause_failed", "échec de la pause : {error}"),
@@ -457,6 +465,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("rules_col_hits", "accès"),
     ("rules_on", "oui"),
     ("rules_off", "non"),
+    ("rules_confirm_on", "oui ?"),
     ("rules_confirm_delete", "Confirmer ?"),
     ("rules_delete", "Supprimer"),
     ("rules_edit", "Modifier"),
@@ -500,6 +509,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("editor_edit_title", "Modifier la règle"),
     ("editor_new_title", "Nouvelle règle"),
     ("editor_keys", "Échap annuler · Entrée enregistrer"),
+    ("editor_keys_no_enter", "Échap annuler"),
     ("editor_cancel", "Annuler"),
     ("editor_save", "Enregistrer"),
     ("editor_saving", "Enregistrement..."),
@@ -521,6 +531,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Enregistrer applique cette règle à toutes les connexions en attente de ce programme. \
          Celles qu'elle ne couvre pas feront l'objet d'une nouvelle demande. Si elle ne couvre \
          pas la connexion affichée, la demande reste sur sa carte.",
+    ),
+    (
+        "editor_answers_program_in",
+        "Enregistrer applique cette règle à toutes les connexions en attente vers ce programme. \
+         Celles qu'elle ne couvre pas sont refusées ou font l'objet d'une nouvelle demande. Si \
+         elle ne couvre pas la connexion affichée, la demande reste sur sa carte.",
     ),
     (
         "editor_answers_once",
@@ -566,6 +582,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("editor_use_shown_address", "Utiliser l'adresse affichée"),
     ("editor_dst_port", "Port de destination"),
+    ("editor_from", "Qui peut se connecter"),
+    ("option_from_local", "Réseau local"),
+    ("option_from_anywhere", "Partout"),
+    ("option_from_net", "Cette adresse ou ce réseau"),
+    ("editor_src_net", "Adresse ou réseau (192.168.1.20 ou 192.168.1.0/24)"),
+    ("editor_local_port", "Port sur cet ordinateur (vide : tous)"),
     (
         "editor_carried",
         "également limitée à {scope} : conservé à l'enregistrement, modifiable avec cfc",
@@ -596,6 +618,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "error_dst_net",
         "IP / CIDR de destination invalide : {error}",
     ),
+    ("error_src_net", "adresse ou réseau invalide : {error}"),
     (
         "error_saved_duration",
         "une règle enregistrée doit durer « Jusqu'au redémarrage » ou « Toujours »",
@@ -623,6 +646,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "error_scope_empty",
         "la règle doit restreindre au moins un critère : exécutable, hôte, réseau, port de \
          destination ou protocole",
+    ),
+    (
+        "error_scope_empty_in",
+        "la règle doit préciser au moins un critère : programme, port, protocole ou qui peut se \
+         connecter",
     ),
     // Live
     ("live_all", "Tous les verdicts"),

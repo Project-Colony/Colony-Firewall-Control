@@ -1161,6 +1161,7 @@ fn every_card_fits_in_every_language_font_and_text_size() {
                     let case = format!("{language:?} {font_size:?} {text_size:?} {dyslexia_font}");
                     card::tests::check_every_card(&case);
                     crate::views::prompts::tests::check_incoming_cards(&case);
+                    crate::views::rules::tests::check_incoming_forms(&case);
                 }
             }
         }

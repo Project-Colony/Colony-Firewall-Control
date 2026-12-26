@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tracing::info;
 
-use crate::editor::{saved_rule_line, RuleEditor};
+use crate::editor::{saved_rule_line, RuleEditor, Source};
 use crate::i18n::{t, t_fmt};
 use crate::icons::{self, Icons};
 use crate::preferences::{Config, Language};
@@ -106,6 +106,8 @@ pub struct App {
     pub saves_sent: u64,
     /// Rule id whose Delete button is armed, plus when it was armed.
     pub pending_delete: Option<(String, i64)>,
+    /// The same for a rule that lets other machines in once it is on.
+    pub pending_enable: Option<(String, i64)>,
     pub live_filter: String,
     pub live_verdict: VerdictFilter,
     /// Snapshot rendered while the feed is paused. The buffer behind it
@@ -329,6 +331,7 @@ pub enum Message {
     /// Opens the rule editor pre-filled from an observed connection.
     MakeRuleFromEvent {
         exe: String,
+        uid: Option<u32>,
         src_ip: String,
         dst_ip: String,
         dst_port: u32,
@@ -351,6 +354,9 @@ pub enum Message {
     EditorExe(String),
     EditorDstHost(String),
     EditorDstNet(String),
+    EditorSource(Source),
+    /// An address or a network typed or picked, which is then who may connect.
+    EditorSrcNet(String),
     EditorDstPort(String),
     EditorProtocol(Option<proto::Protocol>),
     SaveRule,
@@ -433,6 +439,7 @@ impl App {
             rules_sort: RuleSort::default(),
             saves_sent: 0,
             pending_delete: None,
+            pending_enable: None,
             live_filter: String::new(),
             live_verdict: VerdictFilter::All,
             live_frozen: None,
@@ -565,13 +572,11 @@ impl App {
     fn housekeeping(&mut self) {
         self.log.prune(self.now_ms);
 
-        if let Some((_, armed_at)) = &self.pending_delete {
-            if self.now_ms.saturating_sub(*armed_at) > CONFIRM_MS {
-                self.pending_delete = None;
-            }
+        let now = self.now_ms;
+        for pending in [&mut self.pending_delete, &mut self.pending_enable] {
+            pending.take_if(|(_, armed_at)| now.saturating_sub(*armed_at) > CONFIRM_MS);
         }
 
-        let now = self.now_ms;
         let connected = self.connected();
         let mut expired: Vec<proto::PromptEvent> = Vec::new();
         self.retire_cards(|p| {
@@ -822,6 +827,7 @@ impl App {
                 status: self.status.as_ref(),
                 sort: self.rules_sort,
                 pending_delete: self.pending_delete.as_ref(),
+                pending_enable: self.pending_enable.as_ref(),
                 now_ms: self.now_ms,
             }),
             Tab::Live => views::live::view(views::live::ListArgs {

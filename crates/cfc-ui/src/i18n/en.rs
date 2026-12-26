@@ -87,6 +87,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          button can do that",
     ),
     ("log_in_keys_cannot_allow", "no key lets another machine in: use the buttons on the card"),
+    ("log_in_keys_cannot_save", "no key lets another machine in: click Save"),
+    ("log_in_confirm_enable", "click again to let other machines in: {summary}"),
     ("log_enforcement_paused", "enforcement paused - {resume}"),
     ("log_enforcement_resumed", "enforcement resumed"),
     ("log_pause_failed", "pause failed: {error}"),
@@ -407,6 +409,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("rules_col_hits", "hits"),
     ("rules_on", "on"),
     ("rules_off", "off"),
+    ("rules_confirm_on", "on?"),
     ("rules_confirm_delete", "Confirm?"),
     ("rules_delete", "Delete"),
     ("rules_edit", "Edit"),
@@ -445,6 +448,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("editor_edit_title", "Edit rule"),
     ("editor_new_title", "New rule"),
     ("editor_keys", "Esc cancel · Enter save"),
+    ("editor_keys_no_enter", "Esc cancel"),
     ("editor_cancel", "Cancel"),
     ("editor_save", "Save"),
     ("editor_saving", "Saving..."),
@@ -466,6 +470,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Save applies this rule to every connection of this program that waits. Those it does \
          not cover become a new prompt. If it does not cover the connection shown, the prompt \
          stays on its card.",
+    ),
+    (
+        "editor_answers_program_in",
+        "Save applies this rule to every connection to this program that waits. Those it does \
+         not cover are refused, or asked about again. If it does not cover the connection \
+         shown, the prompt stays on its card.",
     ),
     (
         "editor_answers_once",
@@ -508,6 +518,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("editor_use_shown_address", "Use the address shown"),
     ("editor_dst_port", "Destination port"),
+    ("editor_from", "Who may connect"),
+    ("option_from_local", "Local network"),
+    ("option_from_anywhere", "Anywhere"),
+    ("option_from_net", "This address or network"),
+    ("editor_src_net", "Address or network (192.168.1.20 or 192.168.1.0/24)"),
+    ("editor_local_port", "Port on this computer (empty: all)"),
     (
         "editor_carried",
         "also restricted to {scope} - kept on save, edit with cfc",
@@ -535,6 +551,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("scope_sha256", "sha256 {digest}..."),
     ("error_port", "\"{port}\" is not a valid port"),
     ("error_dst_net", "dst-net invalid: {error}"),
+    ("error_src_net", "address or network invalid: {error}"),
     (
         "error_saved_duration",
         "a saved rule needs \"Until restart\" or \"Always\"",
@@ -561,6 +578,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "error_scope_empty",
         "rule must restrict at least one of: exe, dst-host, dst-net, dst-port, protocol",
+    ),
+    (
+        "error_scope_empty_in",
+        "the rule must name at least one of: program, port, protocol, who may connect",
     ),
     // Live
     ("live_all", "All verdicts"),

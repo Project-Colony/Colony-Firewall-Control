@@ -37,6 +37,7 @@ fn live_seeded_rule_is_sent_or_reported() {
         let (mut app, _) = App::new(Startup::default());
         let _ = app.update(Message::MakeRuleFromEvent {
             exe: exe.into(),
+            uid: Some(1000),
             src_ip: "10.0.0.2".into(),
             dst_ip: dst_ip.into(),
             dst_port,
@@ -131,7 +132,6 @@ fn which_saves_wait_on_the_administrator() {
     let mut ed = editor_with_scope();
     ed.carried_scope.direction = proto::Direction::Inbound as i32;
     ed.carried_scope.has_direction = true;
-    ed.carried_scope.src_net = "any".into();
     ed.carried_scope.has_uid = true;
     ed.carried_scope.uid = 1000;
     assert!(!asks(&ed));
@@ -1560,4 +1560,62 @@ fn an_answer_that_opens_a_port_says_it_waits_for_an_administrator() {
         !waits(PromptAction::AllowAnywhere, false),
         "the user's own program"
     );
+}
+
+/// Enter is a key too, and the form of an incoming prompt starts with an Allow.
+#[test]
+fn enter_does_not_save_a_rule_that_lets_another_machine_in() {
+    let enter = || named(keyboard::key::Named::Enter, keyboard::Modifiers::empty());
+    let mut app = app_with_an_incoming_card();
+    let _ = app.update(Message::CustomizePromptRule("top".into()));
+    app.now_ms += 10 * PROMPT_ARM_MS;
+    assert_eq!(app.handle_key(enter()).units(), 0);
+    assert!(logged(&app, "click Save") && app.editor.is_some());
+    let _ = app.update(Message::EditorAction(proto::Action::Deny));
+    assert_eq!(app.handle_key(enter()).units(), 1);
+    assert!(app.prompts[0].submitting);
+}
+
+/// The rows of the list move when it is read again, and a click meant for the
+/// rule above opened a port.
+#[test]
+fn a_rule_that_lets_other_machines_in_is_switched_on_with_two_clicks() {
+    let rule = |id: &str, direction, action: proto::Action, enabled| proto::RuleInfo {
+        id: id.into(),
+        enabled,
+        action: action as i32,
+        scope: Some(proto::RuleScope {
+            direction: direction as i32,
+            has_direction: true,
+            dst_port: 22,
+            has_dst_port: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    use proto::Direction::{Inbound, Outbound};
+    let (mut app, _) = App::new(Startup::default());
+    app.rules = vec![
+        rule("opens", Inbound, proto::Action::Allow, false),
+        rule("refuses", Inbound, proto::Action::Deny, false),
+        rule("open", Inbound, proto::Action::Allow, true),
+        rule("out", Outbound, proto::Action::Allow, false),
+    ];
+    let toggle = |id: &str| Message::ToggleRuleEnabled(id.into());
+    for at_once in ["refuses", "open", "out"] {
+        assert_eq!(app.update(toggle(at_once)).units(), 1, "{at_once}");
+    }
+    assert_eq!(app.update(toggle("opens")).units(), 0);
+    assert!(!app.rules[0].enabled);
+    assert!(logged(
+        &app,
+        "click again to let other machines in: allow in * -> *:22"
+    ));
+    // Another click in between, or a slow one, starts over.
+    assert_eq!(app.update(toggle("refuses")).units(), 1);
+    assert_eq!(app.update(toggle("opens")).units(), 0);
+    app.now_ms += CONFIRM_MS + 1;
+    assert_eq!(app.update(toggle("opens")).units(), 0);
+    assert_eq!(app.update(toggle("opens")).units(), 1);
+    assert!(app.rules[0].enabled);
 }

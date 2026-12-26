@@ -46,7 +46,17 @@ pub(crate) fn lay_out<Message>(
 /// What `element`, laid out in `width`, sends when every spot of it is
 /// clicked in turn.
 #[cfg(test)]
-pub(crate) fn clicks<Message>(mut element: iced::Element<'_, Message>, width: f32) -> Vec<Message> {
+pub(crate) fn clicks<Message>(element: iced::Element<'_, Message>, width: f32) -> Vec<Message> {
+    clicks_and(element, width, &[])
+}
+
+/// [`clicks`], with `then` after each of them: a key in a field, for one.
+#[cfg(test)]
+pub(crate) fn clicks_and<Message>(
+    mut element: iced::Element<'_, Message>,
+    width: f32,
+    then: &[iced::Event],
+) -> Vec<Message> {
     use iced::advanced::{clipboard, layout, widget::Tree, Layout, Shell};
     use iced::mouse::{Button, Cursor, Event};
     const STEP: usize = 8;
@@ -62,13 +72,14 @@ pub(crate) fn clicks<Message>(mut element: iced::Element<'_, Message>, width: f3
     for y in (0..area.height as usize).step_by(STEP) {
         for x in (0..area.width as usize).step_by(STEP) {
             let cursor = Cursor::Available(iced::Point::new(x as f32, y as f32));
-            for event in [
-                Event::ButtonPressed(Button::Left),
-                Event::ButtonReleased(Button::Left),
-            ] {
+            let click = [
+                iced::Event::Mouse(Event::ButtonPressed(Button::Left)),
+                iced::Event::Mouse(Event::ButtonReleased(Button::Left)),
+            ];
+            for event in click.iter().chain(then) {
                 element.as_widget_mut().update(
                     &mut tree,
-                    &iced::Event::Mouse(event),
+                    event,
                     layout,
                     cursor,
                     &renderer,
@@ -83,13 +94,13 @@ pub(crate) fn clicks<Message>(mut element: iced::Element<'_, Message>, width: f3
 }
 
 /// What the 1024 px window the app opens with, and one of 760 px, leave for
-/// the content of a tab beside the sidebar, in the text size of the moment. In
-/// the largest one the smaller window has no room for the table of any card.
+/// the content of a tab beside the sidebar, in the text size of the moment.
+/// Above 1.3 the smaller window has no room for the title of any form.
 #[cfg(test)]
 pub(crate) fn rooms() -> Vec<f32> {
     let scale = colony_ui::font_scale();
     let around = sidebar::SIDEBAR_WIDTH * scale + 48.0;
-    let windows = if scale > 1.5 {
+    let windows = if scale > 1.3 {
         &[1024.0][..]
     } else {
         &[1024.0, 760.0]
