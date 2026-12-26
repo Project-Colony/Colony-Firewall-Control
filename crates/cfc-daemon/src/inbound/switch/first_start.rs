@@ -13,7 +13,8 @@
 //! Every end deletes the marker. Otherwise a server that was not running this
 //! time would have filtering switched on at some boot months later. Only a
 //! crash, a power cut or a stop of the daemon or of the computer leaves it, and
-//! the next start begins again.
+//! rules that could not be stored where the unit was enabled before. The next
+//! start then begins again.
 
 use super::*;
 use crate::inbound::writer::{delete_file, replace_file};
@@ -357,7 +358,7 @@ impl Switch {
             if let Err(why) = self.add_first_rules().await {
                 error!(
                     "incoming connections are filtered, and the rules for SSH and .local names \
-                     could not all be added; the next start of the daemon tries again: {why}"
+                     could not be added; the next start of the daemon tries again: {why}"
                 );
                 return;
             }
@@ -437,11 +438,16 @@ impl Switch {
 
     /// Stores the rules for a table that filters without them. It stays, for
     /// somebody has enabled it, and what it closes all the same goes to the
-    /// journal.
+    /// journal. After an error none is stored, so another try brings back none
+    /// that somebody has deleted.
     async fn add_first_rules(&self) -> Result<(), String> {
         let this = self.clone();
         let add = move || {
             let seen = this.0.machine.reachable(0);
+            let problems = seen.problems.join("; ");
+            if !problems.is_empty() && seen.ssh.unknown && seen.ssh.ports.is_empty() {
+                return Err(problems);
+            }
             let (new, all) = this.first_rules(&seen.ssh);
             let lost = match this.store(new.clone(), &[], &seen) {
                 Err(NotOn::Losses(lost)) => {
@@ -464,10 +470,10 @@ impl Switch {
                      rule keeps these ways in to SSH open; `cfc inbound on` says more"
                 );
             }
-            match seen.problems.is_empty() {
-                true => Ok(()),
-                false => Err(seen.problems.join("; ")),
+            if !problems.is_empty() {
+                warn!("another way in to SSH may be closed, for not all could be read: {problems}");
             }
+            Ok(())
         };
         blocking(add).await?
     }

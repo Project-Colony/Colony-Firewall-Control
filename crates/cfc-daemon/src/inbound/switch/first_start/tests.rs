@@ -286,12 +286,44 @@ async fn a_unit_enabled_before_the_first_start_gets_the_rules_too() {
         assert_eq!(life.world.bench.next_boot_opens(22), opens);
         assert!(!life.after_a_power_cut().has(MARKER));
     }
-    // What was read is stored, and the next start does the rest.
-    let unread = nobody(|seen| seen.problems = vec!["no list of interfaces".into()]);
-    let life = Life::new(&image(), unread, Fate::default()).await;
+}
+
+/// Something could not be read at the first start of such an image. The rules
+/// were stored and the marker stayed: at a later start SSH was open again to
+/// everybody after its rule had been deleted, and the filter back on after
+/// `systemctl disable`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_start_that_has_stored_its_rules_does_not_come_back() {
+    let image = Left {
+        loaded: Loaded::Shipped(Q),
+        enabled: true,
+        enabled_on_disk: true,
+        ..Left::new()
+    };
+    let mut seen = computer();
+    seen.sessions.clear();
+    seen.problems = vec!["no list of interfaces".into()];
+    let life = Life::new(&image, seen.clone(), Fate::default()).await;
     life.run().await;
     assert_eq!(life.world.rules(), KEPT);
-    assert!(life.world.is_on() && life.after_a_crash().has(MARKER));
+    assert!(life.world.is_on() && !life.after_a_power_cut().has(MARKER));
+
+    // Without the ports of SSH nothing is stored, and the next start begins
+    // again. Not on a computer without SSH.
+    let mut desktop = seen.clone();
+    desktop.ssh.ports.clear();
+    let life = Life::new(&image, desktop, Fate::default()).await;
+    life.run().await;
+    assert_eq!(life.world.rules(), KEPT[..1]);
+    assert!(!life.after_a_power_cut().has(MARKER));
+    let nothing = Reachable::nothing("no list of processes".into());
+    let life = Life::new(&image, nothing, Fate::default()).await;
+    life.run().await;
+    let left = life.after_a_power_cut();
+    assert!(life.world.is_on() && left.has(MARKER) && left.rules.is_empty());
+    let life = Life::new(&left, seen, Fate::default()).await;
+    life.run().await;
+    assert_eq!(life.world.rules(), KEPT);
 }
 
 /// A script has stored "SSH from the office" before the first start: by the
