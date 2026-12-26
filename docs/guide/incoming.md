@@ -110,9 +110,11 @@ ruleset](troubleshooting.md#changing-the-shipped-ruleset).
 On a computer that never had Colony Firewall Control, incoming connections are
 filtered from the first start: one minute after the first boot has finished, or
 at once on a computer that has been running for longer. SSH stays open when it
-is in use, and so do `.local` names from the local network. Any other server on
-the computer stops answering until you allow it. To keep incoming connections
-open, delete `/var/lib/colony-firewall/new-install` before the first start.
+is in use, and so do `.local` names from the local network. Where a rule of yours
+already lets somebody in to SSH, a script's for example, it stays open to the
+addresses of that rule and to no others. Any other server on the computer stops
+answering until you allow it. To keep incoming connections open, delete
+`/var/lib/colony-firewall/new-install` before the first start.
 
 The first start leaves them unfiltered in these cases, and does not try again:
 
@@ -121,6 +123,8 @@ The first start leaves them unfiltered in these cases, and does not try again:
   above](#switching-it-on-and-off) was noticed;
 - SSH is in use and the computer has a VPN, which may be the only way to SSH, or
   somebody is connected through a relay such as sslh;
+- SSH is in use and your own rules let nobody in, such as one for the local network
+  on a rented server;
 - the computer had not finished starting after 5 minutes;
 - the switch failed.
 
@@ -137,8 +141,9 @@ first start, and switch the filter on yourself with `--keep`.
 
 In an image, or with a script that enables `colony-firewall-nft-inbound` before the
 daemon has ever run, the first start finds the filter on. It then stores the rules
-for SSH and `.local` names and leaves the rest as it is. What stays closed all the
-same, a VPN for example, is in the journal of `colony-firewalld`.
+for SSH and `.local` names, once, and leaves the rest as it is. What stays closed all
+the same, a VPN for example, is in the journal of `colony-firewalld`. When it could not
+look for the port of SSH, it stores nothing, and the next start tries again.
 
 An upgrade switches nothing on or off. Restart the app and the tray after it:
 until then nobody is asked about incoming connections. If the filter was already
