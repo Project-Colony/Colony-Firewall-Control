@@ -556,13 +556,12 @@ mod bundle_tests {
     /// from a browser. The type makes `exe_candidates` mandatory; this makes
     /// "empty list" - the way round it - impossible too.
     ///
-    /// Inbound is the one exception, and it is not a loophole. There is no
-    /// executable to name: the connection arrives before any process has
-    /// accepted it, so the thing being authorised is genuinely a port, not a
-    /// program. What replaces the exe as the narrowing predicate is the port
-    /// itself, so an inbound entry that names neither is still refused - that
-    /// would be "accept anything", which no bundle may install in either
-    /// direction.
+    /// Inbound is the one exception, and it is not a loophole. The entries are
+    /// about services, which a rule opens by their port: it keeps working when
+    /// the program is replaced, and while the daemon is down. The port is the
+    /// narrowing predicate then, so an inbound entry that names neither is
+    /// still refused - that would be "accept anything", which no bundle may
+    /// install in either direction.
     #[test]
     fn every_bundle_rule_names_an_executable_or_is_a_scoped_inbound_one() {
         for b in bundles() {

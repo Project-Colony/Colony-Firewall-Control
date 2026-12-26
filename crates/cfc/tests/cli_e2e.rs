@@ -20,11 +20,13 @@ struct Verdict {
     duration: i32,
     scope: Option<pb::RuleScope>,
     keep_quiet: bool,
+    inbound_from: pb::InboundFrom,
 }
 
 impl From<pb::VerdictRequest> for Verdict {
     fn from(req: pb::VerdictRequest) -> Self {
         Verdict {
+            inbound_from: req.inbound_from(),
             prompt_id: req.prompt_id,
             action: req.action,
             duration: req.duration,
@@ -94,6 +96,19 @@ struct FakeDaemon {
     unsubscribed: Arc<std::sync::atomic::AtomicBool>,
     /// Comes back with every change of a rule.
     note: &'static str,
+    /// What the prompts are about when another machine connects: the peer, and
+    /// what else the daemon says of it.
+    incoming: Option<pb::ConnectionInfo>,
+    /// `StatusResponse.inbound`; `None` is a daemon from before 0.12.
+    inbound: Option<pb::InboundStatus>,
+    /// Served by `ListInbound`; `None` is a daemon from before 0.12.
+    listening: Option<pb::ListInboundResponse>,
+    /// Every `SetInbound`.
+    switches: Arc<Mutex<Vec<pb::SetInboundRequest>>>,
+    /// What `SetInbound` refuses for until all of it is accepted.
+    losses: Vec<pb::InboundLoss>,
+    /// Fail `SetInbound` with this code and message.
+    switch_error: Option<(tonic::Code, &'static str)>,
 }
 
 /// One mutation seen by the fake daemon.
@@ -120,24 +135,26 @@ impl Firewall for FakeDaemon {
         let first_prompt_replayed = self.first_prompt_replayed;
         let binds_to_hash = self.binds_to_hash;
         let cannot_block_program = self.cannot_block_program;
+        let incoming = self.incoming.clone();
         tokio::spawn(async move {
             for id in 42..42 + prompts {
                 let now = chrono::Utc::now().timestamp_millis();
+                let outgoing = || pb::ConnectionInfo {
+                    dst_host_verified: false,
+                    id: "c1".into(),
+                    timestamp_unix_ms: chrono::Utc::now().timestamp_millis(),
+                    protocol: pb::Protocol::Tcp as i32,
+                    direction: pb::Direction::Outbound as i32,
+                    src_ip: "192.0.2.10".into(),
+                    src_port: 5555,
+                    dst_ip: "93.184.216.34".into(),
+                    dst_port: 443,
+                    dst_host: "example.com".into(),
+                    ..Default::default()
+                };
                 let ev = pb::PromptEvent {
                     prompt_id: id.to_string(),
-                    connection: Some(pb::ConnectionInfo {
-                        dst_host_verified: false,
-                        id: "c1".into(),
-                        timestamp_unix_ms: chrono::Utc::now().timestamp_millis(),
-                        protocol: pb::Protocol::Tcp as i32,
-                        direction: pb::Direction::Outbound as i32,
-                        src_ip: "192.0.2.10".into(),
-                        src_port: 5555,
-                        dst_ip: "93.184.216.34".into(),
-                        dst_port: 443,
-                        dst_host: "example.com".into(),
-                        ..Default::default()
-                    }),
+                    connection: Some(incoming.clone().unwrap_or_else(outgoing)),
                     process: Some(pb::ProcessInfo {
                         pid: 4242,
                         ppid: 1,
@@ -184,7 +201,8 @@ impl Firewall for FakeDaemon {
         req: Request<pb::VerdictRequest>,
     ) -> Result<Response<pb::VerdictResponse>, Status> {
         let req = req.into_inner();
-        let wanted_rule = req.persist_scope.is_some();
+        let wanted_rule =
+            req.persist_scope.is_some() || req.inbound_from() != pb::InboundFrom::Unspecified;
         if let Some((only, code, message)) = self.verdict_error {
             if only.is_none_or(|id| id == req.prompt_id) {
                 self.verdicts.lock().unwrap().push(Verdict::from(req));
@@ -235,7 +253,7 @@ impl Firewall for FakeDaemon {
             quiet_seconds: if self.groups_prompts { 600 } else { 0 },
             blocked_programs: self.blocked.len() as u64,
             groups_prompts: self.groups_prompts,
-            ..Default::default()
+            inbound: self.inbound.clone(),
         }))
     }
 
@@ -435,14 +453,42 @@ impl Firewall for FakeDaemon {
         &self,
         _: Request<pb::ListInboundRequest>,
     ) -> Result<Response<pb::ListInboundResponse>, Status> {
-        Err(Status::unimplemented("not in this fake daemon"))
+        let list = self.listening.clone();
+        list.map(Response::new)
+            .ok_or_else(|| Status::unimplemented(""))
     }
 
+    /// As the daemon does: nothing is changed while a loss is not accepted.
     async fn set_inbound(
         &self,
-        _: Request<pb::SetInboundRequest>,
+        req: Request<pb::SetInboundRequest>,
     ) -> Result<Response<pb::SetInboundResponse>, Status> {
-        Err(Status::unimplemented("not in this fake daemon"))
+        if self.listening.is_none() {
+            return Err(Status::unimplemented(""));
+        }
+        let req = req.into_inner();
+        self.switches.lock().unwrap().push(req.clone());
+        if let Some((code, message)) = self.switch_error {
+            return Err(Status::new(code, message));
+        }
+        let mut inbound = self.inbound.clone().unwrap_or_default();
+        let mut losses = self.losses.clone();
+        losses.retain(|loss| req.on && !req.accept_loss.contains(&loss.id));
+        let mut rule_ids = Vec::new();
+        if losses.is_empty() {
+            inbound.on_at_boot = req.on;
+            inbound.state = if req.on {
+                pb::InboundState::On as i32
+            } else {
+                pb::InboundState::Off as i32
+            };
+            rule_ids = req.keep.iter().map(|k| k.listener_id.clone()).collect();
+        }
+        Ok(Response::new(pb::SetInboundResponse {
+            inbound: Some(inbound),
+            rule_ids,
+            losses,
+        }))
     }
 }
 
@@ -2092,4 +2138,736 @@ async fn a_dropped_prompt_stream_unsubscribes_at_once() {
     }
     server.abort();
     let _ = std::fs::remove_file(socket);
+}
+
+// ---------------------------------------------------------------------------
+// Incoming connections
+// ---------------------------------------------------------------------------
+
+fn listener(id: &str, exe: &str, uid: u32, ports: &[(pb::Protocol, u32)]) -> pb::InboundListener {
+    pb::InboundListener {
+        id: id.into(),
+        process: Some(pb::ProcessInfo {
+            exe: exe.into(),
+            uid: Some(uid),
+            ..Default::default()
+        }),
+        owner: if uid == 0 {
+            pb::ListenerOwner::System
+        } else {
+            pb::ListenerOwner::OtherUser
+        } as i32,
+        ports: ports
+            .iter()
+            .map(|(protocol, port)| pb::ListeningPort {
+                protocol: *protocol as i32,
+                port: *port,
+                maybe_temporary: *port >= 32_768,
+            })
+            .collect(),
+        by_port: uid == 0,
+        ..Default::default()
+    }
+}
+
+/// sshd, Avahi, Samba, two programs of a person, the same program of two
+/// people, and WireGuard next to another socket nobody could name.
+fn listening() -> pb::ListInboundResponse {
+    use pb::Protocol::{Tcp, Udp};
+    let ssh = pb::InboundListener {
+        suggested: pb::InboundFrom::Anywhere as i32,
+        ..listener("ssh", "/usr/bin/sshd", 0, &[(Tcp, 22)])
+    };
+    let mut mdns = listener("mdns", "/usr/bin/avahi-daemon", 0, &[(Udp, 5353)]);
+    mdns.suggested = pb::InboundFrom::LocalNetwork as i32;
+    let mut samba = listener("smb", "/usr/bin/smbd", 0, &[(Tcp, 139), (Tcp, 445)]);
+    samba.process.as_mut().unwrap().service = "smb.service".into();
+    let kernel = pb::InboundListener {
+        owner: pb::ListenerOwner::None as i32,
+        ..listener("kernel", "<unknown>", 0, &[(Udp, 51_820), (Udp, 40_001)])
+    };
+    pb::ListInboundResponse {
+        listeners: vec![
+            listener("jellyfin", "/usr/bin/jellyfin", 1000, &[(Tcp, 8096)]),
+            listener(
+                "syncthing",
+                "/usr/bin/syncthing",
+                1000,
+                &[(Tcp, 22_000), (Udp, 21_027), (Udp, 40_002)],
+            ),
+            listener("python-a", "/usr/bin/python3.14", 1000, &[(Tcp, 8000)]),
+            listener("python-b", "/usr/bin/python3.14", 1001, &[(Tcp, 8001)]),
+            ssh,
+            mdns,
+            samba,
+            kernel,
+        ],
+        sessions: vec![
+            pb::InboundSession {
+                peer_ip: "203.0.113.9".into(),
+                peer_port: 50_000,
+                port: 22,
+                listener_id: "ssh".into(),
+                ..Default::default()
+            },
+            pb::InboundSession {
+                peer_ip: "192.168.1.20".into(),
+                peer_port: 50_001,
+                peer_is_local: true,
+                port: 8096,
+                listener_id: "jellyfin".into(),
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+fn ssh_loss() -> pb::InboundLoss {
+    pb::InboundLoss {
+        id: "ssh-22".into(),
+        kind: pb::InboundLossKind::SshPort as i32,
+        port: 22,
+        sessions: 2,
+        ..Default::default()
+    }
+}
+
+/// A daemon that can filter incoming connections, and does not yet.
+fn with_inbound() -> FakeDaemon {
+    FakeDaemon {
+        groups_prompts: true,
+        inbound: Some(pb::InboundStatus {
+            can_ask: true,
+            kernel_filter: true,
+            state: pb::InboundState::Off as i32,
+            unmatched_action: pb::Action::Deny as i32,
+            ..Default::default()
+        }),
+        listening: Some(listening()),
+        ..Default::default()
+    }
+}
+
+fn texts(out: &std::process::Output) -> (String, String) {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (text(&out.stdout), text(&out.stderr))
+}
+
+/// Runs `cfc inbound on` with `args`, and returns what the daemon was asked.
+async fn switch_on(
+    tag: &str,
+    fake: FakeDaemon,
+    args: &[&'static str],
+) -> (Vec<pb::SetInboundRequest>, std::process::Output) {
+    let switches = fake.switches.clone();
+    let mut argv = vec!["inbound", "on"];
+    argv.extend(args);
+    let argv: &'static [&'static str] = argv.leak();
+    let (out, _) = run_against(tag, fake, argv).await;
+    let asked = switches.lock().unwrap().clone();
+    (asked, out)
+}
+
+fn kept(request: &pb::SetInboundRequest) -> Vec<(&str, pb::InboundFrom)> {
+    let kept = request.keep.iter();
+    let mut kept: Vec<_> = kept.map(|k| (k.listener_id.as_str(), k.from())).collect();
+    kept.sort_unstable_by_key(|(id, _)| *id);
+    kept
+}
+
+// A daemon that was not restarted after the upgrade. Its silence must not read
+// as an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_an_older_daemon_nothing_is_said_about_incoming_connections() {
+    let (out, _) = run_against("in-old-status", FakeDaemon::default(), &["status"]).await;
+    let (stdout, _) = texts(&out);
+    assert!(
+        stdout.contains("inbound          unknown (this daemon is too old to say)"),
+        "{stdout}"
+    );
+    let (out, _) = run_against(
+        "in-old-status-json",
+        FakeDaemon::default(),
+        &["status", "--json"],
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["inbound"], serde_json::Value::Null);
+
+    for args in [
+        &["inbound"][..],
+        &["inbound", "--json"],
+        &["inbound", "on", "--yes"],
+        &["inbound", "off"],
+    ] {
+        let (out, _) = run_against("in-old", FakeDaemon::default(), args).await;
+        let (stdout, stderr) = texts(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        assert!(
+            stderr.contains("older than cfc") && stderr.contains("restart colony-firewalld"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_shows_what_listens_who_is_connected_and_what_is_wrong() {
+    let mut fake = with_inbound();
+    fake.listening.as_mut().unwrap().losses = vec![ssh_loss()];
+    let (out, _) = run_against("in-show", fake, &["inbound"]).await;
+    let (stdout, stderr) = texts(&out);
+    assert!(out.status.success(), "{stderr}");
+    for line in [
+        "incoming connections: NOT filtered",
+        "21027 udp, 22000 tcp, 40002 udp  /usr/bin/syncthing",
+        "/usr/bin/smbd (smb.service)",
+        "no program found",
+        "203.0.113.9 -> :22  /usr/bin/sshd",
+        "ssh-22",
+        "rootlessport or pasta",
+    ] {
+        assert!(stdout.contains(line), "{line:?} in:\n{stdout}");
+    }
+    // Everything is open: a list of what is open "without a rule" would read
+    // as if the rest was not.
+    assert!(!stdout.contains("open without a rule"), "{stdout}");
+
+    let mut fake = with_inbound();
+    fake.inbound = Some(pb::InboundStatus {
+        state: pb::InboundState::On as i32,
+        on_at_boot: true,
+        can_ask: false,
+        cannot_ask_reason: "the second queue is taken".into(),
+        closed_ports_refused: 12,
+        ssh_ports_without_rule: vec![2222],
+        other_input_filters: vec!["firewalld".into()],
+        ..fake.inbound.unwrap()
+    });
+    let (out, _) = run_against("in-show-on", fake, &["inbound"]).await;
+    let (stdout, _) = texts(&out);
+    for line in [
+        "incoming connections: filtered",
+        "the second queue is taken",
+        "sshd listens on port 2222 and no rule lets it in",
+        "firewalld also filters incoming connections on this computer",
+        "open without a rule",
+        "12 connections to closed ports",
+    ] {
+        assert!(stdout.contains(line), "{line:?} in:\n{stdout}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_json_has_the_state_the_listeners_and_the_losses() {
+    let mut fake = with_inbound();
+    fake.listening.as_mut().unwrap().losses = vec![ssh_loss()];
+    let (out, _) = run_against("in-json", fake, &["inbound", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["state"], "off");
+    assert_eq!(v["can_ask"], true);
+    assert_eq!(v["unmatched_action"], "deny");
+    assert_eq!(v["off_reason"], serde_json::Value::Null);
+    assert_eq!(v["incomplete"], false);
+    let by_id = |id: &str| {
+        let listeners = v["listeners"].as_array().unwrap();
+        listeners.iter().find(|l| l["id"] == id).unwrap().clone()
+    };
+    assert_eq!(by_id("ssh")["suggested"], "anywhere");
+    assert_eq!(by_id("ssh")["allowed_from"], serde_json::Value::Null);
+    assert_eq!(by_id("smb")["service"], "smb.service");
+    assert_eq!(by_id("kernel")["exe"], serde_json::Value::Null);
+    assert_eq!(by_id("kernel")["owner"], "none");
+    assert_eq!(v["sessions"][0]["listener_id"], "ssh");
+    assert_eq!(
+        v["losses"],
+        serde_json::json!([{
+            "id": "ssh-22", "kind": "ssh_port", "port": 22, "interface": null, "sessions": 2,
+        }])
+    );
+}
+
+// Nobody is there to read what would be blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_terminal_and_without_yes_nothing_is_switched_on() {
+    for args in [&[][..], &["--keep", "22"], &["--json"]] {
+        let (asked, out) = switch_on("in-no-yes", with_inbound(), args).await;
+        let (stdout, stderr) = texts(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(stderr.contains("nothing was changed"), "{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_keeps_what_the_daemon_proposes_and_what_the_user_names_and_nothing_else() {
+    use pb::InboundFrom::{Anywhere, LocalNetwork};
+    type Case = (
+        &'static [&'static str],
+        &'static [(&'static str, pb::InboundFrom)],
+    );
+    const PROPOSED: &[(&str, pb::InboundFrom)] = &[("mdns", LocalNetwork), ("ssh", Anywhere)];
+    let cases: [Case; 8] = [
+        (&[], PROPOSED),
+        (&["--no-default-keep"], &[]),
+        (
+            &["--no-default-keep", "--keep", "8096"],
+            &[("jellyfin", LocalNetwork)],
+        ),
+        (
+            &["--no-default-keep", "--keep", "syncthing=anywhere"],
+            &[("syncthing", Anywhere)],
+        ),
+        (
+            &["--no-default-keep", "--keep", "smb=local"],
+            &[("smb", LocalNetwork)],
+        ),
+        // The daemon proposes it to everybody, and somebody far away may need
+        // it: narrowing it takes a word.
+        (&["--no-default-keep", "--keep", "22"], &[("ssh", Anywhere)]),
+        (
+            &["--no-default-keep", "--keep", "/usr/bin/sshd=local"],
+            &[("ssh", LocalNetwork)],
+        ),
+        (
+            &["--keep", "8000/tcp"],
+            &[
+                ("mdns", LocalNetwork),
+                ("python-a", LocalNetwork),
+                ("ssh", Anywhere),
+            ],
+        ),
+    ];
+    for (args, expected) in cases {
+        let mut args = args.to_vec();
+        args.push("--yes");
+        let (asked, out) = switch_on("in-keep", with_inbound(), &args).await;
+        let (stdout, stderr) = texts(&out);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        assert_eq!(asked.len(), 1, "{args:?}");
+        assert!(asked[0].on && asked[0].accept_loss.is_empty());
+        assert_eq!(kept(&asked[0]), expected, "{args:?}");
+        assert!(
+            stdout.contains("now blocked unless a rule allows them"),
+            "{stdout}"
+        );
+    }
+}
+
+// One number is not the name of every port of a program, and two people can
+// run the same one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_would_open_more_than_it_says_opens_nothing() {
+    for (keep, code, says) in [
+        ("445", 1, "139 tcp, 445 tcp"),
+        ("22000", 1, "--keep /usr/bin/syncthing"),
+        ("51820=anywhere", 1, "--dst-port 51820 --src-net any"),
+        ("python3.14", 1, "several programs"),
+        ("8097", 3, "nothing listens on port 8097"),
+        ("8096/udp", 3, "nothing listens on port 8096 udp"),
+        ("jelly", 3, "no program or service called"),
+        ("0", 2, "is not a port"),
+    ] {
+        let (asked, out) = switch_on("in-name", with_inbound(), &["--yes", "--keep", keep]).await;
+        let (stdout, stderr) = texts(&out);
+        assert_eq!(out.status.code(), Some(code), "{keep}: {stderr}");
+        assert!(stderr.contains(says), "{keep}: {stderr}");
+        assert!(asked.is_empty(), "{keep}: {asked:?}");
+        assert!(stdout.is_empty(), "{keep}: {stdout}");
+    }
+}
+
+// "SSH from my office" must not become "SSH from anywhere".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_rule_has_decided_is_not_proposed_again() {
+    let fake = with_inbound();
+    fake.existing.lock().unwrap().push(pb::RuleInfo {
+        name: "ssh from the office".into(),
+        enabled: true,
+        action: pb::Action::Allow as i32,
+        duration: pb::Duration::Always as i32,
+        scope: Some(pb::RuleScope {
+            direction: pb::Direction::Inbound as i32,
+            has_direction: true,
+            protocol: pb::Protocol::Tcp as i32,
+            has_protocol: true,
+            dst_port: 22,
+            has_dst_port: true,
+            src_net: "198.51.100.0/24".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (asked, out) = switch_on("in-office", fake, &["--yes"]).await;
+    let (stdout, _) = texts(&out);
+    assert_eq!(
+        kept(&asked[0]),
+        [("mdns", pb::InboundFrom::LocalNetwork)],
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("22 tcp: open in part (by your rules)"),
+        "{stdout}"
+    );
+    // The person connected to it is not from the office.
+    let lost = stdout.split("could not connect again").nth(1).unwrap();
+    assert!(lost.contains("203.0.113.9 -> :22"), "{stdout}");
+}
+
+// `--yes` is for the list. This can lock somebody out for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_way_in_that_would_close_is_accepted_by_name_only() {
+    let fake = || FakeDaemon {
+        losses: vec![ssh_loss()],
+        ..with_inbound()
+    };
+    let args = &["--yes", "--no-default-keep"];
+    let (asked, out) = switch_on("in-loss", fake(), args).await;
+    let (stdout, stderr) = texts(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(asked.len(), 1, "not asked again");
+    assert!(stdout.contains("whoever no rule lets in"), "{stdout}");
+    assert!(!stdout.contains("now blocked"), "{stdout}");
+    assert!(stderr.contains("--accept-loss ssh-22"), "{stderr}");
+
+    let args = &["--yes", "--no-default-keep", "--json"];
+    let (_, out) = switch_on("in-loss-json", fake(), args).await;
+    assert_eq!(out.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["changed"], false);
+    assert_eq!(v["inbound"]["state"], "off");
+    assert_eq!(v["losses"][0]["id"], "ssh-22");
+
+    let args = &["--yes", "--no-default-keep", "--accept-loss", "ssh-22"];
+    let (asked, out) = switch_on("in-loss-accepted", fake(), args).await;
+    assert!(out.status.success(), "{:?}", texts(&out));
+    assert_eq!(asked[0].accept_loss, ["ssh-22"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switch_that_failed_is_not_announced() {
+    // The daemon refused, in its own words.
+    let refused = FakeDaemon {
+        switch_error: Some((
+            tonic::Code::FailedPrecondition,
+            "a program of the list is gone",
+        )),
+        ..with_inbound()
+    };
+    let (_, out) = switch_on("in-refused", refused, &["--yes"]).await;
+    let (stdout, stderr) = texts(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stderr.trim(), "cfc: a program of the list is gone");
+    assert!(!stdout.contains("now blocked"), "{stdout}");
+
+    // Nobody knows what it did.
+    let lost = FakeDaemon {
+        switch_error: Some((tonic::Code::Internal, "panicked")),
+        ..with_inbound()
+    };
+    let (_, out) = switch_on("in-lost", lost, &["--yes"]).await;
+    let (_, stderr) = texts(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr.contains("what is in force now"), "{stderr}");
+
+    // The list was not complete: who would be cut off is not known.
+    let mut unread = with_inbound();
+    unread.listening.as_mut().unwrap().incomplete = true;
+    let (asked, out) = switch_on("in-unread", unread, &["--yes"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(asked.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn off_needs_no_question_and_reports_what_the_kernel_does() {
+    let fake = with_inbound();
+    let switches = fake.switches.clone();
+    let (out, _) = run_against("in-off", fake, &["inbound", "off"]).await;
+    let (stdout, stderr) = texts(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stdout.contains("no longer filtered"), "{stdout}");
+    assert_eq!(
+        *switches.lock().unwrap(),
+        [pb::SetInboundRequest::default()]
+    );
+
+    let (out, _) = run_against("in-off-json", with_inbound(), &["inbound", "off", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["inbound"]["state"], "off");
+}
+
+/// Runs `cfc` with a terminal as its input, types `keys` and returns its output.
+fn on_a_terminal(args: &[&str], keys: &str, ssh: bool) -> std::process::Output {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut ours, mut theirs) = (-1, -1);
+    // SAFETY: openpty fills in both descriptors; the name, the mode and the
+    // size are optional.
+    let opened = unsafe {
+        libc::openpty(
+            &mut ours,
+            &mut theirs,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: both were just opened and belong to nobody else.
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
+    let mut terminal = std::fs::File::from(ours);
+    std::io::Write::write_all(&mut terminal, keys.as_bytes()).unwrap();
+    let mut cfc = std::process::Command::new(env!("CARGO_BIN_EXE_cfc"));
+    if ssh {
+        cfc.env("SSH_CONNECTION", "203.0.113.9 50000 192.0.2.1 22");
+    }
+    let out = cfc.args(args).stdin(theirs).output().expect("running cfc");
+    drop(terminal);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_a_terminal_only_a_yes_switches_on() {
+    async fn answered(
+        keys: &'static str,
+        ssh: bool,
+    ) -> (Vec<pb::SetInboundRequest>, std::process::Output) {
+        let fake = FakeDaemon {
+            losses: vec![ssh_loss()],
+            ..with_inbound()
+        };
+        let switches = fake.switches.clone();
+        let path = socket_path("in-tty");
+        let server = serve(path.clone(), fake).await;
+        let sock = path.to_string_lossy().into_owned();
+        let out = tokio::task::spawn_blocking(move || {
+            on_a_terminal(&["--socket", &sock, "inbound", "on"], keys, ssh)
+        });
+        let out = out.await.unwrap();
+        server.abort();
+        let _ = std::fs::remove_file(&path);
+        let asked = switches.lock().unwrap().clone();
+        (asked, out)
+    }
+
+    for no in ["n\n", "\n", "yep\n"] {
+        let (asked, out) = answered(no, false).await;
+        let (stdout, stderr) = texts(&out);
+        assert_eq!(out.status.code(), Some(1), "{no:?}: {stderr}");
+        assert!(asked.is_empty(), "{no:?}");
+        assert!(stdout.contains("what is blocked until you allow it"));
+        assert!(stdout.contains("/usr/bin/syncthing, uid 1000"), "{stdout}");
+    }
+    // Yes to the list, no to the loss.
+    let (asked, out) = answered("y\nn\n", false).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(asked.len(), 1);
+    // Yes to both.
+    let (asked, out) = answered("y\nyes\n", true).await;
+    let (stdout, stderr) = texts(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].accept_loss, ["ssh-22"]);
+    assert_eq!(kept(&asked[0]), kept(&asked[1]));
+    assert!(stdout.contains("now blocked unless"), "{stdout}");
+    assert!(stderr.contains("Open a second connection"), "{stderr}");
+}
+
+/// 192.168.1.20 on the local network, or an address of the internet, connects
+/// to port 8000 of the program.
+fn incoming(local: bool) -> pb::ConnectionInfo {
+    pb::ConnectionInfo {
+        direction: pb::Direction::Inbound as i32,
+        protocol: pb::Protocol::Tcp as i32,
+        src_ip: if local { "192.168.1.20" } else { "203.0.113.9" }.into(),
+        src_port: 50_000,
+        dst_ip: "192.168.1.2".into(),
+        dst_port: 8000,
+        peer_is_local: local,
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_about_an_incoming_connection_says_who_and_takes_who_may_connect() {
+    use pb::{Action, Duration as Lasts, InboundFrom};
+    let asked = |local| FakeDaemon {
+        incoming: Some(incoming(local)),
+        ..with_inbound()
+    };
+    for (keys, action, lasts, from) in [
+        (
+            "a\n1\n",
+            Action::Allow,
+            Lasts::Once,
+            InboundFrom::Unspecified,
+        ),
+        (
+            "a\n2\n",
+            Action::Allow,
+            Lasts::Always,
+            InboundFrom::LocalNetwork,
+        ),
+        (
+            "a\n3\n",
+            Action::Allow,
+            Lasts::Always,
+            InboundFrom::Anywhere,
+        ),
+        (
+            "d\n1\n",
+            Action::Deny,
+            Lasts::Once,
+            InboundFrom::Unspecified,
+        ),
+        ("d\n3\n", Action::Deny, Lasts::Always, InboundFrom::Anywhere),
+        (
+            "r\n3\n",
+            Action::Reject,
+            Lasts::Always,
+            InboundFrom::Anywhere,
+        ),
+        ("b\n", Action::Deny, Lasts::Once, InboundFrom::Unspecified),
+    ] {
+        let fake = asked(true);
+        let subscriptions = fake.subscriptions.clone();
+        let (got, out) = run_prompts("in-prompt", fake, &["--count", "1"], Some(keys)).await;
+        let (stdout, stderr) = texts(&out);
+        assert!(out.status.success(), "{keys:?}: {stderr}");
+        assert!(subscriptions.lock().unwrap()[0].inbound);
+        for line in [
+            "prompt 42: curl is receiving a connection",
+            "from     192.168.1.20 (on the local network)",
+            "to port  8000 tcp",
+        ] {
+            assert!(stdout.contains(line), "{line:?} in:\n{stdout}");
+        }
+        assert_eq!(got.len(), 1, "{keys:?}: {got:?}");
+        assert_eq!(got[0].action, action as i32, "{keys:?}");
+        assert_eq!(got[0].duration, lasts as i32, "{keys:?}");
+        assert_eq!(got[0].inbound_from, from, "{keys:?}");
+        assert_eq!(got[0].keep_quiet, keys == "b\n");
+        // A scope from here would say nothing of the direction, and that means
+        // outgoing.
+        assert!(got[0].scope.is_none(), "{keys:?}");
+    }
+
+    let (_, out) = run_prompts(
+        "in-outside",
+        asked(false),
+        &["--count", "1"],
+        Some("a\n2\n"),
+    )
+    .await;
+    let (stdout, _) = texts(&out);
+    assert!(stdout.contains("(not on the local network)"), "{stdout}");
+    assert!(stdout.contains("so it stays refused"), "{stdout}");
+}
+
+// "allow -> 42" was printed whenever the answer reached the daemon, and here
+// that lets nobody in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_allow_whose_rule_was_not_stored_is_not_called_an_allow() {
+    let fake = FakeDaemon {
+        incoming: Some(incoming(true)),
+        rule_persist_fails: true,
+        ..with_inbound()
+    };
+    let (_, out) = run_prompts("in-unsaved", fake, &["--count", "1"], Some("a\n2\n")).await;
+    let (stdout, stderr) = texts(&out);
+    assert!(stderr.contains("disk full"), "{stderr}");
+    assert!(!stdout.contains("allow -> 42"), "{stdout}");
+}
+
+// The daemon keeps the prompt open when it refuses an answer with a reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_whose_answer_was_refused_with_a_reason_is_asked_again() {
+    let reason = "the rule \"smb\" lets some machines reach tcp/445";
+    let fake = FakeDaemon {
+        incoming: Some(incoming(true)),
+        verdict_error: Some((None, tonic::Code::FailedPrecondition, reason)),
+        ..with_inbound()
+    };
+    let (got, out) = run_prompts("in-again", fake, &["--count", "1"], Some("d\n3\ns\n")).await;
+    let (stdout, stderr) = texts(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(got.len(), 1);
+    assert!(stdout.contains(&format!("refused: {reason}")), "{stdout}");
+    assert_eq!(stdout.matches("prompt 42").count(), 2, "{stdout}");
+    assert!(stdout.contains("skipped"), "{stdout}");
+}
+
+// An unattended "allow" would open each program to whoever knocks first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_modes_never_ask_for_or_answer_an_incoming_connection() {
+    for args in [
+        &["--auto-allow", "--count", "1"][..],
+        &["--auto-deny", "--count", "1"],
+    ] {
+        // One that is sent all the same, and then an outgoing one.
+        let fake = FakeDaemon {
+            after_first_prompt: vec![pb::PromptEvent {
+                prompt_id: "in".into(),
+                connection: Some(incoming(true)),
+                deadline_unix_ms: chrono::Utc::now().timestamp_millis() + 60_000,
+                last_joined_unix_ms: chrono::Utc::now().timestamp_millis() + 60_000,
+                waiting_connections: 1,
+                ..Default::default()
+            }],
+            prompts: 2,
+            ..with_inbound()
+        };
+        let subscriptions = fake.subscriptions.clone();
+        let args: &'static [&'static str] = Vec::from(args).leak();
+        let args: &'static [&'static str] = [&args[..2], &["2"]].concat().leak();
+        let (got, out) = run_prompts("in-auto", fake, args, None).await;
+        assert!(out.status.success());
+        assert!(!subscriptions.lock().unwrap()[0].inbound);
+        let answered: Vec<_> = got.iter().map(|v| v.prompt_id.as_str()).collect();
+        assert_eq!(answered, ["42", "43"], "{args:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowing_a_blocked_service_takes_who_may_connect() {
+    let blocked = || {
+        let mut samba = blocked_program("1f0a5c7e-1111", "/usr/bin/smbd");
+        samba.direction = pb::Direction::Inbound as i32;
+        samba.owner = pb::ListenerOwner::System as i32;
+        samba.cannot_allow_program = true;
+        samba.reason = pb::BlockedReason::NeverAsked as i32;
+        samba.targets[0].ip = "192.168.1.20".into();
+        samba.targets[0].port = 445;
+        let mut fake = with_inbound();
+        fake.inbound.as_mut().unwrap().other_input_filters = vec!["ufw".into()];
+        fake.blocked = vec![samba];
+        fake
+    };
+    let (out, _) = run_against("in-blocked", blocked(), &["blocked"]).await;
+    let (stdout, _) = texts(&out);
+    assert!(stdout.contains("tcp :445 from 192.168.1.20"), "{stdout}");
+    assert!(stdout.contains("/usr/bin/smbd (by port)"), "{stdout}");
+
+    let fake = blocked();
+    let decisions = fake.decisions.clone();
+    let (out, _) = run_against("in-blocked-who", fake, &["blocked", "allow", "1f0a"]).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(texts(&out).1.contains("--from local"));
+    assert!(decisions.lock().unwrap().is_empty());
+
+    let fake = blocked();
+    let decisions = fake.decisions.clone();
+    let args = &["blocked", "allow", "1f0a", "--from", "local"];
+    let (out, _) = run_against("in-blocked-allow", fake, args).await;
+    let (stdout, stderr) = texts(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        decisions.lock().unwrap()[0].inbound_from(),
+        pb::InboundFrom::LocalNetwork
+    );
+    assert!(
+        stdout.contains("the local network can reach port 445 tcp"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("ufw also filters"), "{stdout}");
 }

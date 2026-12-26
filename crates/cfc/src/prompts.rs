@@ -7,6 +7,7 @@
 use crate::blocked::{targets_json, TargetJson};
 use crate::error::{CliError, CliResult};
 use crate::humantime;
+use crate::inbound;
 use crate::output::{self, opt, OutputFormat};
 use crate::tty::{self, Key, RawMode};
 use anyhow::Context;
@@ -102,6 +103,28 @@ pub fn build_scope(
     Some(out)
 }
 
+/// Whether another machine connects to a program here. The answers are others
+/// then: they say who may connect, and the daemon writes the rule.
+fn is_inbound(ev: &proto::PromptEvent) -> bool {
+    let connection = ev.connection.as_ref();
+    connection.is_some_and(|c| c.direction() == proto::Direction::Inbound)
+}
+
+/// What the daemon does by itself when nobody answers. No policy lets an
+/// incoming connection in.
+fn on_timeout(ev: &proto::PromptEvent, status: &proto::StatusResponse) -> &'static str {
+    if !is_inbound(ev) {
+        return convert::action_label(status.timeout_action);
+    }
+    let inbound = status.inbound.as_ref();
+    let rejects = inbound.is_some_and(|i| i.unmatched_action() == proto::Action::Reject);
+    if rejects {
+        "reject"
+    } else {
+        "deny"
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 struct PromptJson<'a> {
     /// "updated" when the line repeats a prompt that more connections joined.
@@ -109,6 +132,8 @@ struct PromptJson<'a> {
     event: Option<&'a str>,
     prompt_id: &'a str,
     deadline_unix_ms: i64,
+    /// "in" when another machine connects to the program.
+    direction: Option<&'a str>,
     protocol: Option<&'a str>,
     exe: Option<&'a str>,
     pid: Option<u32>,
@@ -119,8 +144,14 @@ struct PromptJson<'a> {
     package: Option<&'a str>,
     /// One of "verified" | "modified" | "unpackaged" | "unknown".
     provenance: Option<&'a str>,
+    /// The systemd service of a program that receives a connection.
+    service: Option<&'a str>,
     src_ip: Option<&'a str>,
     src_port: u32,
+    /// Whether `src_ip` is on the local network, for an incoming connection.
+    peer_is_local: Option<bool>,
+    /// The same: it is a container or a virtual machine on this computer.
+    peer_is_guest: Option<bool>,
     dst_ip: Option<&'a str>,
     dst_port: u32,
     dst_host: Option<&'a str>,
@@ -151,10 +182,12 @@ fn to_json<'a>(
 ) -> PromptJson<'a> {
     let proc = ev.process.as_ref();
     let conn = ev.connection.as_ref();
+    let peer = conn.filter(|_| is_inbound(ev));
     PromptJson {
         event: None,
         prompt_id: &ev.prompt_id,
         deadline_unix_ms: ev.deadline_unix_ms,
+        direction: conn.map(|c| convert::direction_label(c.direction)),
         protocol: conn.map(|c| convert::protocol_label(c.protocol)),
         exe: proc.and_then(|p| opt(&p.exe)),
         pid: proc.map(|p| p.pid),
@@ -165,15 +198,18 @@ fn to_json<'a>(
         sha256: proc.and_then(|p| opt(&p.sha256)),
         package: proc.and_then(|p| opt(&p.package)),
         provenance: proc.map(|p| convert::provenance_token(p.provenance)),
+        service: proc.and_then(|p| opt(&p.service)),
         src_ip: conn.and_then(|c| opt(&c.src_ip)),
         src_port: conn.map(|c| c.src_port).unwrap_or(0),
+        peer_is_local: peer.map(|c| c.peer_is_local),
+        peer_is_guest: peer.map(|c| c.peer_is_guest),
         dst_ip: conn.and_then(|c| opt(&c.dst_ip)),
         dst_port: conn.map(|c| c.dst_port).unwrap_or(0),
         dst_host: conn.and_then(|c| opt(&c.dst_host)),
         binds_to_hash: ev.binds_to_hash,
         undecided_rule_id: opt(&ev.undecided_rule_id),
         waiting_connections: ev.waiting_connections,
-        other_targets: targets_json(&ev.other_targets),
+        other_targets: targets_json(&ev.other_targets, is_inbound(ev)),
         process_count: ev.process_count,
         command_lines: &ev.command_lines,
         last_joined_unix_ms: ev.last_joined_unix_ms,
@@ -693,8 +729,8 @@ pub async fn run(
             proto::SubscribeRequest {
                 updates: true,
                 unattended: auto.is_some(),
-                // The questions below are about outgoing connections only.
-                inbound: false,
+                // Only a person lets another machine in.
+                inbound: auto.is_none(),
             },
         ),
         open: VecDeque::new(),
@@ -718,11 +754,18 @@ pub async fn run(
         // A subscriber is also sent the prompts still pending, which a user
         // may be reading in the app right now. An unattended answer is for
         // the connections opened while it runs.
-        if auto.is_some() && left_alone(&ev, started_unix_ms, prompt_timeout_ms) {
+        // Never one that lets another machine in, which was not asked for.
+        let not_ours = is_inbound(&ev) || left_alone(&ev, started_unix_ms, prompt_timeout_ms);
+        if auto.is_some() && not_ours {
             if !format.is_json() && ev.state() == proto::PromptState::Open {
                 println!(
-                    "  left alone: prompt {} was raised before this command started",
-                    ev.prompt_id
+                    "  left alone: prompt {} {}",
+                    ev.prompt_id,
+                    if is_inbound(&ev) {
+                        "is about an incoming connection"
+                    } else {
+                        "was raised before this command started"
+                    }
                 );
             }
             prompts.unanswered.insert(ev.prompt_id);
@@ -743,6 +786,7 @@ pub async fn run(
             Handled::StillOpen => {
                 prompts.unanswered.insert(ev.prompt_id);
             }
+            Handled::AskAgain => prompts.open.push_front(ev),
             Handled::Done => {
                 seen += 1;
                 if args.count > 0 && seen >= args.count {
@@ -768,6 +812,8 @@ enum Handled {
     /// The answer could not reach the daemon, or the subscription was
     /// replaced before one was given. Does not count toward `--count`.
     StillOpen,
+    /// The daemon refused this answer with a reason and waits for another.
+    AskAgain,
 }
 
 /// Handles one prompt.
@@ -808,7 +854,14 @@ async fn handle_prompt<S: Stream<Item = StreamItem<proto::PromptEvent>> + Unpin>
     print_prompt(ev);
 
     // What an expired or skipped prompt gets from the daemon.
-    let timeout_action = convert::action_label(status.timeout_action);
+    let timeout_action = on_timeout(ev, status);
+    if is_inbound(ev) {
+        let step = ask_who_may_connect(term, signals, prompts, ev, timeout_action, &mut answer);
+        return match step.await? {
+            Some(handled) => Ok(handled),
+            None => deliver(client, signals, answer, ev, status, format, terminal).await,
+        };
+    }
     // An older daemon takes keep_quiet for a plain deny of one connection.
     let (label, keys): (_, &[char]) = if status.groups_prompts {
         (
@@ -889,6 +942,62 @@ async fn handle_prompt<S: Stream<Item = StreamItem<proto::PromptEvent>> + Unpin>
     deliver(client, signals, answer, ev, status, format, terminal).await
 }
 
+/// The questions about an incoming connection. Fills in `answer`, or returns
+/// how the prompt ended without one. Two keys let a machine in, never one.
+async fn ask_who_may_connect<S: Stream<Item = StreamItem<proto::PromptEvent>> + Unpin>(
+    term: &mut Term,
+    signals: &mut Signals,
+    prompts: &mut Prompts<S>,
+    ev: &mut proto::PromptEvent,
+    timeout_action: &str,
+    answer: &mut proto::VerdictRequest,
+) -> CliResult<Option<Handled>> {
+    use proto::{Action, Duration, InboundFrom};
+    let label = "answer: [a]llow [d]eny [r]eject [b]lock until restart [s]kip [q]uit";
+    let keys = &['a', 'd', 'r', 'b', 's', 'q'];
+    let action = match term
+        .ask(signals, prompts, ev, label, keys, timeout_action)
+        .await?
+    {
+        Step::Key('a') => Action::Allow,
+        Step::Key('r') => Action::Reject,
+        Step::Key(key) => {
+            answer.keep_quiet = key == 'b';
+            Action::Deny
+        }
+        Step::End(handled) => return Ok(Some(handled)),
+    };
+    answer.action = action as i32;
+    if answer.keep_quiet {
+        return Ok(None);
+    }
+    let (label, keys): (_, &[char]) = if action == Action::Allow {
+        (
+            "let in: [1] once [2] local network, always [3] anywhere, always [s]kip",
+            &['1', '2', '3', 's', 'q'],
+        )
+    } else {
+        (
+            "refuse: [1] once (no rule) [3] always [s]kip",
+            &['1', '3', 's', 'q'],
+        )
+    };
+    let from = match term
+        .ask(signals, prompts, ev, label, keys, timeout_action)
+        .await?
+    {
+        Step::Key('2') => InboundFrom::LocalNetwork,
+        Step::Key('3') => InboundFrom::Anywhere,
+        Step::Key(_) => InboundFrom::Unspecified,
+        Step::End(handled) => return Ok(Some(handled)),
+    };
+    if from != InboundFrom::Unspecified {
+        answer.duration = Duration::Always as i32;
+        answer.inbound_from = from as i32;
+    }
+    Ok(None)
+}
+
 /// Sends an answer and reports what became of it. The daemon may take 10 s to
 /// store its rule, so Ctrl-C still ends the session meanwhile.
 async fn deliver(
@@ -930,14 +1039,16 @@ fn answer_label(quiet_seconds: u32) -> String {
 /// while it restarts, is reported and the session goes on; the prompt stream
 /// reconnects by itself.
 fn settle(
-    answer: Result<bool, ClientError>,
+    answer: Result<Applied, ClientError>,
     ev: &proto::PromptEvent,
     action: i32,
     format: OutputFormat,
     terminal: &mut Option<Term>,
 ) -> Result<Handled, CliError> {
     match answer {
-        Ok(accepted) => report(ev, action, accepted, format)?,
+        // The reason is on screen already.
+        Ok(Applied::NobodyLetIn) => {}
+        Ok(applied) => report(ev, action, applied == Applied::Yes, format)?,
         // Refused for this prompt only; the next one may be answered.
         Err(ClientError::Denied(reason)) if reason == cfc_client::PROMPT_NOT_DELIVERED_DENIAL => {
             eprintln!("  refused: {reason}");
@@ -947,6 +1058,12 @@ fn settle(
             println!("  refused: {reason}");
             println!("  this session cannot answer prompts; watching only from now on");
             *terminal = None;
+        }
+        Err(ClientError::Rpc(status))
+            if terminal.is_some() && status.code() == tonic::Code::FailedPrecondition =>
+        {
+            println!("  refused: {}", output::terminal_safe(status.message()));
+            return Ok(Handled::AskAgain);
         }
         Err(error) if error.is_unreachable() => {
             eprintln!(
@@ -973,13 +1090,26 @@ fn settle(
     Ok(Handled::Done)
 }
 
+/// What an answer did to the connection on screen.
+#[derive(Debug, PartialEq, Eq)]
+enum Applied {
+    Yes,
+    /// The prompt was over.
+    TooLate,
+    /// Somebody was to be let in by a rule, and there is no rule.
+    NobodyLetIn,
+}
+
 async fn submit(
     client: &mut Client,
     answer: proto::VerdictRequest,
     ev: &proto::PromptEvent,
     status: &proto::StatusResponse,
-) -> Result<bool, ClientError> {
-    let wanted_rule = answer.persist_scope.is_some();
+) -> Result<Applied, ClientError> {
+    let from = answer.inbound_from();
+    let lets_in =
+        from != proto::InboundFrom::Unspecified && answer.action() == proto::Action::Allow;
+    let wanted_rule = answer.persist_scope.is_some() || from != proto::InboundFrom::Unspecified;
     let keep_quiet = answer.keep_quiet;
     let outcome = client.answer_prompt(answer).await?;
     // Said out loud rather than folded into the boolean: `accepted` is about
@@ -993,13 +1123,33 @@ async fn submit(
                 .as_deref()
                 .unwrap_or("the answer applied, but no lasting rule was saved")
         );
+        if lets_in {
+            return Ok(Applied::NobodyLetIn);
+        }
     }
     // A fact about the stored rule (hash-bound, or a binding that fell
     // through), never a failure - those took the branch above.
     if let Some(note) = outcome.persist_note.as_deref() {
         println!("  note: {note}");
     }
-    if outcome.accepted && keep_quiet && status.quiet_seconds > 0 {
+    if outcome.accepted && lets_in {
+        let outside = ev.connection.as_ref().filter(|c| !c.peer_is_local);
+        if let Some(c) = outside.filter(|_| from == proto::InboundFrom::LocalNetwork) {
+            println!(
+                "  note: {} is not on the local network, so it stays refused",
+                output::terminal_safe(&c.src_ip)
+            );
+        }
+        inbound::print_other_firewalls(client).await;
+    }
+    if outcome.accepted && keep_quiet && is_inbound(ev) {
+        // A minute at least, even with quiet periods switched off.
+        let period = humantime::format_secs(status.quiet_seconds.max(60).into());
+        println!(
+            "  blocked for now: no new prompt about it until it restarts, and for {period} at \
+             least (cfc blocked lists it)"
+        );
+    } else if outcome.accepted && keep_quiet && status.quiet_seconds > 0 {
         let period = humantime::format_secs(status.quiet_seconds.into());
         // The daemon keeps an unidentified program quiet towards this
         // destination only, and has no name to list it under.
@@ -1012,7 +1162,61 @@ async fn submit(
             );
         }
     }
-    Ok(outcome.accepted)
+    Ok(if outcome.accepted {
+        Applied::Yes
+    } else {
+        Applied::TooLate
+    })
+}
+
+/// The lines that stand in the place of the target when another machine
+/// connects: from where, to which port, and what a lasting answer is about
+/// when no rule can name the program.
+fn peer_lines(ev: &proto::PromptEvent) -> Vec<String> {
+    let Some(c) = ev.connection.as_ref().filter(|_| is_inbound(ev)) else {
+        return Vec::new();
+    };
+    let place = match (c.peer_is_guest, c.peer_is_local) {
+        (true, _) => "VM or container",
+        (false, true) => "on the local network",
+        (false, false) => "not on the local network",
+    };
+    let service = ev.process.as_ref().and_then(|p| opt(&p.service));
+    let service = service.map(|s| format!("  service  {}", output::terminal_safe(s)));
+    let covers = if !is_named(ev) || ev.cannot_block_program {
+        format!(
+            "  covers   no rule can name it: \"always\" is about port {}, whatever program \
+             listens there",
+            c.dst_port
+        )
+    } else if ev.cannot_allow_program {
+        format!(
+            "  covers   its file could not be identified: \"always\" opens port {}, whatever \
+             program listens there; a refusal is about the program",
+            c.dst_port
+        )
+    } else {
+        "  covers   \"always\" is about all its ports and everything it runs (scripts, games)"
+            .to_string()
+    };
+    service
+        .into_iter()
+        .chain([
+            format!("  from     {} ({place})", output::terminal_safe(&c.src_ip)),
+            format!(
+                "  to port  {} {}",
+                c.dst_port,
+                convert::protocol_label(c.protocol)
+            ),
+        ])
+        .chain([covers])
+        .collect()
+}
+
+/// Whether the daemon found which program it is.
+fn is_named(ev: &proto::PromptEvent) -> bool {
+    let process = ev.process.as_ref();
+    process.is_some_and(|p| convert::exe_is_rule_scopable(&p.exe))
 }
 
 fn report(ev: &proto::PromptEvent, action: i32, accepted: bool, format: OutputFormat) -> CliResult {
@@ -1036,7 +1240,16 @@ fn report(ev: &proto::PromptEvent, action: i32, accepted: bool, format: OutputFo
 fn print_prompt(ev: &proto::PromptEvent) {
     let proc = ev.process.as_ref();
     println!();
-    println!("prompt {}", ev.prompt_id);
+    if is_inbound(ev) {
+        let name = proc.filter(|_| is_named(ev)).map(convert::process_display);
+        println!(
+            "prompt {}: {} is receiving a connection",
+            ev.prompt_id,
+            name.as_deref().unwrap_or("an unknown program")
+        );
+    } else {
+        println!("prompt {}", ev.prompt_id);
+    }
     println!("  process  {}", describe_process(proc));
     if let Some(p) = proc {
         if !p.cmdline.is_empty() {
@@ -1061,10 +1274,16 @@ fn print_prompt(ev: &proto::PromptEvent) {
             }
         }
     }
-    println!(
-        "  target   {}",
-        describe_destination(ev.connection.as_ref())
-    );
+    if is_inbound(ev) {
+        for line in peer_lines(ev) {
+            println!("{line}");
+        }
+    } else {
+        println!(
+            "  target   {}",
+            describe_destination(ev.connection.as_ref())
+        );
+    }
     // Before the user answers, because it changes what answering means: the
     // daemon judged this executable's path rewritable by a non-root user, so
     // an allow-always that names this program will bind to the binary's

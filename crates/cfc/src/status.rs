@@ -2,11 +2,12 @@
 
 use crate::error::{CliError, CliResult};
 use crate::humantime;
+use crate::inbound;
 use crate::output::{self, OutputFormat};
 use cfc_client::{convert, proto, Client};
 
 #[derive(Debug, serde::Serialize)]
-struct StatusJson {
+struct StatusJson<'a> {
     version: String,
     uptime_seconds: u64,
     enforcing: bool,
@@ -31,10 +32,13 @@ struct StatusJson {
     /// One prompt per program; false for a daemon that asks per destination
     /// and has neither quiet periods nor a blocked list.
     groups_prompts: bool,
+    /// What happens to incoming connections; null when the daemon is too old
+    /// to say.
+    inbound: Option<inbound::StateJson<'a>>,
     warnings: Vec<String>,
 }
 
-fn status_json(s: &proto::StatusResponse, now_unix_ms: i64) -> StatusJson {
+fn status_json(s: &proto::StatusResponse, now_unix_ms: i64) -> StatusJson<'_> {
     StatusJson {
         version: s.version.clone(),
         uptime_seconds: s.uptime_seconds,
@@ -57,6 +61,7 @@ fn status_json(s: &proto::StatusResponse, now_unix_ms: i64) -> StatusJson {
         quiet_seconds: s.quiet_seconds,
         blocked_programs: s.blocked_programs,
         groups_prompts: s.groups_prompts,
+        inbound: s.inbound.as_ref().map(inbound::state_json),
         warnings: status_warnings(s),
     }
 }
@@ -76,6 +81,7 @@ fn status_warnings(s: &proto::StatusResponse) -> Vec<String> {
             s.skipped_rules
         ));
     }
+    w.extend(s.inbound.iter().flat_map(inbound::warnings));
     w
 }
 
@@ -90,14 +96,17 @@ fn quiet_lines(s: &proto::StatusResponse) -> Vec<String> {
     } else {
         humantime::format_secs(s.quiet_seconds.into())
     };
-    let hint = if s.blocked_programs == 0 {
+    // Both lists: those refused on the way out, and those other machines were
+    // refused.
+    let blocked = s.blocked_programs + s.inbound.as_ref().map_or(0, |i| i.blocked);
+    let hint = if blocked == 0 {
         ""
     } else {
         " (cfc blocked lists them)"
     };
     vec![
         format!("block for now    {period}"),
-        format!("blocked programs {}{hint}", s.blocked_programs),
+        format!("blocked programs {blocked}{hint}"),
     ]
 }
 
@@ -159,6 +168,13 @@ pub async fn cmd_status(client: &mut Client, format: OutputFormat) -> CliResult 
         if s.enforcing { "yes" } else { "no" }
     );
     println!("  in-kernel      {}", enforcement_cell(&s.enforcement));
+    println!(
+        "inbound          {}",
+        inbound::state_cell(s.inbound.as_ref())
+    );
+    for line in s.inbound.iter().flat_map(inbound::kernel_lines) {
+        println!("  in-kernel      {line}");
+    }
     println!("paused           {}", paused_cell(&s, now));
     println!("rules            {}", s.rules_count);
     println!("prompts pending  {}", s.prompts_pending);
