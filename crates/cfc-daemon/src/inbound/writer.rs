@@ -12,7 +12,7 @@
 //! sends them to a queue nobody reads would shut the machine off.
 
 use super::remembered::Remembered;
-use super::sets::{Host, Sets};
+use super::sets::{Host, Port, Sets};
 use super::table::{is_listed, Counters, State, Table, SETS};
 use super::{inbound_queue, text, TABLE};
 use crate::convert;
@@ -126,6 +126,8 @@ pub struct Report {
     pub kernel_filter: bool,
     /// What the stored rules keep open without the daemon.
     pub sets: Sets,
+    /// See [`Sets::half_open`].
+    pub half_open: BTreeSet<Port>,
 }
 
 /// A way to reach the task. Clones reach the same one.
@@ -563,6 +565,7 @@ fn this_host() -> Host {
         .ok();
     Host {
         networks: crate::local_net::networks(),
+        shared: crate::local_net::shared_networks(),
         sockets,
         unprivileged_from,
         // The default of the kernel.
@@ -834,6 +837,7 @@ impl Kernel {
             on_first_queue: false,
             counters: Counters::default(),
             kernel_filter: self.kernel_filter,
+            half_open: sets.half_open(&rules, &host, now_unix_ms()),
             sets,
         };
         match self.read_table() {

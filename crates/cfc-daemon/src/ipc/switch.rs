@@ -280,7 +280,9 @@ impl FirewallService {
                 status.over_budget_refused = report.counters.over_budget;
                 status.accepted_unrecorded = report.counters.open_excess;
                 let closes = |port: &u16| {
-                    !without_rule.contains(port) && !report.sets.opens(Transport::Tcp, *port)
+                    let closes = !report.sets.opens(Transport::Tcp, *port)
+                        || report.half_open.contains(&(Transport::Tcp, *port));
+                    closes && !without_rule.contains(port)
                 };
                 let unprotected = ssh.all().filter(closes);
                 status.ssh_ports_unprotected = unprotected.map(u32::from).collect();

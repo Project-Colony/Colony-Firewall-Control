@@ -125,6 +125,49 @@ pub fn networks() -> Vec<IpNet> {
     networks_of(&interfaces())
 }
 
+/// Those of [`networks`] that a peer behind a VPN can have an address of, with
+/// the answers to it leaving by the VPN: 10.0.0.0/8 on the card, and
+/// 10.8.0.0/24 behind WireGuard. [`peer`] goes by the interface and is not
+/// taken in. A rule by network alone is.
+///
+/// All of them when the routes cannot be read.
+pub fn shared_networks() -> Vec<IpNet> {
+    let interfaces = interfaces();
+    if !interfaces.iter().any(Interface::is_far) {
+        return Vec::new();
+    }
+    match routes() {
+        Ok(routes) => shared_in(&interfaces, &routes),
+        Err(e) => {
+            warn!("cannot read the routes, so no network counts as local alone: {e}");
+            networks_of(&interfaces)
+        }
+    }
+}
+
+fn shared_in(interfaces: &[Interface], routes: &[Route]) -> Vec<IpNet> {
+    // One that has come since the list was read may be anything.
+    let is_far = |index: &u32| {
+        let mut all = interfaces.iter();
+        all.find(|i| i.index == *index)
+            .is_none_or(Interface::is_far)
+    };
+    let mut networks = networks_of(interfaces);
+    networks.retain(|net| {
+        let far = interfaces.iter().filter(|i| i.is_far());
+        let mut addresses = far.flat_map(|i| &i.addresses);
+        // In the main table the smaller network wins. Another table, such as
+        // that of Tailscale, can come first with a larger one. Not with a
+        // default route: the card would be of no use.
+        let leads_away = |route: &Route| {
+            let wins = !route.is_main && route.to.prefix_len() > 0 && route.to.contains(net);
+            (net.contains(&route.to) || wins) && route.by.iter().any(is_far)
+        };
+        addresses.any(|address| net.contains(&address.trunc())) || routes.iter().any(leads_away)
+    });
+    networks
+}
+
 /// Whether this computer has an address of the internet on a card and no
 /// private one, like a rented server. [`peer`] then calls nobody local but its
 /// guests and link-local addresses. False without any address: a laptop that
@@ -248,6 +291,11 @@ impl Interface {
 
     fn is_tunnel(&self) -> io::Result<bool> {
         is_tunnel(&self.dir(), || has_default_route(self.index))
+    }
+
+    /// Whether other computers are behind it, and none of them is local.
+    fn is_far(&self) -> bool {
+        self.is_virtual && self.name != "lo"
     }
 
     /// The subnets that count as local: private ones, and global IPv6 ones
@@ -456,9 +504,18 @@ fn link_type(dir: &Path) -> io::Result<u16> {
 const NLMSG_HDR_LEN: usize = 16;
 const RTMSG_LEN: usize = 12;
 
-/// Whether a default route of the main table leaves by the interface `index`.
-/// Other tables do not count: a VPN client sets one up there.
-fn has_default_route(index: u32) -> io::Result<bool> {
+/// One route, to more than one address or to one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Route {
+    to: IpNet,
+    /// In the main table. A VPN client sets one up in another.
+    is_main: bool,
+    /// The interfaces it leaves by, one for each of its lines.
+    by: Vec<u32>,
+}
+
+/// The routes of every table that lead to other computers.
+fn routes() -> io::Result<Vec<Route>> {
     let seq = 1u32;
     // The family stays 0: both.
     let mut req = [0u8; NLMSG_HDR_LEN + RTMSG_LEN];
@@ -468,39 +525,54 @@ fn has_default_route(index: u32) -> io::Result<bool> {
     req[4..6].copy_from_slice(&libc::RTM_GETROUTE.to_ne_bytes());
     req[6..8].copy_from_slice(&flags.to_ne_bytes());
     req[8..12].copy_from_slice(&seq.to_ne_bytes());
-    let mut found = false;
+    let mut found = Vec::new();
     dump_messages(libc::NETLINK_ROUTE, &req, seq, &mut |message| {
         let route = first_message(message, libc::RTM_NEWROUTE)?;
-        found |= default_route_leaves_by(route, index).ok_or_else(malformed)?;
+        found.extend(read_route(route).ok_or_else(malformed)?);
         Ok(())
     })?;
     Ok(found)
 }
 
-/// Whether `route`, a struct rtmsg and its attributes, is a default route of
-/// the main table that leaves by the interface `index`. `None` when it is cut
-/// short.
-fn default_route_leaves_by(route: &[u8], index: u32) -> Option<bool> {
+/// Whether a default route of the main table leaves by the interface `index`.
+/// Other tables do not count: a VPN client sets one up there.
+fn has_default_route(index: u32) -> io::Result<bool> {
+    let is_one = |r: &Route| r.is_main && r.to.prefix_len() == 0 && r.by.contains(&index);
+    Ok(routes()?.iter().any(is_one))
+}
+
+/// `route`, a struct rtmsg and its attributes. `Some(None)` for one that leads
+/// to no other computer, and `None` when it is cut short.
+fn read_route(route: &[u8]) -> Option<Option<Route>> {
     let attrs = route.get(RTMSG_LEN..)?;
-    // dst_len, table and type.
-    if (route[1], route[4], route[7]) != (0, libc::RT_TABLE_MAIN, libc::RTN_UNICAST) {
-        return Some(false);
+    let (family, prefix, table, kind) = (route[0], route[1], route[4], route[7]);
+    let to = attribute(attrs, libc::RTA_DST).unwrap_or(&[0; 16]);
+    let to: IpAddr = match i32::from(family) {
+        libc::AF_INET => <[u8; 4]>::try_from(to.get(..4)?).ok()?.into(),
+        libc::AF_INET6 => <[u8; 16]>::try_from(to.get(..16)?).ok()?.into(),
+        // Multicast routing has families of its own.
+        _ => return Some(None),
+    };
+    if kind != libc::RTN_UNICAST {
+        return Some(None);
     }
-    let index = index.to_ne_bytes();
-    if attribute(attrs, libc::RTA_OIF).is_some_and(|oif| oif == index) {
-        return Some(true);
-    }
+    let number = |bytes: &[u8]| bytes.try_into().ok().map(u32::from_ne_bytes);
+    let mut by = Vec::new();
+    by.extend(attribute(attrs, libc::RTA_OIF).and_then(number));
     // One struct rtnexthop for each of several lines: length, flags, hops
     // and the interface at 4.
     let mut hops = attribute(attrs, libc::RTA_MULTIPATH).unwrap_or_default();
     while !hops.is_empty() {
         let len = u16::from_ne_bytes(hops.get(..2)?.try_into().ok()?) as usize;
-        if hops.get(4..8)? == index {
-            return Some(true);
-        }
+        by.extend(number(hops.get(4..8)?));
         hops = hops.get((len.max(8) + 3) & !3..).unwrap_or_default();
     }
-    Some(false)
+    Some(Some(Route {
+        to: IpNet::new(to, prefix).ok()?,
+        // Numbers above 255 have an attribute of their own, and 252 here.
+        is_main: table == libc::RT_TABLE_MAIN,
+        by,
+    }))
 }
 
 /// The interface a packet from `from`, an address of this computer, to `to`
@@ -901,7 +973,10 @@ mod tests {
         };
         let by_7 = attr(libc::RTA_OIF, &7u32.to_ne_bytes());
         let main = libc::RT_TABLE_MAIN;
-        let leaves = |route: &[u8]| default_route_leaves_by(route, 7);
+        let leaves = |route: &[u8]| {
+            let route = read_route(route)?;
+            Some(route.is_some_and(|r| r.is_main && r.to.prefix_len() == 0 && r.by.contains(&7)))
+        };
         assert_eq!(leaves(&route(0, main, 1, &by_7)), Some(true));
         assert_eq!(leaves(&route(1, main, 1, &by_7)), Some(false), "0.0.0.0/1");
         assert_eq!(leaves(&route(0, 200, 1, &by_7)), Some(false));
@@ -934,6 +1009,73 @@ mod tests {
         let cut = attr(libc::RTA_MULTIPATH, &hop(3)[..6]);
         assert_eq!(leaves(&route(0, main, 1, &cut)), None);
         assert_eq!(leaves(&[0; 5]), None);
+
+        // To a network, in the table of a VPN.
+        let to = attr(libc::RTA_DST, &[10, 8, 0, 0]);
+        let found = read_route(&route(24, 252, 1, &[to.clone(), by_7.clone()].concat()));
+        let expected = Route {
+            to: "10.8.0.0/24".parse().unwrap(),
+            is_main: false,
+            by: vec![7],
+        };
+        assert_eq!(found, Some(Some(expected)));
+        assert_eq!(read_route(&route(33, main, 1, &to)), None);
+        let mut multicast = route(24, main, 1, &by_7);
+        multicast[0] = 128;
+        assert_eq!(read_route(&multicast), Some(None));
+    }
+
+    /// SSH was limited to the local network, and a peer of the VPN got in once
+    /// the daemon was down: the kernel's rules only see the address.
+    #[test]
+    fn a_network_that_a_vpn_has_a_part_of_is_not_local_alone() {
+        let card = |address: &str| interface(2, "wlan0", &[address, "fd00:1::4/64"]);
+        let far = |address: &[&str]| Interface {
+            is_virtual: true,
+            ..interface(4, "wg0", address)
+        };
+        let lo = Interface {
+            is_virtual: true,
+            ..interface(1, "lo", &["127.0.0.1/8", "10.255.0.1/32"])
+        };
+        let to = |net: &str, is_main, by: u32| Route {
+            to: net.parse().unwrap(),
+            is_main,
+            by: vec![by],
+        };
+        let shared = |card_address: &str, vpn: &[&str], routes: &[Route]| -> Vec<String> {
+            let all = [lo.clone(), card(card_address), far(vpn)];
+            let shared = shared_in(&all, routes).into_iter();
+            shared.map(|net| net.to_string()).collect()
+        };
+        let none: [&str; 0] = [];
+        for (address, vpn, net) in [
+            ("10.7.3.4/8", "10.8.0.1/24", "10.0.0.0/8"),
+            ("172.16.9.9/12", "172.27.224.1/20", "172.16.0.0/12"),
+            ("192.168.1.10/16", "192.168.50.1/24", "192.168.0.0/16"),
+            ("192.168.1.10/24", "192.168.1.200/32", "192.168.1.0/24"),
+        ] {
+            assert_eq!(shared(address, &[vpn], &[]), [net]);
+        }
+        let home = "192.168.1.10/24";
+        assert_eq!(shared(home, &["10.8.0.1/24"], &[]), none);
+        assert_eq!(shared("10.7.3.4/24", &["10.0.0.1/8"], &[]), none, "wider");
+        // The addresses of the loopback are nobody else's.
+        assert_eq!(shared("10.7.3.4/8", &["192.168.50.1/24"], &[]), none);
+        for (route, expected) in [
+            // What the peer may send from, beside the address of the VPN.
+            (to("192.168.1.128/25", true, 4), &["192.168.1.0/24"][..]),
+            (to("192.168.1.0/24", true, 4), &["192.168.1.0/24"]),
+            (to("192.168.0.0/16", true, 4), &[]),
+            (to("192.168.0.0/16", false, 4), &["192.168.1.0/24"]),
+            (to("0.0.0.0/0", false, 4), &[]),
+            (to("192.168.1.0/24", true, 2), &[]),
+            (to("192.168.1.0/24", true, 9), &["192.168.1.0/24"]),
+            (to("fd00:1::/65", true, 4), &["fd00:1::/64"]),
+        ] {
+            let found = shared(home, &["10.8.0.1/24"], std::slice::from_ref(&route));
+            assert_eq!(found, expected, "{route:?}");
+        }
     }
 
     #[test]
@@ -951,6 +1093,8 @@ mod tests {
         assert_eq!(tunnel_of(mapped, mapped).unwrap(), None);
         // Nothing leaves this computer by it.
         assert!(!has_default_route(lo.index).unwrap());
+        let networks = networks();
+        assert!(shared_networks().iter().all(|net| networks.contains(net)));
         match tunnels() {
             Ok(tunnels) => assert!(!tunnels.contains(&"lo".to_string())),
             Err(e) => eprintln!("skipped: sock_diag unavailable here ({e})"),
@@ -995,6 +1139,16 @@ mod tests {
         }
         run_ip("addr add 192.168.78.1/24 dev cfc0 label cfc0:1");
         run_ip("route add 172.30.0.0/24 dev cfc1");
+        run_ip("route add 172.31.0.0/24 dev cfc1 table 5000");
+        let known = routes().unwrap();
+        for (net, is_main) in [("172.30.0.0/24", true), ("172.31.0.0/24", false)] {
+            let route = Route {
+                to: net.parse().unwrap(),
+                is_main,
+                by: vec![if_nametoindex("cfc1").unwrap()],
+            };
+            assert!(known.contains(&route), "{route:?}");
+        }
         let index = |name: &str| if_nametoindex(name).unwrap();
         assert!(!has_default_route(index("cfc0")).unwrap());
         run_ip("route add default via 192.168.77.2 dev cfc0 table 200");

@@ -171,7 +171,7 @@ pub(crate) struct Bench {
     engine: Engine,
     store: RuleStore,
     pub(crate) fake: Arc<Mutex<Fake>>,
-    host: Arc<Mutex<Host>>,
+    pub(crate) host: Arc<Mutex<Host>>,
     events: tokio::sync::mpsc::Receiver<EventRow>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -1246,4 +1246,6 @@ fn this_host_can_be_described() {
     let host = this_host();
     assert!(host.ephemeral.0 <= host.ephemeral.1);
     assert!(host.networks.iter().all(|net| *net == net.trunc()));
+    // None on most computers, so this says little.
+    assert_eq!(host.shared, crate::local_net::shared_networks());
 }

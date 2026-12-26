@@ -408,6 +408,26 @@ async fn the_status_is_what_the_kernel_says_now() {
     assert_eq!(found, [DropsAll, Off, Unknown]);
 }
 
+/// SSH from the local network, on a card whose network a VPN has a part of:
+/// the kernel cannot tell the two apart, and lets nobody of it in alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_that_closes_with_the_daemon_for_a_part_is_named() {
+    let (svc, world) = with(polkit_allows, computer(), true).await;
+    let mut local = ssh_rule(22);
+    local.scope.src_net = Some(SrcNet::Local);
+    let unprotected = async || {
+        has(&svc, &local);
+        status(&svc).await.ssh_ports_unprotected
+    };
+    let ula = "fd00:1::/64".parse().unwrap();
+    world.bench.host.lock().networks.push(ula);
+    assert!(unprotected().await.is_empty());
+    // The other one stays open.
+    let shared = world.bench.host.lock().networks[0];
+    world.bench.host.lock().shared = vec![shared];
+    assert_eq!(unprotected().await, [22]);
+}
+
 /// Refused incoming connections that need the user are counted apart.
 #[tokio::test(flavor = "multi_thread")]
 async fn blocked_programs_are_counted_by_direction() {

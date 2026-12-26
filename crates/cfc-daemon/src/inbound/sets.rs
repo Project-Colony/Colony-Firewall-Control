@@ -60,6 +60,10 @@ pub struct Sets {
 pub struct Host {
     /// [`crate::local_net::networks`].
     pub networks: Vec<IpNet>,
+    /// Those of them that a peer of a VPN can have an address of, see
+    /// [`crate::local_net::shared_networks`]. The kernel's sets do not know
+    /// the interface, so for them these are nobody's.
+    pub shared: Vec<IpNet>,
     /// [`crate::sock_diag::listeners`]. `None` when it could not be read:
     /// then every refusal counts.
     pub sockets: Option<Vec<LocalSocket>>,
@@ -146,6 +150,24 @@ impl Sets {
             || from.any(|(t, p, _)| (*t, *p) == (transport, port))
     }
 
+    /// The ports that a rule opens to the local network, of which a part is
+    /// left out here because it is [`Host::shared`].
+    pub fn half_open(&self, rules: &[Rule], host: &Host, now_unix_ms: i64) -> BTreeSet<Port> {
+        if host.shared.is_empty() {
+            return BTreeSet::new();
+        }
+        let counts = |r: &&Rule| {
+            r.enabled
+                && !r.is_expired(now_unix_ms)
+                && r.action == Action::Allow
+                && r.scope.direction == Some(Direction::Inbound)
+                && r.scope.src_net == Some(SrcNet::Local)
+        };
+        let ports = rules.iter().filter(counts);
+        let ports = ports.filter_map(|r| opened_by_number(r, host).map(|(port, _)| port));
+        ports.filter(|port| !self.open.contains(port)).collect()
+    }
+
     /// Whether `next` closes something that these sets open.
     pub fn closes(&self, next: &Self) -> bool {
         !(self.open.is_subset(&next.open)
@@ -178,7 +200,11 @@ fn opened_by_number(allow: &Rule, host: &Host) -> Option<(Port, Vec<Option<IpNet
         // no TCP connection. One forged UDP datagram is enough, and the sets
         // do not know the interface: such a rule needs the daemon.
         Some(SrcNet::Local) if transport == Transport::Udp => return None,
-        Some(SrcNet::Local) => host.networks.iter().map(|net| Some(net.trunc())).collect(),
+        // Not from a network whose answers can leave by a VPN.
+        Some(SrcNet::Local) => {
+            let own = host.networks.iter().filter(|n| !host.shared.contains(n));
+            own.map(|net| Some(net.trunc())).collect()
+        }
     };
     Some(((transport, scope.dst_port?), sources))
 }
@@ -392,6 +418,18 @@ mod tests {
             nets(&[(Tcp, 22, "192.168.1.0/24"), (Tcp, 22, "fd00:1::/64")])
         );
         assert!(found.open.is_empty());
+        // A VPN has some addresses of the first.
+        let with_vpn = Host {
+            shared: vec![net("192.168.1.0/24")],
+            ..host()
+        };
+        let found = Sets::of(&rules, &with_vpn, 0);
+        assert_eq!(found.open_from, nets(&[(Tcp, 22, "fd00:1::/64")]));
+        let half = |rules: &[Rule], host: &Host| found.half_open(rules, host, 0);
+        assert_eq!(half(&rules, &with_vpn), ports(&[(Tcp, 22)]));
+        assert!(half(&rules, &host()).is_empty());
+        let by_number = [allow_port(Tcp, 22, Some("192.168.1.0/24"))];
+        assert!(half(&by_number, &with_vpn).is_empty());
         let before_the_network = Host {
             networks: Vec::new(),
             ..host()
@@ -635,12 +673,14 @@ mod tests {
             net("fd00:1::/64"),
         ];
         (
-            subsequence(networks, 0..=3),
+            subsequence(networks.clone(), 0..=3),
+            weighted(0.3, subsequence(networks, 1..=2)),
             weighted(0.9, sockets),
             select(&[0, 1024, 8081][..]),
         )
-            .prop_map(|(networks, sockets, unprivileged_from)| Host {
+            .prop_map(|(networks, shared, sockets, unprivileged_from)| Host {
                 networks,
+                shared: shared.unwrap_or_default(),
                 sockets: sockets
                     .map(|s| s.into_iter().map(|(t, p, uid)| socket(t, p, uid)).collect()),
                 unprivileged_from,
@@ -658,6 +698,8 @@ mod tests {
         /// What the kernel lets in by itself is what the daemon would let in,
         /// whoever is behind the port: a program of a user who has a socket
         /// there now, root's, or anybody's on a port that anybody can take.
+        /// Also when the caller comes through a VPN with an address of a
+        /// network that is shared with it.
         #[test]
         fn the_kernel_opens_nothing_the_daemon_would_refuse(
             rules in prop::collection::vec(any_rule(), 1..8),
@@ -695,7 +737,10 @@ mod tests {
                         if !open || holds(&sets.shut) {
                             continue;
                         }
-                        for local_port in [5000, 5001] {
+                        let contains = |nets: &[IpNet]| nets.iter().any(|n| n.contains(&source));
+                        let by_card = contains(&host.networks);
+                        let ways = [by_card, by_card && !contains(&host.shared)];
+                        for (local_port, src_local) in [(5000, ways[0]), (5001, ways[0]), (5000, ways[1])] {
                             let mut packet = Connection::new(
                                 transport.protocol(),
                                 Direction::Inbound,
@@ -704,7 +749,7 @@ mod tests {
                                 "198.51.100.7".parse().unwrap(),
                                 port,
                             );
-                            packet.src_local = host.networks.iter().any(|n| n.contains(&source));
+                            packet.src_local = src_local;
                             for uid in &behind {
                                 for exe in PROGRAMS {
                                     let program = Process {
