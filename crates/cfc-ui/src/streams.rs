@@ -55,8 +55,9 @@ fn prompts_stream(path: PathBuf) -> impl Stream<Item = Message> + Send {
     let options = proto::SubscribeRequest {
         updates: true,
         unattended: false,
-        // The cards have no answer for an incoming connection.
-        inbound: false,
+        // The cards have the answers for an incoming connection too. A daemon
+        // before 0.12 does not know the field, and asks about none.
+        inbound: true,
     };
     stream::once(async move {
         cfc_client::stream_resilient_with::<proto::PromptEvent>(path, options).map(map_prompts)
@@ -103,8 +104,10 @@ mod tests {
 
     /// Without `updates` the daemon never says that a prompt is over, and an
     /// answer given by the tray would leave its card up until the deadline.
+    /// Without `inbound` nobody is asked about an incoming connection, and with
+    /// `unattended` the daemon refuses the subscription.
     #[test]
-    fn the_prompt_feed_asks_for_updates_and_has_a_person_behind_it() {
+    fn the_prompt_feed_asks_for_updates_and_incoming_ones_for_a_person() {
         use tokio::io::AsyncReadExt;
         let dir = std::env::temp_dir().join(format!("cfc-ui-feed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -116,9 +119,11 @@ mod tests {
             let requested = async {
                 let (mut daemon, _) = listener.accept().await.unwrap();
                 let mut sent = Vec::new();
-                // The gRPC frame of `SubscribeRequest { updates: true }`: not
-                // compressed, two bytes long, field 2 set to 1.
-                while !sent.windows(7).any(|w| w == [0, 0, 0, 0, 2, 0x10, 1]) {
+                // The gRPC frame of `SubscribeRequest { updates: true, inbound:
+                // true }`: not compressed, four bytes long, fields 2 and 4
+                // set to 1.
+                let asked = [0, 0, 0, 0, 4, 0x10, 1, 0x20, 1];
+                while !sent.windows(asked.len()).any(|w| w == asked) {
                     assert_ne!(daemon.read_buf(&mut sent).await.unwrap(), 0, "{sent:?}");
                 }
             };

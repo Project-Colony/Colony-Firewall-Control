@@ -211,6 +211,8 @@ pub struct VerdictDone {
     /// The verdict asked for a standing rule, so the rule list may have
     /// changed. A one-off answer never stores one.
     pub wanted_rule: bool,
+    /// It was an Allow.
+    pub allowed: bool,
     pub note: Option<String>,
 }
 
@@ -310,6 +312,8 @@ pub enum Message {
         action: proto::Action,
         scope: Option<proto::RuleScope>,
         duration: proto::Duration,
+        /// See [`views::prompts::Verdict::inbound_from`].
+        inbound_from: proto::InboundFrom,
         keep_quiet: bool,
     },
     VerdictSubmitted(Result<VerdictDone, VerdictFailure>),
@@ -569,7 +573,7 @@ impl App {
 
         let now = self.now_ms;
         let connected = self.connected();
-        let mut expired: Vec<String> = Vec::new();
+        let mut expired: Vec<proto::PromptEvent> = Vec::new();
         self.retire_cards(|p| {
             // A daemon that groups prompts says when one is over. Its timer
             // stops while the machine sleeps and this clock does not: after a
@@ -580,7 +584,7 @@ impl App {
             // reply says how it ended. A prompt that is over was logged then.
             if p.answerable() && !daemon_tells && format::is_expired(p.event.deadline_unix_ms, now)
             {
-                expired.push(prompt_label(&p.event));
+                expired.push(p.event.clone());
                 false
             } else {
                 true
@@ -588,24 +592,21 @@ impl App {
         });
         self.retire_resolved();
         self.detach_orphaned_editor();
-        for label in expired {
-            self.log_expired(&label);
+        for event in expired {
+            self.log_expired(&event);
         }
         self.sync_key_target();
     }
 
     /// Says that nobody answered a prompt in time and what the daemon did.
-    fn log_expired(&mut self, prompt: &str) {
-        let timeout_action = self
-            .status
-            .as_ref()
-            .map_or(proto::Action::Unspecified as i32, |s| s.timeout_action);
+    fn log_expired(&mut self, event: &proto::PromptEvent) {
+        let by_itself = views::prompts::on_timeout(event, self.status.as_ref());
         self.log.warn(
             t_fmt(
                 "log_prompt_expired",
                 &[
-                    ("prompt", prompt),
-                    ("verdict", format::fallback_past(timeout_action)),
+                    ("prompt", &prompt_label(event)),
+                    ("verdict", format::fallback_past(by_itself)),
                 ],
             ),
             self.now_ms,
@@ -628,11 +629,11 @@ impl App {
         card.resolved = true;
         // The reply to an answer on its way says how that one ended.
         if !card.submitting {
-            let label = prompt_label(&card.event);
-            if format::is_expired(card.event.deadline_unix_ms, self.now_ms) {
-                self.log_expired(&label);
+            let event = card.event.clone();
+            if format::is_expired(event.deadline_unix_ms, self.now_ms) {
+                self.log_expired(&event);
             } else {
-                let line = t_fmt("log_prompt_over", &[("prompt", &label)]);
+                let line = t_fmt("log_prompt_over", &[("prompt", &prompt_label(&event))]);
                 self.log.info(line, self.now_ms);
             }
         }
@@ -1110,7 +1111,8 @@ impl App {
     }
 }
 
-/// Short "curl -> example.com:443" used in text about a prompt.
+/// Short "curl -> example.com:443" used in text about a prompt, or
+/// "192.168.1.20 -> syncthing:22000" when the connection comes in.
 ///
 /// Nothing else there names the program, so a name with a space in it stays, in
 /// quotes that it cannot close.
@@ -1127,6 +1129,13 @@ pub fn prompt_label(ev: &proto::PromptEvent) -> String {
         }
         None => t("prompt_this_program").to_string(),
     };
+    if let Some(c) = ev
+        .connection
+        .as_ref()
+        .filter(|_| views::prompts::is_inbound(ev))
+    {
+        return format!("{} -> {proc}:{}", c.src_ip, c.dst_port);
+    }
     let dest = ev
         .connection
         .as_ref()
@@ -1235,6 +1244,16 @@ async fn fetch_blocked(path: PathBuf) -> Result<Vec<proto::BlockedProgram>, Stri
         .map_err(|e| e.to_string())
 }
 
+/// The daemon's reason, without the gRPC status around it.
+fn reason(error: ClientError) -> String {
+    match error {
+        ClientError::Rpc(status) if !status.message().is_empty() => {
+            cfc_client::convert::display_safe(status.message())
+        }
+        error => error.to_string(),
+    }
+}
+
 /// Stores a lasting rule for one blocked program. `saved` is the line that
 /// says so; the daemon may add a note about the rule.
 async fn decide_blocked(
@@ -1257,13 +1276,7 @@ async fn decide_blocked(
             ..Default::default()
         })
         .await
-        .map_err(|e| match e {
-            // The daemon's reason, without the gRPC status around it.
-            ClientError::Rpc(status) if !status.message().is_empty() => {
-                cfc_client::convert::display_safe(status.message())
-            }
-            e => e.to_string(),
-        })?;
+        .map_err(reason)?;
     let mut lines = vec![saved];
     lines.extend(Some(done.note).filter(|note| !note.is_empty()));
     Ok(lines)
@@ -1275,15 +1288,17 @@ async fn submit_verdict(
     require_confirmed_rule: bool,
 ) -> Result<VerdictDone, VerdictFailure> {
     let prompt_id = request.prompt_id.clone();
-    let wanted_rule = request.persist_scope.is_some();
+    let wanted_rule = request.persist_scope.is_some()
+        || request.inbound_from != proto::InboundFrom::Unspecified as i32;
+    let allowed = request.action == proto::Action::Allow as i32;
     let fail = |applied: bool, message: String| VerdictFailure {
         prompt_id: prompt_id.clone(),
         applied,
         message,
     };
     // The daemon stores the rule before it replies. That may take it 10 s,
-    // or an administrator password for a customized rule that allows every
-    // program.
+    // or an administrator password: for a customized rule that allows every
+    // program, or a port that another machine may reach.
     let connected = if wanted_rule {
         Client::connect_interactive(&path).await
     } else {
@@ -1293,7 +1308,7 @@ async fn submit_verdict(
     let outcome = client
         .answer_prompt(request)
         .await
-        .map_err(|e| fail(false, e.to_string()))?;
+        .map_err(|e| fail(false, reason(e)))?;
     // A verdict that applied but saved no rule is not a success to report
     // quietly: the user asked for a lasting answer, did not get one, and will
     // be prompted again by the next connection from the same program.
@@ -1312,6 +1327,7 @@ async fn submit_verdict(
         prompt_id,
         accepted: outcome.accepted,
         wanted_rule,
+        allowed,
         note: outcome.persist_note,
     })
 }

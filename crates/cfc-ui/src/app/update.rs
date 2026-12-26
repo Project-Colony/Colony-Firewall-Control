@@ -312,6 +312,7 @@ impl App {
                 action,
                 scope,
                 duration,
+                inbound_from,
                 keep_quiet,
             } => {
                 // One verdict per card at a time. The card stays, disabled,
@@ -324,7 +325,13 @@ impl App {
                     return Task::none();
                 };
                 card.submitting = true;
+                let asks_for_admin = inbound_from != proto::InboundFrom::Unspecified
+                    && action == proto::Action::Allow
+                    && views::prompts::is_by_port(PromptAction::AllowLocal, &card.event);
                 self.sync_key_target();
+                if asks_for_admin {
+                    self.log.info(t("log_waiting_for_admin"), self.now_ms);
+                }
                 let socket = self.socket_path.clone();
                 let request = proto::VerdictRequest {
                     prompt_id,
@@ -333,7 +340,7 @@ impl App {
                     persist_scope: scope,
                     duration_seconds: 0,
                     keep_quiet,
-                    ..Default::default()
+                    inbound_from: inbound_from as i32,
                 };
                 Task::perform(
                     submit_verdict(socket, request, false),
@@ -342,6 +349,11 @@ impl App {
             }
             Message::VerdictSubmitted(Ok(done)) if done.accepted => {
                 self.read_only = None;
+                let incoming = |card: &PromptCard| {
+                    card.event.prompt_id == done.prompt_id
+                        && views::prompts::is_inbound(&card.event)
+                };
+                let let_in = done.allowed && self.prompts.iter().any(incoming);
                 self.settle_card(&done.prompt_id, true);
                 // The daemon telling the user something true about the rule
                 // it stored - today, that a user-writable binary was
@@ -350,6 +362,9 @@ impl App {
                 // leave "always" quietly meaning less than it reads.
                 if let Some(note) = done.note {
                     self.log.info(note, self.now_ms);
+                }
+                if let_in {
+                    self.name_other_firewalls();
                 }
                 if !done.wanted_rule {
                     return Task::none();
@@ -830,6 +845,18 @@ impl App {
         }
     }
 
+    /// After an Allow about an incoming connection: another firewall may still
+    /// refuse what the user was just told is allowed.
+    fn name_other_firewalls(&mut self) {
+        let inbound = self.status.as_ref().and_then(|s| s.inbound.as_ref());
+        let names = inbound.map_or_else(Vec::new, |i| i.other_input_filters.clone());
+        for name in names {
+            let name = cfc_client::convert::display_safe(&name);
+            let line = t_fmt("incoming_other_firewall", &[("name", &name)]);
+            self.log.warn(line, self.now_ms);
+        }
+    }
+
     fn fetch_blocked_task(&self) -> Task<Message> {
         Task::perform(
             fetch_blocked(self.socket_path.clone()),
@@ -1002,20 +1029,30 @@ impl App {
             return None;
         }
         let card = self.key_target_card()?;
+        let inbound = views::prompts::is_inbound(&card.event);
+        if inbound && choice.allows() {
+            // The other machine picks the moment its card appears. A letter of
+            // a sentence must not let it in, whatever has the focus.
+            self.log.info(t("log_in_keys_cannot_allow"), self.now_ms);
+            return None;
+        }
         let ev = &card.event;
         let focused_on_arrival = card.focus_count == self.focus_count;
-        let fallback = match choice {
-            PromptAction::AllowProgram
-            | PromptAction::AllowOnce
-            | PromptAction::AllowConnection => PromptAction::AllowOnce,
-            PromptAction::BlockProgram
-            | PromptAction::BlockOnce
-            | PromptAction::BlockForNow { .. } => PromptAction::BlockOnce,
+        let choice = match choice {
+            PromptAction::BlockOnce if inbound => PromptAction::BlockForNow {
+                quiet_secs: self.status.as_ref().map_or(0, |s| s.quiet_seconds),
+            },
+            choice => choice,
+        };
+        let fallback = if choice.allows() {
+            PromptAction::AllowOnce
+        } else {
+            PromptAction::BlockOnce
         };
         let verdict = views::prompts::verdict_for(choice, ev)
             .or_else(|| views::prompts::verdict_for(fallback, ev))?;
         let prompt_id = ev.prompt_id.clone();
-        if verdict.scope.is_some() {
+        if verdict.stores_rule() {
             if !focused_on_arrival {
                 let line = t_fmt(
                     "log_always_needs_button",
@@ -1053,6 +1090,7 @@ impl App {
             action: verdict.action,
             scope: verdict.scope,
             duration: verdict.duration,
+            inbound_from: verdict.inbound_from,
             keep_quiet: verdict.keep_quiet,
         })
     }
@@ -1060,7 +1098,8 @@ impl App {
 
 /// The answer a verdict key gives: for the shown connection alone, for the
 /// program with Shift. Never "block for now", which refuses more than what is
-/// on screen without a second press to confirm it.
+/// on screen without a second press to confirm it. An incoming connection has
+/// answers of its own (see `App::key_answer`): D is "not now" there.
 pub(super) fn verdict_key(letter: &str, shift: bool) -> Option<PromptAction> {
     match (letter, shift) {
         ("a", false) => Some(PromptAction::AllowOnce),

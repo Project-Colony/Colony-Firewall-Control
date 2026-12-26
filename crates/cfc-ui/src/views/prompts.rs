@@ -104,6 +104,13 @@ pub fn groups(status: Option<&proto::StatusResponse>) -> bool {
     status.is_some_and(|s| s.groups_prompts)
 }
 
+/// Whether another machine connects to a program here. The address on the card
+/// is the peer's then, and the port is one of this computer.
+pub fn is_inbound(ev: &proto::PromptEvent) -> bool {
+    let connection = ev.connection.as_ref();
+    connection.is_some_and(|c| c.direction() == proto::Direction::Inbound)
+}
+
 /// One row of the detail table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailRow {
@@ -148,9 +155,26 @@ fn remote_row(host: &str, verified: bool, ip: &str, port: u32) -> DetailRow {
     }
 }
 
-/// The "Remote" row of the connection a prompt shows.
+/// Where a peer is, as the daemon judged it: by the same test as a rule for the
+/// local network. The address is the one in the packet, which can be forged.
+pub fn peer_note(is_local: bool, is_guest: bool) -> &'static str {
+    t(match (is_guest, is_local) {
+        (true, _) => "prompt_note_peer_guest",
+        (false, true) => "prompt_note_peer_local",
+        (false, false) => "prompt_note_peer_outside",
+    })
+}
+
+/// The row that says who is at the other end of the connection a prompt shows:
+/// "Remote", or "From" when it comes in.
 pub fn shown_remote(ev: &proto::PromptEvent) -> Option<DetailRow> {
     let c = ev.connection.as_ref()?;
+    if is_inbound(ev) {
+        return (!c.src_ip.is_empty()).then(|| DetailRow {
+            note: peer_note(c.peer_is_local, c.peer_is_guest),
+            ..plain(t("prompt_row_peer"), c.src_ip.clone())
+        });
+    }
     let row = remote_row(&c.dst_host, c.dst_host_verified, &c.dst_ip, c.dst_port);
     (!row.value.is_empty()).then_some(row)
 }
@@ -164,7 +188,7 @@ pub fn shown_remote(ev: &proto::PromptEvent) -> Option<DetailRow> {
 /// finding, because it says the rule you are about to write cannot be
 /// pinned to this binary. So is `Program`: who asks is the question.
 pub fn detail_rows(ev: &proto::PromptEvent) -> Vec<DetailRow> {
-    let mut rows = Vec::with_capacity(11);
+    let mut rows = Vec::with_capacity(12);
 
     let known = ev.process.as_ref().filter(|p| !p.exe.is_empty());
     let name = known.map_or_else(|| t("unknown").to_string(), convert::process_display);
@@ -214,6 +238,8 @@ pub fn detail_rows(ev: &proto::PromptEvent) -> Vec<DetailRow> {
                 label: t("prompt_row_binding"),
                 value: t(if p.sha256.is_empty() {
                     "prompt_binding_no_hash"
+                } else if is_inbound(ev) {
+                    "prompt_binding_pinned_in"
                 } else {
                     "prompt_binding_pinned"
                 })
@@ -244,15 +270,26 @@ pub fn detail_rows(ev: &proto::PromptEvent) -> Vec<DetailRow> {
         // from a package" and "MODIFIED since install" are exactly the
         // answers worth seeing before you allow anything.
         rows.push(plain(t("prompt_row_package"), format::provenance_label(p)));
+
+        // In a row of its own and never as the title: a user can give a
+        // service any name.
+        if !p.service.is_empty() {
+            let service = convert::display_safe(&p.service);
+            rows.push(plain(t("prompt_row_service"), service));
+        }
     }
 
     if let Some(c) = ev.connection.as_ref() {
+        let inbound = is_inbound(ev);
         let src = format::socket_display(&c.src_ip, c.src_port);
-        if !src.is_empty() {
+        if !src.is_empty() && !inbound {
             rows.push(plain(t("prompt_row_source"), src));
         }
 
         rows.extend(shown_remote(ev));
+        if inbound {
+            rows.push(plain(t("prompt_row_local_port"), c.dst_port.to_string()));
+        }
 
         if !matches!(
             proto::Protocol::try_from(c.protocol).unwrap_or(proto::Protocol::Unspecified),
@@ -318,9 +355,10 @@ fn process_line(p: &proto::ProcessInfo) -> String {
 /// WFC's title line: what happened, and when, on the user's own clock.
 pub fn heading(ev: &proto::PromptEvent) -> String {
     let conn = ev.connection.as_ref();
-    let what = t(match conn.map(|c| c.direction) {
-        Some(d) if d == proto::Direction::Inbound as i32 => "prompt_incoming",
-        _ => "prompt_outgoing",
+    let what = t(if is_inbound(ev) {
+        "prompt_incoming"
+    } else {
+        "prompt_outgoing"
     });
     match conn.map(|c| c.timestamp_unix_ms).filter(|t| *t > 0) {
         Some(ts) => format!("{what} - {}", format::format_local_clock_ms(ts)),
@@ -376,18 +414,47 @@ pub fn joined_lines(ev: &proto::PromptEvent) -> Vec<JoinedLine> {
                 .map(|line| JoinedLine::Value(cmdline_row(line))),
         );
     }
+    let inbound = is_inbound(ev);
     if !ev.other_targets.is_empty() {
-        lines.push(JoinedLine::Heading(t("prompt_other_targets")));
+        lines.push(JoinedLine::Heading(t(if inbound {
+            "prompt_other_peers"
+        } else {
+            "prompt_other_targets"
+        })));
         lines.extend(ev.other_targets.iter().map(|target| {
+            if inbound {
+                return JoinedLine::Value(DetailRow {
+                    note: peer_note(target.peer_is_local, target.peer_is_guest),
+                    ..plain(
+                        t("prompt_row_peer"),
+                        peer_to_port("prompt_peer_to_port", target),
+                    )
+                });
+            }
             let mut row = remote_row(&target.host, target.host_verified, &target.ip, target.port);
             row.value = format!("{} {}", row.value, convert::protocol_label(target.protocol));
             JoinedLine::Value(row)
         }));
     } else if ev.waiting_connections > 1 {
         // The daemon lists only the destinations that differ.
-        lines.push(JoinedLine::Heading(t("prompt_same_target")));
+        lines.push(JoinedLine::Heading(t(if inbound {
+            "prompt_same_peer"
+        } else {
+            "prompt_same_target"
+        })));
     }
     lines
+}
+
+/// The sentence `key` about a peer and the port it asked for here, with its
+/// protocol: "192.168.1.20 to port 22000 tcp".
+pub fn peer_to_port(key: &str, target: &proto::PromptTarget) -> String {
+    let port = format!(
+        "{} {}",
+        target.port,
+        convert::protocol_label(target.protocol)
+    );
+    t_fmt(key, &[("peer", &target.ip), ("port", &port)])
 }
 
 /// `"example.com (93.184.216.34):443 tcp (unverified name)"`.
@@ -445,6 +512,25 @@ pub enum PromptAction {
     /// Refuse everything the prompt holds, then the program without asking
     /// for `quiet_secs`; 0 when the daemon has quiet periods switched off.
     BlockForNow { quiet_secs: u32 },
+    /// Let the local network reach this program from now on. Only about an
+    /// incoming connection, like the next one.
+    AllowLocal,
+    /// Let any address reach it, the internet included.
+    AllowAnywhere,
+}
+
+impl PromptAction {
+    /// Whether it says yes to the program, once or for good.
+    pub fn allows(self) -> bool {
+        match self {
+            Self::AllowProgram
+            | Self::AllowOnce
+            | Self::AllowConnection
+            | Self::AllowLocal
+            | Self::AllowAnywhere => true,
+            Self::BlockProgram | Self::BlockOnce | Self::BlockForNow { .. } => false,
+        }
+    }
 }
 
 /// The buttons of a card, in render order.
@@ -452,10 +538,23 @@ pub enum PromptAction {
 /// A program that cannot have a standing Allow gets "this connection only" in
 /// its place, and no Block button when no rule can name it either. Otherwise
 /// "this connection only" is a duration in Customize.
+///
+/// About an incoming connection all four are always there: what no rule can
+/// name is answered about its port.
 pub fn choices(
     ev: &proto::PromptEvent,
     status: Option<&proto::StatusResponse>,
 ) -> Vec<PromptAction> {
+    if is_inbound(ev) {
+        return vec![
+            PromptAction::AllowLocal,
+            PromptAction::AllowAnywhere,
+            PromptAction::BlockProgram,
+            PromptAction::BlockForNow {
+                quiet_secs: status.map_or(0, |s| s.quiet_seconds),
+            },
+        ];
+    }
     let Some(status) = status.filter(|s| s.groups_prompts) else {
         return vec![
             PromptAction::AllowProgram,
@@ -484,8 +583,19 @@ pub struct Verdict {
     pub action: proto::Action,
     pub duration: proto::Duration,
     pub scope: Option<proto::RuleScope>,
+    /// Who a rule about an incoming connection lets in. The daemon writes the
+    /// scope then: one built here without a direction would let the program
+    /// out and nobody in.
+    pub inbound_from: proto::InboundFrom,
     /// "Block for now": see `VerdictRequest.keep_quiet`.
     pub keep_quiet: bool,
+}
+
+impl Verdict {
+    /// Whether it asks for a standing rule.
+    pub fn stores_rule(&self) -> bool {
+        self.scope.is_some() || self.inbound_from != proto::InboundFrom::Unspecified
+    }
 }
 
 /// The verdict a choice submits, or `None` when the daemon gave us nothing
@@ -506,7 +616,11 @@ pub struct Verdict {
 /// * only "block for now" starts a quiet period, never the D key's one-off
 ///   block.
 pub fn verdict_for(choice: PromptAction, ev: &proto::PromptEvent) -> Option<Verdict> {
+    if is_inbound(ev) {
+        return inbound_verdict(choice);
+    }
     let (action, program_scoped) = match choice {
+        PromptAction::AllowLocal | PromptAction::AllowAnywhere => return None,
         PromptAction::AllowProgram if ev.cannot_allow_program => return None,
         PromptAction::BlockProgram if ev.cannot_block_program => return None,
         PromptAction::AllowProgram => (proto::Action::Allow, true),
@@ -520,6 +634,7 @@ pub fn verdict_for(choice: PromptAction, ev: &proto::PromptEvent) -> Option<Verd
             action,
             duration: proto::Duration::Once,
             scope: None,
+            inbound_from: proto::InboundFrom::Unspecified,
             keep_quiet: matches!(choice, PromptAction::BlockForNow { .. }),
         });
     }
@@ -528,8 +643,51 @@ pub fn verdict_for(choice: PromptAction, ev: &proto::PromptEvent) -> Option<Verd
         action,
         duration: proto::Duration::Always,
         scope: Some(exe_scope(ev)?),
+        inbound_from: proto::InboundFrom::Unspecified,
         keep_quiet: false,
     })
+}
+
+/// [`verdict_for`] about an incoming connection. `None` for every answer that
+/// does not say who may connect, so none of those can let a machine in.
+fn inbound_verdict(choice: PromptAction) -> Option<Verdict> {
+    use proto::{Action, Duration, InboundFrom};
+    let (action, duration, inbound_from) = match choice {
+        PromptAction::AllowLocal => (Action::Allow, Duration::Always, InboundFrom::LocalNetwork),
+        PromptAction::AllowAnywhere => (Action::Allow, Duration::Always, InboundFrom::Anywhere),
+        PromptAction::BlockProgram => (Action::Deny, Duration::Always, InboundFrom::Anywhere),
+        PromptAction::BlockForNow { .. } => {
+            (Action::Deny, Duration::Once, InboundFrom::Unspecified)
+        }
+        PromptAction::AllowProgram
+        | PromptAction::AllowOnce
+        | PromptAction::AllowConnection
+        | PromptAction::BlockOnce => return None,
+    };
+    Some(Verdict {
+        action,
+        duration,
+        scope: None,
+        inbound_from,
+        keep_quiet: inbound_from == InboundFrom::Unspecified,
+    })
+}
+
+/// Whether the lasting `choice` about an incoming connection is about the port
+/// on the card, whatever program listens there: no rule can name the program.
+pub fn is_by_port(choice: PromptAction, ev: &proto::PromptEvent) -> bool {
+    let refused = if choice.allows() {
+        ev.cannot_allow_program
+    } else {
+        ev.cannot_block_program
+    };
+    is_inbound(ev) && (refused || exe_scope(ev).is_none())
+}
+
+/// The port on the card.
+fn shown_port(ev: &proto::PromptEvent) -> String {
+    let connection = ev.connection.as_ref();
+    connection.map_or(0, |c| c.dst_port).to_string()
 }
 
 /// Scope matching just the executable, or `None` when it is unknown.
@@ -545,8 +703,20 @@ pub fn exe_scope(ev: &proto::PromptEvent) -> Option<proto::RuleScope> {
 }
 
 /// Why the card has no working button for a lasting answer, said once rather
-/// than leaving the user looking for it. Customize says it too.
-pub fn missing_answer(ev: &proto::PromptEvent, grouped: bool) -> Option<&'static str> {
+/// than leaving the user looking for it. Customize says it too. For an
+/// incoming connection, why the answers open or close a port instead.
+pub fn missing_answer(ev: &proto::PromptEvent, grouped: bool) -> Option<String> {
+    if is_inbound(ev) {
+        let key = match (
+            is_by_port(PromptAction::AllowLocal, ev),
+            is_by_port(PromptAction::BlockProgram, ev),
+        ) {
+            (false, false) => return None,
+            (_, false) => "prompt_in_allow_by_port",
+            (_, true) => "prompt_in_by_port",
+        };
+        return Some(t_fmt(key, &[("port", &shown_port(ev))]));
+    }
     let key = match (
         verdict_for(PromptAction::AllowProgram, ev).is_some(),
         verdict_for(PromptAction::BlockProgram, ev).is_some(),
@@ -556,12 +726,42 @@ pub fn missing_answer(ev: &proto::PromptEvent, grouped: bool) -> Option<&'static
         (_, true) => "prompt_cannot_allow",
         (_, false) => "prompt_cannot_block",
     };
-    Some(t(key))
+    Some(t(key).to_string())
+}
+
+/// What the lasting answers about an incoming connection cover, for a program
+/// that a rule can name.
+pub fn what_a_rule_covers(ev: &proto::PromptEvent) -> Option<&'static str> {
+    (is_inbound(ev) && missing_answer(ev, true).is_none()).then(|| t("card_note_in"))
+}
+
+/// Said on a card whose peer the first Allow button does not let in.
+pub fn only_anywhere(ev: &proto::PromptEvent) -> Option<&'static str> {
+    let connection = ev.connection.as_ref().filter(|_| is_inbound(ev))?;
+    (!connection.peer_is_local).then(|| t("card_note_in_outside"))
+}
+
+/// What the daemon does by itself when nobody answers. No setting lets an
+/// incoming connection in.
+pub fn on_timeout(ev: &proto::PromptEvent, status: Option<&proto::StatusResponse>) -> i32 {
+    if !is_inbound(ev) {
+        return status.map_or(proto::Action::Unspecified as i32, |s| s.timeout_action);
+    }
+    let inbound = status.and_then(|s| s.inbound.as_ref());
+    let rejects = inbound.is_some_and(|i| i.unmatched_action() == proto::Action::Reject);
+    if rejects {
+        proto::Action::Reject as i32
+    } else {
+        proto::Action::Deny as i32
+    }
 }
 
 /// First line of an action row - the decision.
-pub fn action_title(choice: PromptAction) -> &'static str {
+pub fn action_title(choice: PromptAction, ev: &proto::PromptEvent) -> &'static str {
     t(match choice {
+        PromptAction::AllowLocal => "prompt_action_allow_local",
+        PromptAction::AllowAnywhere => "prompt_action_allow_anywhere",
+        PromptAction::BlockProgram if is_by_port(choice, ev) => "prompt_action_block_port",
         PromptAction::AllowProgram => "prompt_action_allow_program",
         PromptAction::BlockProgram => "prompt_action_block_program",
         PromptAction::BlockOnce | PromptAction::BlockForNow { .. } => "prompt_action_block_once",
@@ -573,7 +773,18 @@ pub fn action_title(choice: PromptAction) -> &'static str {
 /// Second line - the consequence, in the same words the rule will have.
 pub fn action_consequence(choice: PromptAction, ev: &proto::PromptEvent) -> String {
     let mut time = String::new();
+    let by_port = is_by_port(choice, ev);
     let key = match choice {
+        PromptAction::AllowLocal if by_port => "prompt_consequence_allow_local_port",
+        PromptAction::AllowLocal => "prompt_consequence_allow_local",
+        PromptAction::AllowAnywhere if by_port => "prompt_consequence_allow_anywhere_port",
+        PromptAction::AllowAnywhere => "prompt_consequence_allow_anywhere",
+        PromptAction::BlockProgram if by_port => "prompt_consequence_block_port",
+        PromptAction::BlockProgram if is_inbound(ev) => "prompt_consequence_block_in",
+        PromptAction::BlockForNow { quiet_secs } if is_inbound(ev) => {
+            time = not_now_at_least(quiet_secs);
+            "prompt_consequence_not_now_in"
+        }
         PromptAction::AllowProgram => "prompt_consequence_allow_program",
         PromptAction::BlockProgram => "prompt_consequence_block_program",
         PromptAction::BlockOnce => "prompt_consequence_block_once",
@@ -591,7 +802,21 @@ pub fn action_consequence(choice: PromptAction, ev: &proto::PromptEvent) -> Stri
             }
         }
     };
-    t_fmt(key, &[("program", &program_label(ev)), ("time", &time)])
+    t_fmt(
+        key,
+        &[
+            ("program", &program_label(ev)),
+            ("time", &time),
+            ("port", &shown_port(ev)),
+        ],
+    )
+}
+
+/// How long "Not now" about an incoming connection lasts at least: the daemon
+/// keeps the program quiet for a minute even with quiet periods switched off,
+/// and until it restarts in any case.
+pub fn not_now_at_least(quiet_secs: u32) -> String {
+    format::span(quiet_secs.max(60))
 }
 
 // --- Rendering ----------------------------------------------------------
@@ -614,7 +839,9 @@ fn prompt_card<'a>(
     let armed = card.armed(now_ms);
 
     let marker: Element<'a, Message> = if key_target {
-        ui_text(t(if grouped {
+        ui_text(t(if is_inbound(ev) {
+            "prompt_key_target_in"
+        } else if grouped {
             "prompt_key_target_once"
         } else {
             "prompt_key_target"
@@ -625,12 +852,18 @@ fn prompt_card<'a>(
     } else {
         Space::new().into()
     };
-    let header = row![
-        ui_text(heading(ev)).size(sz(16)),
-        Space::new().width(Length::Fill),
-        marker
-    ]
-    .align_y(iced::Alignment::Center);
+    let title = ui_text(heading(ev)).size(sz(16));
+    let header: Element<'a, Message> = if is_inbound(ev) {
+        // A longer text, which has no room beside the title in large letters.
+        column![title]
+            .extend(key_target.then_some(marker))
+            .spacing(2)
+            .into()
+    } else {
+        row![title, Space::new().width(Length::Fill), marker]
+            .align_y(iced::Alignment::Center)
+            .into()
+    };
     let countdown = countdown_row(card, status, now_ms);
 
     // Asked for every card: another program can show the same path, from a
@@ -660,7 +893,12 @@ fn prompt_card<'a>(
     let customize_link: Option<Element<'a, Message>> = if grouped {
         actions.push(choice_button(
             t("prompt_customize_title"),
-            t("prompt_customize_consequence").to_string(),
+            t(if is_inbound(ev) {
+                "prompt_customize_consequence_in"
+            } else {
+                "prompt_customize_consequence"
+            })
+            .to_string(),
             theme::action_secondary,
             false,
             customize,
@@ -678,6 +916,10 @@ fn prompt_card<'a>(
         .map(|why| ui_text(why).size(sz(10)).color(Palette::ERROR()).into());
     let undecided = undecided_warning(ev, rules)
         .map(|warning| ui_text(warning).size(sz(11)).color(Palette::ERROR()).into());
+    let about_the_rule = [what_a_rule_covers(ev), only_anywhere(ev)]
+        .into_iter()
+        .flatten()
+        .map(|line| ui_text(line).size(sz(11)).into());
 
     // Only what is there: an empty element still takes its spacing.
     container(
@@ -686,6 +928,7 @@ fn prompt_card<'a>(
             .push(table)
             .extend(others)
             .extend(missing)
+            .extend(about_the_rule)
             .extend(customize_link)
             .push(column(actions).spacing(6))
             .spacing(9),
@@ -804,6 +1047,7 @@ pub fn submit(choice: PromptAction, ev: &proto::PromptEvent) -> Option<Message> 
         action: v.action,
         scope: v.scope,
         duration: v.duration,
+        inbound_from: v.inbound_from,
         keep_quiet: v.keep_quiet,
     })
 }
@@ -816,9 +1060,11 @@ fn action_row<'a>(
 ) -> Element<'a, Message> {
     let press = submit(choice, ev).filter(|_| armed);
     let (style, prominent): (ButtonStyle, bool) = match choice {
-        PromptAction::AllowProgram | PromptAction::AllowConnection => {
+        PromptAction::AllowProgram | PromptAction::AllowConnection | PromptAction::AllowLocal => {
             (iced::widget::button::success, true)
         }
+        // Amber: it opens more than the one above it.
+        PromptAction::AllowAnywhere => (iced::widget::button::warning, true),
         PromptAction::BlockProgram => (iced::widget::button::danger, true),
         PromptAction::BlockOnce | PromptAction::BlockForNow { .. } => {
             (iced::widget::button::secondary, true)
@@ -826,7 +1072,7 @@ fn action_row<'a>(
         PromptAction::AllowOnce => (theme::action_secondary, false),
     };
     choice_button(
-        action_title(choice),
+        action_title(choice, ev),
         action_consequence(choice, ev),
         style,
         prominent,
@@ -903,13 +1149,13 @@ pub fn countdown_row<'a>(
             .into();
     };
 
-    let timeout_action = status.map_or(proto::Action::Unspecified as i32, |s| s.timeout_action);
     let label = settled.map_or_else(
         || {
+            let by_itself = on_timeout(&card.event, status);
             t_fmt(
                 "prompt_countdown",
                 &[
-                    ("verb", format::fallback_verb(timeout_action)),
+                    ("verb", format::fallback_verb(by_itself)),
                     ("time", &format::format_countdown(left)),
                 ],
             )
@@ -946,7 +1192,7 @@ fn copy_button<'a>(value: String) -> Element<'a, Message> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn process() -> proto::ProcessInfo {
@@ -991,6 +1237,47 @@ mod tests {
             undecided_rule_id: String::new(),
             ..Default::default()
         }
+    }
+
+    /// Another machine connects to a program of the user's.
+    pub(crate) fn inbound_event() -> proto::PromptEvent {
+        proto::PromptEvent {
+            process: Some(proto::ProcessInfo {
+                exe: "/usr/bin/syncthing".into(),
+                cmdline: vec!["syncthing".into(), "serve".into()],
+                service: "syncthing.service".into(),
+                ..process()
+            }),
+            connection: Some(proto::ConnectionInfo {
+                direction: proto::Direction::Inbound as i32,
+                src_ip: "192.168.1.20".into(),
+                src_port: 50_000,
+                dst_ip: "192.168.1.5".into(),
+                dst_port: 22_000,
+                dst_host: String::new(),
+                peer_is_local: true,
+                ..connection()
+            }),
+            waiting_connections: 1,
+            process_count: 1,
+            ..event()
+        }
+    }
+
+    /// [`inbound_event`] from an address of the internet.
+    fn from_outside() -> proto::PromptEvent {
+        let mut ev = inbound_event();
+        let connection = ev.connection.as_mut().unwrap();
+        connection.src_ip = "2001:db8:1111:2222:3333:4444:5555:6666".into();
+        connection.peer_is_local = false;
+        ev
+    }
+
+    /// No rule can name the program, for an Allow at least.
+    fn by_port(mut ev: proto::PromptEvent, block_too: bool) -> proto::PromptEvent {
+        ev.cannot_allow_program = true;
+        ev.cannot_block_program = block_too;
+        ev
     }
 
     fn labels(ev: &proto::PromptEvent) -> Vec<&'static str> {
@@ -1768,14 +2055,265 @@ mod tests {
     #[test]
     fn every_action_is_worded_as_a_decision_plus_a_consequence() {
         for choice in ALL {
-            assert!(!action_title(choice).is_empty());
+            assert!(!action_title(choice, &event()).is_empty());
             let c = action_consequence(choice, &event());
             assert!(!c.is_empty(), "{choice:?}");
-            assert!(c != action_title(choice), "{choice:?} repeats itself");
+            let title = action_title(choice, &event());
+            assert!(c != title, "{choice:?} repeats itself");
         }
         assert_eq!(
             action_consequence(PromptAction::BlockProgram, &event()),
             "Always block curl from connecting"
         );
+    }
+
+    #[test]
+    fn an_incoming_card_says_who_asks_and_for_which_port() {
+        let ev = inbound_event();
+        let rows = labels(&ev);
+        assert!(
+            rows.ends_with(&["Service", "From", "Local port", "Protocol", "Started"]),
+            "{rows:?}"
+        );
+        assert!(!rows.contains(&"Source") && !rows.contains(&"Remote"));
+        assert_eq!(value_of(&ev, "From").unwrap(), "192.168.1.20");
+        assert_eq!(value_of(&ev, "Local port").unwrap(), "22000");
+        assert_eq!(value_of(&ev, "Service").unwrap(), "syncthing.service");
+        assert!(heading(&ev).starts_with("Incoming connection - "));
+        assert_eq!(shown_remote(&ev).unwrap().note, "(on the local network)");
+        assert_eq!(
+            shown_remote(&from_outside()).unwrap().note,
+            "(not on the local network)"
+        );
+        // A guest is on a network of this computer, and that says less.
+        let mut guest = ev;
+        guest.connection.as_mut().unwrap().peer_is_guest = true;
+        assert_eq!(shown_remote(&guest).unwrap().note, "(VM or container)");
+        // A user can give their service any name.
+        guest.process.as_mut().unwrap().service = "Firefox\n\u{202e}update".into();
+        let service = value_of(&guest, "Service").unwrap();
+        assert!(!service.contains(['\n', '\u{202e}']), "{service}");
+    }
+
+    /// The whole answer of each button. The daemon writes the rule: a scope
+    /// built here, without a direction, would be about outgoing connections.
+    #[test]
+    fn an_incoming_answer_says_who_may_connect_and_carries_no_scope() {
+        use proto::{Action, Duration, InboundFrom};
+        for ev in [inbound_event(), by_port(from_outside(), true)] {
+            let offered = choices(&ev, Some(&grouping_status()));
+            let not_now = PromptAction::BlockForNow { quiet_secs: 600 };
+            let answers = [
+                (
+                    PromptAction::AllowLocal,
+                    (Action::Allow, Duration::Always, InboundFrom::LocalNetwork),
+                ),
+                (
+                    PromptAction::AllowAnywhere,
+                    (Action::Allow, Duration::Always, InboundFrom::Anywhere),
+                ),
+                (
+                    PromptAction::BlockProgram,
+                    (Action::Deny, Duration::Always, InboundFrom::Anywhere),
+                ),
+                (
+                    not_now,
+                    (Action::Deny, Duration::Once, InboundFrom::Unspecified),
+                ),
+            ];
+            assert_eq!(offered, answers.map(|(choice, _)| choice));
+            for (choice, expected) in answers {
+                let v = verdict_for(choice, &ev).unwrap();
+                assert_eq!((v.action, v.duration, v.inbound_from), expected);
+                assert!(v.scope.is_none());
+                assert_eq!(v.keep_quiet, choice == not_now);
+                assert_eq!(v.stores_rule(), choice != not_now);
+            }
+            // The answers of an outgoing card do not say who may connect.
+            for choice in ALL.into_iter().filter(|c| !offered.contains(c)) {
+                let let_in = verdict_for(choice, &ev).filter(|v| v.action == Action::Allow);
+                assert_eq!(let_in, None, "{choice:?}");
+            }
+        }
+        for choice in [PromptAction::AllowLocal, PromptAction::AllowAnywhere] {
+            assert_eq!(verdict_for(choice, &event()), None);
+        }
+    }
+
+    #[test]
+    fn an_incoming_answer_says_what_it_opens() {
+        let says = |choice, ev: &proto::PromptEvent| {
+            (action_title(choice, ev), action_consequence(choice, ev))
+        };
+        let ev = inbound_event();
+        let (title, allows) = says(PromptAction::AllowLocal, &ev);
+        assert_eq!(title, "Allow from the local network");
+        assert!(allows.contains("not through a VPN"), "{allows}");
+        assert!(allows.contains("syncthing, on any port"), "{allows}");
+        let (_, anywhere) = says(PromptAction::AllowAnywhere, &ev);
+        assert!(anywhere.contains("the internet included"), "{anywhere}");
+        assert_eq!(
+            says(PromptAction::BlockProgram, &ev),
+            (
+                "Block this program",
+                "Refuse every incoming connection to syncthing".to_string()
+            )
+        );
+        assert_eq!(missing_answer(&ev, true), None);
+        assert!(what_a_rule_covers(&ev).is_some() && only_anywhere(&ev).is_none());
+        assert!(only_anywhere(&from_outside()).is_some());
+
+        // The file is not known well enough for an Allow: a port opens, for
+        // whatever listens there. A refusal still names the program.
+        let unsure = by_port(inbound_event(), false);
+        for choice in [PromptAction::AllowLocal, PromptAction::AllowAnywhere] {
+            let (_, opens) = says(choice, &unsure);
+            assert!(opens.contains("port 22000, "), "{opens}");
+            assert!(opens.ends_with("whatever program listens there"), "{opens}");
+        }
+        assert_eq!(
+            says(PromptAction::BlockProgram, &unsure).0,
+            "Block this program"
+        );
+        assert_eq!(what_a_rule_covers(&unsure), None);
+        let why = missing_answer(&unsure, true).unwrap();
+        assert!(why.contains("Allow opens port 22000"), "{why}");
+        // Nor can a refusal.
+        let mut nameless = by_port(inbound_event(), true);
+        for ev in [nameless.clone(), {
+            nameless.process = None;
+            nameless
+        }] {
+            let (title, blocks) = says(PromptAction::BlockProgram, &ev);
+            assert_eq!(title, "Block this port");
+            assert!(blocks.contains("port 22000, whatever program"), "{blocks}");
+            let why = missing_answer(&ev, true).unwrap();
+            assert!(why.contains("are about port 22000"), "{why}");
+        }
+
+        // The daemon keeps the program quiet for a minute at least.
+        for (quiet_secs, time) in [(600, "10 min"), (0, "1 min"), (5_400, "1 h 30 min")] {
+            let (_, quiet) = says(PromptAction::BlockForNow { quiet_secs }, &inbound_event());
+            assert!(
+                quiet.ends_with(&format!("restarts, for {time} at least")),
+                "{quiet}"
+            );
+        }
+    }
+
+    /// With `timeout_action = "Allow"` the card promised to let in a machine
+    /// that is refused.
+    #[test]
+    fn nobody_is_let_in_by_a_question_that_runs_out() {
+        use proto::Action::{Allow, Deny, Reject};
+        let mut status = grouping_status();
+        status.timeout_action = Allow as i32;
+        assert_eq!(on_timeout(&event(), Some(&status)), Allow as i32);
+        for (unmatched, does) in [(None, Deny), (Some(Allow), Deny), (Some(Reject), Reject)] {
+            status.inbound = unmatched.map(|action| proto::InboundStatus {
+                unmatched_action: action as i32,
+                ..Default::default()
+            });
+            assert_eq!(on_timeout(&inbound_event(), Some(&status)), does as i32);
+        }
+        assert_eq!(on_timeout(&inbound_event(), None), Deny as i32);
+    }
+
+    #[test]
+    fn other_machines_that_asked_are_listed_with_their_port() {
+        let mut ev = inbound_event();
+        ev.waiting_connections = 3;
+        assert_eq!(
+            joined_lines(&ev),
+            [JoinedLine::Heading("Same address as the one shown")]
+        );
+        ev.other_targets = vec![proto::PromptTarget {
+            ip: "192.168.1.30".into(),
+            port: 8384,
+            protocol: proto::Protocol::Tcp as i32,
+            peer_is_local: true,
+            ..Default::default()
+        }];
+        let [JoinedLine::Heading(heading), JoinedLine::Value(row)] = &joined_lines(&ev)[..] else {
+            panic!("a heading and one address");
+        };
+        assert_eq!(*heading, "Other addresses, the last 5:");
+        assert_eq!(row.label, "From");
+        assert_eq!(row.value, "192.168.1.30 to port 8384 tcp");
+        assert_eq!(row.note, "(on the local network)");
+    }
+
+    #[test]
+    fn an_incoming_card_waits_its_second_and_keeps_its_height() {
+        for ev in [
+            inbound_event(),
+            from_outside(),
+            by_port(inbound_event(), false),
+            by_port(from_outside(), true),
+        ] {
+            let status = grouping_status();
+            let sent = |now_ms| {
+                let card = PromptCard::new(ev.clone(), 0);
+                let card = prompt_card(&card, &[], Some(&status), &Icons::default(), now_ms, true);
+                let mut answers = Vec::new();
+                for click in crate::views::clicks(card, 760.0) {
+                    if let Message::SubmitVerdict {
+                        action,
+                        inbound_from,
+                        ..
+                    } = click
+                    {
+                        answers.push((action, inbound_from));
+                        answers.dedup();
+                    }
+                }
+                answers
+            };
+            use proto::{
+                Action::{Allow, Deny},
+                InboundFrom::*,
+            };
+            assert_eq!(sent(crate::app::PROMPT_ARM_MS - 1), []);
+            assert_eq!(
+                sent(crate::app::PROMPT_ARM_MS),
+                [
+                    (Allow, LocalNetwork),
+                    (Allow, Anywhere),
+                    (Deny, Anywhere),
+                    (Deny, Unspecified)
+                ]
+            );
+
+            let joined = proto::PromptEvent {
+                waiting_connections: 50,
+                process_count: 3,
+                ..ev.clone()
+            };
+            let layout = |event| laid_out(&PromptCard::new(event, 0), 760.0);
+            assert_eq!(layout(ev), layout(joined));
+        }
+    }
+
+    /// Every text of an incoming card is whole. Called for every language,
+    /// font and text size.
+    pub(crate) fn check_incoming_cards(case: &str) {
+        let status = grouping_status();
+        let pinned = proto::PromptEvent {
+            binds_to_hash: true,
+            ..from_outside()
+        };
+        for ev in [
+            inbound_event(),
+            pinned,
+            by_port(inbound_event(), false),
+            by_port(from_outside(), true),
+        ] {
+            let card = PromptCard::new(ev, 0);
+            for width in crate::views::rooms() {
+                let icons = Icons::default();
+                let card = prompt_card(&card, &[], Some(&status), &icons, 0, true);
+                crate::views::check_texts(card, width - 38.0, case);
+            }
+        }
     }
 }

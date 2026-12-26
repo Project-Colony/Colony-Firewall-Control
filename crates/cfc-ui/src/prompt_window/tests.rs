@@ -60,6 +60,20 @@ fn prompt(id: &str) -> proto::PromptEvent {
     }
 }
 
+/// The same program here, called by another machine.
+fn incoming(id: &str) -> proto::PromptEvent {
+    proto::PromptEvent {
+        connection: Some(proto::ConnectionInfo {
+            direction: proto::Direction::Inbound as i32,
+            src_ip: "192.168.1.20".into(),
+            dst_port: 22_000,
+            peer_is_local: true,
+            ..Default::default()
+        }),
+        ..prompt(id)
+    }
+}
+
 /// A window with these prompts, connected and drawn once.
 fn window(prompts: &[&str]) -> (PromptWindow, Pipe) {
     let pipe = Pipe::default();
@@ -158,6 +172,42 @@ fn a_pointer_at_rest_is_on_the_same_button_of_a_card_of_another_height() {
             assert_eq!(one, other);
             assert_eq!(one.2, matches!(side, Side::NotNow));
         }
+    }
+}
+
+/// An incoming connection has a third large button, between the other two: a
+/// pointer that rests on Allow or on Block finds the narrower Allow or Block.
+#[test]
+fn a_pointer_at_rest_on_block_does_not_let_the_next_machine_in() {
+    use proto::{Action, InboundFrom};
+    let mut painter = painter();
+    for (side, meant) in [
+        (Side::Allow, (Action::Allow, InboundFrom::LocalNetwork)),
+        (Side::Block, (Action::Deny, InboundFrom::Anywhere)),
+        (Side::NotNow, (Action::Deny, InboundFrom::Unspecified)),
+    ] {
+        let (mut window, _) = window(&["1"]);
+        tell(&mut window, ForApp::PromptEvent(incoming("2")));
+        pass(&mut window, 2);
+        press(&mut painter, &window, side);
+        over(&mut window, "1");
+        window.drawn();
+        // Neither the release of that press nor a click within the second.
+        assert!(release(&mut painter, &window, side).is_empty());
+        assert!(click(&mut painter, &window, side).is_empty());
+        pass(&mut window, 2);
+        let sent = click(&mut painter, &window, side);
+        let [Message::App(ForApp::SubmitVerdict {
+            prompt_id,
+            action,
+            scope: None,
+            inbound_from,
+            ..
+        })] = &sent[..]
+        else {
+            panic!("not one answer: {sent:?}");
+        };
+        assert_eq!((prompt_id.as_str(), (*action, *inbound_from)), ("2", meant));
     }
 }
 
@@ -673,6 +723,7 @@ fn an_answer_that_worked_is_silent_and_any_other_is_said() {
             prompt_id: id.into(),
             accepted: true,
             wanted_rule: true,
+            allowed: true,
             note: None,
         }))
     };
@@ -708,6 +759,32 @@ fn an_answer_that_worked_is_silent_and_any_other_is_said() {
     window.outcome_at = Some(Instant::now() - OUTCOME);
     let _ = window.update(Message::Tick);
     assert!(window.is_empty());
+}
+
+/// What the daemon says about the rule, then the firewall that may refuse the
+/// same connections: together they need more lines than the window has.
+#[test]
+fn everything_there_is_to_say_about_an_answer_is_said_in_turn() {
+    let (mut window, _) = window(&[]);
+    let inbound = proto::InboundStatus {
+        other_input_filters: vec!["firewalld".into()],
+        ..Default::default()
+    };
+    window.app.status.as_mut().unwrap().inbound = Some(inbound);
+    tell(&mut window, ForApp::PromptEvent(incoming("1")));
+    let done = VerdictDone {
+        prompt_id: "1".into(),
+        accepted: true,
+        wanted_rule: true,
+        allowed: true,
+        note: Some("replaced: \"incoming curl\"".into()),
+    };
+    tell(&mut window, ForApp::VerdictSubmitted(Ok(done)));
+    let said: Vec<&str> = window.outcomes.iter().map(|o| o.text.as_str()).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with("replaced"), "{said:?}");
+    assert!(said[1].starts_with("firewalld also filters"), "{said:?}");
+    assert_eq!(window.outcomes[0].about, "192.168.1.20 -> curl:22000");
 }
 
 #[test]
@@ -814,7 +891,8 @@ mod daemon {
             &self,
             request: Request<proto::SubscribeRequest>,
         ) -> Result<Response<Events>, Status> {
-            assert!(request.into_inner().updates);
+            let request = request.into_inner();
+            assert!(request.updates && request.inbound && !request.unattended);
             let (client, events) = unbounded_channel();
             let mut state = self.0.lock().unwrap();
             // A prompt that came before its client is sent to it.
@@ -944,7 +1022,7 @@ fn prompts_that_waited_before_it_started_are_shown_and_answered_in_turn() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("cfc.sock");
     let daemon = daemon::Daemon::default();
-    daemon.0.lock().unwrap().open = vec![prompt("1"), prompt("2")];
+    daemon.0.lock().unwrap().open = vec![prompt("1"), incoming("2")];
 
     let pipe = Pipe::default();
     let mut engine = Engine::new().unwrap();
@@ -989,9 +1067,14 @@ fn prompts_that_waited_before_it_started_are_shown_and_answered_in_turn() {
     for (answer, id) in answers.iter().zip(["1", "2"]) {
         assert_eq!(answer.prompt_id, id);
         assert_eq!(answer.action, proto::Action::Allow as i32);
-        let scope = answer.persist_scope.as_ref().unwrap();
-        assert_eq!(scope.exe_path, "/usr/bin/curl");
+        assert_eq!(answer.duration, proto::Duration::Always as i32);
     }
+    let scope = answers[0].persist_scope.as_ref().unwrap();
+    assert_eq!(scope.exe_path, "/usr/bin/curl");
+    assert_eq!(answers[0].inbound_from(), proto::InboundFrom::Unspecified);
+    // Of the incoming one the daemon writes the scope.
+    assert_eq!(answers[1].persist_scope, None);
+    assert_eq!(answers[1].inbound_from(), proto::InboundFrom::LocalNetwork);
     let order: Vec<&str> = shown.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(order, ["1", "2"], "the oldest first");
     let said = pipe.lines();
@@ -1077,6 +1160,7 @@ fn every_card_fits_in_every_language_font_and_text_size() {
                     config.apply();
                     let case = format!("{language:?} {font_size:?} {text_size:?} {dyslexia_font}");
                     card::tests::check_every_card(&case);
+                    crate::views::prompts::tests::check_incoming_cards(&case);
                 }
             }
         }

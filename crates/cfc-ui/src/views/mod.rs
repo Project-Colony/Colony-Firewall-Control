@@ -81,3 +81,93 @@ pub(crate) fn clicks<Message>(mut element: iced::Element<'_, Message>, width: f3
     }
     messages
 }
+
+/// What the 1024 px window the app opens with, and one of 760 px, leave for
+/// the content of a tab beside the sidebar, in the text size of the moment. In
+/// the largest one the smaller window has no room for the table of any card.
+#[cfg(test)]
+pub(crate) fn rooms() -> Vec<f32> {
+    let scale = colony_ui::font_scale();
+    let around = sidebar::SIDEBAR_WIDTH * scale + 48.0;
+    let windows = if scale > 1.5 {
+        &[1024.0][..]
+    } else {
+        &[1024.0, 760.0]
+    };
+    windows.iter().map(|window| window - around).collect()
+}
+
+/// Checks that `element`, laid out in `width`, shows each of its texts whole:
+/// inside its own place, inside everything around it, and inside `width`.
+#[cfg(test)]
+pub(crate) fn check_texts<Message>(
+    mut element: iced::Element<'_, Message>,
+    width: f32,
+    case: &str,
+) {
+    use iced::advanced::graphics::text::Paragraph;
+    use iced::advanced::widget::{operation::Operation, text::State, tree::Tag, Id, Tree};
+    use iced::advanced::{layout::Limits, Layout};
+    use iced::Rectangle;
+
+    /// The texts, each with its place and the places it is in.
+    #[derive(Default)]
+    struct Texts {
+        entered: Option<Rectangle>,
+        around: Vec<Rectangle>,
+        found: Vec<(String, Rectangle, Vec<Rectangle>)>,
+    }
+    impl Operation for Texts {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            let entered = self.entered.take();
+            self.around.extend(entered);
+            operate(self);
+            entered.and_then(|_| self.around.pop());
+        }
+        fn container(&mut self, _: Option<&Id>, bounds: Rectangle) {
+            self.entered = Some(bounds);
+        }
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            let around = self.around.clone();
+            self.found.push((text.to_string(), bounds, around));
+        }
+    }
+    /// How large each of them is once it is shaped.
+    fn shaped(tree: &Tree, into: &mut Vec<iced::Size>) {
+        if tree.tag == Tag::of::<State<Paragraph>>() {
+            let text = tree.state.downcast_ref::<State<Paragraph>>();
+            into.push(iced::advanced::text::Paragraph::min_bounds(text.raw()));
+        }
+        tree.children.iter().for_each(|child| shaped(child, into));
+    }
+
+    let renderer = renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let limits = Limits::new(iced::Size::ZERO, iced::Size::new(width, 20_000.0));
+    let widget = element.as_widget_mut();
+    let node = widget.layout(&mut tree, &renderer, &limits);
+    let mut texts = Texts::default();
+    widget.operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+    let mut sizes = Vec::new();
+    shaped(&tree, &mut sizes);
+    assert!(!sizes.is_empty(), "{case}: no text");
+    assert_eq!(sizes.len(), texts.found.len(), "{case}");
+    for ((text, place, around), size) in texts.found.iter().zip(sizes) {
+        let own = size.width <= place.width + 1.0 && size.height <= place.height + 1.0;
+        assert!(
+            own,
+            "{case}, {width}: {text:?} needs {size:?}, has {place:?}"
+        );
+        let page = Rectangle::with_size(iced::Size::new(width, f32::INFINITY));
+        for around in around.iter().chain([&page]) {
+            let inside = place.x >= around.x - 0.5
+                && place.y >= around.y - 0.5
+                && place.x + place.width <= around.x + around.width + 1.0
+                && place.y + place.height <= around.y + around.height + 1.0;
+            assert!(
+                inside,
+                "{case}, {width}: {text:?} at {place:?} leaves {around:?}"
+            );
+        }
+    }
+}

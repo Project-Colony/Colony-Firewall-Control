@@ -90,6 +90,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "{consequence} : la fenêtre a pris le focus après l'arrivée de cette demande, seul le \
          bouton de la carte peut donc le faire",
     ),
+    (
+        "log_in_keys_cannot_allow",
+        "aucune touche ne laisse entrer une autre machine : utilisez les boutons de la carte",
+    ),
     ("log_enforcement_paused", "filtrage en pause : {resume}"),
     ("log_enforcement_resumed", "filtrage repris"),
     ("log_pause_failed", "échec de la pause : {error}"),
@@ -159,8 +163,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompts_empty_title", "Aucune demande en attente"),
     (
         "prompts_empty_body",
-        "Les connexions sortantes qu'aucune règle ne tranche apparaîtront ici, pour que vous \
-         les autorisiez ou les bloquiez.",
+        "Les connexions qu'aucune règle ne tranche apparaîtront ici, pour que vous les \
+         autorisiez ou les bloquiez.",
     ),
     (
         "prompts_empty_keys",
@@ -171,8 +175,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "prompts_empty_keys_grouped",
         "Clavier, sur la demande du haut : A autorise et D bloque la connexion affichée, une \
-         seule fois ; Maj+A deux fois pour toujours autoriser le programme, Maj+D deux fois pour \
-         toujours le bloquer, sur une demande arrivée pendant que cette fenêtre avait le focus.",
+         seule fois ; Maj+A deux fois pour toujours autoriser le programme, Maj+D deux fois \
+         pour toujours le bloquer, sur une demande arrivée pendant que cette fenêtre avait le \
+         focus. Aucune touche n'autorise une connexion entrante, et D y vaut « Pas maintenant \
+         ».",
     ),
     ("prompt_row_program", "Programme"),
     ("prompt_row_path", "Chemin"),
@@ -185,6 +191,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_row_package", "Paquet"),
     ("prompt_row_source", "Source"),
     ("prompt_row_remote", "Distant"),
+    ("prompt_row_peer", "Depuis"),
+    ("prompt_row_local_port", "Port local"),
+    ("prompt_row_service", "Service"),
     ("prompt_row_protocol", "Protocole"),
     ("prompt_row_started", "Début"),
     (
@@ -195,6 +204,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "prompt_binding_pinned",
         "« Autoriser ce programme » sera lié à ce fichier précis",
     ),
+    ("prompt_binding_pinned_in", "L'autorisation sera liée à ce fichier précis"),
     (
         "prompt_note_user_writable",
         "(chemin modifiable par un utilisateur)",
@@ -202,6 +212,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_note_not_hashed", "(sans empreinte)"),
     ("prompt_note_verified_name", "(nom vérifié)"),
     ("prompt_note_unverified_name", "(nom non vérifié)"),
+    ("prompt_note_peer_local", "(sur le réseau local)"),
+    ("prompt_note_peer_outside", "(hors du réseau local)"),
+    ("prompt_note_peer_guest", "(VM ou conteneur)"),
     (
         "prompt_undecided",
         "La règle « {rule} » peut s'appliquer, mais le programme n'a pas pu être entièrement \
@@ -226,6 +239,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_command_lines", "Commandes différentes, 5 au plus :"),
     ("prompt_other_targets", "Autres destinations, les 5 dernières :"),
     ("prompt_same_target", "Même destination que celle affichée"),
+    ("prompt_other_peers", "Autres adresses, les 5 dernières :"),
+    ("prompt_peer_to_port", "{peer} vers le port {port}"),
+    ("prompt_same_peer", "Même adresse que celle affichée"),
     ("prompt_over", "Cette demande est terminée"),
     ("prompt_answering", "Réponse envoyée, en attente du démon"),
     ("prompt_action_allow_program", "Autoriser ce programme"),
@@ -236,6 +252,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "prompt_action_allow_connection",
         "Autoriser cette connexion uniquement",
     ),
+    ("prompt_action_allow_local", "Autoriser depuis le réseau local"),
+    ("prompt_action_allow_anywhere", "Autoriser depuis partout"),
+    ("prompt_action_block_port", "Bloquer ce port"),
     (
         "prompt_consequence_allow_connection",
         "Aucune règle créée ; toute autre connexion de ce programme fera l'objet d'une nouvelle \
@@ -269,15 +288,54 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "prompt_consequence_allow_once",
         "Autoriser cette connexion uniquement et redemander la prochaine fois",
     ),
+    (
+        "prompt_consequence_allow_local",
+        "Tout appareil d'un réseau Wi-Fi ou câblé que vous rejoignez, hors VPN, peut joindre \
+         {program}, sur tous ses ports, pour votre utilisateur seulement",
+    ),
+    (
+        "prompt_consequence_allow_anywhere",
+        "Toute adresse peut joindre {program}, Internet compris, sur tous ses ports, pour votre \
+         utilisateur seulement",
+    ),
+    ("prompt_consequence_block_in", "Refuser toute connexion entrante vers {program}"),
+    (
+        "prompt_consequence_allow_local_port",
+        "Tout appareil d'un réseau Wi-Fi ou câblé que vous rejoignez, hors VPN, peut joindre le \
+         port {port}, quel que soit le programme qui y écoute",
+    ),
+    (
+        "prompt_consequence_allow_anywhere_port",
+        "Toute adresse peut joindre le port {port}, Internet compris, quel que soit le \
+         programme qui y écoute",
+    ),
+    (
+        "prompt_consequence_block_port",
+        "Refuser toute connexion entrante vers le port {port}, quel que soit le programme qui y \
+         écoute",
+    ),
+    (
+        "prompt_consequence_not_now_in",
+        "Refuser les connexions entrantes vers {program} sans demander jusqu'à sa relance, et \
+         pendant {time} au moins",
+    ),
     ("prompt_key_target", "A / D répondent à cette demande"),
     (
         "prompt_key_target_once",
         "A / D répondent pour la connexion affichée",
     ),
+    (
+        "prompt_key_target_in",
+        "D vaut « Pas maintenant » ; pour autoriser, utilisez les boutons de la carte",
+    ),
     ("prompt_customize_title", "Personnaliser"),
     (
         "prompt_customize_consequence",
         "Choisir la durée, une destination ou cette connexion uniquement",
+    ),
+    (
+        "prompt_customize_consequence_in",
+        "Choisir la durée, un port, une adresse ou cette connexion uniquement",
     ),
     (
         "prompt_cannot_allow",
@@ -288,6 +346,16 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "prompt_cannot_block",
         "Aucune règle ne peut désigner ce programme : il n'y a pas de réponse durable pour lui \
          ici.",
+    ),
+    (
+        "prompt_in_allow_by_port",
+        "Fichier non identifié : Autoriser ouvre le port {port} à tout programme qui y écoute, \
+         avec un mot de passe administrateur.",
+    ),
+    (
+        "prompt_in_by_port",
+        "Aucune règle ne peut le désigner : les réponses valent pour le port {port} et tout \
+         programme qui y écoute. Autoriser demande un mot de passe administrateur.",
     ),
     (
         "prompt_customize",
@@ -310,15 +378,21 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("copy", "copier"),
     // The prompt window
     ("card_wants", "veut se connecter"),
+    ("card_receives", "reçoit une connexion"),
     ("card_unidentified", "programme non identifié"),
     ("card_unknown", "Programme inconnu"),
     ("card_unknown_target", "Destination inconnue"),
     ("card_answering", "réponse envoyée"),
     ("card_queue", "1 sur {count}"),
     ("card_port", "port {port}"),
+    ("card_to_port", "vers le port {port}"),
     ("card_allow", "Autoriser"),
+    ("card_allow_local", "réseau local"),
+    ("card_allow_anywhere", "partout"),
     ("card_block", "Bloquer"),
     ("card_not_now", "Pas maintenant"),
+    ("card_until_relaunch", "jusqu'à relance, {time}+"),
+    ("card_until_restart", "jusqu'à relance"),
     ("card_details", "Détails"),
     (
         "card_note_rule",
@@ -342,6 +416,18 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "card_note_no_rule_quiet",
         "Aucune règle ne peut le désigner : seule cette connexion peut être autorisée. \
          « Pas maintenant » refuse cette destination pendant {time}.",
+    ),
+    ("card_note_in", "Vaut pour tous ses ports et ce qu'il exécute (scripts, jeux)."),
+    ("card_note_in_local", "« Réseau local » : Wi-Fi ou câble, sans les VPN."),
+    (
+        "card_note_in_outside",
+        "Cette adresse est hors du réseau local : seul « partout » l'autorise.",
+    ),
+    ("card_note_in_pinned", "Autoriser est lié à ce fichier."),
+    (
+        "incoming_other_firewall",
+        "{name} filtre aussi les connexions entrantes de cet ordinateur, après Colony Firewall. \
+         Ce que vous autorisez ici doit l'être là-bas aussi.",
     ),
     // Rules
     ("rules_add", "+ Ajouter une règle"),

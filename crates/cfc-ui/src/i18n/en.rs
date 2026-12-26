@@ -86,6 +86,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "{consequence}: the window took focus after this prompt arrived, so only the card's \
          button can do that",
     ),
+    ("log_in_keys_cannot_allow", "no key lets another machine in: use the buttons on the card"),
     ("log_enforcement_paused", "enforcement paused - {resume}"),
     ("log_enforcement_resumed", "enforcement resumed"),
     ("log_pause_failed", "pause failed: {error}"),
@@ -143,7 +144,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompts_empty_title", "No pending prompts"),
     (
         "prompts_empty_body",
-        "Outbound flows that no rule decides will appear here for you to allow or block.",
+        "Connections that no rule decides will appear here for you to allow or block.",
     ),
     (
         "prompts_empty_keys",
@@ -155,7 +156,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "prompts_empty_keys_grouped",
         "Keyboard, on the top prompt: A allows and D blocks the connection shown, once; Shift+A \
          twice always allows the program, Shift+D twice always blocks it, on a prompt that \
-         arrived while this window had focus.",
+         arrived while this window had focus. No key allows an incoming connection, and D means \
+         \"Not now\" there.",
     ),
     ("prompt_row_program", "Program"),
     ("prompt_row_path", "Path"),
@@ -168,6 +170,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_row_package", "Package"),
     ("prompt_row_source", "Source"),
     ("prompt_row_remote", "Remote"),
+    ("prompt_row_peer", "From"),
+    ("prompt_row_local_port", "Local port"),
+    ("prompt_row_service", "Service"),
     ("prompt_row_protocol", "Protocol"),
     ("prompt_row_started", "Started"),
     (
@@ -178,10 +183,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "prompt_binding_pinned",
         "\"Allow this program\" will be tied to this exact file",
     ),
+    ("prompt_binding_pinned_in", "Allow will be tied to this exact file"),
     ("prompt_note_user_writable", "(user-writable path)"),
     ("prompt_note_not_hashed", "(not hashed)"),
     ("prompt_note_verified_name", "(verified name)"),
     ("prompt_note_unverified_name", "(unverified name)"),
+    ("prompt_note_peer_local", "(on the local network)"),
+    ("prompt_note_peer_outside", "(not on the local network)"),
+    ("prompt_note_peer_guest", "(VM or container)"),
     (
         "prompt_undecided",
         "Rule \"{rule}\" may apply, but the program could not be fully identified; your \
@@ -205,6 +214,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_command_lines", "Different command lines, 5 at most:"),
     ("prompt_other_targets", "Other destinations, the last 5:"),
     ("prompt_same_target", "Same destination as the one shown"),
+    ("prompt_other_peers", "Other addresses, the last 5:"),
+    ("prompt_peer_to_port", "{peer} to port {port}"),
+    ("prompt_same_peer", "Same address as the one shown"),
     ("prompt_over", "This prompt is over"),
     ("prompt_answering", "Answer sent, waiting for the daemon"),
     ("prompt_action_allow_program", "Allow this program"),
@@ -212,6 +224,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_action_block_once", "Block for now"),
     ("prompt_action_allow_once", "Allow once"),
     ("prompt_action_allow_connection", "Allow this connection only"),
+    ("prompt_action_allow_local", "Allow from the local network"),
+    ("prompt_action_allow_anywhere", "Allow from anywhere"),
+    ("prompt_action_block_port", "Block this port"),
     (
         "prompt_consequence_allow_connection",
         "Store no rule; any other connection of this program gets a new prompt",
@@ -244,15 +259,50 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "prompt_consequence_allow_once",
         "Permit this connection only and ask again next time",
     ),
+    (
+        "prompt_consequence_allow_local",
+        "Any device on a Wi-Fi or cable network you join, not through a VPN, can reach \
+         {program}, on any port, for your user only",
+    ),
+    (
+        "prompt_consequence_allow_anywhere",
+        "Any address can reach {program}, the internet included, on any port, for your user \
+         only",
+    ),
+    ("prompt_consequence_block_in", "Refuse every incoming connection to {program}"),
+    (
+        "prompt_consequence_allow_local_port",
+        "Any device on a Wi-Fi or cable network you join, not through a VPN, can reach port \
+         {port}, whatever program listens there",
+    ),
+    (
+        "prompt_consequence_allow_anywhere_port",
+        "Any address can reach port {port}, the internet included, whatever program listens \
+         there",
+    ),
+    (
+        "prompt_consequence_block_port",
+        "Refuse every incoming connection to port {port}, whatever program listens there",
+    ),
+    (
+        "prompt_consequence_not_now_in",
+        "Refuse incoming connections to {program} without asking until it restarts, for {time} \
+         at least",
+    ),
     ("prompt_key_target", "A / D answer this prompt"),
     (
         "prompt_key_target_once",
         "A / D answer the connection shown",
     ),
+    ("prompt_key_target_in", "D means \"Not now\"; to allow, use the card's buttons"),
     ("prompt_customize_title", "Customize"),
     (
         "prompt_customize_consequence",
         "Choose how long, a destination, or this connection only",
+    ),
+    (
+        "prompt_customize_consequence_in",
+        "Choose how long, one port, one address, or this connection only",
     ),
     (
         "prompt_cannot_allow",
@@ -262,6 +312,16 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "prompt_cannot_block",
         "No rule can name this program, so there is no lasting answer for it here.",
+    ),
+    (
+        "prompt_in_allow_by_port",
+        "File not identified: Allow opens port {port} for any program that listens there, with \
+         an administrator password.",
+    ),
+    (
+        "prompt_in_by_port",
+        "No rule can name it: the answers are about port {port} and any program that listens \
+         there. Allow asks for an administrator password.",
     ),
     ("prompt_customize", "Customize this rule before creating it"),
     (
@@ -277,15 +337,21 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("copy", "copy"),
     // The prompt window
     ("card_wants", "wants to connect"),
+    ("card_receives", "is receiving a connection"),
     ("card_unidentified", "program not identified"),
     ("card_unknown", "Unknown program"),
     ("card_unknown_target", "Unknown destination"),
     ("card_answering", "answer sent"),
     ("card_queue", "1 of {count}"),
     ("card_port", "port {port}"),
+    ("card_to_port", "to port {port}"),
     ("card_allow", "Allow"),
+    ("card_allow_local", "local network"),
+    ("card_allow_anywhere", "from anywhere"),
     ("card_block", "Block"),
     ("card_not_now", "Not now"),
+    ("card_until_relaunch", "until it restarts, {time}+"),
+    ("card_until_restart", "until it restarts"),
     ("card_details", "Details"),
     ("card_note_rule", "Both store a rule for all its connections."),
     (
@@ -305,6 +371,18 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "card_note_no_rule_quiet",
         "No rule can name it: only this connection can be allowed. \"Not now\" refuses \
          this destination for {time}.",
+    ),
+    ("card_note_in", "Covers all its ports and everything it runs (scripts, games)."),
+    ("card_note_in_local", "\"Local network\": Wi-Fi or cable, without VPNs."),
+    (
+        "card_note_in_outside",
+        "This address is not on the local network: only \"from anywhere\" lets it in.",
+    ),
+    ("card_note_in_pinned", "Allow is tied to this exact file."),
+    (
+        "incoming_other_firewall",
+        "{name} also filters incoming connections on this computer, after Colony Firewall. What \
+         you allow here must be allowed there too.",
     ),
     // Rules
     ("rules_add", "+ Add rule"),

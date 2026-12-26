@@ -12,7 +12,7 @@ use crate::theme::{self, ui_text};
 
 /// The sidebar's width at a text scale of 1.0; it grows with the scale so the
 /// app name and the longest hint still fit on one line.
-const SIDEBAR_WIDTH: f32 = 250.0;
+pub const SIDEBAR_WIDTH: f32 = 250.0;
 
 /// The name in the identity button, as the desktop entry and the tray say it.
 const APP_NAME: &str = "Colony Firewall";

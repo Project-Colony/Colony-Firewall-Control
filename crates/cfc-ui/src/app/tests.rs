@@ -335,6 +335,7 @@ fn done(prompt_id: &str, accepted: bool, wanted_rule: bool) -> VerdictDone {
         prompt_id: prompt_id.into(),
         accepted,
         wanted_rule,
+        allowed: true,
         note: None,
     }
 }
@@ -363,6 +364,7 @@ fn a_verdict_that_was_not_applied_leaves_the_prompt_answerable() {
         action: proto::Action::Deny,
         scope: None,
         duration: proto::Duration::Once,
+        inbound_from: proto::InboundFrom::Unspecified,
         keep_quiet: false,
     };
     assert_eq!(app.update(submit()).units(), 1);
@@ -626,6 +628,7 @@ fn a_card_that_moves_up_is_disarmed_again() {
         action: proto::Action::Allow,
         scope: None,
         duration: proto::Duration::Always,
+        inbound_from: proto::InboundFrom::Unspecified,
         keep_quiet: false,
     });
     let _ = app.update(Message::VerdictSubmitted(Ok(done("top", true, false))));
@@ -1168,6 +1171,7 @@ fn the_verdict_keys_never_start_a_quiet_period() {
                     scope: None,
                     duration: proto::Duration::Once,
                     keep_quiet: false,
+                    ..
                 }) => {
                     assert_eq!(prompt_id, "top");
                     assert_eq!(sent, action);
@@ -1450,4 +1454,110 @@ fn the_icon_of_a_program_is_looked_up_once() {
     assert!(app.icons.get("/usr/bin/curl").is_none());
     let _ = app.update(Message::IconLoaded("/usr/bin/curl".into(), icon));
     assert!(app.icons.get("/usr/bin/curl").is_some());
+}
+
+/// An app with one armed card about an incoming connection.
+fn app_with_an_incoming_card() -> App {
+    let mut app = app_with_armed_card();
+    app.status = Some(grouping_status());
+    app.prompts[0].event = proto::PromptEvent {
+        prompt_id: "top".into(),
+        ..views::prompts::tests::inbound_event()
+    };
+    app
+}
+
+/// The other machine picks the moment its card appears: a letter typed then
+/// must not let it in.
+#[test]
+fn no_key_lets_another_machine_in() {
+    let once = keyboard::Modifiers::empty();
+    let shift = keyboard::Modifiers::SHIFT;
+    for (letter, modifiers) in [("a", once), ("A", shift)] {
+        let mut app = app_with_an_incoming_card();
+        for _ in 0..3 {
+            app.now_ms += PROMPT_ARM_MS;
+            assert_eq!(app.handle_key(key(letter, modifiers)).units(), 0);
+        }
+        assert!(!app.prompts[0].submitting);
+        assert!(app.pending_always.is_none());
+        assert!(logged(&app, "no key lets another machine in"));
+    }
+    // D is the button "Not now", and Shift+D twice the button "Block".
+    let mut app = app_with_an_incoming_card();
+    let letter = |letter, shift| update::verdict_key(letter, shift).unwrap();
+    let answer = |answer: Option<Message>| match answer {
+        Some(Message::SubmitVerdict {
+            action: proto::Action::Deny,
+            scope: None,
+            inbound_from,
+            keep_quiet,
+            ..
+        }) => (inbound_from, keep_quiet),
+        other => panic!("{other:?}"),
+    };
+    let not_now = app.key_answer(letter("d", false), None);
+    assert_eq!(answer(not_now), (proto::InboundFrom::Unspecified, true));
+    assert!(app.key_answer(letter("d", true), None).is_none());
+    let first = app.pending_always.take();
+    let block = app.key_answer(letter("d", true), first);
+    assert_eq!(answer(block), (proto::InboundFrom::Anywhere, false));
+}
+
+#[test]
+fn text_about_an_incoming_prompt_names_the_caller_first() {
+    let ev = views::prompts::tests::inbound_event();
+    assert_eq!(prompt_label(&ev), "192.168.1.20 -> syncthing:22000");
+    let mut app = app_with_an_incoming_card();
+    app.status.as_mut().unwrap().timeout_action = proto::Action::Allow as i32;
+    app.prompts[0].event.waiting_connections = 0;
+    app.now_ms = i64::MAX / 2;
+    app.housekeeping();
+    assert!(logged(&app, "syncthing:22000: prompt expired -> denied"));
+}
+
+/// On a computer with firewalld the app said "allowed" and nothing got in.
+#[test]
+fn an_incoming_allow_names_the_firewall_that_may_still_refuse() {
+    let answered = |allowed, incoming| {
+        let mut app = if incoming {
+            app_with_an_incoming_card()
+        } else {
+            app_with_armed_card()
+        };
+        let mut status = grouping_status();
+        status.inbound = Some(proto::InboundStatus {
+            other_input_filters: vec!["firewalld".into()],
+            ..Default::default()
+        });
+        app.status = Some(status);
+        let _ = app.update(Message::VerdictSubmitted(Ok(VerdictDone {
+            allowed,
+            note: Some("replaced: \"x\"".into()),
+            ..done("top", true, true)
+        })));
+        assert!(logged(&app, "replaced"), "the note is shown");
+        logged(&app, "firewalld also filters incoming connections")
+    };
+    assert!(answered(true, true));
+    assert!(!answered(false, true), "a refusal needs no other firewall");
+    assert!(!answered(true, false));
+}
+
+#[test]
+fn an_answer_that_opens_a_port_says_it_waits_for_an_administrator() {
+    let waits = |choice, cannot_allow_program| {
+        let mut app = app_with_an_incoming_card();
+        app.prompts[0].event.cannot_allow_program = cannot_allow_program;
+        let sent = views::prompts::submit(choice, &app.prompts[0].event).unwrap();
+        assert_eq!(app.update(sent).units(), 1);
+        logged(&app, "administrator authorization")
+    };
+    assert!(waits(PromptAction::AllowLocal, true));
+    assert!(waits(PromptAction::AllowAnywhere, true));
+    assert!(!waits(PromptAction::BlockProgram, true));
+    assert!(
+        !waits(PromptAction::AllowAnywhere, false),
+        "the user's own program"
+    );
 }
