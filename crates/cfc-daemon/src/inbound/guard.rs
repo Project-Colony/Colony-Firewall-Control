@@ -408,6 +408,7 @@ mod tests {
             name: "sslh".into(),
             ports: vec![(Protocol::Tcp, 443)],
             passed_on: 1,
+            ..Tunnel::default()
         }];
         let lost = disk.check(passed_on.clone());
         assert_eq!(lost, Ok(vec![("tunnel-sslh".into(), 1)]));

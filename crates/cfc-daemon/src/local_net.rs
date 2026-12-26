@@ -123,34 +123,6 @@ pub fn networks() -> Vec<IpNet> {
     networks_of(&interfaces())
 }
 
-/// The networks behind the VPNs of this computer: those they have an address
-/// of, and those that a route leads into a VPN for. Empty when nobody knows.
-pub fn vpn_networks() -> Vec<IpNet> {
-    let interfaces = interfaces();
-    if !interfaces.iter().any(Interface::is_far) {
-        return Vec::new();
-    }
-    match routes() {
-        Ok(routes) => vpn_networks_of(&interfaces, &routes),
-        Err(e) => {
-            warn!("cannot read the routes, so nobody knows who is behind a VPN: {e}");
-            Vec::new()
-        }
-    }
-}
-
-fn vpn_networks_of(interfaces: &[Interface], routes: &[Route]) -> Vec<IpNet> {
-    let far = || interfaces.iter().filter(|i| i.is_far());
-    let addresses = far().flat_map(|i| &i.addresses).map(IpNet::trunc);
-    let leads_there = |route: &&Route| far().any(|i| route.by.contains(&i.index));
-    let routes = routes.iter().filter(leads_there).map(|route| route.to);
-    let mut networks: Vec<IpNet> = addresses.chain(routes).collect();
-    networks.retain(|net| !is_link_local(net.addr()));
-    networks.sort_unstable();
-    networks.dedup();
-    networks
-}
-
 /// Those of [`networks`] that a peer behind a VPN can have an address of, with
 /// the answers to it leaving by the VPN: 10.0.0.0/8 on the card, and
 /// 10.8.0.0/24 behind WireGuard. [`peer`] goes by the interface and is not
@@ -220,19 +192,36 @@ fn is_nobody_near(interfaces: &[Interface]) -> bool {
 /// a service that listens on their ports. A server whose only way in is a
 /// VPN has nobody connected at the moment somebody looks.
 ///
+/// Each comes with the networks behind it, none for a service: nobody knows.
+///
 /// An error is not "no tunnel".
-pub fn tunnels() -> io::Result<Vec<String>> {
-    let mut found = Vec::new();
+pub fn tunnels() -> io::Result<Vec<(String, Vec<IpNet>)>> {
+    let mut interfaces = Vec::new();
     for interface in read_interfaces()? {
         match interface.is_tunnel() {
-            Ok(true) => found.push(interface.name),
+            Ok(true) => interfaces.push(interface),
             Ok(false) => {}
             // Containers come and go: removed since it was listed.
             Err(_) if !interface.dir().exists() => {}
             Err(e) => return Err(e),
         }
     }
-    found.extend(vpn_services(&listeners()?));
+    let routes = if interfaces.is_empty() {
+        Ok(Vec::new())
+    } else {
+        routes()
+    };
+    let routes = routes.unwrap_or_else(|e| {
+        warn!("cannot read the routes, so only the addresses of a VPN count as behind it: {e}");
+        Vec::new()
+    });
+    let of_interface = |i: Interface| {
+        let networks = i.networks_behind(&routes);
+        (i.name, networks)
+    };
+    let mut found: Vec<_> = interfaces.into_iter().map(of_interface).collect();
+    let services = vpn_services(&listeners()?);
+    found.extend(services.into_iter().map(|name| (name, Vec::new())));
     Ok(found)
 }
 
@@ -342,6 +331,18 @@ impl Interface {
             .filter(|_| !self.is_virtual)
             .filter(move |net| is_private(net) || home && GLOBAL_V6.contains(*net))
             .map(IpNet::trunc)
+    }
+
+    /// The networks behind it when it is a VPN: those it has an address of, and
+    /// those that one of `routes` leads into it for.
+    fn networks_behind(&self, routes: &[Route]) -> Vec<IpNet> {
+        let into_it = routes.iter().filter(|route| route.by.contains(&self.index));
+        let addresses = self.addresses.iter().map(IpNet::trunc);
+        let mut networks: Vec<IpNet> = addresses.chain(into_it.map(|route| route.to)).collect();
+        networks.retain(|net| !is_link_local(net.addr()));
+        networks.sort_unstable();
+        networks.dedup();
+        networks
     }
 }
 
@@ -930,12 +931,12 @@ mod tests {
         assert_eq!(networks_of(&all), expected);
     }
 
+    /// The link of a provider, PPPoE for example, is a tunnel to the kernel. Its
+    /// default route once put the whole internet behind the WireGuard beside it.
     #[test]
-    fn the_networks_of_a_vpn_are_those_of_its_addresses_and_routes() {
-        let mut lo = interface(1, "lo", &["127.0.0.1/8", "10.255.0.1/32"]);
-        let mut vpn = interface(4, "wg0", &["10.8.0.1/24", "fd01::1/64", "fe80::4/64"]);
-        (lo.is_virtual, vpn.is_virtual) = (true, true);
-        let card = interface(2, "enp1s0", &["10.0.0.5/8"]);
+    fn the_networks_behind_a_vpn_are_those_of_its_own_addresses_and_routes() {
+        let wg0 = interface(4, "wg0", &["10.8.0.1/24", "fd01::1/64", "fe80::4/64"]);
+        let wg1 = interface(5, "wg1", &["10.9.0.1/24"]);
         let to = |net: &str, by: &[u32]| Route {
             to: net.parse().unwrap(),
             is_main: true,
@@ -944,12 +945,17 @@ mod tests {
         let routes = [
             to("10.8.0.0/24", &[4]),
             to("172.30.0.0/16", &[2, 4]),
-            to("0.0.0.0/0", &[2]),
+            to("172.31.0.0/16", &[5]),
+            // By ppp0.
+            to("0.0.0.0/0", &[3]),
             to("fe80::/64", &[4]),
         ];
-        let expected =
-            ["10.8.0.0/24", "172.30.0.0/16", "fd01::/64"].map(|n| n.parse::<IpNet>().unwrap());
-        assert_eq!(vpn_networks_of(&[lo, card, vpn], &routes), expected);
+        let behind = |vpn: &Interface| -> Vec<String> {
+            let networks = vpn.networks_behind(&routes).into_iter();
+            networks.map(|net| net.to_string()).collect()
+        };
+        assert_eq!(behind(&wg0), ["10.8.0.0/24", "172.30.0.0/16", "fd01::/64"]);
+        assert_eq!(behind(&wg1), ["10.9.0.0/24", "172.31.0.0/16"]);
     }
 
     #[test]
@@ -1244,7 +1250,7 @@ mod tests {
         let networks = networks();
         assert!(shared_networks().iter().all(|net| networks.contains(net)));
         match tunnels() {
-            Ok(tunnels) => assert!(!tunnels.contains(&"lo".to_string())),
+            Ok(tunnels) => assert!(tunnels.iter().all(|(name, _)| name != "lo")),
             Err(e) => eprintln!("skipped: sock_diag unavailable here ({e})"),
         }
     }
@@ -1332,7 +1338,7 @@ mod tests {
         run_ip("route del default");
         run_ip("-6 route add default dev cfc1");
         assert!(has_default_route(index("cfc1")).unwrap());
-        assert_eq!(tunnels().unwrap(), Vec::<String>::new());
+        assert!(tunnels().unwrap().is_empty());
         let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
         let back = |to| route(ip("192.168.77.1"), ip(to)).unwrap();
         assert_eq!(back("192.168.77.2"), index("cfc0"));
@@ -1355,7 +1361,11 @@ mod tests {
     #[test]
     #[ignore = "needs root and kernel modules: run it in a VM"]
     fn a_session_through_wireguard_to_another_address_is_in_the_tunnel() {
-        let has = |name: &str| tunnels().unwrap().iter().any(|t| t == name);
+        let networks_behind = |name: &str| {
+            let mut found = tunnels().unwrap().into_iter();
+            found.find(|(found, _)| found == name).map(|(_, nets)| nets)
+        };
+        let has = |name: &str| networks_behind(name).is_some();
         for (name, kind, address) in [
             ("cfcoffice", "dummy", "192.168.77.1/24"),
             ("cfcwg", "wireguard", "10.9.0.1/24"),
@@ -1380,6 +1390,8 @@ mod tests {
         assert_eq!(wireguard_port("cfcoffice"), None);
 
         assert!(has("cfcwg") && !has("cfcoffice"));
+        let behind = ["10.9.0.0/24", "172.30.0.0/24"].map(|net| net.parse().unwrap());
+        assert_eq!(networks_behind("cfcwg").unwrap(), behind);
         run_ip("link add cfcvrf type vrf table 77");
         run_ip("link set cfcwg master cfcvrf");
         assert!(has("cfcwg"), "in a VRF");

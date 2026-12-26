@@ -322,9 +322,12 @@ which have no interface until a client connects.
 
 On a WireGuard server, open its port first with the command above, and the warning
 goes away. Its rule has to let any address in, and SSH has to be open to any address
-or to a network behind the VPN: its own, or one that a route leads there for. Nobody
-behind a VPN is on the local network. In the app,
-port 51820 stands at the end of the list, among the UDP ports that may be temporary.
+or to a network behind this VPN: its own, or one that a route leads there for. Nobody
+behind a VPN is on the local network. Lists of bogus networks contain 10.0.0.0/8, which
+covers a VPN on 10.8.0.0/24. A refusal of that network on port 22 shuts the VPN out of
+SSH, and it wins over a rule that lets 10.8.0.0/24 in: leave it out of such a list. In
+the app, port 51820 stands at the end of the list, among the UDP ports that may be
+temporary.
 `sudo wg show wg0 listen-port` prints the one of `wg0`. Another UDP port that the
 kernel holds, such as 8472 or 4789 of VXLAN, does not have to be open for WireGuard.
 The servers just named need a rule for each port they listen on, which `cfc inbound`

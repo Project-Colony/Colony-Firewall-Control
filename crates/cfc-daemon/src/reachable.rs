@@ -133,6 +133,8 @@ pub struct Tunnel {
     /// The SSH sessions that a program of this computer passes on, when this
     /// is one. sshd sees an address of this computer at their other end.
     pub passed_on: u32,
+    /// The networks behind it. Empty when nobody knows them.
+    pub networks: Vec<IpNet>,
 }
 
 /// Everything read at one moment.
@@ -144,8 +146,6 @@ pub struct Reachable {
     pub tunnels: Vec<Tunnel>,
     /// See [`local_net::networks`].
     pub networks: Vec<IpNet>,
-    /// See [`local_net::vpn_networks`].
-    pub vpn_networks: Vec<IpNet>,
     /// See [`local_net::temporary_ports`].
     pub temporary: RangeInclusive<u16>,
     /// What could not be read, for the user. More may listen when it is not
@@ -165,7 +165,6 @@ impl Reachable {
             },
             tunnels: Vec::new(),
             networks: Vec::new(),
-            vpn_networks: Vec::new(),
             temporary: 0..=u16::MAX,
             problems: vec![problem],
         }
@@ -335,7 +334,6 @@ fn read(uid: u32) -> Reachable {
         ssh,
         tunnels,
         networks: local_net::networks(),
-        vpn_networks: local_net::vpn_networks(),
         temporary,
         problems,
     }
@@ -345,13 +343,13 @@ fn read(uid: u32) -> Reachable {
 /// and the servers that have none yet. Then the `relays`, see [`relays`].
 /// `wireguard_port`: see [`local_net::wireguard_port`].
 fn tunnels(
-    interfaces: Vec<String>,
+    interfaces: Vec<(String, Vec<IpNet>)>,
     wireguard_port: impl Fn(&str) -> Option<Option<u16>>,
     sockets: &[Open],
     relays: Vec<Tunnel>,
 ) -> Vec<Tunnel> {
     let udp = |port| (Protocol::Udp, port);
-    let of_interface = |name: String| Tunnel {
+    let of_interface = |(name, networks): (String, _)| Tunnel {
         ports: match wireguard_port(&name) {
             Some(Some(port)) => vec![udp(port)],
             // One of the kernel's own, so all of them have to be open.
@@ -367,6 +365,7 @@ fn tunnels(
         },
         name,
         passed_on: 0,
+        networks,
     };
     let interfaces = interfaces.into_iter().map(of_interface);
     let servers = vpn_servers(sockets).into_iter();
@@ -421,7 +420,7 @@ fn vpn_servers(sockets: &[Open]) -> Vec<Tunnel> {
             None => found.push(Tunnel {
                 name: name.into(),
                 ports: vec![*port],
-                passed_on: 0,
+                ..Tunnel::default()
             }),
         }
     }
@@ -483,6 +482,7 @@ fn relays(
             name: exe.file_name().unwrap_or_default().to_string_lossy().into(),
             ports,
             passed_on,
+            networks: Vec::new(),
         })
     };
     found.into_iter().filter_map(relay).collect()
@@ -571,11 +571,17 @@ const STRANGERS: [IpAddr; 2] = [
     )),
 ];
 
-/// Whether `rule` refuses one address in 256 or fewer. That says nothing about
-/// "a machine anywhere", and lists of bogus networks have those of [`STRANGERS`].
+/// Whether `net` has one address in 256 or fewer, and is not half of the
+/// internet.
+fn is_small(net: &IpNet) -> bool {
+    net.prefix_len() >= 8
+}
+
+/// Whether `rule` refuses a few addresses only. That says nothing about "a
+/// machine anywhere", and lists of bogus networks have those of [`STRANGERS`].
 fn refuses_few(rule: &Rule) -> bool {
-    let is_small = matches!(rule.scope.src_net, Some(SrcNet::Net(net)) if net.prefix_len() >= 8);
-    is_small && rule.action != Action::Allow
+    let names_few = matches!(&rule.scope.src_net, Some(SrcNet::Net(net)) if is_small(net));
+    names_few && rule.action != Action::Allow
 }
 
 /// The next connection from `peer` to `port`. Its source port is 0, which no
@@ -815,15 +821,17 @@ fn losses_among(
     if seen.ssh.ports.is_empty() && !seen.ssh.unknown {
         return losses;
     }
-    let lets_vpn_in = ports.is_empty() || lets_in_from_vpn(rules, seen, &considered);
     for tunnel in &seen.tunnels {
         let everyone = STRANGERS.map(|ip| (ip, false));
         let is_open = |port: &Port| {
             let mut peers = everyone.into_iter();
             peers.all(|peer| opens_to(rules, seen, *port, peer, &considered))
         };
-        let ends_here = tunnel.passed_on > 0 || lets_vpn_in;
-        if ends_here && !tunnel.ports.is_empty() && tunnel.ports.iter().all(is_open) {
+        let is_open = !tunnel.ports.is_empty() && tunnel.ports.iter().all(is_open);
+        // sshd sees no address from behind a relay, and without a port of SSH
+        // there is nothing to ask about.
+        let ends_here = tunnel.passed_on > 0 || ports.is_empty();
+        if is_open && (ends_here || lets_in_from_behind(tunnel, rules, seen, &considered)) {
             continue;
         }
         let through = |s: &&Session| s.tunnel.as_ref() == Some(&tunnel.name);
@@ -836,41 +844,63 @@ fn losses_among(
     losses
 }
 
-/// Whether one of the rules `considered` keeps lets anybody in to SSH who can
-/// be behind a VPN. They have an address of the VPN, never a local one.
-fn lets_in_from_vpn(rules: &RuleSet, seen: &Reachable, considered: impl Fn(&Rule) -> bool) -> bool {
-    let Reachable {
-        networks,
-        vpn_networks,
-        ..
-    } = seen;
+/// Whether the rules `considered` keeps let anybody in to SSH who is behind
+/// `tunnel`. They have an address of a network there, never a local one.
+fn lets_in_from_behind(
+    tunnel: &Tunnel,
+    rules: &RuleSet,
+    seen: &Reachable,
+    considered: impl Fn(&Rule) -> bool,
+) -> bool {
     // The smallest network around an address says where it is: 10.8.0.0/24 of
     // a VPN, on a card with 10.0.0.0/8.
     let smallest = |networks: &[IpNet], net: &IpNet| {
         let around = networks.iter().filter(|other| other.contains(net));
         around.map(IpNet::prefix_len).max()
     };
-    let is_behind = |from: Option<SrcNet>| match from {
-        Some(SrcNet::Local) => false,
-        Some(SrcNet::Net(net)) => {
-            let near = smallest(networks, &net);
-            // Any address but a local one, where nobody knows better.
-            vpn_networks.is_empty() && near.is_none()
-                || vpn_networks.iter().any(|vpn| net.contains(vpn))
-                || smallest(vpn_networks, &net) > near
+    // The ends of `net`, without one that is nearer on a card. `vpn`: the length
+    // of the network behind the VPN that `net` is in.
+    let behind = |net: &IpNet, vpn: Option<u8>| -> Vec<(IpAddr, bool)> {
+        let near = |ip: &IpAddr| smallest(&seen.networks, &IpNet::from(*ip));
+        let ends = [net.network(), net.broadcast()].into_iter();
+        let ends = ends.filter(|ip| vpn.is_some() && vpn >= near(ip));
+        ends.map(|ip| (ip, false)).collect()
+    };
+    let small: Vec<&IpNet> = tunnel.networks.iter().filter(|net| is_small(net)).collect();
+    let own = match small.is_empty() {
+        // Nothing is known, or no more than that the internet is there.
+        true => named_by(None),
+        false => {
+            let ends = |net: &&IpNet| behind(net, Some(net.prefix_len()));
+            small.iter().flat_map(ends).collect()
         }
-        None | Some(SrcNet::Any) => true,
+    };
+    let peers = |from| {
+        let named = match from {
+            Some(SrcNet::Net(net)) if is_small(&net) => {
+                // Any address but a local one, where nobody knows better.
+                let anywhere = tunnel.networks.is_empty().then_some(0);
+                behind(&net, anywhere.or_else(|| smallest(&tunnel.networks, &net)))
+            }
+            _ => Vec::new(),
+        };
+        [&own[..], &named].concat()
     };
     let mut ports = seen.ssh.all();
-    ports.any(|port| let_in_to_ssh(rules, &seen.ssh, port, &considered).any(is_behind))
+    ports.any(|port| {
+        let mut allows = let_in_to_ssh(rules, &seen.ssh, port, peers, &considered);
+        allows.next().is_some()
+    })
 }
 
 /// Whom the Allows that `considered` keeps let in to SSH on `port`, each by
-/// itself: the source each of them names.
+/// itself: the source each of them names. `peers`: the addresses to ask about
+/// for a source, as [`named_by`] gives them.
 fn let_in_to_ssh<'a>(
     rules: &'a RuleSet,
     ssh: &'a SshPorts,
     port: u16,
+    peers: impl Fn(Option<SrcNet>) -> Vec<(IpAddr, bool)> + 'a,
     considered: impl Fn(&Rule) -> bool + 'a,
 ) -> impl Iterator<Item = Option<SrcNet>> + 'a {
     let is_inbound = |rule: &&Rule| rule.scope.direction == Some(Direction::Inbound);
@@ -880,7 +910,7 @@ fn let_in_to_ssh<'a>(
         let alone =
             |rule: &Rule| considered(rule) && (rule.action != Action::Allow || rule.id == allow.id);
         let from = allow.scope.src_net;
-        let gets_in = named_by(from).into_iter().any(|(peer, is_local)| {
+        let gets_in = peers(from).into_iter().any(|(peer, is_local)| {
             let call = next_call((Protocol::Tcp, port), peer, is_local);
             lets_in_to_ssh(rules, ssh, &call, alone)
         });
@@ -904,7 +934,7 @@ fn named_by(from: Option<SrcNet>) -> Vec<(IpAddr, bool)> {
 pub fn ssh_ports_without_rule(rules: &RuleSet, ssh: &SshPorts) -> Vec<u16> {
     let is_somebody = |from| !(ssh.nobody_near && from == Some(SrcNet::Local));
     ssh.all()
-        .filter(|port| !let_in_to_ssh(rules, ssh, *port, |_| true).any(is_somebody))
+        .filter(|port| !let_in_to_ssh(rules, ssh, *port, named_by, |_| true).any(is_somebody))
         .collect()
 }
 
@@ -1046,14 +1076,17 @@ pub fn suggested_beside(rules: &RuleSet, ssh: &SshPorts) -> Vec<Rule> {
         let Some(port) = port.filter(|_| new.scope.protocol == Some(Protocol::Tcp)) else {
             return vec![new];
         };
-        if let_in_to_ssh(rules, ssh, port, is_lasting).next().is_some() {
+        if let_in_to_ssh(rules, ssh, port, named_by, is_lasting)
+            .next()
+            .is_some()
+        {
             return Vec::new();
         }
         // A rule that names sshd, before one that ends.
         let stays = |rule: &Rule| rule.action != Action::Allow || rule.duration == Duration::Always;
-        let mut from: Vec<_> = let_in_to_ssh(rules, ssh, port, stays).collect();
+        let mut from: Vec<_> = let_in_to_ssh(rules, ssh, port, named_by, stays).collect();
         if from.is_empty() {
-            from.extend(let_in_to_ssh(rules, ssh, port, |_| true));
+            from.extend(let_in_to_ssh(rules, ssh, port, named_by, |_| true));
         }
         if from.is_empty()
             || from
@@ -1624,7 +1657,9 @@ pub(crate) mod tests {
             ("192.168.1.0/24", "0.0.0.0/0", "192.168.1.0/24", false),
         ] {
             here.networks = vec![card.parse().unwrap()];
-            here.vpn_networks = vec![vpn.parse().unwrap()];
+            for tunnel in &mut here.tunnels {
+                tunnel.networks = vec![vpn.parse().unwrap()];
+            }
             let ssh = port_rule("ssh".into(), (Tcp, 22), from(net));
             let expected = if is_open { &all[1..2] } else { &all };
             assert_eq!(
@@ -1650,6 +1685,103 @@ pub(crate) mod tests {
         assert!(ids(vec![], &here).is_empty());
     }
 
+    /// SSH was open to everybody and refused to bogus networks, 10.0.0.0/8 among
+    /// them. Whoever came in through the VPN had an address of that one.
+    #[test]
+    fn a_refusal_of_the_network_of_a_vpn_takes_its_way_in() {
+        let refuse = |net: &&str| {
+            rule(Action::Deny, |scope| {
+                scope.protocol = Some(Tcp);
+                scope.dst_port = Some(22);
+                scope.src_net = from(net);
+            })
+        };
+        let lost = |ssh: &str, networks: &[&str], refused: &[&str]| -> Vec<String> {
+            let mut here = seen(vec![]);
+            here.tunnels = vec![Tunnel {
+                name: "wg0".into(),
+                ports: vec![(Udp, 51820)],
+                networks: networks.iter().map(|net| net.parse().unwrap()).collect(),
+                ..Tunnel::default()
+            }];
+            let mut rules = vec![
+                port_rule("ssh".into(), (Tcp, 22), from(ssh)),
+                port_rule("wg".into(), (Udp, 51820), None),
+            ];
+            let before = set(rules.clone());
+            assert!(losses(&before, &here).is_empty());
+            rules.extend(refused.iter().map(refuse));
+            let after = set(rules);
+            let lost: Vec<_> = losses(&after, &here).iter().map(Loss::id).collect();
+            let said = closed_by_change(&before, &after, &here, true);
+            assert_eq!(said.len(), lost.len(), "{said:?}, {lost:?}");
+            lost
+        };
+        let bogus = &["10.0.0.0/8", "192.0.2.0/24", "0.0.0.0/8", "240.0.0.0/4"][..];
+        let wg = &["10.8.0.0/24"][..];
+        // The internet comes through it too. wg-quick can write that as halves.
+        let everything = &["10.8.0.2/32", "0.0.0.0/0"][..];
+        let halves = &["10.8.0.2/32", "0.0.0.0/1", "128.0.0.0/1"][..];
+        for (ssh, networks, refused) in [
+            ("any", wg, bogus),
+            ("any", wg, &["10.8.0.0/24"][..]),
+            ("any", everything, bogus),
+            ("any", halves, bogus),
+            ("0.0.0.0/0", everything, &["10.0.0.0/8"]),
+        ] {
+            let lost = lost(ssh, networks, refused);
+            assert_eq!(lost, ["tunnel-wg0"], "{ssh}, {networks:?}, {refused:?}");
+        }
+        // Somebody still gets in through it: a guest is refused, a part of the
+        // network, one of two networks. Or nobody knows who comes.
+        for (networks, refused) in [
+            (wg, &["10.8.0.2/32"][..]),
+            (wg, &["10.8.0.0/25"]),
+            (wg, &["10.8.0.128/25"]),
+            (&["10.8.0.0/24", "fd01::/64"], bogus),
+            (&["0.0.0.0/0"], bogus),
+            (&[], bogus),
+        ] {
+            let lost = lost("any", networks, refused);
+            assert!(lost.is_empty(), "{networks:?}, {refused:?}: {lost:?}");
+        }
+    }
+
+    /// "SSH from 10.9.0.0/24" is for whoever comes through wg1. Nobody heard
+    /// that it leaves out those behind wg0.
+    #[test]
+    fn the_network_of_one_vpn_says_nothing_about_another() {
+        let tunnel = |name: &str, port: Port, networks: &[&str]| Tunnel {
+            name: name.into(),
+            ports: vec![port],
+            networks: networks.iter().map(|net| net.parse().unwrap()).collect(),
+            ..Tunnel::default()
+        };
+        let mut here = seen(vec![]);
+        here.tunnels = vec![
+            tunnel("wg0", (Udp, 51820), &["10.8.0.0/24"]),
+            tunnel("wg1", (Udp, 51821), &["10.9.0.0/24"]),
+            // Has no interface before a client connects.
+            tunnel("ocserv", (Tcp, 443), &[]),
+        ];
+        let lost = |net: &str| -> Vec<String> {
+            let ports = [(Udp, 51820), (Udp, 51821), (Tcp, 443)];
+            let mut rules = ports.map(|port| port_rule("x".into(), port, None)).to_vec();
+            rules.push(port_rule("ssh".into(), (Tcp, 22), from(net)));
+            let lost = losses(&set(rules), &here);
+            lost.iter().map(Loss::id).collect()
+        };
+        assert!(lost("any").is_empty());
+        assert_eq!(lost("10.9.0.0/24"), ["tunnel-wg0"]);
+        assert_eq!(lost("10.8.0.0/24"), ["tunnel-wg1"]);
+        // Its clients can have any address but a local one.
+        for net in ["192.168.77.0/24", "198.51.100.7/32"] {
+            assert_eq!(lost(net), ["tunnel-wg0", "tunnel-wg1"], "{net}");
+        }
+        let all = ["tunnel-wg0", "tunnel-wg1", "tunnel-ocserv"];
+        assert_eq!(lost("192.168.1.0/24"), all);
+    }
+
     /// Without NAT, IPsec sends ESP, which no rule about a port lets in: SSH
     /// was gone although both of its ports were open.
     #[test]
@@ -1664,7 +1796,15 @@ pub(crate) mod tests {
             open(any, (Udp, 500), 0, one("/usr/lib/ipsec/charon")),
             open(any, (Tcp, 443), 0, one("/usr/bin/ocserv")),
         ];
-        let interfaces = ["wg0", "wg1", "tun0", "IPsec", "OpenVPN"].map(String::from);
+        let interfaces = ["wg0", "wg1", "tun0", "IPsec", "OpenVPN"].map(|name| {
+            let networks: &[&str] = match name {
+                "wg0" => &["10.8.0.0/24"],
+                "wg1" => &["10.9.0.0/24", "172.30.0.0/16"],
+                _ => &[],
+            };
+            let networks = networks.iter().map(|net| net.parse().unwrap());
+            (name.to_string(), networks.collect())
+        });
         let wireguard_port = |name: &str| match name {
             "wg0" => Some(Some(51820)),
             // The kernel does not tell.
@@ -1675,6 +1815,7 @@ pub(crate) mod tests {
             name: "sslh".into(),
             ports: vec![(Tcp, 8443)],
             passed_on: 1,
+            networks: Vec::new(),
         };
         let found = tunnels(interfaces.into(), wireguard_port, &sockets, vec![sslh]);
         let named: Vec<_> = found
@@ -1691,6 +1832,8 @@ pub(crate) mod tests {
             ("sslh", &[(Tcp, 8443)]),
         ];
         assert_eq!(named, expected);
+        let behind = found.iter().map(|t| t.networks.len());
+        assert_eq!(behind.collect::<Vec<_>>(), [1, 2, 0, 0, 0, 0, 0]);
         let mut here = seen(vec![]);
         here.tunnels = found;
         let opened = [(Tcp, 22), (Udp, 500), (Udp, 4500), (Udp, 51820)];
@@ -1730,6 +1873,7 @@ pub(crate) mod tests {
             name: "sslh".into(),
             ports: vec![(Tcp, 443)],
             passed_on: 2,
+            networks: Vec::new(),
         };
         assert_eq!(here.tunnels, [sslh]);
         assert!(here.has_logins());
@@ -2007,7 +2151,7 @@ pub(crate) mod tests {
         let sshd = seen.listeners.iter().find(|l| l.ports == [(Tcp, 22)]);
         assert_eq!(seen.suggested(sshd.unwrap()), Some(SrcNet::Any));
         assert!(seen.sessions.iter().any(|s| s.port == 22));
-        assert_eq!(seen.vpn_networks, local_net::vpn_networks());
+        println!("{:?}", seen.tunnels);
         println!("{:?}", losses(&RuleSet { rules: vec![] }, &seen));
     }
 }
