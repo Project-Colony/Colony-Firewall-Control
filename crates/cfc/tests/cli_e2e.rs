@@ -2800,7 +2800,11 @@ async fn a_way_in_that_would_close_is_accepted_by_name_only() {
     late.losses[0].sessions = 0;
     let (_, out) = switch_on("in-loss-late", late, &["--yes"]).await;
     let (stdout, stderr) = texts(&out);
-    assert!(stdout.contains("Run the same command again"), "{stdout}");
+    // A server that nobody vouches for is among the blocked ones there.
+    let list = "read the new list: it has the port, among what stays open or what is blocked";
+    assert!(stdout.contains(list), "{stdout}");
+    let keep = "This keeps it open to every address: sudo cfc rules add --name ssh-2222 ";
+    assert!(stdout.contains(keep), "{stdout}");
     let again = "Run the same command again to have the port in the list. To switch on anyway, \
                  add --accept-loss ssh-2222";
     assert!(stderr.contains(again), "{stderr}");

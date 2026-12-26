@@ -701,9 +701,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "in_loss_ssh_late_detail",
-        "SSH was started after the list was read. It is in the new list below and stays open \
-         unless you choose otherwise: switch on again. If you accept the loss instead, nobody \
-         gets in over SSH until a rule opens its port.",
+        "SSH was started after the list was read. It is in the new list below: choose there who \
+         may connect, then switch on again. If you accept the loss instead, nobody gets in over \
+         SSH until a rule opens its port.",
     ),
     (
         "in_loss_ssh_unknown",

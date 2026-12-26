@@ -791,10 +791,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "in_loss_ssh_late_detail",
-        "SSH a démarré après la lecture de la liste. Il figure dans la nouvelle liste, plus bas, \
-         et reste ouvert sauf si vous en décidez autrement : activez le filtrage à nouveau. Si \
-         vous acceptez plutôt la perte, personne ne pourra se connecter par SSH tant qu'aucune \
-         règle n'ouvrira son port.",
+        "SSH a démarré après la lecture de la liste. Il figure dans la nouvelle liste, plus \
+         bas : choisissez-y qui peut se connecter, puis activez le filtrage à nouveau. Si vous \
+         acceptez plutôt la perte, personne ne pourra se connecter par SSH tant qu'aucune règle \
+         n'ouvrira son port.",
     ),
     (
         "in_loss_ssh_unknown",
