@@ -745,8 +745,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "in_losses_intro",
         "Rien n'a changé. Ces accès se fermeraient. Acceptez chacun d'eux, ou gardez son port \
-         ouvert plus bas. Pour un VPN, cela ne marche qu'avec WireGuard et IPsec : avec un autre, \
-         comme Tailscale ou OpenVPN, acceptez la perte.",
+         ouvert plus bas. Un VPN a besoin de tous ses ports, ouverts partout, et cela ne marche \
+         qu'avec WireGuard, IPsec et des serveurs comme ocserv : avec Tailscale, OpenVPN ou PPTP, \
+         acceptez la perte.",
     ),
     ("in_accept", "Accepter"),
     ("in_accepted", "Accepté"),
@@ -774,8 +775,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "in_loss_tunnel_detail",
         "Une session ouverte le reste. Elle est perdue quand le VPN se tait pendant deux \
-         minutes, ou quand l'autre machine change d'adresse ou de port. Avec WireGuard ou IPsec, \
-         une règle pour son port UDP l'évite.",
+         minutes, ou quand l'autre machine change d'adresse ou de port. Avec WireGuard, IPsec ou \
+         un serveur comme ocserv, des règles pour ses ports l'évitent.",
     ),
     ("blocked_allow", "Autoriser"),
     ("blocked_block", "Bloquer"),

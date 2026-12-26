@@ -280,10 +280,10 @@ fn loss_text(loss: &InboundLoss) -> String {
         format!(
             "SSH through {} may be lost: no rule is known to open the port of that VPN. An open \
              session stays up. It is lost when the VPN is silent for two minutes, or when the \
-             other machine changes address or port. With WireGuard or IPsec, a rule for its UDP \
-             port avoids it: sudo cfc rules add --direction in --protocol udp --dst-port PORT \
-             --src-net any. With another VPN, such as Tailscale or OpenVPN, the loss has to be \
-             accepted",
+             other machine changes address or port. With WireGuard, IPsec or a server such as \
+             ocserv, a rule for each of its ports avoids it: sudo cfc rules add --direction in \
+             --protocol udp --dst-port PORT --src-net any (--protocol tcp for a TCP port). With \
+             another VPN, such as Tailscale, OpenVPN or PPTP, the loss has to be accepted",
             output::terminal_safe(&loss.interface)
         )
     } else {
