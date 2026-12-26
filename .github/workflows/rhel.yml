@@ -9,9 +9,10 @@
 #      each release. That proves every type and interface it names exists
 #      there - `bpf_t`, `rpm_exec_t`, `stream_connect_pattern` and the rest -
 #      which is the failure mode a policy written away from the platform
-#      actually has. The compiled policy is then queried for the reads that
-#      process attribution needs on program images, and for what the switch
-#      for incoming connections needs of systemd.
+#      actually has. The compiled policy is then queried for the change into
+#      the domain, for the reads that process attribution needs on program
+#      images, and for what the switch for incoming connections needs of
+#      systemd.
 #   2. the spec parses and produces a source RPM, with `rpmlint` on top.
 #   3. the package builds, installs and verifies end to end - in a Fedora
 #      container, not on Rocky 9, because the workspace's MSRV is 1.100 and
@@ -21,8 +22,8 @@
 #
 # What is deliberately NOT checked: that the rules are *sufficient*. That needs
 # a running enforcing system with the daemon under load, and no amount of
-# compiling proves it. `docs/internals/selinux.md` says so plainly, and carries
-# the protocol for whoever has such a host.
+# compiling proves it. `docs/internals/selinux.md` says on which systems that
+# was tried, and has the protocol to repeat it after a change of the policy.
 
 name: rhel
 
@@ -100,19 +101,63 @@ jobs:
         # with every interface expanded. Loading and AVC behavior stay
         # untested, as the header says. The types are the ones
         # bootstrap-defaults names (chronyd, NetworkManager), plus /opt, home
-        # and /tmp images, and var_run_t for the confined-tree manifests.
+        # and /tmp images, /var/lib, a mounted disk with and without labels,
+        # and var_run_t for the confined-tree manifests. The type of the
+        # Flatpaks of one user comes with flatpak-selinux, and not with an old
+        # one.
         run: |
           set -eux
-          dnf -y install setools-console selinux-policy-targeted
+          dnf -y install setools-console selinux-policy-targeted flatpak-selinux
           semodule -n -s targeted -i packaging/selinux/colony_firewall.pp
           policy="$(ls /etc/selinux/targeted/policy/policy.* | sort -V | tail -n1)"
-          for target in bin_t chronyd_exec_t NetworkManager_exec_t usr_t user_home_t home_bin_t user_tmp_t tmp_t data_home_t cache_home_t gconf_home_t var_run_t; do
+          targets="bin_t chronyd_exec_t NetworkManager_exec_t usr_t user_home_t home_bin_t user_tmp_t tmp_t data_home_t cache_home_t gconf_home_t var_lib_t mnt_t unlabeled_t dosfs_t var_run_t"
+          if seinfo -t "$policy" | grep -qw flatpak_home_t; then
+            targets="$targets flatpak_home_t"
+          fi
+          for target in $targets; do
             for perm in open read; do
               if ! sesearch -A -s colony_firewalld_t -t "$target" -c file -p "$perm" "$policy" | grep -q allow; then
                 echo "::error file=packaging/selinux/colony_firewall.te::colony_firewalld_t lacks file:$perm on $target"
                 exit 1
               fi
             done
+          done
+
+      - name: The daemon gets into its domain, and what it does there works
+        # Each of these was missing once, and only a system that enforces the
+        # policy showed it.
+        run: |
+          set -eux
+          policy="$(ls /etc/selinux/targeted/policy/policy.* | sort -V | tail -n1)"
+          # `[ boolean ]` follows a rule that holds only while the boolean is
+          # on: every domain may map every file with domain_can_mmap_files,
+          # which is off.
+          need() {
+            if ! sesearch -A -s "$1" -t "$2" -c "$3" -p "$4" "$policy" | grep -v '\[ ' | grep -q allow; then
+              echo "::error file=packaging/selinux/colony_firewall.te::$1 lacks $3:$4 on $2"
+              exit 1
+            fi
+          }
+          # NoNewPrivileges= in the unit.
+          need init_t colony_firewalld_t process2 nnp_transition
+          # Programs in a user namespace of their own.
+          need colony_firewalld_t colony_firewalld_t cap_userns sys_ptrace
+          # rpm: the link on Fedora, and a database that dnf has open.
+          need colony_firewalld_t rpm_var_lib_t lnk_file read
+          need colony_firewalld_t rpm_var_lib_t file map
+          # The path of a new rule for a program on a disk without labels.
+          need colony_firewalld_t unlabeled_t dir search
+          # The tracepoints, by either name of the folder.
+          need colony_firewalld_t debugfs_t dir read
+          if seinfo -t "$policy" | grep -qw tracefs_t; then
+            need colony_firewalld_t tracefs_t dir read
+          fi
+          # Denied on purpose: tokens, keys and password hashes.
+          for target in config_home_t ssh_home_t shadow_t; do
+            if sesearch -A -s colony_firewalld_t -t "$target" -c file -p read "$policy" | grep -q allow; then
+              echo "::error file=packaging/selinux/colony_firewall.te::colony_firewalld_t can read $target"
+              exit 1
+            fi
           done
 
       - name: The inbound switch can reach systemd and its files
