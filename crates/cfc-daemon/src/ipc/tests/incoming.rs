@@ -1009,7 +1009,7 @@ async fn a_blocked_port_says_which_rule_still_opens_it() {
             s.uid = Some(0);
         }),
     );
-    // The refusal wins over this one.
+    // The refusal wins over this one, on this port.
     has(&svc, &precise("lan", &|_| {}));
     let id = entry(&svc, system_service("smbd"), (Tcp, 445), false);
     let reply = decide_from(&svc, OFFICIAL, &id, pb::Action::Deny, Anywhere).await;
@@ -1023,6 +1023,7 @@ async fn a_blocked_port_says_which_rule_still_opens_it() {
     assert_eq!(
         said,
         [
+            "the rule \"lan\" lets nobody reach tcp/445 any more",
             "the rule \"office\" still lets some machines reach tcp/445",
             "the rule \"samba\" still lets some machines reach tcp/445"
         ]
@@ -1032,6 +1033,140 @@ async fn a_blocked_port_says_which_rule_still_opens_it() {
         ..Process::unknown(0)
     };
     assert!(gets_in(&svc, "10.1.2.3", &office, 445), "and it does");
+}
+
+/// Whoever knocks from outside is refused already, and everybody sees the
+/// entry. To "block" them would shut out the machines somebody let in, over
+/// SSH for example, and a refusal asks for no password.
+#[tokio::test]
+async fn a_click_on_a_stranger_does_not_close_the_port_for_the_others() {
+    use pb::Action::{Allow, Deny};
+    let sshd = || system_service("sshd");
+    let local = |name: &str| Rule {
+        name: name.into(),
+        ..rule(Action::Allow, |scope| {
+            scope.protocol = Some(Tcp);
+            scope.dst_port = Some(22);
+            scope.src_net = Some(SrcNet::Local);
+        })
+    };
+    // An administrator's, and one a button has stored.
+    for name in ["ssh", "button-in-tcp-22"] {
+        let svc = service_with(true, polkit_allows);
+        has(&svc, &local(name));
+        let mut knock = call(STRANGER, Tcp, 22, Some(0));
+        knock.src_local = false;
+        svc.router.blocked().file(unasked(sshd(), knock, false));
+        let listed = svc.router.blocked().list(Viewer::All, &svc.engine, true);
+        assert_eq!(listed[0].reason(), pb::BlockedReason::OutsideRule);
+        let id = listed[0].id.clone();
+        let status = decide_from(&svc, OFFICIAL, &id, Deny, Anywhere).await;
+        let status = status.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        let named = format!("the rule \"{name}\" lets some machines reach tcp/22");
+        assert!(status.message().contains(&named), "{status:?}");
+        assert!(still_listed(&svc, &id));
+        assert_eq!(names(&rules(&svc)), [(name, true)]);
+        assert!(gets_in(&svc, LAN, &sshd(), 22));
+        // To let them in as well is another matter.
+        decide_from(&svc, OFFICIAL, &id, Allow, Anywhere)
+            .await
+            .unwrap();
+        assert!(gets_in(&svc, STRANGER, &sshd(), 22));
+    }
+    // A rule that is off lets nobody in, so there is nothing to lose.
+    let svc = service_with(true, polkit_must_not_be_asked);
+    let off = Rule {
+        enabled: false,
+        ..local("ssh")
+    };
+    has(&svc, &off);
+    let id = entry(&svc, sshd(), (Tcp, 22), false);
+    decide_from(&svc, OFFICIAL, &id, Deny, Anywhere)
+        .await
+        .unwrap();
+}
+
+/// An answer for an hour, or until the next start, leaves what was decided
+/// for good as it was.
+#[tokio::test]
+async fn an_answer_that_ends_takes_nothing_lasting_with_it() {
+    use pb::Action::{Allow, Deny};
+    let limited = |action, duration: pb::Duration, secs| {
+        let mut req = button(action, Anywhere);
+        req.get_mut().duration = duration as i32;
+        req.get_mut().duration_seconds = secs;
+        req
+    };
+    let limits = [
+        (pb::Duration::Seconds, 3600),
+        (pb::Duration::UntilRestart, 0),
+    ];
+    let own = |change: &dyn Fn(&mut RuleScope)| {
+        rule(Action::Allow, |scope| {
+            scope.exe_path = Some(TOOL.into());
+            scope.uid = Some(1000);
+            scope.src_net = Some(SrcNet::Local);
+            change(scope);
+        })
+    };
+    let pinned = own(&|s| s.exe_sha256 = Some("ab".repeat(32)));
+    let on_a_port = own(&|s| s.dst_port = Some(9000));
+    for (duration, secs) in limits {
+        // An Allow goes beside the lasting one, and that one is still there
+        // when it has ended.
+        let (svc, _worker) = service_and_worker(polkit_must_not_be_asked);
+        has(&svc, &pinned);
+        let _ui = asked(&svc, tool(1000, 1)).await;
+        submit(&svc, limited(Allow, duration, secs)).await;
+        let stored = rules(&svc);
+        assert_eq!(names(&stored), [("in", true), ("incoming 1", true)]);
+        assert!(gets_in(&svc, STRANGER, &tool(1000, 1), 8000));
+        svc.engine.remove_rule(stored[1].id);
+        assert!(gets_in(&svc, LAN, &tool(1000, 1), 8000));
+
+        // A refusal would lose to these, and nobody would switch them on
+        // again. The question stays open for another answer.
+        for lasting in [&pinned, &on_a_port] {
+            let (svc, worker) = service_and_worker(polkit_must_not_be_asked);
+            has(&svc, lasting);
+            let _ui = asked(&svc, tool(1000, 1)).await;
+            let status = svc.submit_verdict(limited(Deny, duration, secs)).await;
+            let status = status.unwrap_err();
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            assert!(status.message().contains("the rule \"in\""), "{status:?}");
+            assert!(worker.try_recv().is_err());
+            assert_eq!(rules(&svc), [lasting.clone()]);
+            submit(&svc, button(Deny, Anywhere)).await;
+            assert!(!gets_in(&svc, LAN, &tool(1000, 1), 9000));
+        }
+
+        // It wins over this one by itself.
+        let (svc, _worker) = service_and_worker(polkit_must_not_be_asked);
+        has(&svc, &own(&|_| {}));
+        let _ui = asked(&svc, tool(1000, 1)).await;
+        submit(&svc, limited(Deny, duration, secs)).await;
+        let stored = rules(&svc);
+        assert_eq!(names(&stored), [("in", true), ("incoming 1", true)]);
+        assert!(!gets_in(&svc, LAN, &tool(1000, 1), 8000));
+
+        // One that ends no later is replaced as ever.
+        let (svc, _worker) = service_and_worker(polkit_must_not_be_asked);
+        for action in [Allow, Deny] {
+            let _ui = asked(&svc, tool(1000, 1)).await;
+            submit(&svc, limited(action, duration, secs)).await;
+        }
+        assert_eq!(names(&rules(&svc)), [("incoming 1", true)]);
+    }
+    // The port a button has opened for good.
+    let (svc, _worker) = service_and_worker(polkit_allows);
+    let ui = asked(&svc, game()).await;
+    submit(&svc, button(Allow, Anywhere)).await;
+    drop(ui);
+    let _ui = asked(&svc, game()).await;
+    let req = limited(Deny, pb::Duration::Seconds, 3600);
+    let status = svc.submit_verdict(req).await.unwrap_err();
+    assert!(status.message().contains("\"button-in-tcp-8000\""));
 }
 
 /// Several ports, several entries: blocking the program settles them all.

@@ -410,6 +410,8 @@ impl FirewallService {
                 let mut changed = Vec::new();
                 let superseded = button
                     .map(|subject| subject.supersedes(&engine.snapshot().rules, &rule))
+                    .transpose()
+                    .map_err(Status::failed_precondition)?
                     .unwrap_or_default();
                 for mut off in superseded.disabled.iter().cloned() {
                     engine.preserve_server_owned(&mut off);

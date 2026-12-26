@@ -15,7 +15,7 @@ use super::*;
 use crate::prompts::{Claim, PromptBinding, Question};
 use crate::question::{Origin, ProgramKey, PromptOutcome};
 use crate::reachable::Port;
-use cfc_core::{Action, Direction, Process, Rule, SrcNet, Verdict};
+use cfc_core::{Action, Direction, Duration, Process, Rule, SrcNet, Verdict};
 use cfc_proto::v1::{InboundFrom, RuleScope};
 use uuid::Uuid;
 
@@ -133,7 +133,30 @@ impl Subject {
     ///
     /// An Allow by port is turned off only when a button has stored it, which
     /// its name says and nothing else: one an administrator wrote stays.
-    pub(super) fn supersedes(&self, rules: &[Rule], new: &Rule) -> Superseded {
+    ///
+    /// A rule that would still count after `new` has ended is left alone, for
+    /// nobody would bring it back. An Allow goes beside it.
+    ///
+    /// The error says why `new` must not be stored: a refusal that ends would
+    /// have to switch off a rule that does not, or one of a whole port would
+    /// shut out the machines somebody has let in on it.
+    pub(super) fn supersedes(&self, rules: &[Rule], new: &Rule) -> Result<Superseded, String> {
+        let refuses = new.action != Action::Allow;
+        if refuses && !new.scope.names_program() {
+            let by_number = |rule: &Rule| {
+                let scope = &rule.scope;
+                scope.dst_port.is_some() && !scope.names_owner() && loses_to(rule, new)
+            };
+            if let Some((rule, _)) = allows_on(rules, &[self.port], by_number).first() {
+                let port = port_text(&self.port);
+                return Err(format!(
+                    "the rule \"{}\" lets some machines reach {port}, and all others are refused \
+                     already. To block the port would shut those machines out too; if that is \
+                     what you want, switch the rule off",
+                    rule.name
+                ));
+            }
+        }
         let mut superseded = Superseded::default();
         let inbound = rules
             .iter()
@@ -158,20 +181,46 @@ impl Subject {
                     || scope.exe_sha256.is_some() && scope.exe_sha256 == self.process.sha256);
             let by_button =
                 self.nameable != Nameable::Always && rule.name == port_name && !scope.names_owner();
-            if replaced {
+            let lets_in = rule.enabled && rule.action == Action::Allow;
+            let must_go = refuses && lets_in && (replaced || of_program || by_button);
+            if outlives(rule, new) {
+                if must_go && !loses_to(rule, new) {
+                    return Err(format!(
+                        "the rule \"{}\" lets other machines in for longer than this refusal \
+                         lasts, and nothing would switch it on again afterwards. Block without a \
+                         time limit, or change that rule",
+                        rule.name
+                    ));
+                }
+            } else if replaced {
                 superseded.replaced.push(rule.clone());
-            } else if new.action != Action::Allow
-                && rule.enabled
-                && rule.action == Action::Allow
-                && (of_program || by_button)
-            {
+            } else if must_go {
                 superseded.disabled.push(Rule {
                     enabled: false,
                     ..rule.clone()
                 });
             }
         }
-        superseded
+        Ok(superseded)
+    }
+}
+
+/// Whether `refusal` wins over `allow` wherever both match, when they are both
+/// about a program or both not: the precedence of [`cfc_core::RuleSet::lookup`].
+fn loses_to(allow: &Rule, refusal: &Rule) -> bool {
+    allow.scope.names_program() == refusal.scope.names_program()
+        && allow.scope.specificity() <= refusal.scope.specificity()
+}
+
+/// Whether `rule` can still count when `new` has ended. Of a restart and a
+/// time limit nobody knows which comes first.
+fn outlives(rule: &Rule, new: &Rule) -> bool {
+    match (rule.duration, new.duration) {
+        (_, Duration::Always) | (Duration::UntilRestart, Duration::UntilRestart) => false,
+        (Duration::Seconds(_), Duration::Seconds(_)) => {
+            rule.expires_at_unix_ms() > new.expires_at_unix_ms()
+        }
+        _ => true,
     }
 }
 
@@ -277,9 +326,10 @@ impl FirewallService {
             }
             let port = (question.connection.protocol, question.connection.dst_port);
             let subject = Subject::new(&question.program, question.process, question.binding, port);
-            return subject
-                .answer(action, req.inbound_from, req.duration, req.duration_seconds)
-                .map(Some);
+            let answer =
+                subject.answer(action, req.inbound_from, req.duration, req.duration_seconds)?;
+            self.check_superseded(&answer)?;
+            return Ok(Some(answer));
         };
         if button {
             return Err(Status::invalid_argument(
@@ -309,6 +359,17 @@ impl FirewallService {
         .await
         .map_err(|_| Status::deadline_exceeded("the path of the program could not be read"))??;
         Ok(Some(answer))
+    }
+
+    /// Refuses the rule of a button when [`Subject::supersedes`] does, before
+    /// anything is settled. It is asked again when the rule is stored.
+    fn check_superseded(&self, answer: &AnswerRule) -> Result<(), Status> {
+        let Some(subject) = &answer.button else {
+            return Ok(());
+        };
+        let rules = self.engine.snapshot().rules;
+        let checked = subject.supersedes(&rules, &answer.rule);
+        checked.map(drop).map_err(Status::failed_precondition)
     }
 
     /// Stores the rule the answer asked for, if any, then settles what waits
@@ -425,6 +486,7 @@ impl FirewallService {
         let answer = subject
             .clone()
             .answer(action, from, req.duration, req.duration_seconds)?;
+        self.check_superseded(&answer)?;
         if let Some(password) = self.needs_password(peer, &answer.rule) {
             self.ask_password(peer, password)
                 .await
@@ -436,29 +498,31 @@ impl FirewallService {
 
     /// Adds to `note` the rules that still open, by number, a port this
     /// blocked program listens on now. Without that the app would say that
-    /// nobody can reach it beside an open port.
+    /// nobody can reach it beside an open port. After a refusal of the port
+    /// itself, also the rules that do not open it any more.
     ///
     /// Looking takes seconds at worst, so it comes last: nothing may still
     /// wait for the answer.
     pub(super) async fn add_what_stays_open(&self, subject: &Subject, note: &mut String) {
         let mut parts = Vec::new();
         if subject.nameable == Nameable::Never {
-            // The refusal is about the port itself, and loses to an Allow
-            // that asks for more.
+            // The refusal is about the port itself. It loses to an Allow that
+            // asks for more, and wins over one for every port.
             let (protocol, port) = subject.port;
             let refusal = cfc_core::RuleScope {
                 protocol: Some(protocol),
                 dst_port: Some(port),
                 ..cfc_core::RuleScope::any()
             };
-            let wins = |rule: &Rule| rule.scope.specificity() > refusal.specificity();
             let rules = self.engine.snapshot().rules;
-            for (rule, _) in allows_on(&rules, &[subject.port], wins) {
-                parts.push(format!(
-                    "the rule \"{}\" still lets some machines reach {}",
-                    rule.name,
-                    port_text(&subject.port)
-                ));
+            let port = port_text(&subject.port);
+            for (rule, _) in allows_on(&rules, &[subject.port], |_| true) {
+                let name = &rule.name;
+                parts.push(if rule.scope.specificity() > refusal.specificity() {
+                    format!("the rule \"{name}\" still lets some machines reach {port}")
+                } else {
+                    format!("the rule \"{name}\" lets nobody reach {port} any more")
+                });
             }
         } else {
             let machine = self.inbound.machine.clone();
