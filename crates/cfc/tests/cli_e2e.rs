@@ -2773,6 +2773,31 @@ async fn off_needs_no_question_and_reports_what_the_kernel_does() {
     let (out, _) = run_against("in-off-json", with_inbound(), &["inbound", "off", "--json"]).await;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["inbound"]["state"], "off");
+
+    // Off, on a computer whose /etc cannot be written: not "the switch failed".
+    let until_boot = || {
+        let error = "nothing is filtered now, but incoming connections may be filtered again at \
+                     the next boot: read-only";
+        let mut fake = with_inbound();
+        fake.inbound.as_mut().unwrap().on_at_boot = true;
+        fake.switch_error = Some((tonic::Code::Internal, error));
+        fake
+    };
+    let (out, _) = run_against("in-off-half", until_boot(), &["inbound", "off"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        texts(&out).1.trim(),
+        "cfc: incoming connections are no longer filtered, but the next boot may filter them \
+         again: read-only"
+    );
+    let args = &["inbound", "off", "--json"];
+    let (out, _) = run_against("in-off-half-json", until_boot(), args).await;
+    assert_eq!(out.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (&v["changed"], &v["inbound"]["on_at_boot"]),
+        (&true.into(), &true.into())
+    );
 }
 
 /// Both ends of a new terminal: ours, and the one for `cfc`.

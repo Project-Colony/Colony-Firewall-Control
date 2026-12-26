@@ -528,8 +528,21 @@ pub(super) async fn on(client: &mut Client, args: OnArgs, format: OutputFormat) 
 
 pub(super) async fn off(client: &mut Client, format: OutputFormat) -> CliResult {
     let request = proto::SetInboundRequest::default();
-    let answer = client.set_inbound(request).await.map_err(switch_failed)?;
-    let inbound = answer.inbound.unwrap_or_default();
+    let answer = client.set_inbound(request).await;
+    if let Some(why) = answer.as_ref().err().and_then(ClientError::off_until_boot) {
+        if format.is_json() {
+            let now = client.status().await?.inbound.unwrap_or_default();
+            output::print_json(&serde_json::json!({
+                "changed": true,
+                "inbound": state_json(&now),
+            }))?;
+        }
+        return Err(CliError::runtime(format!(
+            "incoming connections are no longer filtered, but the next boot may filter them \
+             again: {why}"
+        )));
+    }
+    let inbound = answer.map_err(switch_failed)?.inbound.unwrap_or_default();
     if format.is_json() {
         output::print_json(&serde_json::json!({
             "changed": true,

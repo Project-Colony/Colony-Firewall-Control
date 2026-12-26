@@ -7,8 +7,9 @@ use tracing::info;
 use super::{
     asks_for_admin, decide_blocked, delete_rule, fetch_blocked, fetch_rules, fetch_status,
     list_inbound, now_ms, prompt_label, raise_window, set_inbound, set_paused, should_raise,
-    submit_verdict, upsert_rule, App, DaemonState, KeyPress, Message, OnceDecided, PromptCard, Tab,
-    CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS, RULES_REFRESH_EVERY_TICKS, STATUS_FAILURES_BEFORE_DEAD,
+    submit_verdict, upsert_rule, App, DaemonState, KeyPress, Message, NotSwitched, OnceDecided,
+    PromptCard, Tab, CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS, RULES_REFRESH_EVERY_TICKS,
+    STATUS_FAILURES_BEFORE_DEAD,
 };
 use crate::editor::{
     build_rule_from_editor, prompt_answer, saved_rule_summary, scope_covers_prompt, toggled_rule,
@@ -902,7 +903,15 @@ impl App {
                         self.read_only = None;
                         self.inbound_switched(on, done)
                     }
-                    Err(e) => {
+                    Err(NotSwitched::OffUntilBoot(why)) => {
+                        self.read_only = None;
+                        let line = t_fmt("log_in_off_until_boot", &[("error", &why)]);
+                        self.log.warn(line, self.now_ms);
+                        // The page says "Blocked" until the next status.
+                        let status = fetch_status(self.socket_path.clone());
+                        Task::perform(status, Message::StatusLoaded)
+                    }
+                    Err(NotSwitched::Failed(e)) => {
                         self.note_denial(&e);
                         let line = t_fmt("log_in_failed", &[("error", &e)]);
                         self.log.error(line, self.now_ms);

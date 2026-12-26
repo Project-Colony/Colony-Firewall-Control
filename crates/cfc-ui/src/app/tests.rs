@@ -1943,6 +1943,15 @@ fn what_the_switch_did_is_what_the_kernel_says() {
     assert_eq!(app.update(Message::SwitchInboundOff).units(), 1);
     let _ = app.update(Message::InboundSwitched(false, Ok(switched(Off))));
     assert!(logged(&app, "no longer filtered"));
+
+    // "Failed" would read as if everything was still blocked.
+    let mut app = app_on_the_incoming_tab(crate::incoming::tests::on());
+    let half = NotSwitched::OffUntilBoot("systemctl disable failed".into());
+    let read_again = app.update(Message::InboundSwitched(false, Err(half)));
+    assert_eq!(read_again.units(), 1);
+    assert!(logged(&app, "no longer filtered, but the next boot may"));
+    assert!(logged(&app, "again: systemctl disable failed"));
+    assert!(!logged(&app, "the switch for incoming connections failed"));
 }
 
 #[test]
@@ -1952,7 +1961,7 @@ fn a_switch_that_failed_keeps_the_choices_and_says_why() {
     let _ = app.update(Message::KeepInboundOpen("jellyfin".into(), anywhere));
     let _ = app.update(Message::SwitchInboundOn);
     let why = "a program of the list is gone";
-    let failed = Message::InboundSwitched(true, Err(why.into()));
+    let failed = Message::InboundSwitched(true, Err(NotSwitched::Failed(why.into())));
     assert!(app.update(failed).units() > 1, "the list is read again");
     assert!(app.inbound_reading && !app.inbound_switching);
     assert!(logged(&app, why));
@@ -2000,25 +2009,33 @@ fn the_switch_sends_what_was_chosen_and_an_older_daemon_is_named() {
     let app = app_before_switching_on();
     let (list, _) = app.inbound_list.as_ref().unwrap();
     let request = app.inbound_setup.as_ref().unwrap().request(list);
+    let off_until_boot = format!("{}read-only", cfc_client::OFF_UNTIL_BOOT);
     runtime.block_on(async {
         daemon.serve(&socket);
         let old = list_inbound(socket.clone()).await.unwrap_err();
         assert!(old.contains("older than this app"), "{old}");
         let old = set_inbound(socket.clone(), request.clone()).await;
-        assert!(old.unwrap_err().contains("older than this app"));
+        let NotSwitched::Failed(old) = old.unwrap_err() else {
+            panic!("nothing was switched");
+        };
+        assert!(old.contains("older than this app"));
         {
             let mut state = daemon.0.lock().unwrap();
             state.listening = Some(list.clone());
             state.switch_answers = vec![
                 Ok(switched(proto::InboundState::On)),
                 Err(tonic::Status::failed_precondition("nft\nfailed")),
+                Err(tonic::Status::internal(off_until_boot)),
             ];
         }
         assert_eq!(list_inbound(socket.clone()).await.unwrap(), *list);
         let done = set_inbound(socket.clone(), request.clone()).await.unwrap();
         assert_eq!(done, switched(proto::InboundState::On));
-        let failed = set_inbound(socket, request.clone()).await.unwrap_err();
-        assert_eq!(failed, "nft\\nfailed", "the reason alone, on one line");
+        let failed = set_inbound(socket.clone(), request.clone()).await;
+        let reason = NotSwitched::Failed("nft\\nfailed".into());
+        assert_eq!(failed, Err(reason), "the reason alone, on one line");
+        let off = set_inbound(socket, proto::SetInboundRequest::default()).await;
+        assert_eq!(off, Err(NotSwitched::OffUntilBoot("read-only".into())));
     });
     assert_eq!(daemon.0.lock().unwrap().switched[1], request);
 }

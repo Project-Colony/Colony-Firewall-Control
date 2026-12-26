@@ -1242,9 +1242,9 @@ async fn off_takes_the_table_out_and_leaves_the_rules() {
                 world.fault("is-enabled", fault);
             }
             let why = world.switch.off().await.unwrap_err();
-            let left = "nothing is filtered now, but incoming connections may be filtered again \
-                        at the next boot: systemctl disable failed";
-            assert!(why.starts_with(left), "{why}");
+            let reason = why.strip_prefix(cfc_proto::OFF_UNTIL_BOOT);
+            let reason = reason.expect("the clients look for it");
+            assert!(reason.starts_with("systemctl disable failed"), "{why}");
             assert_eq!(world.loaded(), Loaded::Missing);
             let facts = world.switch.facts().await;
             assert!(facts.at_boot && facts.report.unwrap().state == State::Off);

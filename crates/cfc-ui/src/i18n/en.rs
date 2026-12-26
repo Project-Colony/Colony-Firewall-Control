@@ -100,6 +100,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("log_in_confirm_enable", "click again to let other machines in: {summary}"),
     ("log_in_on", "incoming connections are now blocked unless a rule allows them"),
     ("log_in_off", "incoming connections are no longer filtered"),
+    (
+        "log_in_off_until_boot",
+        "incoming connections are no longer filtered, but the next boot may filter them again: \
+         {error}",
+    ),
     ("log_in_failed", "the switch for incoming connections failed: {error}"),
     (
         "log_in_losses",
@@ -532,7 +537,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "in_not_loaded_text",
         "The kernel has no rules loaded for incoming connections, so everything gets in. Switch \
-         it on again.",
+         it on again, or off for the next boots too.",
     ),
     ("in_until_boot_title", "Blocked, but only until the next boot"),
     ("in_until_boot_text", "The kernel's rules are loaded, but the saved setting is off."),

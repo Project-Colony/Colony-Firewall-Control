@@ -412,7 +412,7 @@ pub enum Message {
     AskSwitchInboundOff(bool),
     SwitchInboundOff,
     /// What became of switching on (`true`) or off.
-    InboundSwitched(bool, Result<proto::SetInboundResponse, String>),
+    InboundSwitched(bool, Result<proto::SetInboundResponse, NotSwitched>),
     /// The icon found for the program at this path, if any.
     IconLoaded(String, Option<iced::widget::image::Handle>),
     /// Sent by the app name in the sidebar and by the page's Close button.
@@ -1385,11 +1385,23 @@ async fn list_inbound(path: PathBuf) -> Result<proto::ListInboundResponse, Strin
 async fn set_inbound(
     path: PathBuf,
     request: proto::SetInboundRequest,
-) -> Result<proto::SetInboundResponse, String> {
+) -> Result<proto::SetInboundResponse, NotSwitched> {
     let mut client = Client::connect_interactive(&path)
         .await
-        .map_err(|e| e.to_string())?;
-    client.set_inbound(request).await.map_err(inbound_reason)
+        .map_err(|e| NotSwitched::Failed(e.to_string()))?;
+    let done = client.set_inbound(request).await;
+    done.map_err(|error| match error.off_until_boot() {
+        Some(why) => NotSwitched::OffUntilBoot(why),
+        None => NotSwitched::Failed(inbound_reason(error)),
+    })
+}
+
+/// Why the switch for incoming connections is not as it was asked to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotSwitched {
+    Failed(String),
+    /// It is off, and the next boot may switch it on again.
+    OffUntilBoot(String),
 }
 
 /// What to say once the rule about a blocked program is stored.

@@ -118,6 +118,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("log_in_off", "les connexions entrantes ne sont plus filtrées"),
     (
+        "log_in_off_until_boot",
+        "les connexions entrantes ne sont plus filtrées, mais elles le seront peut-être de \
+         nouveau au prochain démarrage : {error}",
+    ),
+    (
         "log_in_failed",
         "le filtrage des connexions entrantes n'a pas pu être changé : {error}",
     ),
@@ -608,7 +613,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "in_not_loaded_text",
         "Le noyau n'a aucune règle chargée pour les connexions entrantes : tout entre. Activez \
-         à nouveau.",
+         le filtrage à nouveau, ou désactivez-le aussi pour les prochains démarrages.",
     ),
     ("in_until_boot_title", "Bloquées, mais seulement jusqu'au prochain démarrage"),
     (

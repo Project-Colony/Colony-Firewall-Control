@@ -19,7 +19,7 @@ pub mod convert;
 pub mod incoming;
 
 pub use cfc_proto::v1 as proto;
-pub use cfc_proto::{PROMPT_NOT_DELIVERED_DENIAL, READ_ONLY_DENIAL};
+pub use cfc_proto::{OFF_UNTIL_BOOT, PROMPT_NOT_DELIVERED_DENIAL, READ_ONLY_DENIAL};
 
 /// Control socket for the app and tray: `$CFC_SOCKET` when set and not
 /// empty, else [`cfc_proto::DEFAULT_SOCKET_PATH`]. The CLI has `--socket`
@@ -114,6 +114,16 @@ impl ClientError {
             }
             _ => None,
         }
+    }
+
+    /// Why the next boot may filter incoming connections again, when switching
+    /// that off has worked for now only. Display-safe.
+    pub fn off_until_boot(&self) -> Option<String> {
+        let ClientError::Rpc(status) = self else {
+            return None;
+        };
+        let reason = status.message().strip_prefix(OFF_UNTIL_BOOT);
+        reason.map(convert::display_safe)
     }
 
     /// True when the daemon could not be reached at all, as opposed to the

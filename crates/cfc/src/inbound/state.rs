@@ -54,7 +54,8 @@ pub fn warnings(inbound: &InboundStatus) -> Vec<String> {
     match (inbound.state(), inbound.on_at_boot) {
         (InboundState::Off, true) => lines.push(
             "the filtering of incoming connections is switched on, but the kernel has no rules \
-             loaded for it, so everything gets in; switch it on again (sudo cfc inbound on)"
+             loaded for it, so everything gets in; switch it on again (sudo cfc inbound on), or \
+             off for the next boots too (sudo cfc inbound off)"
                 .to_string(),
         ),
         (InboundState::Off, false) => lines.extend(match inbound.off_reason() {

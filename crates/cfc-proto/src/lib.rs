@@ -31,6 +31,12 @@ pub const READ_ONLY_DENIAL: &str = "read-only access";
 /// it to keep answering later prompts.
 pub const PROMPT_NOT_DELIVERED_DENIAL: &str = "this prompt was not delivered to you";
 
+/// How the daemon's error begins when `SetInbound` has switched the filtering
+/// off and could not do so for the next boots. The reason follows. The clients
+/// match it, because any other error may have left everything filtered.
+pub const OFF_UNTIL_BOOT: &str =
+    "nothing is filtered now, but incoming connections may be filtered again at the next boot: ";
+
 #[cfg(test)]
 mod tests {
     use super::v1;
