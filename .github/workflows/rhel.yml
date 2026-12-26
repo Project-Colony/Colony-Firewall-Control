@@ -10,7 +10,8 @@
 #      there - `bpf_t`, `rpm_exec_t`, `stream_connect_pattern` and the rest -
 #      which is the failure mode a policy written away from the platform
 #      actually has. The compiled policy is then queried for the reads that
-#      process attribution needs on program images.
+#      process attribution needs on program images, and for what the switch
+#      for incoming connections needs of systemd.
 #   2. the spec parses and produces a source RPM, with `rpmlint` on top.
 #   3. the package builds, installs and verifies end to end - in a Fedora
 #      container, not on Rocky 9, because the workspace's MSRV is 1.100 and
@@ -113,6 +114,39 @@ jobs:
               fi
             done
           done
+
+      - name: The inbound switch can reach systemd and its files
+        # The daemon runs systemctl in its own domain, and the unit it starts
+        # runs nft in iptables_t. An optional block whose type is missing drops
+        # out of the module without an error, so each rule is looked for in the
+        # policy that the step above linked. Whether systemd asks for anything
+        # else only shows on an enforcing host.
+        run: |
+          set -eux
+          policy="$(ls /etc/selinux/targeted/policy/policy.* | sort -V | tail -n1)"
+          need() {
+            if ! sesearch -A -s "$1" -t "$2" -c "$3" -p "$4" "$policy" | grep -q allow; then
+              echo "::error file=packaging/selinux/colony_firewall.te::$1 lacks $3:$4 on $2"
+              exit 1
+            fi
+          }
+          need colony_firewalld_t systemd_systemctl_exec_t file execute_no_trans
+          need colony_firewalld_t init_t unix_stream_socket connectto
+          for perm in start stop status reload enable disable; do
+            need colony_firewalld_t colony_firewall_unit_file_t service "$perm"
+          done
+          for perm in reload status; do
+            need colony_firewalld_t init_t system "$perm"
+          done
+          need colony_firewalld_t systemd_unit_file_t dir open
+          for perm in open read; do
+            need iptables_t colony_firewall_var_lib_t file "$perm"
+          done
+          # Nobody else's units.
+          if sesearch -A -s colony_firewalld_t -t systemd_unit_file_t -c service -p start "$policy" | grep -q allow; then
+            echo "::error file=packaging/selinux/colony_firewall.te::colony_firewalld_t can start every unit"
+            exit 1
+          fi
 
       - name: Refuse a permissive escape hatch
         # A `permissive colony_firewalld_t` line would make this file look like

@@ -90,8 +90,10 @@ sockets, bpf() and perf_event_open(), the bpffs pin directory, other domains'
 /proc entries for attribution, read access to program images for hashing
 (executables, /opt, /tmp and home directories), a read-only rpm query for
 package provenance,
-and running nft(8) to probe the tables, write the inbound chain and flush the
-legacy Fast Allow set. CAP_SYS_ADMIN is deliberately not granted; that it is
+running nft(8) to probe the tables, write the inbound chain and flush the
+legacy Fast Allow set,
+and running systemctl(1) to switch this package's own inbound unit.
+CAP_SYS_ADMIN is deliberately not granted; that it is
 unnecessary is covered by a test rather than assumed.
 
 %prep

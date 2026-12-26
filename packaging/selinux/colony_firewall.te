@@ -27,6 +27,8 @@ policy_module(colony_firewall, 0.4.0)
 #   * runs nft(8) at start, to flush a legacy Fast Allow set, once a minute, to
 #     ask whether the filtering tables are loaded, and to write the chain that
 #     judges new inbound connections;
+#   * runs systemctl(1), to look for the units of SSH and to load, unload,
+#     enable and disable the unit that filters inbound connections;
 #   * serves a unix socket under /run/colony-firewall to the CLI, tray and GUI,
 #     and checks that a non-root client is the installed app or tray: it stats
 #     the client's image and every executable file it mapped, and asks
@@ -217,6 +219,58 @@ optional_policy(`
 		type iptables_exec_t;
 	')
 	can_exec(colony_firewalld_t, iptables_exec_t)
+')
+
+########################################
+#
+# The inbound switch
+#
+# `cfc inbound on` and the app have the daemon drive
+# colony-firewall-nft-inbound.service. systemctl runs in this domain and talks
+# to systemd over /run/systemd/private; systemd loads the table and writes the
+# links in /etc itself, in its own domain. Only the units of this package can
+# be started, stopped, enabled and disabled. Enabling one ends in a reload of
+# systemd, which is a permission on init_t and not on a unit.
+#
+# A denial costs the switch, which then puts back what it has changed and says
+# why, and the list of what other machines can reach: it asks systemd for the
+# units of SSH, and nothing is switched on when it does not answer. Filtering
+# that is on already does not depend on it.
+#
+# Not tried on an enforcing host, see docs/internals/selinux.md. The classes
+# are required by name: they belong to systemd and not to the kernel.
+#
+########################################
+
+systemd_exec_systemctl(colony_firewalld_t)
+init_stream_connect(colony_firewalld_t)
+
+gen_require(`
+	type init_t;
+	class system { reload status };
+	class service { start stop status reload enable disable };
+')
+allow colony_firewalld_t init_t:system { reload status };
+allow colony_firewalld_t colony_firewall_unit_file_t:service { start stop status reload enable disable };
+
+# After `systemctl enable`, syncfs(2) on /etc/systemd/system: the links are
+# lost in a power cut otherwise. It takes an open folder.
+optional_policy(`
+	gen_require(`
+		type systemd_unit_file_t;
+	')
+	allow colony_firewalld_t systemd_unit_file_t:dir list_dir_perms;
+')
+
+# The unit itself runs nft in iptables_t. Besides the shipped rules it loads
+# /var/lib/colony-firewall/inbound-open.nft, which the daemon wrote. Denied,
+# every port is closed after a boot in which the daemon does not start.
+optional_policy(`
+	gen_require(`
+		type iptables_t;
+	')
+	files_search_var_lib(iptables_t)
+	read_files_pattern(iptables_t, colony_firewall_var_lib_t, colony_firewall_var_lib_t)
 ')
 
 ########################################
