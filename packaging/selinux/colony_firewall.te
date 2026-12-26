@@ -421,16 +421,17 @@ optional_policy(`
 
 # What stays denied, although a program can be there: ~/.config, which holds
 # the tokens and the profiles of browsers, a FUSE mount, the storage of
-# containers, and the files whose place says nothing about them (/srv is var_t,
-# a new folder below / is default_t). Such a program is <unknown>. The daemon
-# says so in the journal, once for each path, and dontaudit keeps a listening
-# one from writing four denials a second into the audit log.
-# docs/internals/selinux.md has the way out, another label.
+# containers, /root, which may hold anything of the administrator, and the files
+# whose place says nothing about them (/srv is var_t, a new folder below / is
+# default_t). Such a program is <unknown>. The daemon says so in the journal,
+# once for each path, and dontaudit keeps a listening one from writing four
+# denials a second into the audit log. docs/internals/selinux.md has the way
+# out, another label.
 files_dontaudit_read_default_files(colony_firewalld_t)
 gen_require(`
-	type var_t, fusefs_t;
+	type admin_home_t, var_t, fusefs_t;
 ')
-dontaudit colony_firewalld_t { var_t fusefs_t }:file read_file_perms;
+dontaudit colony_firewalld_t { admin_home_t var_t fusefs_t }:file read_file_perms;
 
 optional_policy(`
 	gen_require(`
