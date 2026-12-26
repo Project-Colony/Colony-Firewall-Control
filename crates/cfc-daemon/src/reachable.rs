@@ -9,6 +9,7 @@
 
 use crate::inbound::sets::port_opened_for_good;
 use crate::local_net::{self, Peer};
+use crate::process_resolve::policy_exe_path;
 use crate::receivers::{Receiver, Scan, Who};
 use crate::sock_diag::{self, LocalSocket};
 use crate::ssh_ports::{self, SshPorts};
@@ -312,8 +313,9 @@ fn read(uid: u32) -> Reachable {
         problems.push(format!("the network interfaces could not be read: {e}"));
         Vec::new()
     });
-    let mut tunnels = tunnels(interfaces, local_net::wireguard_port, &sockets);
-    tunnels.extend(relays(callers(&scan, &within, &ssh), &sockets, &ssh));
+    let in_use: HashSet<u16> = sessions.iter().map(|(session, _)| session.port).collect();
+    let relays = relays(callers(&scan, &within, &ssh), &sockets, &in_use, &ssh);
+    let tunnels = tunnels(interfaces, local_net::wireguard_port, &sockets, relays);
     if !tunnels.is_empty() {
         for (session, local) in &mut sessions {
             if session.listener.is_none() || ssh.has(session.port) {
@@ -339,12 +341,13 @@ fn read(uid: u32) -> Reachable {
 }
 
 /// Every VPN of this computer: its `interfaces`, see [`local_net::tunnels`],
-/// and the servers that have none yet. `wireguard_port`: see
-/// [`local_net::wireguard_port`].
+/// and the servers that have none yet. Then the `relays`, see [`relays`].
+/// `wireguard_port`: see [`local_net::wireguard_port`].
 fn tunnels(
     interfaces: Vec<String>,
     wireguard_port: impl Fn(&str) -> Option<Option<u16>>,
     sockets: &[Open],
+    relays: Vec<Tunnel>,
 ) -> Vec<Tunnel> {
     let udp = |port| (Protocol::Udp, port);
     let of_interface = |name: String| Tunnel {
@@ -365,7 +368,8 @@ fn tunnels(
         passed_on: 0,
     };
     let interfaces = interfaces.into_iter().map(of_interface);
-    interfaces.chain(vpn_servers(sockets)).collect()
+    let servers = vpn_servers(sockets).into_iter();
+    interfaces.chain(servers).chain(relays).collect()
 }
 
 /// A socket that takes packets from other machines, and who holds it.
@@ -440,27 +444,39 @@ fn callers<'a>(
     to_ssh.filter_map(move |c| scan.pids(c).find_map(runs))
 }
 
-/// The programs that pass SSH on from a port of their own, such as sslh,
+/// The services that pass SSH on from a port of their own, such as sslh,
 /// haproxy or stunnel. `callers`: see [`callers`]. One that other machines
-/// cannot reach is somebody's client.
+/// cannot reach is somebody's client, and so is a program of a person: any user
+/// can connect to sshd from here, and would keep the filter off.
+///
+/// `in_use`: the TCP ports that another machine is connected to. SSH comes by
+/// one of those, and the statistics page of haproxy need not be open for it.
 fn relays(
     callers: impl IntoIterator<Item = PathBuf>,
     sockets: &[Open],
+    in_use: &HashSet<u16>,
     ssh: &SshPorts,
 ) -> Vec<Tunnel> {
+    // Of one that was upgraded and not restarted, either can say "(deleted)".
+    let file = |exe: PathBuf| policy_exe_path(exe, true);
     let mut found: BTreeMap<PathBuf, u32> = BTreeMap::new();
     for caller in callers {
-        *found.entry(caller).or_default() += 1;
+        *found.entry(file(caller)).or_default() += 1;
     }
     let relay = |(exe, passed_on): (PathBuf, u32)| {
         let mut ports: Vec<Port> = Vec::new();
         for Open { port, receiver, .. } in sockets {
             // A jump over this computer: sshd calls itself.
             let is_ssh = port.0 == Protocol::Tcp && ssh.has(port.1);
-            let is_its = || receiver.programs().iter().any(|p| p.exe == exe);
-            if !is_ssh && !ports.contains(port) && is_its() {
+            let is_service = receiver.uid < local_net::FIRST_PERSON;
+            let is_its = || receiver.programs().into_iter().any(|p| file(p.exe) == exe);
+            if is_service && !is_ssh && !ports.contains(port) && is_its() {
                 ports.push(*port);
             }
+        }
+        let is_in_use = |port: &Port| port.0 == Protocol::Tcp && in_use.contains(&port.1);
+        if ports.iter().any(is_in_use) {
+            ports.retain(is_in_use);
         }
         (!ports.is_empty()).then(|| Tunnel {
             name: exe.file_name().unwrap_or_default().to_string_lossy().into(),
@@ -1619,18 +1635,24 @@ pub(crate) mod tests {
             "wg1" => Some(None),
             _ => None,
         };
-        let found = tunnels(interfaces.into(), wireguard_port, &sockets);
+        let sslh = Tunnel {
+            name: "sslh".into(),
+            ports: vec![(Tcp, 8443)],
+            passed_on: 1,
+        };
+        let found = tunnels(interfaces.into(), wireguard_port, &sockets, vec![sslh]);
         let named: Vec<_> = found
             .iter()
             .map(|t| (t.name.as_str(), t.ports.as_slice()))
             .collect();
-        let expected: [(&str, &[Port]); 6] = [
+        let expected: [(&str, &[Port]); 7] = [
             ("wg0", &[(Udp, 51820)]),
             ("wg1", &[(Udp, 8472), (Udp, 51820)]),
             ("tun0", &[]),
             ("IPsec", &[]),
             ("OpenVPN", &[(Udp, 1194)]),
             ("ocserv", &[(Tcp, 443)]),
+            ("sslh", &[(Tcp, 8443)]),
         ];
         assert_eq!(named, expected);
         let mut here = seen(vec![]);
@@ -1639,7 +1661,8 @@ pub(crate) mod tests {
         let rules = opened.map(|port| port_rule("x".into(), port, None));
         let lost = losses(&set(rules.into()), &here);
         let lost: Vec<_> = lost.iter().map(Loss::id).collect();
-        let expected = ["wg1", "tun0", "IPsec", "OpenVPN", "ocserv"].map(|n| format!("tunnel-{n}"));
+        let expected = ["wg1", "tun0", "IPsec", "OpenVPN", "ocserv", "sslh"];
+        let expected = expected.map(|name| format!("tunnel-{name}"));
         assert_eq!(lost, expected);
     }
 
@@ -1653,6 +1676,8 @@ pub(crate) mod tests {
             open(any, (Tcp, 443), 990, one("/usr/bin/sslh")),
             open("::", (Tcp, 443), 990, one("/usr/bin/sslh")),
             open(any, (Tcp, 80), 33, one("/usr/bin/httpd")),
+            // It asks whether sshd answers, and anybody can start one.
+            open(any, (Tcp, 9999), 1000, one("/home/u/watch")),
         ];
         let mut here = seen(vec![]);
         // Two through sslh, one jump over sshd, and `ssh localhost`.
@@ -1661,8 +1686,10 @@ pub(crate) mod tests {
             "/usr/bin/sshd",
             "/usr/bin/ssh",
             "/usr/bin/sslh",
+            "/home/u/watch",
         ];
-        here.tunnels = relays(callers.map(PathBuf::from), &sockets, &here.ssh);
+        let callers = callers.map(PathBuf::from);
+        here.tunnels = relays(callers, &sockets, &[443].into(), &here.ssh);
         let sslh = Tunnel {
             name: "sslh".into(),
             ports: vec![(Tcp, 443)],
@@ -1683,6 +1710,27 @@ pub(crate) mod tests {
         assert!(lost(vec![https]).is_empty());
         here.tunnels.clear();
         assert!(!here.has_logins());
+    }
+
+    /// haproxy passes SSH on from 443, and has a page about itself on 8404. That
+    /// one had to be open to everybody before the switch took SSH for safe.
+    #[test]
+    fn only_the_port_that_ssh_comes_by_has_to_be_open_on_a_relay() {
+        let ports = |exe: &str, in_use: &[u16]| {
+            let sockets = [(Tcp, 443), (Tcp, 80), (Tcp, 8404), (Udp, 443)]
+                .map(|port| open("0.0.0.0", port, 99, one(exe)));
+            // Its processes run a file that an upgrade has replaced.
+            let callers = [PathBuf::from("/usr/bin/haproxy (deleted)")];
+            let in_use = in_use.iter().copied().collect();
+            let found = relays(callers, &sockets, &in_use, &SshPorts::default());
+            assert_eq!((found.len(), &*found[0].name), (1, "haproxy"));
+            found[0].ports.clone()
+        };
+        let all = [(Tcp, 443), (Tcp, 80), (Tcp, 8404), (Udp, 443)];
+        for exe in ["/usr/bin/haproxy", "/usr/bin/haproxy (deleted)"] {
+            assert_eq!(ports(exe, &[443, 22]), [(Tcp, 443)]);
+            assert_eq!(ports(exe, &[22]), all, "SSH came by UDP, for all we know");
+        }
     }
 
     /// The administrator has moved sshd from 22 to 2222, and their session is
@@ -1836,7 +1884,7 @@ pub(crate) mod tests {
         assert_eq!(callers, std::slice::from_ref(&me));
         let runs_me = Who::Programs(vec![program(me.to_str().unwrap())]);
         let sockets = [&sshd, &relay].map(|s| open("0.0.0.0", (Tcp, port(s)), 0, runs_me.clone()));
-        let found = relays(callers, &sockets, &ssh);
+        let found = relays(callers, &sockets, &HashSet::new(), &ssh);
         assert_eq!(found.len(), 1);
         assert_eq!(
             (&*found[0].ports, found[0].passed_on),

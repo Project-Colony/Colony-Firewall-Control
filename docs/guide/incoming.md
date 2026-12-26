@@ -55,7 +55,8 @@ own, one that `xinetd` starts, or one with another name than `sshd`, `dropbear` 
 and a server without `sshd` in its name, such as Teleport, never is. Do the same for
 a relay such as sslh, haproxy or stunnel that takes SSH on a port of its own, 443 for
 example, and passes it on to `sshd`: it is noticed while somebody is connected
-through it.
+through it, when it runs as a service of the system. One that a person has started,
+rootless containers included, is not.
 
 `--keep` takes a port, the name or the path of a program, or a service, as
 `cfc inbound` lists them. `=local` and `=anywhere` say who may connect. Without
@@ -82,7 +83,8 @@ which one:
 - SSH on a port that was not found, because its service is enabled and nothing
   listens. Start the service first, and its port is proposed as above;
 - a VPN (see [below](#vpn)), or a relay on this computer through which somebody is
-  connected to SSH.
+  connected to SSH. Of the ports of a relay, those have to be open that another
+  machine is connected to at that moment.
 
 The app shows each of these with a button to accept it. In a terminal,
 `--accept-loss ssh-22` does, with the name that was printed; `--yes` alone does
