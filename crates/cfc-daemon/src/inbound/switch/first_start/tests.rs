@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::inbound::switch::tests::{
-    all_breaks, computer, ssh, web, Break, Computer, Fate, Files, Outside, World, KEPT,
+    all_breaks, computer, ssh, web, Break, Computer, Fate, Fault, Files, Outside, World, KEPT,
 };
 use crate::inbound::testing::allow_port;
 use crate::inbound::writer::tests::{daemon, Bench, Loaded, NEVER, Q};
@@ -146,13 +146,7 @@ impl Life {
 
     /// Nothing but to ask.
     fn did_nothing(&self) -> bool {
-        let unit = self.world.unit.lock();
-        let asks = |command: &&str| {
-            ["show", "is-enabled"]
-                .iter()
-                .any(|ask| command.starts_with(ask))
-        };
-        unit.did().iter().all(asks)
+        self.world.unit.lock().did().is_empty()
     }
 
     fn reason(&self) -> Option<OffReason> {
@@ -415,19 +409,27 @@ async fn a_crash_at_any_step_is_made_good_by_the_next_start() {
     }
 }
 
-/// Every step fails once, before it has done anything or after.
+/// Every step fails once, before it has done anything or after. Also on a
+/// computer where somebody has loaded the table by hand, without the next
+/// boots.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_error_at_any_step_ends_on_or_off_and_never_in_between() {
-    for (end, seen) in ends() {
-        let life = Life::new(&Left::new(), seen.clone(), Fate::default()).await;
+    let loaded = Left {
+        loaded: Loaded::Shipped(Q),
+        ..Left::new()
+    };
+    let starts = [Left::new(), loaded];
+    let starts = starts.iter().flat_map(|left| ends().map(|end| (left, end)));
+    for (left, (end, seen)) in starts {
+        let life = Life::new(left, seen.clone(), Fate::default()).await;
         life.run().await;
         let steps = life.fate.steps();
         let errors = (0..steps.len()).map(|at| {
-            let (seen, step) = (seen.clone(), steps[at].clone());
+            let (left, seen, step) = (left.clone(), seen.clone(), steps[at].clone());
             tokio::spawn(async move {
-                let life = Life::new(&Left::new(), seen, Fate::fails_at(at)).await;
+                let life = Life::new(&left, seen, Fate::fails_at(at)).await;
                 life.run().await;
-                let what = format!("{end}, {step} fails");
+                let what = format!("{end}, {step} fails, {:?} before", left.loaded);
                 let left = life.after_a_crash();
                 assert_eq!(left.has(MARKER), step == "delete new-install", "{what}");
                 match life.reason() {
@@ -452,6 +454,26 @@ async fn an_error_at_any_step_ends_on_or_off_and_never_in_between() {
             error.unwrap();
         }
     }
+}
+
+/// systemd enables the unit and answers nobody after that. The table is there
+/// and will be, so SSH keeps its rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_start_that_cannot_go_back_leaves_ssh_open() {
+    let left = Left {
+        loaded: Loaded::Shipped(Q),
+        ..Left::new()
+    };
+    let life = Life::new(&left, computer(), Fate::default()).await;
+    life.world.fault("enable", Fault::HangsAndDoes);
+    life.world.fault("disable", Fault::Hangs);
+    life.run().await;
+    assert!(life.world.is_on() && life.world.rules() == KEPT);
+    let Some(OffReason::Failed(why)) = life.reason() else {
+        panic!("{:?}", life.reason());
+    };
+    assert!(why.contains("the rules it had added stay"), "{why}");
+    assert!(!life.after_a_crash().has(MARKER));
 }
 
 /// By an administrator who enabled the unit before the daemon had ever run.
@@ -739,8 +761,7 @@ async fn the_reason_goes_once_somebody_turns_the_switch() {
         let switch = &life.world.switch;
         if on {
             // Not by one that fails, although it is on for a moment.
-            life.world
-                .fault("enable", crate::inbound::switch::tests::Fault::Refuses);
+            life.world.fault("enable", Fault::Refuses);
             switch.on(0, |_| Ok(vec![ssh()]), vec![]).await.unwrap_err();
             let forget = switch.forget_the_reason_once_on();
             let _ = tokio::time::timeout(Duration::from_millis(50), forget).await;

@@ -49,6 +49,7 @@ pub(crate) struct Unit {
     /// chain `judge`.
     pub(crate) sends_to: Option<u16>,
     pub(crate) faults: HashMap<&'static str, Fault>,
+    /// Without those that only read.
     commands: Vec<String>,
     loads: Vec<AtLoad>,
     /// The next load waits until the other end is dropped.
@@ -62,7 +63,7 @@ pub(crate) struct Unit {
 }
 
 impl Unit {
-    /// Every command so far.
+    /// Every command so far that changes something.
     pub(super) fn did(&self) -> Vec<&str> {
         let verb = |command: &String| command.split(' ').next().unwrap().to_string();
         assert!(
@@ -290,7 +291,9 @@ impl World {
                 }
                 let loads = verb == "reload-or-restart";
                 let mut state = unit.lock();
-                state.commands.push(args.join(" "));
+                if changes {
+                    state.commands.push(args.join(" "));
+                }
                 let fault = state.faults.get(verb).copied();
                 let open_file = std::fs::read_to_string(&file).ok();
                 if loads {
@@ -324,9 +327,10 @@ impl World {
                         }
                         "enable" => state.enabled = true,
                         "disable" => {
-                            assert_eq!(args[1], "--now");
                             state.enabled = false;
-                            kernel.lock().loaded = Loaded::Missing;
+                            if args[1] == "--now" {
+                                kernel.lock().loaded = Loaded::Missing;
+                            }
                         }
                         _ => {}
                     }
@@ -609,11 +613,18 @@ async fn a_switch_that_is_refused_has_changed_nothing() {
         assert!(matches!(gone, Err(NotOn::Refused(why)) if why == "gone"));
         untouched(&world);
 
-        // The kernel does not say what is loaded.
+        // The kernel does not say what is loaded, or systemd what is enabled.
         world.bench.fake.lock().deaf = true;
         let why = world.fails(&[ssh()]).await;
         assert!(why.contains("could not be read"), "{why}");
         world.bench.fake.lock().deaf = false;
+        untouched(&world);
+        for silent in [Fault::Hangs, Fault::Refuses] {
+            world.fault("is-enabled", silent);
+            let why = world.fails(&[ssh()]).await;
+            assert!(why.contains("whether the next boot filters"), "{why}");
+        }
+        world.unit.lock().faults.clear();
         untouched(&world);
 
         // The store takes no rule about a host name.
@@ -799,11 +810,13 @@ async fn the_folder_of_the_links_has_to_reach_the_disk() {
             panic!("{switched:?}");
         };
         assert!(why.contains("could not be written to disk"), "{why}");
-        // The same is true of the way back.
+        // The same is true of the way back. After a power cut the unit may be
+        // enabled, and SSH must have its rule then.
         let warned = why.contains("may be filtered again at the next boot");
         assert_eq!(warned, !filters, "{why}");
         assert_eq!((world.is_on(), world.is_off()), (filters, !filters));
-        assert_eq!(world.rules(), ["web"]);
+        let with_ssh = ["inbound-ssh-22", "web"];
+        assert_eq!(world.rules(), with_ssh[usize::from(filters)..]);
     }
 }
 
@@ -824,11 +837,82 @@ async fn a_kernel_that_takes_no_text_keeps_the_rules_beside_its_table() {
     let world = World::with(&[web()], true).await;
     world.bench.refuse(true);
     let why = world.fails(&[ssh()]).await;
-    assert!(why.contains("the rules it had added stay"), "{why}");
-    assert!(why.contains("the rules of before too"), "{why}");
+    let (reason, rest) = why.split_once("; ").unwrap();
+    let nft = reason.strip_prefix("the kernel refused the inbound rules: nft ");
+    assert!(nft.unwrap().contains("No such file or directory"), "{why}");
+    assert_eq!(
+        rest,
+        "the rules it had added stay; the kernel refused the rules of before too"
+    );
     // Judged by the rules on the first queue until nft works again.
     assert_eq!(world.loaded(), Loaded::Shipped(Q));
     assert_eq!(world.rules(), ["inbound-ssh-22", "web"]);
+}
+
+/// systemd has enabled the unit and does not get to anything else. The next
+/// boot filters, and nobody would come in over SSH without the rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_that_stays_enabled_keeps_the_rules() {
+    for (filters, faults) in [
+        (false, [Fault::HangsAndDoes, Fault::Hangs]),
+        (false, [Fault::HangsAndDoes, Fault::Refuses]),
+        (true, [Fault::HangsAndDoes, Fault::Hangs]),
+    ] {
+        let world = World::with(&[web()], filters).await;
+        // By hand, without the next boots.
+        world.unit.lock().enabled = false;
+        world.fault("enable", faults[0]);
+        world.fault("disable", faults[1]);
+        let why = world.fails(&[ssh()]).await;
+        for part in [
+            "systemctl did not answer",
+            "may be filtered again at the next boot: systemctl disable failed",
+            "the rules it had added stay: the next boot may filter",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        assert!(world.unit.lock().enabled && world.bench.next_boot_opens(22));
+        assert_eq!(world.loaded() == Loaded::Missing, !filters);
+        assert_eq!(world.rules(), ["inbound-ssh-22", "web"]);
+    }
+}
+
+/// Somebody has loaded the table and has not enabled the unit. A step that
+/// fails late leaves it so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_that_fails_over_a_table_without_a_next_boot_leaves_it_without() {
+    for Break { what, breaks, says } in all_breaks() {
+        let world = World::with(&[web()], true).await;
+        world.unit.lock().enabled = false;
+        breaks(&world);
+        let why = world.fails(&[ssh(), names()]).await;
+        assert!(why.contains(says), "{what}: {why}");
+        assert!(matches!(world.loaded(), Loaded::Long(N, _)), "{what}");
+        assert!(!world.unit.lock().enabled, "{what}");
+        assert_eq!(world.rules(), ["web"], "{what}");
+    }
+}
+
+/// The unit is enabled and its table is gone, after a restart of
+/// nftables.service for example. The next boot would have filtered, and still
+/// does. With the rules that were to be there, whatever has failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_that_fails_leaves_the_setting_for_the_next_boot() {
+    for Break { what, breaks, says } in all_breaks() {
+        let world = World::with(&[web()], false).await;
+        world.unit.lock().enabled = true;
+        breaks(&world);
+        let why = world.fails(&[ssh()]).await;
+        assert!(why.contains(says), "{what}: {why}");
+        assert_eq!(world.loaded(), Loaded::Missing, "{what}");
+        assert_eq!(world.rules(), ["inbound-ssh-22", "web"], "{what}");
+        let enabled = world.unit.lock().enabled;
+        let lost = why.contains("the next boot may not filter any more, as it would have");
+        assert!(enabled || lost, "{what}: {why}");
+        assert_eq!(lost, what.starts_with("links"), "{what}: {why}");
+        let stay = "the rules it had added stay: the next boot ";
+        assert!(why.contains(stay), "{what}: {why}");
+    }
 }
 
 /// Nobody can tell whether the table is gone.
@@ -857,7 +941,7 @@ async fn a_table_the_unit_leaves_behind_is_deleted() {
     world.fault("disable", Fault::Refuses);
     let why = world.fails(&[ssh()]).await;
     assert_eq!(world.loaded(), Loaded::Missing);
-    assert_eq!(world.rules(), ["web"]);
+    assert_eq!(world.rules(), ["inbound-ssh-22", "web"]);
     assert!(
         why.contains("again at the next boot: systemctl disable failed"),
         "{why}"
@@ -1090,22 +1174,36 @@ async fn earlier_answers_go_and_come_back_with_the_switch() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn off_takes_the_table_out_and_leaves_the_rules() {
-    let world = World::with(&[ssh()], true).await;
+    let world = World::with(&[], false).await;
+    world.on(&[ssh()]).await.unwrap();
+    // What the switch has done is known, also when systemctl says nothing.
+    world.fault("is-enabled", Fault::Hangs);
+    assert!(world.switch.facts().await.at_boot);
     world.switch.off().await.unwrap();
+    assert!(!world.switch.facts().await.at_boot);
     assert!(world.is_off());
     assert_eq!(world.rules(), ["inbound-ssh-22"]);
     assert!(world.bench.next_boot_opens(22));
     // Off already.
     world.switch.off().await.unwrap();
 
-    // The setting stays, and `at_boot` says so.
+    // The setting stays, and the caller learns of it. When systemctl does not
+    // say anything any more, the setting is not taken for gone.
     for fault in [Fault::Refuses, Fault::Hangs] {
-        let world = World::with(&[ssh()], true).await;
-        world.fault("disable", fault);
-        world.switch.off().await.unwrap();
-        assert_eq!(world.loaded(), Loaded::Missing);
-        let facts = world.switch.facts().await;
-        assert!(facts.at_boot && facts.report.unwrap().state == State::Off);
+        for says_nothing in [false, true] {
+            let world = World::with(&[ssh()], true).await;
+            world.fault("disable", fault);
+            if says_nothing {
+                world.fault("is-enabled", fault);
+            }
+            let why = world.switch.off().await.unwrap_err();
+            let left = "nothing is filtered now, but incoming connections may be filtered again \
+                        at the next boot: systemctl disable failed";
+            assert!(why.starts_with(left), "{why}");
+            assert_eq!(world.loaded(), Loaded::Missing);
+            let facts = world.switch.facts().await;
+            assert!(facts.at_boot && facts.report.unwrap().state == State::Off);
+        }
     }
 
     // The table stays, or nobody can tell.
@@ -1182,11 +1280,12 @@ async fn the_facts_come_from_the_kernel_and_the_unit() {
     let report = facts.report.unwrap();
     assert!(report.state == State::On && report.kernel_filter);
 
-    // Nobody answers: no old answer in place of one.
+    // Nobody answers: no old answer in place of one, except for what only the
+    // switch and an administrator change.
     world.fault("is-enabled", Fault::Hangs);
     world.unit.lock().ruleset = "Error".into();
     world.bench.fake.lock().deaf = true;
     let facts = world.switch.facts().await;
-    assert!(!facts.at_boot && facts.other_firewalls.is_empty());
+    assert!(facts.at_boot && facts.other_firewalls.is_empty());
     assert!(matches!(facts.report.unwrap().state, State::Unknown(_)));
 }

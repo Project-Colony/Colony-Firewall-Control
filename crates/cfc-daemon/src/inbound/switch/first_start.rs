@@ -21,7 +21,6 @@ use crate::reachable::{
 use crate::ssh_ports::SshPorts;
 use parking_lot::Mutex;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::{sleep, Instant};
 use tracing::error;
@@ -354,17 +353,14 @@ impl Switch {
                 return;
             }
             off = Some(why);
-            if self.filters_for_good().await {
-                off = None;
-            } else {
-                self.end_half_a_switch().await;
-            }
+            self.end_half_a_switch().await;
         }
         match &off {
             None => info!("the first start is over, and incoming connections are filtered"),
             Some(why) => warn!(
                 ?why,
-                "the first start has left incoming connections open; `cfc inbound on` filters them"
+                "the first start did not switch the filtering of incoming connections on; \
+                 `cfc inbound on` does"
             ),
         }
         self.settle(off).await;
@@ -441,11 +437,6 @@ impl Switch {
             .await
             .is_ok_and(|report| report.state == State::On);
         is_on && self.is_enabled().await == Some(true)
-    }
-
-    async fn is_enabled(&self) -> Option<bool> {
-        let this = self.clone();
-        blocking(move || this.0.is_enabled()).await.ok().flatten()
     }
 
     /// A crash can have left the table loaded and the unit not enabled, and a

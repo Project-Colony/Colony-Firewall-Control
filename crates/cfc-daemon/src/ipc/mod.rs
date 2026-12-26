@@ -177,7 +177,8 @@ fn refuse_timed_to_always(
 
 /// Changes the rules, with a failure as the client gets it.
 fn change_rules(engine: &Engine, store: &RuleStore, change: Change) -> Result<Changed, Status> {
-    rule_change::apply(engine, store, change).map_err(|e| Status::internal(format!("{e:#}")))
+    let failed = |e| Status::internal(format!("nothing was changed: {e:#}"));
+    rule_change::apply(engine, store, change).map_err(failed)
 }
 
 /// Logs a rule write the daemon refused, with its reason.

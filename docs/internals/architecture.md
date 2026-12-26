@@ -826,16 +826,21 @@ No kernel text is written between 3 and 5. A change of a rule that would close a
 port is refused during that time, because the lock on the rules must not wait
 for `systemctl`.
 
-A step that fails puts everything back. From off, the unit is disabled, a table
-that is left is deleted, and only then the new rules are removed: with the table
-still there they may be the only way in. From on, the unit stays as it is and
-the texts are written again without the new rules. The caller gets the reason,
-which for a mistake in the file is the line `nft -c` names, and whatever could
-not be put back. A client that hangs up does not stop a switch that has begun.
+A step that fails puts back what was there: a table that was not loaded is taken
+out again, and the unit is enabled or disabled as before. Taking the table out
+takes `disable --now`, so a unit that was enabled is enabled again after it. The
+rules that were added go last, and only when neither a table nor an enabled unit
+is left that was not there before the call, because they may be the only way in.
+They also stay when the unit was enabled without a table: the next boot filters.
+From on, the texts are written again without the new rules. The caller gets the
+reason, which for a mistake in the file is the line `nft -c` names, and whatever
+is not as it was. A client that hangs up does not stop a switch that has begun.
 
 Off is `systemctl disable --now`, never a plain stop, which would take the
 network managers down with the unit. The open questions about incoming
-connections end with it, and the rules stay.
+connections end with it, and the rules stay. When the table is gone and the unit
+could not be disabled for good, on a read-only `/etc` for example, the reply is an
+error that says so.
 
 `GetStatus` reads the table, the unit, the other firewalls
 (`other_firewalls.rs`) and the SSH ports when a client asks: the first three when

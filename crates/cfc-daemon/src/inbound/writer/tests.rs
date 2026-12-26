@@ -728,7 +728,7 @@ async fn a_removal_the_kernel_refuses_is_refused() {
         }
         let error = bench.change(Change::Delete(web.id)).await.unwrap_err();
         let error = format!("{error:#}");
-        assert!(error.starts_with("nothing was changed: "), "{error}");
+        assert!(error.starts_with("the kernel "), "{error}");
         assert_eq!(bench.stored().len(), 2, "{failure}");
         assert_eq!(bench.engine.rule_count(), 2, "{failure}");
         // The file goes back to the rules that stand.

@@ -70,9 +70,9 @@ pub fn apply(engine: &Engine, store: &RuleStore, change: Change) -> anyhow::Resu
     // store has refused them: both times the kernel then gets the text for
     // the rules of the engine.
     let closing = match engine.inbound_writer() {
-        Some(writer) if changes_inbound(&before, &after) => writer
-            .close(after.clone())
-            .map_err(|error| anyhow::anyhow!("nothing was changed: {error}"))?,
+        Some(writer) if changes_inbound(&before, &after) => {
+            writer.close(after.clone()).map_err(anyhow::Error::msg)?
+        }
         _ => None,
     };
     let removed = match &change {
