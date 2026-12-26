@@ -190,9 +190,10 @@ counts: not WireGuard, Tailscale, OpenVPN or ZeroTier. A virtual machine or a
 container on this computer does count: "Allow local network" lets all of them in
 too, and the card says so when one of them asks.
 
-A rented server has a public address and usually no local network at all. A rule
-for the local network lets nobody in there. The tab, `cfc status` and the tray
-count SSH that is limited to it as SSH without a rule.
+A rented server has a public address and usually no local network at all, or a
+private address in a network of its own (`10.128.0.2/32`). A rule for the local
+network lets nobody in there. The tab, `cfc status` and the tray count SSH that is
+limited to it as SSH without a rule.
 
 The address on a card is the one written in the packet, which the other machine
 can forge.

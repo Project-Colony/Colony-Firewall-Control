@@ -55,9 +55,9 @@ pub struct SshPorts {
     /// Where somebody is logged in and nothing listens any more: the server
     /// has moved to another port since.
     pub left: BTreeSet<u16>,
-    /// This computer is on the internet and on no local network, see
-    /// [`local_net::is_on_the_internet_only`]. A rule for the local network
-    /// lets nobody in then.
+    /// This computer has no local network with others on it, see
+    /// [`local_net::has_nobody_near`]. A rule for the local network lets nobody
+    /// in then.
     pub nobody_near: bool,
     /// The programs that listen on these ports, for the rules that name one.
     pub programs: BTreeMap<u16, Vec<Process>>,
@@ -128,13 +128,13 @@ pub(crate) fn find_in(scan: &Scan, connections: &[LocalSocket]) -> anyhow::Resul
             is_waiting: scan.is_waiting(s),
         })
         .collect();
-    let mut found = ssh_ports(&units, &listeners, starts_ssh)?;
-    found.nobody_near = local_net::is_on_the_internet_only();
     let temporary = local_net::temporary_ports();
     let from_elsewhere = connections
         .iter()
         .filter(|c| c.info.uid == 0 && is_from_elsewhere(c, local_net::is_own));
-    found.add_logins(from_elsewhere.filter_map(|c| login(scan, c, &temporary)));
+    let logins = from_elsewhere.filter_map(|c| login(scan, c, &temporary));
+    let nobody_near = local_net::has_nobody_near();
+    let mut found = ssh_ports(&units, &listeners, starts_ssh, logins, nobody_near)?;
     let deadline = Instant::now() + NAMING_BUDGET;
     for socket in &scan.sockets {
         let port = socket.local.1;
@@ -241,12 +241,19 @@ fn login(scan: &Scan, connection: &LocalSocket, temporary: &RangeInclusive<u16>)
 ///
 /// `starts_ssh` tells whether the service behind a socket unit is a server.
 /// It is asked only about sockets that wait for their first connection.
+/// `logins` are those of now, see [`login`], and `nobody_near` goes into the
+/// answer.
 fn ssh_ports(
     enabled_units: &[String],
     listeners: &[Listener],
     starts_ssh: impl Fn(Option<&Unit>) -> anyhow::Result<bool>,
+    logins: impl IntoIterator<Item = Login>,
+    nobody_near: bool,
 ) -> anyhow::Result<SshPorts> {
-    let mut found = SshPorts::default();
+    let mut found = SshPorts {
+        nobody_near,
+        ..Default::default()
+    };
     for listener in listeners {
         let port = listener.local.1;
         if !is_way_in(listener.uid, listener.local) {
@@ -272,6 +279,7 @@ fn ssh_ports(
     if found.ports.is_empty() && !enabled_units.is_empty() {
         found.unknown = true;
     }
+    found.add_logins(logins);
     Ok(found)
 }
 
@@ -469,12 +477,19 @@ mod tests {
     }
 
     fn search(units: &[&str], listeners: &[Listener]) -> SshPorts {
+        search_with(units, listeners, Vec::new(), false)
+    }
+
+    fn search_with(
+        units: &[&str],
+        listeners: &[Listener],
+        logins: Vec<Login>,
+        nobody_near: bool,
+    ) -> SshPorts {
         let units: Vec<String> = units.iter().map(|u| u.to_string()).collect();
         // What systemctl would say of the service behind a socket.
-        ssh_ports(&units, listeners, |unit| {
-            Ok(unit.is_none_or(|u| u.name == "remote.socket"))
-        })
-        .unwrap()
+        let starts_ssh = |unit: Option<&Unit>| Ok(unit.is_none_or(|u| u.name == "remote.socket"));
+        ssh_ports(&units, listeners, starts_ssh, logins, nobody_near).unwrap()
     }
 
     const SERVICE: Option<(&str, bool)> = Some(("sshd.service", true));
@@ -523,7 +538,8 @@ mod tests {
         assert_eq!(ports(&[], &[nameless]), (vec![], true));
         // systemctl did not answer.
         let asked = [waiting("0.0.0.0:2222", "remote.socket")];
-        assert!(ssh_ports(&[], &asked, |_| anyhow::bail!("timeout")).is_err());
+        let no_answer = |_: Option<&Unit>| anyhow::bail!("timeout");
+        assert!(ssh_ports(&[], &asked, no_answer, [], false).is_err());
     }
 
     #[test]
@@ -673,9 +689,11 @@ mod tests {
     #[test]
     fn those_who_are_logged_in_tell_of_a_port_nobody_knew() {
         let with = |logins: Vec<(u16, Behind)>| {
-            let mut found = search(&[], &[listener(0, "0.0.0.0:22", SERVICE, &[SEALED])]);
+            let sshd = [listener(0, "0.0.0.0:22", SERVICE, &[SEALED])];
             let logins = logins.into_iter();
-            found.add_logins(logins.map(|(port, listener)| Login { port, listener }));
+            let logins = logins.map(|(port, listener)| Login { port, listener });
+            let found = search_with(&[], &sshd, logins.collect(), true);
+            assert!(found.nobody_near && !search(&[], &sshd).nobody_near);
             assert_eq!(found.ports, [22].into());
             (found.suspected, found.left, found.unknown)
         };

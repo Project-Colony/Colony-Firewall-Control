@@ -180,15 +180,16 @@ fn shared_in(interfaces: &[Interface], routes: &[Route]) -> Vec<IpNet> {
     networks
 }
 
-/// Whether this computer has an address of the internet on a card and no
-/// private one, like a rented server. [`peer`] then calls nobody local but its
-/// guests and link-local addresses. False without any address: a laptop that
-/// is offline at the moment.
-pub fn is_on_the_internet_only() -> bool {
-    has_public_addresses_only(&interfaces())
+/// Whether no other computer can be local, as on a rented server: its cards
+/// have public addresses, or private ones in a network that ends with this
+/// computer (a /32), as at Google Cloud. [`peer`] then calls nobody local but
+/// its guests and link-local addresses. False without any address: a laptop
+/// that is offline at the moment.
+pub fn has_nobody_near() -> bool {
+    is_nobody_near(&interfaces())
 }
 
-fn has_public_addresses_only(interfaces: &[Interface]) -> bool {
+fn is_nobody_near(interfaces: &[Interface]) -> bool {
     let cards = interfaces
         .iter()
         .filter(|i| !i.is_virtual && !is_guest_bridge(&i.name));
@@ -196,7 +197,8 @@ fn has_public_addresses_only(interfaces: &[Interface]) -> bool {
         .flat_map(|i| &i.addresses)
         .filter(|net| !is_link_local(net.addr()))
         .peekable();
-    addresses.peek().is_some() && !addresses.any(is_private)
+    let has_others = |net: &IpNet| net.prefix_len() < net.max_prefix_len();
+    addresses.peek().is_some() && !addresses.any(|net| is_private(net) && has_others(net))
 }
 
 /// Every tunnel of this computer, whether or not a session is open through
@@ -803,7 +805,7 @@ mod tests {
 
     /// SSH "for the local network" was called open on a server that has none.
     #[test]
-    fn a_server_with_public_addresses_only_has_no_local_network() {
+    fn a_rented_server_has_nobody_near() {
         let public = || {
             interface(
                 2,
@@ -816,13 +818,18 @@ mod tests {
             is_virtual: true,
             ..interface(6, "wg0", &["10.8.0.1/24"])
         };
-        assert!(has_public_addresses_only(&[public(), docker(), vpn()]));
+        assert!(is_nobody_near(&[public(), docker(), vpn()]));
         let private = interface(3, "eth1", &["10.0.0.5/16"]);
-        assert!(!has_public_addresses_only(&[public(), private]));
+        assert!(!is_nobody_near(&[public(), private]));
+        // A private address with no other computer in its network.
+        let google = interface(2, "ens4", &["10.128.0.2/32", "fd20::2/128"]);
+        assert!(is_nobody_near(&[google]));
+        let hetzner = interface(3, "enp7s0", &["10.0.0.2/32"]);
+        assert!(is_nobody_near(&[public(), hetzner]));
         // Not connected, which will change.
         let unplugged = interface(2, "wlan0", &["fe80::1/64"]);
-        assert!(!has_public_addresses_only(&[unplugged, docker(), vpn()]));
-        assert!(!has_public_addresses_only(&[]));
+        assert!(!is_nobody_near(&[unplugged, docker(), vpn()]));
+        assert!(!is_nobody_near(&[]));
     }
 
     #[test]
