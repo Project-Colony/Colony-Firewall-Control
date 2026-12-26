@@ -3142,6 +3142,7 @@ async fn allowing_a_blocked_service_takes_who_may_connect() {
         samba.direction = pb::Direction::Inbound as i32;
         samba.owner = pb::ListenerOwner::System as i32;
         samba.cannot_allow_program = true;
+        samba.cannot_block_program = true;
         samba.reason = pb::BlockedReason::NeverAsked as i32;
         samba.targets[0].ip = "192.168.1.20".into();
         samba.targets[0].port = 445;
@@ -3185,6 +3186,7 @@ fn refused_samba(state: pb::InboundState) -> FakeDaemon {
     samba.direction = pb::Direction::Inbound as i32;
     samba.owner = pb::ListenerOwner::System as i32;
     samba.cannot_allow_program = true;
+    samba.cannot_block_program = true;
     samba.reason = pb::BlockedReason::NeverAsked as i32;
     samba.targets[0].port = 445;
     let mut fake = with_inbound();
@@ -3235,34 +3237,25 @@ async fn a_block_promises_nothing_while_nothing_is_filtered() {
     assert_eq!(v["by_port"], true);
 }
 
-// Two programs of one person hold the socket: the daemon blocks the port, and
-// only the rule it stores says so.
+// Two programs of one person hold the socket: the daemon blocks the port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_block_names_the_port_when_the_stored_rule_is_about_it() {
-    let stored = |exe: &str| {
+async fn a_block_names_what_its_rule_is_about() {
+    let samba = |by_port| {
         let mut fake = refused_samba(pb::InboundState::On);
         fake.blocked[0].owner = pb::ListenerOwner::Self_ as i32;
-        fake.existing.lock().unwrap().push(pb::RuleInfo {
-            id: "11111111-1111-4111-8111-111111111111".into(),
-            scope: Some(pb::RuleScope {
-                exe_path: exe.into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+        fake.blocked[0].cannot_block_program = by_port;
         fake
     };
     let block = &["blocked", "block", "1f0a"];
-    let (out, _) = run_against("in-shared", stored(""), block).await;
+    let (out, _) = run_against("in-shared-list", samba(true), &["blocked"]).await;
+    assert!(texts(&out).0.contains("/usr/bin/smbd (by port)"));
+    let (out, _) = run_against("in-shared", samba(true), block).await;
     let (stdout, _) = texts(&out);
     assert!(
         stdout.contains("can reach port 445 tcp, whatever program listens there"),
         "{stdout}"
     );
-    let (out, _) = run_against("in-own", stored("/usr/bin/smbd"), block).await;
+    let (out, _) = run_against("in-own", samba(false), block).await;
     let (stdout, _) = texts(&out);
     assert!(stdout.contains("can reach /usr/bin/smbd (rule"), "{stdout}");
-    let (out, _) = run_against("in-shared-list", stored(""), &["blocked"]).await;
-    let (stdout, _) = texts(&out);
-    assert!(stdout.contains("block may be by port too"), "{stdout}");
 }

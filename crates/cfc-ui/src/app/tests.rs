@@ -1705,7 +1705,6 @@ fn deciding_an_incoming_entry_says_who_may_connect() {
         let said = OnceDecided {
             saved: "saved".into(),
             after: vec!["after".into()],
-            ..Default::default()
         };
         decide_blocked(socket, "i".into(), Allow, LocalNetwork, said).await
     });
@@ -1729,43 +1728,6 @@ fn deciding_an_incoming_entry_says_who_may_connect() {
     assert!(waits(service("x"), Allow, LocalNetwork));
     assert!(!waits(service("x"), Deny, Anywhere));
     assert!(!waits(incoming("x"), Allow, Anywhere));
-}
-
-/// The daemon blocks the port when several programs of the user hold it, and
-/// only the rule it stores says so. The log named the program all the same.
-#[test]
-fn a_block_that_was_stored_for_the_port_is_logged_as_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("cfc.sock");
-    let daemon = crate::prompt_window::tests::daemon::Daemon::default();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let mut shared = views::blocked::tests::incoming("i");
-    shared.cannot_allow_program = true;
-    shared.reason = proto::BlockedReason::NeverAsked as i32;
-    let app = app_on_the_incoming_tab(crate::incoming::tests::on());
-    runtime.block_on(async { daemon.serve(&socket) });
-    let first_line = |exe: &str| {
-        daemon.0.lock().unwrap().rules = vec![proto::RuleInfo {
-            id: "rule".into(),
-            scope: Some(proto::RuleScope {
-                exe_path: exe.into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }];
-        let (deny, anywhere) = (proto::Action::Deny, proto::InboundFrom::Anywhere);
-        let said = app.said_once_decided(&shared, deny, anywhere);
-        let decided = decide_blocked(socket.clone(), "i".into(), deny, anywhere, said);
-        runtime.block_on(decided).unwrap().remove(0)
-    };
-    assert_eq!(
-        first_line(""),
-        "rule saved: incoming connections to port 22000 tcp are refused"
-    );
-    assert_eq!(
-        first_line("/usr/bin/syncthing"),
-        "rule saved: incoming connections to /usr/bin/syncthing are refused"
-    );
 }
 
 /// "Refused" after a click on Block, while every machine still got in.

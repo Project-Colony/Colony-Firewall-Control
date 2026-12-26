@@ -574,8 +574,7 @@ message BlockedProgram {
   // asked about at its next connection.
   int64 quiet_until_unix_ms = 9;
   // No usable identity: only a Deny can be stored. In an inbound entry an Allow
-  // is about the port of its targets, which is always the same one then, and
-  // so is a Deny when no program could be named.
+  // is about the port of its targets, which is always the same one then.
   bool cannot_allow_program = 10;
   // The program ran from this path, and only root can change the file there.
   bool path_sealed = 11;
@@ -584,6 +583,10 @@ message BlockedProgram {
   // Refused without a question until the program restarts or a rule is stored,
   // and in any case until quiet_until_unix_ms.
   bool quiet_until_restart = 13;
+  // Inbound entries only: a Deny is about that port too, whatever program
+  // listens there. It is a service, no program was found, or several share the
+  // port.
+  bool cannot_block_program = 14;
 }
 
 message ListBlockedProgramsRequest {

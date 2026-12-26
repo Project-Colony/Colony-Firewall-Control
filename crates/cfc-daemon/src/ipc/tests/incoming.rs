@@ -1281,6 +1281,29 @@ async fn blocking_a_program_that_cannot_be_allowed_names_it() {
     assert!(left.is_empty());
 }
 
+/// The clients say it before the click, so it must be true of the rule.
+#[tokio::test]
+async fn an_entry_says_whether_a_block_is_about_its_port() {
+    for (process, program) in [
+        (tool(1000, 1), true),
+        (game(), true),
+        // Several programs of the user hold the socket.
+        (tool(1000, 1), false),
+        (Process::unknown(0), false),
+        (system_service("smbd"), false),
+    ] {
+        let svc = service_with(true, polkit_must_not_be_asked);
+        let id = entry(&svc, process, (Tcp, 7777), program);
+        let listed = svc.router.blocked().list(Viewer::All, &svc.engine, true);
+        decide_from(&svc, OFFICIAL, &id, pb::Action::Deny, Anywhere)
+            .await
+            .unwrap();
+        let by_port = !rules(&svc)[0].scope.names_program();
+        assert_eq!(listed[0].cannot_block_program, by_port);
+        assert_eq!(by_port, !program);
+    }
+}
+
 #[tokio::test]
 async fn incoming_entries_go_to_a_client_that_asks_for_them() {
     let svc = service(true);

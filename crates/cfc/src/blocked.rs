@@ -5,7 +5,7 @@ use crate::humantime;
 use crate::inbound;
 use crate::output::{self, opt, OutputFormat};
 use crate::rules::DurationArg;
-use cfc_client::incoming::{block_may_be_by_port, is_stored_by_port, temporary_ports};
+use cfc_client::incoming::{is_entry_by_port, temporary_ports};
 use cfc_client::{convert, proto, Client, ClientError};
 use std::time::Duration;
 
@@ -137,6 +137,8 @@ struct BlockedJson<'a> {
     quiet_until_restart: bool,
     /// For an incoming entry, an Allow is about the port then.
     cannot_allow_program: bool,
+    /// Incoming entries only: a Block is about the port too.
+    cannot_block_program: bool,
 }
 
 fn to_json(b: &proto::BlockedProgram) -> BlockedJson<'_> {
@@ -172,6 +174,7 @@ fn to_json(b: &proto::BlockedProgram) -> BlockedJson<'_> {
         quiet_until: output::rfc3339(b.quiet_until_unix_ms),
         quiet_until_restart: b.quiet_until_restart,
         cannot_allow_program: b.cannot_allow_program,
+        cannot_block_program: b.cannot_block_program,
     }
 }
 
@@ -190,24 +193,6 @@ fn is_inbound(b: &proto::BlockedProgram) -> bool {
     b.direction() == proto::Direction::Inbound
 }
 
-/// Whether the rule for this incoming entry is about its port, whatever
-/// program listens there. A refusal can name a program that an Allow cannot,
-/// but not one that was not found, and a service gets rules by port only. Of a
-/// refusal it is not always known: see [`block_may_be_by_port`].
-fn is_by_port(b: &proto::BlockedProgram, action: proto::Action) -> bool {
-    let named = b
-        .process
-        .as_ref()
-        .is_some_and(|p| convert::exe_is_rule_scopable(&p.exe));
-    let of_a_person = matches!(
-        b.owner(),
-        proto::ListenerOwner::Self_ | proto::ListenerOwner::OtherUser
-    );
-    is_inbound(b)
-        && b.cannot_allow_program
-        && (action == proto::Action::Allow || !named || !of_a_person)
-}
-
 /// What the entry is about, and what the user has to know before settling it.
 fn subject(b: &proto::BlockedProgram) -> String {
     if !is_inbound(b) {
@@ -218,11 +203,9 @@ fn subject(b: &proto::BlockedProgram) -> String {
         };
         return format!("{}{block_only}", exe(b));
     }
-    let by_port = if is_by_port(b, proto::Action::Deny) {
+    let by_port = if is_entry_by_port(b, false) {
         " (by port)"
-    } else if block_may_be_by_port(b) {
-        " (allow by port, and block may be by port too: no allow can name it)"
-    } else if is_by_port(b, proto::Action::Allow) {
+    } else if is_entry_by_port(b, true) {
         " (allow by port: its file could not be identified)"
     } else {
         ""
@@ -389,10 +372,8 @@ pub async fn decide(client: &mut Client, cmd: BlockedCmd, format: OutputFormat) 
         .map_err(explain)?;
 
     let allowed = action == proto::Action::Allow;
-    // The rule is stored whether or not the daemon answers these.
-    let unsure = !allowed && block_may_be_by_port(program);
-    let by_port =
-        is_by_port(program, action) || unsure && is_stored_by_port(client, &decided.rule_id).await;
+    let by_port = is_entry_by_port(program, allowed);
+    // The rule is stored whether or not the daemon answers this.
     let status = match is_inbound(program) {
         true => client.status().await.ok(),
         false => None,
@@ -508,6 +489,7 @@ mod tests {
                 "quiet_until": "2023-11-14T22:23:20+00:00",
                 "quiet_until_restart": false,
                 "cannot_allow_program": true,
+                "cannot_block_program": false,
             })
         );
         // No quiet period is null, not 1970.
@@ -550,20 +532,18 @@ mod tests {
 
         let mut service = incoming(System, "/usr/bin/smbd", 445);
         service.cannot_allow_program = true;
+        service.cannot_block_program = true;
         service.process.as_mut().unwrap().service = "smb.service".into();
         assert_eq!(subject(&service), "/usr/bin/smbd (smb.service) (by port)");
 
-        // An AppImage: the refusal can name it, for its user and for root.
-        for owner in [Self_, OtherUser] {
-            let mut image = incoming(owner, "/tmp/.mount_x/app", 9000);
-            image.cannot_allow_program = true;
-            assert!(is_by_port(&image, proto::Action::Allow));
-            assert!(!is_by_port(&image, proto::Action::Deny));
-        }
+        // An AppImage: the refusal can name it.
+        let mut image = incoming(Self_, "/tmp/.mount_x/app", 9000);
+        image.cannot_allow_program = true;
+        assert!(subject(&image).contains("(allow by port: "));
         for owner in [Self_, OtherUser, Nobody] {
             let mut unknown = incoming(owner, convert::UNKNOWN_EXE, 9000);
-            unknown.cannot_allow_program = true;
-            assert!(is_by_port(&unknown, proto::Action::Deny));
+            unknown.cannot_block_program = true;
+            assert!(subject(&unknown).ends_with(" (by port)"));
             assert!(!subject(&unknown).contains('<'), "{}", subject(&unknown));
         }
 

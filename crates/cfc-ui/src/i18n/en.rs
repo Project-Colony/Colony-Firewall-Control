@@ -498,10 +498,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("blocked_by_port", "Allow and Block are about port {port}, whatever program listens there."),
     (
-        "blocked_maybe_by_port",
-        "No Allow can name this program: Allow opens port {port} for any program that listens \
-         there, with an administrator password. Block may cover that port alone, when several \
-         programs share it.",
+        "blocked_own_by_port",
+        "Several programs share port {port}, or this one could not be identified: Allow and Block \
+         are about the port, whatever program listens there. Allow asks for an administrator \
+         password.",
     ),
     (
         "blocked_leftover",

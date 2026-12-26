@@ -2,9 +2,9 @@
 //! agree on, about a question, about what was refused, and before the filtering
 //! is switched on.
 
-use crate::{convert, proto, Client};
+use crate::{convert, proto};
 use cfc_core::{RuleScope, SrcNet};
-use proto::{BlockedReason, InboundFrom, InboundListener, InboundSession, InboundState};
+use proto::{InboundFrom, InboundListener, InboundSession, InboundState};
 use std::ops::RangeInclusive;
 use std::sync::LazyLock;
 
@@ -39,26 +39,10 @@ pub fn blocked_programs(status: &proto::StatusResponse) -> u64 {
     status.blocked_programs + inbound.map_or(0, |i| i.blocked)
 }
 
-/// Whether nobody can tell, before the answer, if a Block of this incoming
-/// entry will be about the program it names or about its port. The port it is
-/// when several programs hold the socket, which the entry does not say. Such
-/// an entry is never asked about; the others that no Allow can name are.
-pub fn block_may_be_by_port(p: &proto::BlockedProgram) -> bool {
+/// The same about an entry of the blocked list.
+pub fn is_entry_by_port(p: &proto::BlockedProgram, allow: bool) -> bool {
     p.direction() == proto::Direction::Inbound
-        && p.cannot_allow_program
-        && matches!(
-            p.reason(),
-            BlockedReason::NeverAsked | BlockedReason::OutsideRule
-        )
-}
-
-/// Whether the stored rule `id` is about a port, whatever program listens
-/// there. Also when it cannot be read: that promises less.
-pub async fn is_stored_by_port(client: &mut Client, id: &str) -> bool {
-    let rules = client.list_rules().await.unwrap_or_default();
-    let scope = rules.into_iter().find(|rule| rule.id == id);
-    let scope = scope.and_then(|rule| rule.scope);
-    scope.is_none_or(|scope| scope.exe_path.is_empty() && scope.exe_sha256.is_empty())
+        && (p.cannot_block_program || allow && p.cannot_allow_program)
 }
 
 /// The UDP ports the kernel hands out by itself, which belong to programs that
@@ -435,26 +419,18 @@ mod tests {
     }
 
     #[test]
-    fn only_what_is_never_asked_about_can_be_blocked_by_its_port_alone() {
-        let entry = |reason: BlockedReason, cannot_allow_program| proto::BlockedProgram {
+    fn an_entry_says_which_of_its_answers_are_about_the_port() {
+        let mut entry = proto::BlockedProgram {
             direction: proto::Direction::Inbound as i32,
-            reason: reason as i32,
-            cannot_allow_program,
             ..Default::default()
         };
-        for reason in [BlockedReason::NeverAsked, BlockedReason::OutsideRule] {
-            assert!(block_may_be_by_port(&entry(reason, true)));
-            assert!(!block_may_be_by_port(&entry(reason, false)));
-        }
-        for reason in [
-            BlockedReason::ForNow,
-            BlockedReason::Unanswered,
-            BlockedReason::NoUi,
-        ] {
-            assert!(!block_may_be_by_port(&entry(reason, true)));
-        }
-        let mut outgoing = entry(BlockedReason::NeverAsked, true);
-        outgoing.direction = proto::Direction::Outbound as i32;
-        assert!(!block_may_be_by_port(&outgoing));
+        let by_port = |p: &proto::BlockedProgram| [true, false].map(|a| is_entry_by_port(p, a));
+        assert_eq!(by_port(&entry), [false, false]);
+        entry.cannot_allow_program = true;
+        assert_eq!(by_port(&entry), [true, false]);
+        entry.cannot_block_program = true;
+        assert_eq!(by_port(&entry), [true, true]);
+        entry.direction = proto::Direction::Outbound as i32;
+        assert_eq!(by_port(&entry), [false, false]);
     }
 }

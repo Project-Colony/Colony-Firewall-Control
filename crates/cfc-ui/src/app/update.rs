@@ -1076,7 +1076,7 @@ impl App {
         action: proto::Action,
         inbound_from: proto::InboundFrom,
     ) -> OnceDecided {
-        use views::blocked::{label_by_port, path_label, receiver_label, section};
+        use views::blocked::{path_label, receiver_label, section};
         if section(program) == Section::Outgoing {
             let action = format::action_label(action as i32);
             let summary = format!("{action} {}", path_label(program));
@@ -1096,7 +1096,6 @@ impl App {
             (false, _) if filtered => "log_in_blocked",
             (false, _) => "log_in_blocked_later",
         };
-        let saved = |name: String| t_fmt(key, &[("name", &name)]);
         let mut after = Vec::new();
         if allows {
             after.extend(self.other_firewalls());
@@ -1106,8 +1105,7 @@ impl App {
             after.push(self.incoming_state());
         }
         OnceDecided {
-            saved: saved(receiver_label(program, action)),
-            saved_by_port: label_by_port(program, action).map(saved),
+            saved: t_fmt(key, &[("name", &receiver_label(program, action))]),
             after,
         }
     }

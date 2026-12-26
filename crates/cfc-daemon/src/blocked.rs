@@ -289,6 +289,7 @@ impl Entry {
             owner: owner as i32,
             // Filled in by `BlockedPrograms::list`.
             quiet_until_restart: false,
+            cannot_block_program: matches!(self.program.origin, Origin::Port { .. }),
         }
     }
 }
@@ -954,7 +955,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         assert_eq!(smbd.process, Some(shown));
-        assert!(smbd.cannot_allow_program, "only its port");
+        assert!(smbd.cannot_allow_program && smbd.cannot_block_program);
         let mine = seen.iter().find(|e| e.owner() == Self_).unwrap();
         assert_eq!(mine.process.as_ref().unwrap().pid, 77);
         let root = list.list(Viewer::All, &none, true);
@@ -993,7 +994,7 @@ pub(crate) mod tests {
         let seen = list.list(Viewer::Uid(1000), &none, true);
         assert_eq!(seen.len(), 2);
         for entry in &seen {
-            assert!(entry.cannot_allow_program);
+            assert!(entry.cannot_allow_program && !entry.cannot_block_program);
             assert_eq!(entry.targets.len(), 1);
             let taken = list.settle(entry.id.parse().unwrap(), Viewer::All, &none);
             let taken = taken.unwrap();

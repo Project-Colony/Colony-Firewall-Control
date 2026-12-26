@@ -574,10 +574,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          écoute.",
     ),
     (
-        "blocked_maybe_by_port",
-        "Aucune autorisation ne peut désigner ce programme : Autoriser ouvre le port {port} à \
-         tout programme qui y écoute, avec un mot de passe administrateur. Bloquer peut ne \
-         porter que sur ce port, quand plusieurs programmes se le partagent.",
+        "blocked_own_by_port",
+        "Plusieurs programmes se partagent le port {port}, ou celui-ci n'a pas pu être \
+         identifié : Autoriser et Bloquer portent sur le port, quel que soit le programme qui y \
+         écoute. Autoriser demande un mot de passe administrateur.",
     ),
     (
         "blocked_leftover",

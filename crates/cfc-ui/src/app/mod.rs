@@ -1396,9 +1396,6 @@ async fn set_inbound(
 #[derive(Debug, Default)]
 struct OnceDecided {
     saved: String,
-    /// Instead, when that rule turns out to be about a port: only the daemon
-    /// knows it before.
-    saved_by_port: Option<String>,
     /// Below what the daemon has to say about the rule.
     after: Vec<String>,
 }
@@ -1429,11 +1426,6 @@ async fn decide_blocked(
         .await
         .map_err(reason)?;
     let mut lines = vec![said.saved];
-    if let Some(by_port) = said.saved_by_port {
-        if cfc_client::incoming::is_stored_by_port(&mut client, &done.rule_id).await {
-            lines = vec![by_port];
-        }
-    }
     lines.extend(Some(done.note).filter(|note| !note.is_empty()));
     lines.extend(said.after);
     Ok(lines)

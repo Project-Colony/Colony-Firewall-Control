@@ -6,7 +6,7 @@
 //! refused the way out: the user's own programs, then the services of the
 //! computer, which nobody is asked about.
 
-use cfc_client::incoming::{block_may_be_by_port, filters, temporary_ports};
+use cfc_client::incoming::{filters, is_entry_by_port, temporary_ports};
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
 use iced::widget::{button, column, container, row, scrollable, stack, text::Wrapping, Space};
@@ -158,42 +158,23 @@ fn asked_port(p: &proto::BlockedProgram) -> Option<&proto::PromptTarget> {
     p.targets.first()
 }
 
-/// Whether the rule an answer stores for this incoming entry is about its
-/// port, whatever program listens there. Of a Block of the user's own program
-/// it is not always known: see [`block_may_be_by_port`].
-fn is_by_port(p: &proto::BlockedProgram, action: proto::Action) -> bool {
-    let of_the_user = p.owner() == proto::ListenerOwner::Self_;
-    p.cannot_allow_program && (action == proto::Action::Allow || !of_the_user)
-}
-
 /// Whether an Allow for this entry needs an administrator's password.
 pub fn asks_for_admin(p: &proto::BlockedProgram) -> bool {
     p.direction() == proto::Direction::Inbound
-        && (section(p) != Section::Yours || is_by_port(p, proto::Action::Allow))
+        && (section(p) != Section::Yours || is_entry_by_port(p, true))
 }
 
 /// What a decision about an incoming entry is about: "/usr/bin/syncthing", or
 /// "port 445 tcp".
 pub fn receiver_label(p: &proto::BlockedProgram, action: proto::Action) -> String {
-    let by_port = is_by_port(p, action).then(|| port_label(p)).flatten();
-    by_port.unwrap_or_else(|| path_label(p))
-}
-
-fn port_label(p: &proto::BlockedProgram) -> Option<String> {
-    let target = asked_port(p)?;
-    let protocol = convert::protocol_label(target.protocol);
-    let port = format!("{} {protocol}", target.port);
-    Some(t_fmt("blocked_port", &[("port", &port)]))
-}
-
-/// What a decision turns out to be about when the daemon stores a rule about
-/// the port, where [`receiver_label`] names the program.
-pub fn label_by_port(p: &proto::BlockedProgram, action: proto::Action) -> Option<String> {
-    let unsure = action != proto::Action::Allow && block_may_be_by_port(p);
-    if unsure && !is_by_port(p, action) {
-        port_label(p)
-    } else {
-        None
+    let by_port = is_entry_by_port(p, action == proto::Action::Allow);
+    match asked_port(p).filter(|_| by_port) {
+        Some(target) => {
+            let protocol = convert::protocol_label(target.protocol);
+            let port = format!("{} {protocol}", target.port);
+            t_fmt("blocked_port", &[("port", &port)])
+        }
+        None => path_label(p),
     }
 }
 
@@ -212,14 +193,12 @@ fn notes(p: &proto::BlockedProgram, temporary: &RangeInclusive<u32>) -> Vec<Stri
     let leftover = p.reason() == proto::BlockedReason::NeverAsked
         && target.protocol() == proto::Protocol::Udp
         && temporary.contains(&target.port);
-    let by_port = if is_by_port(p, proto::Action::Deny) {
-        Some("blocked_by_port")
-    } else if block_may_be_by_port(p) {
-        Some("blocked_maybe_by_port")
-    } else if is_by_port(p, proto::Action::Allow) {
-        Some("prompt_in_allow_by_port")
-    } else {
-        None
+    let by_port = match (is_entry_by_port(p, false), is_entry_by_port(p, true)) {
+        // The other section says of all its entries that an Allow takes a password.
+        (true, _) if section(p) == Section::Yours => Some("blocked_own_by_port"),
+        (true, _) => Some("blocked_by_port"),
+        (false, true) => Some("prompt_in_allow_by_port"),
+        (false, false) => None,
     };
     let leftover = leftover.then_some("blocked_leftover");
     leftover.into_iter().chain(by_port).map(say).collect()
@@ -492,6 +471,7 @@ pub(crate) mod tests {
         p.owner = proto::ListenerOwner::System as i32;
         p.reason = proto::BlockedReason::NeverAsked as i32;
         p.cannot_allow_program = true;
+        p.cannot_block_program = true;
         p.process = Some(proto::ProcessInfo {
             exe: "/usr/bin/smbd".into(),
             uid: Some(0),
@@ -549,12 +529,23 @@ pub(crate) mod tests {
         assert!(!asks_for_admin(&own));
         assert_eq!(receiver_label(&own, Allow), "/usr/bin/syncthing");
 
-        let mut unsure = own;
-        unsure.cannot_allow_program = true;
-        assert!(asks_for_admin(&unsure));
-        assert_eq!(receiver_label(&unsure, Allow), "port 22000 tcp");
-        assert_eq!(receiver_label(&unsure, Deny), "/usr/bin/syncthing");
-        assert!(notes_of(&unsure)[0].contains("Allow opens port 22000"));
+        let mut changing = own;
+        changing.cannot_allow_program = true;
+        assert!(asks_for_admin(&changing));
+        assert_eq!(receiver_label(&changing, Allow), "port 22000 tcp");
+        assert_eq!(receiver_label(&changing, Deny), "/usr/bin/syncthing");
+        assert!(notes_of(&changing)[0].contains("Allow opens port 22000"));
+
+        // Two programs of the user share the port.
+        let mut shared = changing.clone();
+        shared.cannot_block_program = true;
+        assert!(asks_for_admin(&shared));
+        for action in [Allow, Deny] {
+            assert_eq!(receiver_label(&shared, action), "port 22000 tcp");
+        }
+        let note = &notes_of(&shared)[0];
+        assert!(note.starts_with("Several programs share port 22000"));
+        assert!(note.contains("administrator password"), "{note}");
 
         let smbd = service("b");
         assert!(asks_for_admin(&smbd));
@@ -567,7 +558,7 @@ pub(crate) mod tests {
         );
 
         // The outgoing entries keep their own words.
-        let mut outgoing = unsure;
+        let mut outgoing = changing;
         outgoing.direction = proto::Direction::Outbound as i32;
         assert!(!asks_for_admin(&outgoing));
         assert_eq!(notes_of(&outgoing), [t("blocked_cannot_allow")]);
@@ -694,6 +685,7 @@ pub(crate) mod tests {
         let mut shared = incoming("e");
         shared.reason = proto::BlockedReason::NeverAsked as i32;
         shared.cannot_allow_program = true;
+        shared.cannot_block_program = true;
         let programs = [quiet, leftover, shared, service("c"), nobody];
         for width in crate::views::rooms() {
             for state in [On, Off, Unknown] {
@@ -754,26 +746,6 @@ pub(crate) mod tests {
         let off = with_list(&programs, Off, crate::views::texts);
         assert!(off.contains("Refused without asking until it restarts"));
         assert!(!off.contains("not filtered"), "{off}");
-    }
-
-    /// Two programs of the user hold the socket: the daemon blocks the port,
-    /// and nothing in the entry says so.
-    #[test]
-    fn a_block_that_may_be_about_the_port_does_not_promise_the_program() {
-        use proto::Action::{Allow, Deny};
-        let mut shared = incoming("a");
-        shared.cannot_allow_program = true;
-        assert_eq!(label_by_port(&shared, Deny), None, "it was asked about");
-        shared.reason = proto::BlockedReason::NeverAsked as i32;
-        let note = &notes_of(&shared)[0];
-        assert!(note.contains("Block may cover that port alone"), "{note}");
-        assert_eq!(
-            label_by_port(&shared, Deny).as_deref(),
-            Some("port 22000 tcp")
-        );
-        assert_eq!(label_by_port(&shared, Allow), None, "known already");
-        // A service is always about its port.
-        assert_eq!(label_by_port(&service("b"), Deny), None);
     }
 
     #[test]
