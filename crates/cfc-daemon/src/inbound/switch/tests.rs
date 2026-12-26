@@ -7,7 +7,7 @@ use crate::inbound::testing::allow_port;
 use crate::inbound::writer::tests::{daemon, fill_the_disk, Bench, Loaded, N, NEVER, Q};
 use crate::inbound::Transport::{Tcp, Udp};
 use crate::question::{PromptOutcome, PromptRequest, RouterMessage};
-use crate::reachable::tests::{rule, seen, session};
+use crate::reachable::tests::{self, rule, seen, session};
 use crate::reachable::{Listener, LossKind};
 use crate::ssh_ports::SshPorts;
 use cfc_core::{Direction, Protocol, SrcNet};
@@ -695,6 +695,30 @@ async fn ssh_on_a_port_nobody_is_sure_of_has_to_be_accepted() {
         let agreed = world.switch.on(0, |_| Ok(vec![]), vec![id.into()]).await;
         assert!(agreed.is_ok() && world.is_on());
     }
+}
+
+/// The kernel cannot open a port for one program, so SSH would close with the
+/// daemon, and at once where nobody can look for programs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_that_names_sshd_does_not_keep_ssh_open() {
+    let named = rule(Action::Allow, |scope| {
+        scope.exe_path = Some("/usr/bin/sshd".into());
+        scope.uid = Some(0);
+        scope.src_net = Some(SrcNet::Any);
+    });
+    let mut seen = computer();
+    let sshd = cfc_core::Process {
+        uid: Some(0),
+        ..tests::program("/usr/bin/sshd")
+    };
+    seen.ssh.programs = [(22, vec![sshd])].into();
+    let world = World::on_computer(&[named], false, seen).await;
+    let Err(NotOn::Losses(losses)) = world.on(&[]).await else {
+        panic!("SSH is lost");
+    };
+    assert_eq!(losses[0].id(), "ssh-22");
+    assert_eq!(world.on(&[ssh()]).await.unwrap(), ["inbound-ssh-22"]);
+    assert!(world.bench.kernel_opens(22) && world.bench.next_boot_opens(22));
 }
 
 /// One way for a step after the store to fail.

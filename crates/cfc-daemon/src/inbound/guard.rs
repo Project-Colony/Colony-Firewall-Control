@@ -158,7 +158,7 @@ runs this check too and fails with it. To stay without the filtering:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reachable::tests::{rule, seen, session};
+    use crate::reachable::tests::{program, rule, seen, session};
     use crate::reachable::{port_rule, Listener, Reachable, Tunnel};
     use crate::ssh_ports::SshPorts;
     use cfc_core::{Action, Duration as Lasts, Protocol, Rule, SrcNet};
@@ -295,6 +295,19 @@ mod tests {
             let disk = Disk::with(std::slice::from_ref(&other));
             assert_eq!(disk.check(in_use()), lost(2), "{other:?}");
         }
+        // It needs a daemon that runs and finds sshd.
+        let named = owned(|s| {
+            s.exe_path = Some("/usr/bin/sshd".into());
+            s.uid = Some(0);
+            s.src_net = Some(SrcNet::Any);
+        });
+        let mut seen = in_use();
+        let sshd = cfc_core::Process {
+            uid: Some(0),
+            ..program("/usr/bin/sshd")
+        };
+        seen.ssh.programs = [(22, vec![sshd])].into();
+        assert_eq!(Disk::with(&[named]).check(seen), lost(2));
         let refused = rule(Action::Deny, |s| {
             s.protocol = Some(Protocol::Tcp);
             s.dst_port = Some(22);

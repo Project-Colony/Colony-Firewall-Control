@@ -545,10 +545,12 @@ fn opens_to_everyone(rules: &RuleSet, seen: &Reachable, port: Port) -> bool {
     })
 }
 
-/// Keeps what still holds tomorrow: a way in must not close when an Allow
-/// runs out. A refusal counts whatever its duration.
+/// Keeps what still holds tomorrow, with a daemon that does not run: a way in
+/// must not close when an Allow runs out, nor when nobody is there to find the
+/// program that an Allow names. A refusal counts whatever it names and however
+/// long it lasts.
 fn is_lasting(rule: &Rule) -> bool {
-    rule.action != Action::Allow || rule.duration == Duration::Always
+    rule.action != Action::Allow || rule.duration == Duration::Always && !rule.scope.names_program()
 }
 
 /// Whom the rules let reach `listener` on every one of `ports`:
@@ -1076,8 +1078,15 @@ pub(crate) mod tests {
             scope.dst_port = Some(22);
             scope.src_port = Some(50_000);
         }));
+        let mut named = here.clone();
+        let sshd = Process {
+            uid: Some(0),
+            ..program("/usr/bin/sshd")
+        };
+        named.ssh.programs = [(22, vec![sshd])].into();
         for rule in other {
             assert_eq!(ids(vec![rule.clone()], &here), lost(3), "{rule:?}");
+            assert_eq!(ids(vec![rule.clone()], &named), lost(3), "{rule:?}");
         }
         // A refusal counts even when it will end. One about a user's program
         // has nothing to do with a socket of root.
@@ -1178,6 +1187,16 @@ pub(crate) mod tests {
         let both = [of_root("/usr/bin/sshd"), of_root("/usr/bin/cupsd")];
         here.ssh.programs = [(22, both.into())].into();
         assert_eq!(lost("/usr/bin/cupsd", &here), ["ssh-22", "tunnel-tun0"]);
+
+        // An Allow for the program needs a daemon that finds it.
+        let named = rule(Action::Allow, |scope| {
+            scope.exe_path = Some("/usr/lib/ipsec/charon".into());
+            scope.uid = Some(0);
+            scope.src_net = Some(SrcNet::Any);
+        });
+        let rules = set([&open[..2], &[named]].concat());
+        assert!(!opens_to_everyone(&rules, &here, (Udp, 500)));
+        assert!(opens_to_everyone(&rules, &here, (Udp, 51820)));
     }
 
     #[test]
