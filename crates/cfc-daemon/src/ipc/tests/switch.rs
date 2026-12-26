@@ -800,3 +800,87 @@ async fn the_reply_says_whom_a_change_shuts_out() {
         assert_eq!(note, if filters { &*both } else { "" });
     }
 }
+
+/// The port of OpenVPN on `tun0` is not known, nor is that of IPsec: the VPN was
+/// a loss before the change and after it, and the reply said nothing when the
+/// rule that carried it went.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reply_names_a_vpn_whose_port_is_not_known() {
+    let from = |net: &str, change: fn(&mut cfc_core::RuleScope)| {
+        rule(Action::Allow, |scope| {
+            scope.src_net = Some(net.parse().unwrap());
+            change(scope);
+        })
+    };
+    let openvpn = from("any", |scope| {
+        scope.protocol = Some(Udp);
+        scope.dst_port = Some(1194);
+    });
+    // With all it sends, ESP among it.
+    let office = from("198.51.100.7/32", |_| {});
+    let wireguard = from("198.51.100.0/24", |scope| {
+        scope.protocol = Some(Udp);
+        scope.dst_port = Some(51820);
+    });
+    let refusal = rule(Action::Deny, |scope| {
+        scope.protocol = Some(Udp);
+        scope.dst_port = Some(1194);
+    });
+    let note =
+        |name: &str| format!("SSH through {name} may be lost if this closes what carries it");
+    let ssh = ssh_rule(22);
+    let tun0 = ("tun0", vec![]);
+    // Open to an office only, so it was a loss as well.
+    let wg0 = ("wg0", vec![(Udp, 51820)]);
+    let cases = [
+        (&tun0, true, &openvpn, note("tun0")),
+        (&tun0, true, &office, note("tun0")),
+        // Somebody is connected, and not through it.
+        (&tun0, false, &openvpn, String::new()),
+        // SSH is spoken of for itself.
+        (
+            &tun0,
+            true,
+            &ssh,
+            "1 open SSH session on port 22 could not connect again".into(),
+        ),
+        (&wg0, true, &wireguard, note("wg0")),
+        (&wg0, true, &openvpn, String::new()),
+    ];
+    for ((name, ports), through_it, deleted, expected) in cases {
+        for filters in [true, false] {
+            let mut seen = computer();
+            seen.tunnels = vec![Tunnel {
+                name: name.to_string(),
+                ports: ports.clone(),
+                ..Tunnel::default()
+            }];
+            seen.sessions[0].tunnel = through_it.then(|| name.to_string());
+            let (svc, _world) = with(polkit_allows, seen, filters).await;
+            for rule in [&ssh, &openvpn, &office, &wireguard] {
+                has(&svc, rule);
+            }
+            let id = deleted.id.to_string();
+            let reply = svc.delete_rule(request(DeleteRuleRequest { id }, ROOT));
+            let said = reply.await.unwrap().into_inner().note;
+            assert_eq!(
+                said,
+                if filters { &*expected } else { "" },
+                "{name} {deleted:?}"
+            );
+            if deleted.id == office.id {
+                // TCP is left, which carries no IPsec.
+                has(&svc, &office);
+                let mut tcp = office.clone();
+                tcp.scope.protocol = Some(Tcp);
+                let said = note_of_upsert(&svc, convert::rule_to_pb(&tcp)).await;
+                assert_eq!(said, if filters { &*expected } else { "" }, "narrowed");
+            }
+            if deleted.id == openvpn.id {
+                has(&svc, &openvpn);
+                let said = note_of_upsert(&svc, convert::rule_to_pb(&refusal)).await;
+                assert_eq!(said, if filters { &*expected } else { "" }, "refused");
+            }
+        }
+    }
+}

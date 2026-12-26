@@ -261,7 +261,10 @@ remove or change the last rule that did.
 While the filter is on, the answer to a change of the rules also names what it
 closes: open SSH sessions that could not connect again, a VPN or a relay that SSH
 is reached through, and all of IPv4 or IPv6 when a refusal such as
-`--src-net 0.0.0.0/0` shuts it out. Nothing holds the change back.
+`--src-net 0.0.0.0/0` shuts it out. Nothing holds the change back. The port of some
+VPNs is not known (see [below](#vpn)). While somebody is connected to SSH through one,
+the answer says that it may be lost whenever a port other than that of SSH, or an
+address, is closed. IPsec without an interface of its own is not noticed there.
 
 Before you change the port of SSH on a computer you reach over the network:
 

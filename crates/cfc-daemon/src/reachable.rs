@@ -612,24 +612,22 @@ fn lets_in_to(
     })
 }
 
-/// Whether the rules `considered` keeps open `port` to everyone, whoever
-/// listens on it.
-fn opens_to_everyone(
+/// Whether the rules `considered` keeps open `port` to `peer`, whoever listens
+/// on it. `peer`: see [`named_by`].
+fn opens_to(
     rules: &RuleSet,
     seen: &Reachable,
     port: Port,
+    (peer, is_local): (IpAddr, bool),
     considered: impl Fn(&Rule) -> bool,
 ) -> bool {
+    let call = next_call(port, peer, is_local);
     let on_port = |listener: &&Listener| listener.ports.contains(&port);
-    let behind: Vec<&Listener> = seen.listeners.iter().filter(on_port).collect();
-    STRANGERS.iter().all(|stranger| {
-        let call = next_call(port, *stranger, false);
-        if behind.is_empty() {
-            return let_in(rules, &call, [&some_root_program()], &considered);
-        }
-        let mut behind = behind.iter();
-        behind.all(|listener| lets_in_to(rules, listener, &call, &considered))
-    })
+    let mut behind = seen.listeners.iter().filter(on_port).peekable();
+    if behind.peek().is_none() {
+        return let_in(rules, &call, [&some_root_program()], considered);
+    }
+    behind.all(|listener| lets_in_to(rules, listener, &call, &considered))
 }
 
 /// Keeps what still holds tomorrow, with a daemon that does not run: a way in
@@ -787,7 +785,11 @@ fn losses_among(
     // The other end of a VPN has an address of the VPN, never a local one.
     let lets_vpn_in = ports.is_empty() || lets_in_from_afar(rules, seen, &considered);
     for tunnel in &seen.tunnels {
-        let is_open = |port: &Port| opens_to_everyone(rules, seen, *port, &considered);
+        let everyone = STRANGERS.map(|ip| (ip, false));
+        let is_open = |port: &Port| {
+            let mut peers = everyone.into_iter();
+            peers.all(|peer| opens_to(rules, seen, *port, peer, &considered))
+        };
         let ends_here = tunnel.passed_on > 0 || lets_vpn_in;
         if ends_here && !tunnel.ports.is_empty() && tunnel.ports.iter().all(is_open) {
             continue;
@@ -894,6 +896,16 @@ pub fn closed_by_change(
                 "SSH through {name} may be lost: the rules do not open its port any more, or SSH \
                  to its addresses"
             )),
+            // It was one already, for a port that nobody knows. Not without a
+            // session: a laptop with Tailscale would hear it at every change.
+            LossKind::Tunnel(name) if sessions > 0 => {
+                let mut tunnels = seen.tunnels.iter().filter(|tunnel| tunnel.name == name);
+                if tunnels.any(|tunnel| may_close(before, after, seen, tunnel)) {
+                    closed.push(format!(
+                        "SSH through {name} may be lost if this closes what carries it"
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -915,6 +927,26 @@ pub fn closed_by_change(
         ));
     }
     closed
+}
+
+/// Whether the change shuts out somebody whom an Allow of `before` names, on a
+/// port that carries `tunnel`: any but those of SSH where it is not known. An
+/// Allow about an address alone lets in ESP too, which has no port.
+fn may_close(before: &RuleSet, after: &RuleSet, seen: &Reachable, tunnel: &Tunnel) -> bool {
+    const ESP: Protocol = Protocol::Other(50);
+    let mut allows = before.rules.iter().filter(|rule| {
+        rule.action == Action::Allow && rule.scope.direction == Some(Direction::Inbound)
+    });
+    allows.any(|Rule { scope, .. }| {
+        let port = (scope.protocol.unwrap_or(ESP), scope.dst_port.unwrap_or(0));
+        let carries = match &tunnel.ports[..] {
+            [] => !seen.is_ssh(port),
+            known => known.contains(&port),
+        };
+        let gets_in = |rules, peer| opens_to(rules, seen, port, peer, |_| true);
+        let mut peers = named_by(scope.src_net).into_iter();
+        carries && peers.any(|peer| gets_in(before, peer) && !gets_in(after, peer))
+    })
 }
 
 /// What to tell the user about one of them.
@@ -1476,8 +1508,9 @@ pub(crate) mod tests {
             scope.src_net = Some(SrcNet::Any);
         });
         let rules = set([&open[..2], &[named]].concat());
-        assert!(!opens_to_everyone(&rules, &here, (Udp, 500), is_lasting));
-        assert!(opens_to_everyone(&rules, &here, (Udp, 51820), is_lasting));
+        let stranger = (STRANGERS[0], false);
+        assert!(!opens_to(&rules, &here, (Udp, 500), stranger, is_lasting));
+        assert!(opens_to(&rules, &here, (Udp, 51820), stranger, is_lasting));
     }
 
     #[test]
