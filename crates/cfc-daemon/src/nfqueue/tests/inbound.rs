@@ -379,6 +379,30 @@ fn a_program_nobody_decided_about_is_asked_about_once() {
     assert_eq!(again.connection.src_ip, ip(STRANGER));
 }
 
+/// A caller sends its SYN again after a second, and the question about it came
+/// back each time.
+#[test]
+fn a_caller_refused_once_is_not_asked_about_again() {
+    let mut gate = Gate::with_server(vec![], dp_deny());
+    gate.receive(1, call(LAN, 40_000, PORT));
+    let refused = PromptOutcome::ReleaseShown(user(Action::Deny));
+    let prompt_id = gate.only_prompt().prompt_id;
+    gate.end(prompt_id, refused);
+    gate.receive(2, call(LAN, 40_000, PORT));
+    assert_eq!(gate.dropped(), [1, 2]);
+    gate.assert_not_asked();
+    assert!(gate.reported().is_empty());
+    // The same caller again, and another one from the same port.
+    gate.receive(3, call(LAN, 40_001, PORT));
+    gate.receive(4, call(STRANGER, 40_000, PORT));
+    assert_eq!(asking(&gate.only_prompt()).waiting_connections, 2);
+    // A rule wins over the answer to a question of before.
+    let allow = program_rule(Action::Allow, SERVER, 1000, Some("any"));
+    gate.worker().engine.upsert_rule(allow);
+    gate.receive(5, call(LAN, 40_000, PORT));
+    assert_eq!(gate.accepted(), [5]);
+}
+
 #[test]
 fn a_port_rule_lets_ssh_in_without_a_search_or_a_question() {
     let ssh = || port_rule(Action::Allow, 22);

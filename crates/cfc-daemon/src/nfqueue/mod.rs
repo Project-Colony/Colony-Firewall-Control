@@ -214,6 +214,13 @@ const MAX_PARKED_PROMPTS_PER_UID: usize = MAX_PARKED_PROMPTS / 4;
 const COUNTED_CAP: usize = 1024;
 const COUNTED_TTL: Duration = Duration::from_secs(120);
 
+/// For how long the copies of a connection that the user has refused are
+/// refused without a question. The last copy of a SYN leaves Linux 67 s after
+/// the first, and macOS gives a connect 75 s. Past the cap the oldest is
+/// forgotten, and its next copy asks again.
+const REFUSED_TTL: Duration = Duration::from_secs(75);
+const REFUSED_CAP: usize = 1024;
+
 /// The verdict for a packet that cannot park while a prompt may be on
 /// screen: a prompt or a uid at its cap, the backlog at its cap, or a router
 /// whose channel is full.
@@ -767,6 +774,7 @@ pub fn spawn(
         pending_programs: HashMap::new(),
         settling: Vec::new(),
         counted: process_resolve::TtlCache::new(COUNTED_TTL, COUNTED_CAP),
+        refused: process_resolve::TtlCache::new(REFUSED_TTL, REFUSED_CAP),
         quiet: QuietTable::default(),
         census: census.clone(),
         blocked: ends.blocked,
@@ -871,6 +879,13 @@ struct ParkedPacket<M> {
     receiver: Option<Arc<SocketReceiver>>,
 }
 
+impl<M> ParkedPacket<M> {
+    /// Another program that has the port next is not the one that was refused.
+    fn connection_of_program(&self) -> (ProgramKey, SocketTuple) {
+        (self.flow.program.clone(), socket_tuple(&self.connection))
+    }
+}
+
 /// A packet no rule decides, from a program whose file has just changed; see
 /// [`Worker::hold`].
 struct SettlingPacket<M> {
@@ -946,6 +961,9 @@ struct Worker<Q: PacketQueue> {
     settling: Vec<SettlingPacket<Q::Msg>>,
     /// Connections already counted on a prompt that could not hold them.
     counted: process_resolve::TtlCache<(u64, SocketTuple), ()>,
+    /// Connections the user has refused and that no rule or quiet period
+    /// covers, with the answer. Each asked again a second later.
+    refused: process_resolve::TtlCache<(ProgramKey, SocketTuple), Action>,
     /// Programs refused without a question for a while.
     quiet: QuietTable,
     /// Who is listening for prompts, shared with the router.
@@ -1248,6 +1266,9 @@ impl<Q: PacketQueue> Worker<Q> {
                             }
                         }
                     }
+                    if by_answer && report.is_none() {
+                        self.remember_refused(&packet, verdict);
+                    }
                     self.release(packet, verdict, undecided)?;
                 }
                 Judged::Undecided {
@@ -1281,13 +1302,27 @@ impl<Q: PacketQueue> Worker<Q> {
         self.answered(&program);
         for packet in answered {
             if let Judged::Verdict {
-                verdict, undecided, ..
+                verdict,
+                undecided,
+                by_answer,
             } = self.judge(&packet, Some(answer), true)
             {
+                if by_answer {
+                    self.remember_refused(&packet, verdict);
+                }
                 self.release(packet, verdict, undecided)?;
             }
         }
         Ok(())
+    }
+
+    /// See [`REFUSED_TTL`].
+    fn remember_refused(&mut self, packet: &ParkedPacket<Q::Msg>, verdict: Verdict) {
+        if verdict.action != Action::Allow {
+            let connection = packet.connection_of_program();
+            self.refused
+                .insert(connection, verdict.action, Instant::now());
+        }
     }
 
     /// The verdict for a parked packet, from the current rules and `answer`,
@@ -1617,13 +1652,19 @@ impl<Q: PacketQueue> Worker<Q> {
     }
 
     /// Parks a packet awaiting a user verdict: behind its program's
-    /// outstanding prompt if there is one, else behind a new one.
+    /// outstanding prompt if there is one, else behind a new one. A copy of a
+    /// connection the user has just refused gets the same answer and no record:
+    /// the refusal has one.
     fn park(
         &mut self,
         packet: ParkedPacket<Q::Msg>,
         fallback: Verdict,
         undecided: Option<uuid::Uuid>,
     ) -> anyhow::Result<()> {
+        let connection = packet.connection_of_program();
+        if let Some(action) = self.refused.get(&connection, Instant::now()) {
+            return self.apply_action(packet.message, &packet.connection, action);
+        }
         if let Some(&prompt_id) = self.pending_programs.get(&packet.flow.program) {
             if self.waiters.contains_key(&prompt_id) {
                 return self.join_prompt(prompt_id, packet);

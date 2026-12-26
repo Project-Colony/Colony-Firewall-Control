@@ -1020,7 +1020,9 @@ connection sent again, and a connection that finds no room behind the prompt
 (64 connections per prompt, 512 parked packets per user, 2048 in all). The
 prompt counts the second kind among its connections. The same two are dropped
 without a record while a program whose file has just changed waits to be
-identified, for 2 seconds at most.
+identified, for 2 seconds at most. A connection you refuse without a rule has one
+line, for the first packet: the copies the system sends in the next 75 seconds
+are refused without another line or another prompt.
 
 **3. The events table.** Every verdict is written by an asynchronous writer
 that commits in batches; no packet waits for it. Query with `cfc log`:

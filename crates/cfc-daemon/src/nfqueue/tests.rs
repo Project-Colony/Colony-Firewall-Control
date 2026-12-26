@@ -1820,6 +1820,7 @@ impl LoopHarness {
             pending_programs: HashMap::new(),
             settling: Vec::new(),
             counted: process_resolve::TtlCache::new(COUNTED_TTL, COUNTED_CAP),
+            refused: process_resolve::TtlCache::new(REFUSED_TTL, REFUSED_CAP),
             quiet: QuietTable::default(),
             census: router.census(),
             blocked,
@@ -2952,6 +2953,82 @@ fn an_answer_releases_the_packet_that_came_last() {
     h.assert_nothing_waits();
 }
 
+/// "Refuse once" brought the same question back a second later, at each copy of
+/// the same SYN.
+#[test]
+fn a_connection_refused_once_is_not_asked_about_again() {
+    let refuse = |action| {
+        [
+            PromptOutcome::ReleaseShown(user(action)),
+            // The rule that the answer asked for is about something else.
+            PromptOutcome::Rejudge {
+                shown: Some(user(action)),
+            },
+            // It could not be stored.
+            PromptOutcome::RefuseAll {
+                verdict: user(action),
+                quiet: false,
+            },
+            // It waits for a password.
+            PromptOutcome::AnswerShown(user(action)),
+        ]
+    };
+    for outcome in [refuse(Action::Deny), refuse(Action::Reject)].concat() {
+        let mut h = LoopHarness::new(vec![], vec![], dp_allow());
+        h.park(1, conn_host(1, 1111), firefox());
+        let id = h.only_prompt().prompt_id;
+        h.end(id, outcome);
+        h.end(id, PromptOutcome::Rejudge { shown: None });
+        assert_eq!(h.audited().len(), 1);
+        for copy in [2, 3] {
+            h.park(copy, conn_host(1, 1111), firefox());
+        }
+        assert_eq!(h.verdicts(), [1, 2, 3].map(|id| (id, NfqVerdict::Drop)));
+        h.assert_nothing_waits();
+        assert!(h.audited().is_empty(), "one connection, one line");
+        // The program connects anew, and another one has the port next.
+        h.park(4, conn_host(1, 2222), firefox());
+        let id = h.only_prompt().prompt_id;
+        h.park(5, conn_host(1, 1111), test_process(9, "/usr/bin/python3"));
+        assert_eq!(h.only_prompt().process.pid, 9);
+        // While that question is open, a copy does not count as waiting.
+        h.park(6, conn_host(1, 1111), firefox());
+        assert_eq!(h.verdicts().last(), Some(&(6, NfqVerdict::Drop)));
+        // One that was let through is no matter of this table.
+        h.end(id, PromptOutcome::ReleaseShown(user(Action::Allow)));
+        h.park(7, conn_host(1, 2222), firefox());
+        h.only_prompt();
+        // After a while it is a new connection for all anybody knows.
+        h.worker().refused = process_resolve::TtlCache::new(Duration::ZERO, 8);
+        h.park(8, conn_host(1, 1111), test_process(8, "/usr/bin/curl"));
+        let id = h.only_prompt().prompt_id;
+        h.end(id, PromptOutcome::ReleaseShown(user(Action::Deny)));
+        std::thread::sleep(Duration::from_millis(1));
+        h.park(9, conn_host(1, 1111), test_process(8, "/usr/bin/curl"));
+        h.only_prompt();
+    }
+}
+
+/// "Block for now" and a question nobody answered have a period of their own,
+/// which counts the attempts for the blocked list.
+#[test]
+fn a_quiet_period_still_counts_the_copies_of_a_connection() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    h.park(1, conn_host(1, 1111), firefox());
+    let prompt_id = h.only_prompt().prompt_id;
+    let verdict = user(Action::Deny);
+    h.end(
+        prompt_id,
+        PromptOutcome::RefuseAll {
+            verdict,
+            quiet: true,
+        },
+    );
+    assert!(h.blocked_rx.try_recv().is_ok());
+    h.park(2, conn_host(1, 1111), firefox());
+    assert!(h.blocked_rx.try_recv().is_ok(), "the copy is reported too");
+}
+
 /// The first process is gone and another one of the same image has taken its
 /// port: the answer was not about that one.
 #[test]
@@ -3177,7 +3254,7 @@ fn a_missed_question_is_quiet_for_a_minute_then_for_the_full_time() {
 
     // An answer resets the count.
     h.worker().quiet.expire_all();
-    h.park(4, conn_host(1, 1), firefox());
+    h.park(4, conn_host(4, 1), firefox());
     let req = h.only_prompt();
     h.end(
         req.prompt_id,
@@ -3298,7 +3375,7 @@ fn an_unattended_answer_leaves_a_block_for_now_in_place() {
     .into_iter()
     .enumerate()
     {
-        h.park(10 + id as u32, conn_host(2, 1), firefox());
+        h.park(10 + id as u32, conn_host(2, 10 + id as u16), firefox());
         let req = h.only_prompt();
         h.end(req.prompt_id, outcome);
         h.end(req.prompt_id, PromptOutcome::Rejudge { shown: None });
