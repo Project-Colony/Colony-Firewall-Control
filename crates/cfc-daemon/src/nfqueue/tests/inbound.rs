@@ -1674,6 +1674,28 @@ fn an_allow_for_a_packet_the_kernel_let_go_of_is_not_recorded() {
     }
 }
 
+/// The answer to an older verdict lies too far behind what waits to be told
+/// from the answer to this one. Somebody got in, and that leaves a trace.
+#[test]
+fn an_allow_behind_a_long_queue_is_recorded() {
+    let mut gate = Gate::with_server(vec![], dp_deny());
+    gate.receive(1, call(LAN, 1, PORT));
+    let req = gate.only_prompt();
+    let waiting = (0..600).map(|n| Ok(incoming(1000 + n, call(STRANGER, 1, 9999))));
+    let script = &mut gate.worker().queue.script;
+    script.extend(waiting);
+    let stale = std::io::Error::from_raw_os_error(libc::ENOENT);
+    script.push_back(Err(stale));
+    let once = PromptOutcome::ReleaseShown(user(Action::Allow));
+    gate.end(req.prompt_id, once);
+    assert_eq!(gate.accepted(), [1]);
+    assert_eq!(gate.worker().stale_verdicts, 1, "read with the second look");
+    assert_eq!(gate.stats.connections_allowed(), 1);
+    assert!(gate.observed_rx.try_recv().is_ok());
+    let kept = gate.worker().inbound.as_ref().unwrap().backlog.len();
+    assert_eq!(kept, 600, "nothing is lost");
+}
+
 #[tokio::test]
 async fn one_dead_worker_ends_both() {
     // The first queue is broken, the second one, and none.

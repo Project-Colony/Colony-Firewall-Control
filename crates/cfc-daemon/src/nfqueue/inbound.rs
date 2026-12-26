@@ -58,8 +58,10 @@ const UDP_SOCKETS_TTL: Duration = Duration::from_secs(1);
 /// kernel says about a verdict.
 ///
 /// shortcut: with more packets than this in front, an Allow the kernel could
-/// not apply is recorded as if it had been. Matching the answer by sequence
-/// number needs a change in `nfq`.
+/// not apply is recorded as if it had been. The opposite, somebody who got in
+/// without a trace, would be possible as well when an older answer is behind
+/// them, so then the record is made in any case. Matching the answer by
+/// sequence number needs a change in `nfq`.
 const MAX_BACKLOG: usize = 512;
 
 /// The inbound worker's own caps. One question at a time per user: strangers
@@ -230,7 +232,7 @@ pub(super) struct Inbound<M> {
     /// Packets whose receiving programs are looked for, oldest first.
     pub(super) searching: Vec<Searching<M>>,
     pub(super) next_look: Instant,
-    /// Packets read ahead by [`Worker::was_flushed`].
+    /// Packets read ahead by [`Worker::read_answers`].
     pub(super) backlog: VecDeque<M>,
 }
 
@@ -349,6 +351,15 @@ enum Recheck {
     ByPacket,
     /// This socket, one of all that get the packet.
     Socket(SockInfo),
+}
+
+/// See [`Worker::read_answers`].
+#[derive(Default)]
+struct Answers {
+    /// The kernel no longer held a packet it was given a verdict for.
+    failed: bool,
+    /// Nothing is left to read.
+    were_all: bool,
 }
 
 /// Whether a rule may be about the packet and not enough is known to say.
@@ -983,9 +994,9 @@ impl<Q: PacketQueue> Worker<Q> {
             return self.drop_changed(message, &connection);
         }
         // What is left from earlier verdicts says nothing about this one.
-        self.was_flushed();
+        let before = self.read_answers();
         self.apply_action(message, &connection, verdict.action)?;
-        if self.was_flushed() {
+        if self.read_answers().failed && before.were_all {
             // A reload of some ruleset has dropped it. Nobody got in.
             return Ok(());
         }
@@ -1001,28 +1012,34 @@ impl<Q: PacketQueue> Worker<Q> {
         Ok(())
     }
 
-    /// Whether the kernel has answered that it no longer held a packet it was
-    /// given a verdict for. It answers before the verdict's system call
-    /// returns, behind the packets already queued, which are kept for the
-    /// loop.
-    fn was_flushed(&mut self) -> bool {
+    /// Reads what the kernel has said about verdicts. It answers one for a
+    /// packet it no longer held before the verdict's system call returns,
+    /// behind the packets already queued, which are kept for the loop.
+    fn read_answers(&mut self) -> Answers {
         let mut stale = 0;
+        let mut were_all = false;
         let Some(inbound) = &mut self.inbound else {
-            return false;
+            return Answers::default();
         };
         for _ in 0..MAX_BACKLOG {
             match self.queue.recv() {
                 Ok(msg) => inbound.backlog.push_back(msg),
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => stale += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                // Nothing more, or an error the loop will meet again.
-                Err(_) => break,
+                Err(e) => {
+                    // Any other error is one the loop will meet again.
+                    were_all = e.kind() == std::io::ErrorKind::WouldBlock;
+                    break;
+                }
             }
         }
         for _ in 0..stale {
             self.note_stale_verdict();
         }
-        stale > 0
+        Answers {
+            failed: stale > 0,
+            were_all,
+        }
     }
 
     /// Makes the quiet period of "not now" last for as long as a process that
