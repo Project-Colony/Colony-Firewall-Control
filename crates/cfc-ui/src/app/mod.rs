@@ -405,6 +405,9 @@ pub enum Message {
     CloseInboundSetup,
     /// Who may reach the listener with this id once the filtering is on.
     KeepInboundOpen(String, proto::InboundFrom),
+    /// Stores a lasting rule for the listener with this id, which one that ends
+    /// keeps open, or no longer.
+    KeepInboundForGood(String),
     /// Accepts the loss with this id, or no longer.
     AcceptInboundLoss(String),
     SwitchInboundOn,

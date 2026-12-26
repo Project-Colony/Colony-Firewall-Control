@@ -862,6 +862,12 @@ impl App {
                 }
                 Task::none()
             }
+            Message::KeepInboundForGood(id) => {
+                if let Some(setup) = self.open_inbound_setup() {
+                    setup.toggle_for_good(id);
+                }
+                Task::none()
+            }
             Message::AcceptInboundLoss(id) => {
                 if let Some(setup) = self.open_inbound_setup() {
                     setup.toggle_loss(id);

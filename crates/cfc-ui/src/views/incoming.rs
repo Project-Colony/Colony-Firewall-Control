@@ -196,6 +196,7 @@ fn listening<'a>(args: &Args<'a>) -> Element<'a, Message> {
     let rows = args.list.map(|(list, _)| {
         let rows = listeners(list, |listener| {
             let allowed = match listener.allowed_from() {
+                _ if incoming::is_published(listener) => Some("in_published"),
                 InboundFrom::Unspecified => {
                     let partly = incoming::is_open_in_part(listener, args.rules);
                     partly.then_some(label("in_allowed_partly", "in_rule_partly"))
@@ -204,7 +205,13 @@ fn listening<'a>(args: &Args<'a>) -> Element<'a, Message> {
                 InboundFrom::Anywhere => Some(label("in_allowed_anywhere", "in_rule_anywhere")),
             };
             let allowed = allowed.map(|key| small(t(key)).into());
-            listener_row(listener, allowed, Vec::new())
+            let published = incoming::is_published(listener).then_some("in_published_note");
+            let for_now = listener.allowed_for_now.then_some("in_for_now");
+            listener_row(
+                listener,
+                allowed,
+                published.or(for_now).into_iter().collect(),
+            )
         });
         column(rows).spacing(8).into()
     });
@@ -383,11 +390,19 @@ fn panel<'a>(args: &Args<'a>, setup: &Setup) -> Element<'a, Message> {
             parts.push(boxed(small(t("in_incomplete")), theme::banner_err));
         }
         parts.push(ui_text(t("in_setup_intro")).size(sz(12)).into());
+        parts.push(small(t("in_docker")).into());
     }
     parts.push(reading_line(args));
     if let Some(list) = list {
         parts.extend(listeners(list, |listener| {
             let choice = choice(setup, listener, held);
+            let choice = match for_good(setup, listener, held) {
+                Some(stays) => column![choice, stays]
+                    .spacing(4)
+                    .align_x(iced::Alignment::End)
+                    .into(),
+                None => choice,
+            };
             listener_row(listener, Some(choice), notes(setup, listener, args.rules))
         }));
         if !list.sessions.is_empty() {
@@ -437,7 +452,30 @@ fn losses<'a>(setup: &Setup, held: bool) -> Element<'a, Message> {
     )
 }
 
+/// The button that stores a rule that stays, where the one that lets as many in
+/// does not. Without it the daemon would name a loss that nothing here avoids.
+fn for_good<'a>(
+    setup: &Setup,
+    listener: &InboundListener,
+    held: bool,
+) -> Option<Element<'a, Message>> {
+    // A wider choice has a rule of its own.
+    let as_wide = setup.choice(listener) == listener.allowed_from();
+    let (label, style): (_, ButtonStyle) = if setup.is_for_good(listener) {
+        ("in_kept_for_good", button::primary)
+    } else {
+        ("in_keep_for_good", button::secondary)
+    };
+    let press = Message::KeepInboundForGood(listener.id.clone());
+    let stays = button(small(t(label)))
+        .padding([4, 10])
+        .on_press_maybe((!held).then_some(press))
+        .style(style);
+    (listener.allowed_for_now && as_wide).then(|| stays.into())
+}
+
 /// The three answers for one listener, or the one a rule has given already.
+/// None for a port that Docker publishes, which no rule closes.
 fn choice<'a>(setup: &Setup, listener: &InboundListener, held: bool) -> Element<'a, Message> {
     let label = |from| {
         t(match from {
@@ -446,6 +484,9 @@ fn choice<'a>(setup: &Setup, listener: &InboundListener, held: bool) -> Element<
             InboundFrom::Anywhere => "in_choice_anywhere",
         })
     };
+    if incoming::is_published(listener) {
+        return ui_text(t("in_published")).size(sz(12)).into();
+    }
     let now = setup.choice(listener);
     if held || listener.allowed_from() == InboundFrom::Anywhere {
         return ui_text(label(now)).size(sz(12)).into();
@@ -473,8 +514,12 @@ fn notes(
     listener: &InboundListener,
     rules: &[proto::RuleInfo],
 ) -> Vec<&'static str> {
+    if incoming::is_published(listener) {
+        return vec!["in_published_note"];
+    }
     let choice = setup.choice(listener);
     let allowed = listener.allowed_from() != InboundFrom::Unspecified;
+    let for_now = listener.allowed_for_now;
     // The daemon proposes "anywhere" for SSH and for nothing else.
     let ssh = listener.suggested() == InboundFrom::Anywhere;
     let refused = match refused(listener, rules) {
@@ -484,7 +529,8 @@ fn notes(
         Refused::UntilKept => Some("in_refused"),
     };
     [
-        allowed.then_some("in_already"),
+        (allowed && !for_now).then_some("in_already"),
+        for_now.then_some("in_for_now"),
         incoming::is_open_in_part(listener, rules).then_some("in_partly"),
         refused,
         (listener.by_port && choice != InboundFrom::Unspecified).then_some("in_by_port"),
@@ -668,6 +714,76 @@ pub(crate) mod tests {
         assert_eq!(said(&[rule(0)]), ["in_refused"], "a choice wins over it");
     }
 
+    /// A web server in a container, as Docker's helper shows it.
+    fn docker() -> InboundListener {
+        let mut docker = list().listeners[6].clone();
+        docker.id = "docker".into();
+        docker.suggested = InboundFrom::Unspecified as i32;
+        docker.process.as_mut().unwrap().exe = "/usr/bin/docker-proxy".into();
+        docker.process.as_mut().unwrap().service = "docker.service".into();
+        docker.ports[0].port = 8080;
+        docker
+    }
+
+    /// "Blocked" stood beside docker-proxy, and everybody still reached it.
+    #[test]
+    fn a_port_that_docker_publishes_is_not_called_blocked() {
+        let mut list = list();
+        list.listeners = vec![docker()];
+        list.sessions.clear();
+        let list = (list, 0);
+        let on = on();
+        let mut args = args(Some(&on), &list);
+        let page = crate::views::texts(view(&args));
+        let mut setup = Setup::default();
+        setup.follow(&[], &list.0.listeners, &[]);
+        args.setup = Some(&setup);
+        let panel = crate::views::texts(view(&args));
+        for said in [page, panel] {
+            assert!(said.contains("Not filtered"), "{said}");
+            assert!(said.contains("Docker publishes this port"), "{said}");
+            // Podman's cannot be told by their program.
+            assert!(said.contains("Podman run as root"), "{said}");
+        }
+        let offered = sent(&args);
+        assert!(
+            !offered.iter().any(|m| m.starts_with("KeepInbound")),
+            "{offered:?}"
+        );
+        assert!(setup.request(&list.0).keep.is_empty());
+    }
+
+    /// Beside the loss of SSH there was only "Accept": the row said "Anywhere",
+    /// by a rule that ends.
+    #[test]
+    fn what_is_open_for_now_has_a_button_to_keep_it() {
+        let mut open = list();
+        open.listeners[6].allowed_from = InboundFrom::Anywhere as i32;
+        open.listeners[6].allowed_for_now = true;
+        let list = (open, 0);
+        let on = on();
+        let mut setup = Setup::default();
+        setup.follow(&[], &list.0.listeners, &[]);
+        let ssh = &list.0.listeners[6];
+        let label = |setup: &Setup| {
+            assert_eq!(notes(setup, ssh, &[])[0], "in_for_now");
+            crate::views::texts(for_good(setup, ssh, false).expect("a button"))
+        };
+        assert!(
+            label(&setup).contains("Kept open for good"),
+            "from the start"
+        );
+        setup.toggle_for_good("ssh".into());
+        assert!(label(&setup).contains("Keep open for good"));
+        let mut args = args(Some(&on), &list);
+        args.setup = Some(&setup);
+        let button = "KeepInboundForGood(\"ssh\")".to_string();
+        assert!(sent(&args).contains(&button));
+        args.switching = true;
+        assert!(!sent(&args).contains(&button));
+        assert!(for_good(&setup, &list.0.listeners[1], false).is_none());
+    }
+
     #[test]
     fn a_dropdown_at_the_edge_of_the_list_stays_off_the_buttons() {
         let list = (list(), 0);
@@ -707,7 +823,9 @@ pub(crate) mod tests {
         let mut allowed = list();
         for (listener, from) in allowed.listeners.iter_mut().zip([1, 2]) {
             listener.allowed_from = from;
+            listener.allowed_for_now = from == 2;
         }
+        allowed.listeners.push(docker());
         let allowed = (allowed, 0);
         // It opens a part of everything that nothing else opens.
         let partly = [proto::RuleInfo {

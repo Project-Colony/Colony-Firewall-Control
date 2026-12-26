@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::app::PROMPT_ARM_MS;
 use crate::i18n::{t, t_fmt};
-use cfc_client::incoming::{filters, let_in_again, proposed};
-pub use cfc_client::incoming::{in_order, is_open_in_part, is_temporary};
+use cfc_client::incoming::{filters, is_to_last, keep, let_in_again, proposed};
+pub use cfc_client::incoming::{in_order, is_open_in_part, is_published, is_temporary};
 
 /// Ports named for one program; the others are counted.
 const PORTS_NAMED: usize = 6;
@@ -160,21 +160,22 @@ pub fn ports_label(ports: &[proto::ListeningPort]) -> String {
 
 /// Whether the row of `old` is that of `new` after the list was read again: the
 /// same program of the same user, or the same port when the rule is about it.
-/// The id is not enough. It changes with the ports of a program, and with
-/// every start of the daemon.
+/// The id does not tell. It changes with the ports of a program and with every
+/// start of the daemon, and not when a port that may be temporary gives way to
+/// another one.
 fn same_row(old: &InboundListener, new: &InboundListener) -> bool {
     let owner = |l: &InboundListener| {
         let process = l.process.clone().unwrap_or_default();
         (process.exe, process.uid, process.service, l.owner)
     };
+    // Those that stay, or all of them when none does.
     let ports = |l: &InboundListener| -> HashSet<(i32, u32)> {
-        let fixed = l.ports.iter().filter(|p| !p.maybe_temporary);
-        fixed.map(|p| (p.protocol, p.port)).collect()
+        let all = is_temporary(l);
+        let counted = l.ports.iter().filter(|p| all || !p.maybe_temporary);
+        counted.map(|p| (p.protocol, p.port)).collect()
     };
-    old.id == new.id
-        || owner(old) == owner(new)
-            && old.by_port == new.by_port
-            && (!new.by_port || ports(old) == ports(new))
+    let is_same = !new.by_port || ports(old) == ports(new);
+    owner(old) == owner(new) && old.by_port == new.by_port && is_same
 }
 
 /// The panel before switching on.
@@ -182,6 +183,9 @@ fn same_row(old: &InboundListener, new: &InboundListener) -> bool {
 pub struct Setup {
     /// Who may reach each listener of the list, by its id.
     keep: HashMap<String, InboundFrom>,
+    /// The ids of those that get a lasting rule in place of one that lets as
+    /// many in for now only. SSH from the start, the others by a click.
+    for_good: HashSet<String>,
     /// What the daemon refused to switch on for.
     pub losses: Vec<proto::InboundLoss>,
     accepted: HashSet<String>,
@@ -206,6 +210,7 @@ impl Setup {
     /// with its row. A new row starts with what the daemon proposes, and
     /// nothing else is ever proposed: not even that where a rule says already
     /// who may connect, or "SSH from my office" would become "from anywhere".
+    /// But a rule that will not stay gets one beside it that does.
     pub fn follow(
         &mut self,
         before: &[InboundListener],
@@ -214,18 +219,26 @@ impl Setup {
     ) {
         let chosen = |new: &InboundListener| {
             let mut old = before.iter().filter(|old| same_row(old, new));
-            old.find_map(|old| self.keep.get(&old.id).copied())
+            old.find_map(|old| Some((*self.keep.get(&old.id)?, self.for_good.contains(&old.id))))
         };
+        let for_good: HashSet<_> = now
+            .iter()
+            .filter(|new| new.allowed_for_now)
+            .filter(|new| chosen(new).map_or_else(|| is_to_last(new, rules), |(_, stays)| stays))
+            .map(|new| new.id.clone())
+            .collect();
         let keep: HashMap<_, _> = now
             .iter()
             .map(|new| {
-                let from = chosen(new).unwrap_or_else(|| proposed(new, rules));
+                let from = chosen(new).map(|(from, _)| from);
+                let from = from.unwrap_or_else(|| proposed(new, rules));
                 (new.id.clone(), from)
             })
             .collect();
         // sshd was started meanwhile, for example.
-        self.changed |= keep != self.keep;
+        self.changed |= keep != self.keep || for_good != self.for_good;
         self.keep = keep;
+        self.for_good = for_good;
     }
 
     /// Who may reach `listener` once it is on. Not less than the rules say
@@ -243,6 +256,18 @@ impl Setup {
     pub fn choose(&mut self, id: String, from: InboundFrom) {
         self.changed = true;
         self.keep.insert(id, from);
+    }
+
+    /// Whether `listener`, which is open for now, gets a rule that stays.
+    pub fn is_for_good(&self, listener: &InboundListener) -> bool {
+        self.for_good.contains(&listener.id)
+    }
+
+    pub fn toggle_for_good(&mut self, id: String) {
+        self.changed = true;
+        if !self.for_good.remove(&id) {
+            self.for_good.insert(id);
+        }
     }
 
     pub fn is_accepted(&self, id: &str) -> bool {
@@ -277,17 +302,16 @@ impl Setup {
     }
 
     pub fn request(&self, list: &proto::ListInboundResponse) -> proto::SetInboundRequest {
-        let more = |l: &&InboundListener| self.choice(l) as i32 > l.allowed_from;
+        let more = |l: &&InboundListener| {
+            self.choice(l) as i32 > l.allowed_from || l.allowed_for_now && self.is_for_good(l)
+        };
         proto::SetInboundRequest {
             on: true,
             keep: list
                 .listeners
                 .iter()
                 .filter(more)
-                .map(|l| proto::KeepOpen {
-                    listener_id: l.id.clone(),
-                    from: self.choice(l) as i32,
-                })
+                .map(|l| keep(l, self.choice(l)))
                 .collect(),
             accept_loss: self
                 .losses
@@ -424,7 +448,7 @@ pub(crate) mod tests {
             "kernel",
             Nobody,
             cfc_core::UNKNOWN_EXE,
-            vec![port(Udp, 51_820, false)],
+            vec![port(Udp, 51_820, true)],
         );
         wireguard.by_port = true;
         let mut neighbour = listener(
@@ -608,7 +632,7 @@ pub(crate) mod tests {
         // Those come first, then what is in use, and the browser's ports last.
         let shown: Vec<_> = in_order(&list).iter().map(|l| l.id.as_str()).collect();
         assert_eq!(shown[..3], ["ssh", "mdns", "syncthing"]);
-        assert_eq!(shown[6], "firefox");
+        assert_eq!(shown[5..], ["firefox", "kernel"]);
     }
 
     #[test]
@@ -673,6 +697,49 @@ pub(crate) mod tests {
         assert_eq!(kept(&setup, &list).len(), 2);
     }
 
+    /// SSH is open for an hour, or by a rule that names sshd. The daemon calls
+    /// it lost all the same, and the panel said to keep the port open below,
+    /// where nothing could be chosen: only to accept the loss switched on.
+    #[test]
+    fn a_way_in_that_is_open_for_now_is_kept_for_good() {
+        let anywhere = InboundFrom::Anywhere;
+        let mut list = list();
+        for id in [3, 6] {
+            list.listeners[id].allowed_from = anywhere as i32;
+            list.listeners[id].allowed_for_now = true;
+        }
+        let mut setup = setup(&list);
+        let mdns = ("mdns".to_string(), InboundFrom::LocalNetwork);
+        let ssh = ("ssh".to_string(), anywhere);
+        assert_eq!(kept(&setup, &list), [mdns.clone(), ssh.clone()]);
+        assert_eq!(setup.request(&list).keep[1].ports, list.listeners[6].ports);
+
+        // The port of a VPN is not proposed, and can be kept as well.
+        let loss = proto::InboundLoss {
+            id: "tunnel-wg0".into(),
+            kind: proto::InboundLossKind::Tunnel as i32,
+            ..Default::default()
+        };
+        setup.refused_for(vec![loss]);
+        assert!(!setup.is_ready(&list));
+        setup.toggle_for_good("kernel".into());
+        assert!(setup.is_ready(&list) && setup.is_for_good(&list.listeners[3]));
+        let all = [("kernel".to_string(), anywhere), mdns.clone(), ssh];
+        assert_eq!(kept(&setup, &list), all);
+        // The choice stays with its row, and so does the one against it.
+        setup.toggle_for_good("ssh".into());
+        let mut now = list.clone();
+        for listener in &mut now.listeners {
+            listener.id = format!("new-{}", listener.id);
+        }
+        setup.follow(&list.listeners, &now.listeners, &[]);
+        let kernel = ("new-kernel".to_string(), anywhere);
+        assert_eq!(kept(&setup, &now), [kernel, ("new-mdns".into(), mdns.1)]);
+        // Somebody has stored a lasting rule meanwhile.
+        now.listeners[3].allowed_for_now = false;
+        assert_eq!(kept(&setup, &now).len(), 1);
+    }
+
     /// The daemon draws the secret of its ids at each start, and a program
     /// opens and closes ports while the user chooses.
     #[test]
@@ -698,8 +765,10 @@ pub(crate) mod tests {
         // Another program took the port of the neighbour's.
         let neighbour = find(&mut now, "new-neighbour");
         now.listeners[neighbour].process.as_mut().unwrap().uid = Some(1002);
-        // A rule about a port follows no other port.
+        // A rule about a port follows no other port. The daemon leaves this
+        // one out of the id, because it may be temporary.
         let kernel = find(&mut now, "new-kernel");
+        now.listeners[kernel].id = "kernel".into();
         now.listeners[kernel].ports[0].port = 51_821;
         setup.follow(&before.listeners, &now.listeners, &[]);
         assert_eq!(

@@ -146,8 +146,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "notify_in_rule",
         "Allow and Block cover all its ports and everything it runs (scripts, games). \"Local \
-         network\" is any Wi-Fi or cable network you join, without VPNs; \"from anywhere\" adds \
-         them and the internet.",
+         network\" is any Wi-Fi or cable network you join, without VPNs, and the VMs and \
+         containers of this computer; \"from anywhere\" adds the VPNs and the internet.",
     ),
     (
         "notify_in_allow_by_port",

@@ -328,8 +328,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "prompt_consequence_allow_local",
-        "Tout appareil d'un réseau Wi-Fi ou câblé que vous rejoignez, hors VPN, peut joindre \
-         {program}, sur tous ses ports, pour votre utilisateur seulement",
+        "Les réseaux Wi-Fi ou câblés que vous rejoignez (sans VPN), les VM et conteneurs d'ici \
+         peuvent joindre {program}, sur tous ses ports, pour votre utilisateur seulement",
     ),
     (
         "prompt_consequence_allow_anywhere",
@@ -339,8 +339,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_consequence_block_in", "Refuser toute connexion entrante vers {program}"),
     (
         "prompt_consequence_allow_local_port",
-        "Tout appareil d'un réseau Wi-Fi ou câblé que vous rejoignez, hors VPN, peut joindre le \
-         port {port}, quel que soit le programme qui y écoute",
+        "Les réseaux Wi-Fi ou câblés que vous rejoignez (sans VPN), les VM et conteneurs d'ici \
+         peuvent joindre le port {port}, quel que soit le programme qui y écoute",
     ),
     (
         "prompt_consequence_allow_anywhere_port",
@@ -634,8 +634,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "in_old_daemon",
-        "Le démon en cours d'exécution est plus ancien que cette application et ne peut pas le \
-         dire. Redémarrez-le : sudo systemctl restart colony-firewalld",
+        "Le démon ne le dit pas. Il tourne avec --dry-run et ne filtre rien, ou il est plus \
+         ancien que cette application. Dans ce cas, redémarrez-le : sudo systemctl restart \
+         colony-firewalld",
     ),
     ("in_not_connected", "Non connecté au démon."),
     (
@@ -651,7 +652,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "off_tunnel",
         "Laissé désactivé à l'installation : SSH passe peut-être par {interface}, et aucune \
-         règle n'ouvre le port de ce VPN.",
+         règle connue n'ouvre son port.",
     ),
     ("off_failed", "Laissé désactivé à l'installation : {error}"),
     (
@@ -663,7 +664,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "incoming_ssh_unprotected",
         "SSH sur le port {port} se ferme si Colony Firewall s'arrête : sa règle n'est pas une \
-         règle durable pour TCP et ce port seuls, ou une autre règle pourrait le refuser",
+         règle durable pour TCP et ce port seuls, une autre règle pourrait le refuser, ou un VPN \
+         a des adresses du réseau local auquel il est ouvert",
     ),
     ("in_switch_on", "Activer..."),
     ("in_switch_off", "Désactiver"),
@@ -688,7 +690,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_sessions_title", "Connectés depuis une autre machine en ce moment"),
     ("in_session", "{peer} vers {program}, port {port}"),
     ("in_session_lost", "La connexion reste ouverte, mais ne pourrait pas être rétablie."),
-    ("in_sessions_more", "et {count} autres"),
+    ("in_sessions_more", "Non affichées : {count}"),
     ("in_open_title", "Ouvert sans règle"),
     ("in_open_intro", "Aucune règle ne peut les fermer :"),
     (
@@ -704,7 +706,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "incoming_closed_ports",
-        "{n} connexions vers des ports fermés refusées par le noyau, non listées",
+        "Connexions vers des ports fermés refusées par le noyau, non listées : {n}",
     ),
     (
         "in_docker",
@@ -722,6 +724,17 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_choice_local", "Réseau local"),
     ("in_choice_anywhere", "Partout"),
     ("in_already", "Déjà autorisé par une règle"),
+    (
+        "in_for_now",
+        "La règle qui l'autorise prend fin, ou ne vaut que si Colony Firewall tourne.",
+    ),
+    ("in_keep_for_good", "Garder ouvert durablement"),
+    ("in_kept_for_good", "Gardé ouvert durablement"),
+    ("in_published", "Non filtré"),
+    (
+        "in_published_note",
+        "Docker publie ce port : les autres machines l'atteignent, quoi que disent vos règles.",
+    ),
     ("in_partly", "Une règle laisse déjà entrer certaines adresses, ou certains de ses ports"),
     ("in_refused", "Une de vos règles refuse les connexions vers lui : rien n'est proposé."),
     (
@@ -734,14 +747,18 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Une de vos règles refuse les connexions vers lui, quel que soit le choix fait ici.",
     ),
     ("in_by_port", "La règle porte sur le port : tout programme qui y écoute est joignable."),
-    ("incoming_ssh_local_note", "Un retour à la version 0.11.1 ferme SSH avec ce choix."),
+    (
+        "incoming_ssh_local_note",
+        "Avec ce choix, personne n'entre par un VPN, et un retour à la version 0.11.1 ferme SSH.",
+    ),
     (
         "in_incomplete",
         "La liste n'a pas pu être lue en entier : le filtrage ne peut pas être activé d'ici.",
     ),
     (
         "in_password",
-        "Un mot de passe administrateur est demandé une fois, pour l'activation et ces règles.",
+        "Un mot de passe administrateur est demandé à chaque clic sur ce bouton, pour \
+         l'activation et ces règles.",
     ),
     ("in_confirm", "Activer"),
     ("in_confirm_loss", "Activer quand même"),
@@ -750,13 +767,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "in_losses_intro",
         "Rien n'a changé. Ces accès se fermeraient. Acceptez chacun d'eux, ou gardez son port \
-         ouvert plus bas.",
+         ouvert durablement, plus bas.",
     ),
     (
         "in_losses_vpn",
-        "Pour un VPN, choisissez « Partout » pour tous ses ports. Cela ne marche qu'avec \
-         WireGuard, IPsec et des serveurs comme ocserv : avec Tailscale, OpenVPN ou PPTP, \
-         acceptez la perte.",
+        "Choisissez « Partout » pour tous ses ports, et pour SSH s'il s'agit d'un VPN. Cela \
+         marche avec WireGuard, dont le port peut se trouver en fin de liste, avec des serveurs \
+         comme ocserv, et avec un programme qui relaie SSH, comme sslh. Avec IPsec, Tailscale, \
+         OpenVPN ou PPTP, acceptez la perte.",
     ),
     ("in_accept", "Accepter"),
     ("in_accepted", "Accepté"),
@@ -779,13 +797,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "in_loss_tunnel",
-        "SSH par {interface} peut être perdu : aucune règle connue n'ouvre le port de ce VPN",
+        "SSH par {interface} peut être perdu : aucune règle connue n'ouvre son port, ou SSH \
+         n'est ouvert qu'au réseau local",
     ),
     (
         "in_loss_tunnel_detail",
-        "Une session ouverte le reste. Elle est perdue quand le VPN se tait pendant deux \
-         minutes, ou quand l'autre machine change d'adresse ou de port. Avec WireGuard, IPsec ou \
-         un serveur comme ocserv, des règles pour ses ports l'évitent.",
+        "Connectés en ce moment : {count}. Une session ouverte le reste. Par un VPN, elle est \
+         perdue quand le VPN se tait pendant deux minutes, ou quand l'autre machine change \
+         d'adresse ou de port.",
     ),
     ("blocked_allow", "Autoriser"),
     ("blocked_block", "Bloquer"),
@@ -1020,7 +1039,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "preferences_no_ui_row_desc",
         "Rien ne peut afficher la demande : le démon répond aussitôt. Une connexion entrante \
-         qui demanderait une question est refusée.",
+         pour laquelle il faudrait poser une question est refusée.",
     ),
     ("preferences_not_connected", "démon non connecté"),
     ("preferences_section_tray", "Façon de demander"),

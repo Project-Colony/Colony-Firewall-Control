@@ -286,8 +286,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "prompt_consequence_allow_local",
-        "Any device on a Wi-Fi or cable network you join, not through a VPN, can reach \
-         {program}, on any port, for your user only",
+        "Wi-Fi or cable networks you join (no VPN), VMs and containers here can reach {program}, on \
+         any port, for your user only",
     ),
     (
         "prompt_consequence_allow_anywhere",
@@ -297,8 +297,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("prompt_consequence_block_in", "Refuse every incoming connection to {program}"),
     (
         "prompt_consequence_allow_local_port",
-        "Any device on a Wi-Fi or cable network you join, not through a VPN, can reach port \
-         {port}, whatever program listens there",
+        "Wi-Fi or cable networks you join (no VPN), VMs and containers here can reach port {port}, \
+         whatever program listens there",
     ),
     (
         "prompt_consequence_allow_anywhere_port",
@@ -555,8 +555,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "in_old_daemon",
-        "The daemon that is running is older than this app and cannot say. Restart it: sudo \
-         systemctl restart colony-firewalld",
+        "The daemon does not say. It runs with --dry-run and filters nothing, or it is older \
+         than this app. Then restart it: sudo systemctl restart colony-firewalld",
     ),
     ("in_not_connected", "Not connected to the daemon."),
     (
@@ -570,8 +570,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "off_tunnel",
-        "Left off at the installation: SSH may be reached through {interface}, and no rule \
-         opens the port of that VPN.",
+        "Left off at the installation: SSH may be reached through {interface}, and no rule is \
+         known to open its port.",
     ),
     ("off_failed", "Left off at the installation: {error}"),
     (
@@ -582,7 +582,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "incoming_ssh_unprotected",
         "SSH on port {port} closes if Colony Firewall stops: its rule is not a lasting one for \
-         TCP and this port alone, or another rule could refuse it",
+         TCP and this port alone, another rule could refuse it, or a VPN has addresses of the \
+         local network it is open to",
     ),
     ("in_switch_on", "Switch on..."),
     ("in_switch_off", "Switch off"),
@@ -607,7 +608,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_sessions_title", "Connected from another machine now"),
     ("in_session", "{peer} to {program}, port {port}"),
     ("in_session_lost", "It stays connected, but could not connect again."),
-    ("in_sessions_more", "and {count} more"),
+    ("in_sessions_more", "Not shown: {count}"),
     ("in_open_title", "Open without a rule"),
     ("in_open_intro", "No rule can close these:"),
     (
@@ -621,7 +622,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "DNS and DHCP for the virtual machines and containers of this computer: libvirt, LXC, \
          Incus, Waydroid, and Podman for DNS only",
     ),
-    ("incoming_closed_ports", "{n} connections to closed ports refused by the kernel, not listed"),
+    (
+        "incoming_closed_ports",
+        "Connections to closed ports refused by the kernel, not listed: {n}",
+    ),
     (
         "in_docker",
         "Ports published by Docker, or by Podman run as root, are not filtered by Colony \
@@ -638,6 +642,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_choice_local", "Local network"),
     ("in_choice_anywhere", "Anywhere"),
     ("in_already", "Already allowed by a rule"),
+    ("in_for_now", "The rule that allows it ends, or needs Colony Firewall to run."),
+    ("in_keep_for_good", "Keep open for good"),
+    ("in_kept_for_good", "Kept open for good"),
+    ("in_published", "Not filtered"),
+    (
+        "in_published_note",
+        "Docker publishes this port: other machines reach it, whatever your rules say.",
+    ),
     ("in_partly", "A rule already lets in some addresses, or some of its ports"),
     ("in_refused", "One of your rules refuses connections to it, so nothing is proposed."),
     (
@@ -649,12 +661,20 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "One of your rules refuses connections to it, whatever is chosen here.",
     ),
     ("in_by_port", "The rule is about the port: any program that listens there can be reached."),
-    ("incoming_ssh_local_note", "A return to version 0.11.1 closes SSH with this choice."),
+    (
+        "incoming_ssh_local_note",
+        "With this choice nobody gets in through a VPN, and a return to version 0.11.1 closes \
+         SSH.",
+    ),
     (
         "in_incomplete",
         "The list could not be read in full, so filtering cannot be switched on from here.",
     ),
-    ("in_password", "An administrator password is asked once, for the switch and these rules."),
+    (
+        "in_password",
+        "An administrator password is asked each time you press the button, for the switch and \
+         these rules.",
+    ),
     ("in_confirm", "Switch on"),
     ("in_confirm_loss", "Switch on anyway"),
     ("in_switching", "Switching..."),
@@ -662,12 +682,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "in_losses_intro",
         "Nothing was changed. These ways in would close. Accept each of them, or keep its port \
-         open below.",
+         open below, for good.",
     ),
     (
         "in_losses_vpn",
-        "For a VPN, choose \"Anywhere\" for all its ports. That works with WireGuard, IPsec and \
-         servers such as ocserv only: with Tailscale, OpenVPN or PPTP, accept the loss.",
+        "Choose \"Anywhere\" for all its ports, and for SSH when it is a VPN. That works with \
+         WireGuard, whose port can stand at the end of the list, with servers such as ocserv, and \
+         with a program that passes SSH on, such as sslh. With IPsec, Tailscale, OpenVPN or PPTP, \
+         accept the loss.",
     ),
     ("in_accept", "Accept"),
     ("in_accepted", "Accepted"),
@@ -685,13 +707,13 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "in_loss_tunnel",
-        "SSH through {interface} may be lost: no rule is known to open the port of that VPN",
+        "SSH through {interface} may be lost: the rules are not known to open its port, or let \
+         only the local network in to SSH",
     ),
     (
         "in_loss_tunnel_detail",
-        "An open session stays up. It is lost when the VPN is silent for two minutes, or when \
-         the other machine changes address or port. With WireGuard, IPsec or a server such as \
-         ocserv, rules for its ports avoid it.",
+        "Connected now: {count}. An open session stays up. Through a VPN it is lost when the VPN \
+         is silent for two minutes, or when the other machine changes address or port.",
     ),
     ("blocked_allow", "Allow"),
     ("blocked_block", "Block"),

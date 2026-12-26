@@ -2166,7 +2166,9 @@ pub(crate) mod tests {
         let ev = inbound_event();
         let (title, allows) = says(PromptAction::AllowLocal, &ev);
         assert_eq!(title, "Allow from the local network");
-        assert!(allows.contains("not through a VPN"), "{allows}");
+        assert!(allows.contains("no VPN"), "{allows}");
+        // The rule lets them in too, whatever network they are on.
+        assert!(allows.contains("VMs and containers here"), "{allows}");
         assert!(allows.contains("syncthing, on any port"), "{allows}");
         let (_, anywhere) = says(PromptAction::AllowAnywhere, &ev);
         assert!(anywhere.contains("the internet included"), "{anywhere}");

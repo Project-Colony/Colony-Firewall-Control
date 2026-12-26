@@ -149,7 +149,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "notify_in_rule",
         "« Autoriser » et « Bloquer » valent pour tous ses ports et tout ce qu'il exécute \
          (scripts, jeux). « Réseau local » : tout réseau Wi-Fi ou câblé que vous rejoignez, sans \
-         les VPN ; « partout » les ajoute, avec Internet.",
+         les VPN, et les VM et conteneurs de cet ordinateur ; « partout » ajoute les VPN et \
+         Internet.",
     ),
     (
         "notify_in_allow_by_port",
