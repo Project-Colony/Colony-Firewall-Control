@@ -390,3 +390,34 @@ async fn a_way_in_that_is_open_for_now_stays_open() {
         assert!(d.keep_what_is_proposed().await.is_empty());
     }
 }
+
+/// A rule for a program that also listens on UDP 5353, as browsers do. The list
+/// said that it ends, and the clients stored one for every program there, from
+/// anywhere if that was the width of the rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_for_a_program_that_answers_local_names_stays_as_it_is() {
+    if me() == 0 {
+        return;
+    }
+    for from in [cfc_core::SrcNet::Any, cfc_core::SrcNet::Local] {
+        let of_browser = rule(cfc_core::Action::Allow, |scope| {
+            scope.exe_path = Some("/usr/bin/browser".into());
+            scope.uid = Some(me());
+            scope.src_net = Some(from);
+        });
+        let mut d = Together::start().await;
+        let mut seen = computer();
+        seen.sessions.clear();
+        let names = listener(Kind::Programs, me(), "/usr/bin/browser", &[(Udp, 5353)]);
+        seen.listeners[1] = names;
+        d.machine.0.lock().seen = Some(seen);
+        has(&d.svc, &of_browser);
+        let list = d.client.list_inbound().await.unwrap();
+        let mut listeners = list.listeners.iter();
+        let names = listeners.find(|l| l.ports[0].port == 5353).unwrap();
+        assert!(names.allowed_from() != InboundFrom::Unspecified && !names.allowed_for_now);
+        let kept = d.keep_what_is_proposed().await;
+        let ports: Vec<_> = kept.iter().map(|kept| kept.ports[0].port).collect();
+        assert_eq!(ports, [22], "{from:?}");
+    }
+}

@@ -661,7 +661,8 @@ pub fn allowed_for_good(
     ports: &[Port],
     seen: &Reachable,
 ) -> Option<SrcNet> {
-    let is_way_in = seen.suggested(listener).is_some()
+    // Not that of `.local` names, which are proposed as well.
+    let is_way_in = seen.suggested(listener) == Some(SrcNet::Any)
         || ports.iter().any(|port| {
             seen.tunnels
                 .iter()

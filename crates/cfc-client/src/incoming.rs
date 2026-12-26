@@ -108,8 +108,9 @@ pub fn is_to_last(listener: &InboundListener, rules: &[proto::RuleInfo]) -> bool
         let scope = opens(rule, listener).filter(|_| rule.duration() == proto::Duration::Always);
         scope.is_some_and(|scope| scope.exe_path.is_empty() && scope.exe_sha256.is_empty())
     };
+    // SSH, and not `.local` names: nobody is locked out without those.
     listener.allowed_for_now
-        && listener.suggested() != InboundFrom::Unspecified
+        && listener.suggested() == InboundFrom::Anywhere
         && !rules.iter().any(stays)
 }
 
@@ -419,9 +420,11 @@ mod tests {
         assert!(!is_to_last(&ssh, &[hour.clone(), office]));
         let other = open(Always, |s| tcp(s, 80));
         assert!(is_to_last(&ssh, &[hour.clone(), other]));
-        // A program whose rule ends: somebody wanted that.
-        ssh.suggested = InboundFrom::Unspecified as i32;
-        assert!(!is_to_last(&ssh, std::slice::from_ref(&hour)));
+        // A program whose rule ends, or `.local` names: somebody wanted that.
+        for other in [InboundFrom::Unspecified, InboundFrom::LocalNetwork] {
+            ssh.suggested = other as i32;
+            assert!(!is_to_last(&ssh, std::slice::from_ref(&hour)));
+        }
         ssh.suggested = InboundFrom::Anywhere as i32;
         ssh.allowed_for_now = false;
         assert!(!is_to_last(&ssh, &[hour]));
