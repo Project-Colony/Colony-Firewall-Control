@@ -1294,7 +1294,7 @@ async fn log_renders_rows_in_both_modes() {
 
     assert!(human.status.success());
     let text = String::from_utf8_lossy(&human.stdout);
-    assert!(text.contains("destination"), "no header:\n{text}");
+    assert!(text.contains("to / from"), "no header:\n{text}");
     assert!(text.contains("curl"), "no app column:\n{text}");
     assert!(text.contains("example.com:443"), "no hostname:\n{text}");
     assert!(text.contains("deny"), "no verdict:\n{text}");
