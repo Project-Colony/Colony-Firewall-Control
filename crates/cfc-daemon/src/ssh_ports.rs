@@ -10,8 +10,8 @@
 //! has made for itself.
 
 use crate::official::sealed_identity;
-use crate::process_resolve::DELETED_SUFFIX;
-use crate::receivers::{real_uid, Scan, Unit};
+use crate::process_resolve::{status_ids, DELETED_SUFFIX};
+use crate::receivers::{Scan, Unit};
 use crate::systemctl::{self, Answer};
 use anyhow::Context as _;
 use cfc_core::{Process, Protocol};
@@ -129,6 +129,9 @@ struct Server {
     /// It runs the file its path names on the host, which only root can
     /// change.
     is_sealed: bool,
+    /// Another server has started it, for one login. Before OpenSSH 9.8 such
+    /// a process runs `sshd` too, and listens for `ssh -R` and X11.
+    is_login: bool,
 }
 
 /// The ports among `listeners`, given the SSH units that are enabled.
@@ -153,13 +156,15 @@ fn ssh_ports(
             continue;
         }
         let unit = listener.unit.as_ref();
-        // Before OpenSSH 9.8 the process of a session runs `sshd` too, and
-        // listens for `ssh -R` and X11. That port is no way in, and somebody
-        // else's program can have it next.
+        // The port of a login is no way in, and somebody else's program can
+        // have it next.
         let in_session = unit.is_some_and(|u| is_session(&u.name));
+        // Not every program in the unit is the server: without pam_systemd,
+        // whatever root starts from a login stays there.
         let in_unit = unit.is_some_and(|u| u.system && is_ssh_unit(&u.name));
-        let by_server = listener.servers.iter().any(|s| s.uid == 0 && s.is_sealed);
-        if !in_session && (in_unit || by_server) {
+        let mut servers = listener.servers.iter().filter(|s| !s.is_login);
+        let is_server = servers.any(|s| in_unit || s.uid == 0 && s.is_sealed);
+        if !in_session && (is_server || in_unit && listener.is_waiting) {
             found.ports.insert(port);
         } else if !listener.servers.is_empty() || listener.is_waiting && starts_ssh(unit)? {
             found.suspected.insert(port);
@@ -241,16 +246,21 @@ fn names_server(command: &str) -> bool {
 /// `pid` as an SSH server, if its file is named like one.
 fn server(pid: u32) -> Option<Server> {
     let process = PathBuf::from(format!("/proc/{pid}"));
-    let link = process.join("exe");
-    let path = fs::read_link(&link).ok()?;
-    if !is_server_name(path.file_name()?.to_str()?) {
-        return None;
-    }
-    let image = fs::metadata(&link).ok()?;
+    let path = server_file(pid)?;
+    let image = fs::metadata(process.join("exe")).ok()?;
+    let status = fs::read(process.join("status")).ok()?;
+    let (parent, uid, ..) = status_ids(&String::from_utf8_lossy(&status))?;
     Some(Server {
-        uid: real_uid(&process).ok()?,
+        uid,
         is_sealed: sealed_identity(&path) == Some((image.dev(), image.ino())),
+        is_login: parent.is_some_and(|parent| server_file(parent).is_some()),
     })
+}
+
+/// The file `pid` runs, if it is named like an SSH server.
+fn server_file(pid: u32) -> Option<PathBuf> {
+    let path = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    is_server_name(path.file_name()?.to_str()?).then_some(path)
 }
 
 /// A server that was upgraded and not restarted still has its name.
@@ -304,16 +314,18 @@ fn parse_unit_files(code: Option<i32>, stdout: &str, stderr: &str) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead as _;
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
     const SEALED: Server = Server {
         uid: 0,
         is_sealed: true,
+        is_login: false,
     };
     const LOOSE: Server = Server {
-        uid: 0,
         is_sealed: false,
+        ..SEALED
     };
 
     fn listener(uid: u32, local: &str, unit: Option<(&str, bool)>, servers: &[Server]) -> Listener {
@@ -460,10 +472,31 @@ mod tests {
         // A socket of root that a unit lends to a service of a user.
         let user = Server {
             uid: 1000,
-            is_sealed: true,
+            ..SEALED
         };
         let lent = listener(0, "0.0.0.0:8080", Some(("web.socket", true)), &[user]);
         assert_eq!(ports(&[], &[known(), lent]), (vec![22], true));
+    }
+
+    /// Without pam_systemd, and with dropbear, a login of root stays in the
+    /// unit of the server, with all it starts: `python3 -m http.server 8080`.
+    /// The port was opened to everybody.
+    #[test]
+    fn what_root_starts_from_a_login_is_not_ssh() {
+        for unit in ["sshd.service", "ssh.service", "dropbear.service"] {
+            let known = || listener(0, "0.0.0.0:22", Some((unit, true)), &[SEALED]);
+            let program = listener(0, "0.0.0.0:8080", Some((unit, true)), &[]);
+            assert_eq!(ports(&[], &[known(), program]), (vec![22], false), "{unit}");
+            // `ssh -R '*:8080:...'`, by the process of the login.
+            let login = Server {
+                is_login: true,
+                ..SEALED
+            };
+            let forward = listener(0, "0.0.0.0:8080", Some((unit, true)), &[login]);
+            let found = search(&[], &[known(), forward]);
+            assert_eq!(found.ports, [22].into(), "{unit}");
+            assert_eq!(found.suspected, [8080].into(), "{unit}");
+        }
     }
 
     #[test]
@@ -571,7 +604,7 @@ broken
         assert!(!is_ssh_unit("sshd") && !is_ssh_unit("") && !is_ssh_unit("@.socket"));
     }
 
-    /// A user's own `sshd`, running for real.
+    /// A user's own `sshd`, running for real, and one that it starts.
     #[test]
     fn a_server_from_a_users_folder_is_not_sealed() {
         let dir = tempfile::tempdir().unwrap();
@@ -579,9 +612,13 @@ broken
         fs::copy("/bin/sh", &path).unwrap();
         let mut child = (0..40)
             .find_map(|_| {
+                // It starts itself again, as for a login, and that one says
+                // its number and waits.
                 let spawned = Command::new(&path)
-                    .args(crate::process_resolve::SH_WAITS)
+                    .args(["-c", "\"$0\" -c 'echo $$; read _'; :"])
+                    .arg(&path)
                     .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
                     .spawn();
                 match spawned {
                     // Another test's fork briefly holds the fresh copy open.
@@ -593,18 +630,29 @@ broken
                 }
             })
             .expect("started");
-        // For a moment after its exec, only root may look at the child.
+        let mut login = String::new();
+        let mut said = std::io::BufReader::new(child.stdout.take().unwrap());
+        said.read_line(&mut login).unwrap();
+        // For a moment after its exec, only root may look at a process.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        let mut found = None;
-        while found.is_none() && std::time::Instant::now() < deadline {
-            found = server(child.id());
+        let found = [child.id(), login.trim().parse().unwrap()].map(|pid| loop {
+            let found = server(pid);
+            if found.is_some() || std::time::Instant::now() > deadline {
+                break found;
+            }
             std::thread::sleep(Duration::from_millis(1));
-        }
-        let _ = child.kill();
+        });
+        // The end of its input ends the second, and that the first.
+        drop(child.stdin.take());
         let _ = child.wait();
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
-        assert_eq!(found, Some(Server { uid, ..LOOSE }));
+        let expected = [false, true].map(|is_login| Server {
+            uid,
+            is_login,
+            ..LOOSE
+        });
+        assert_eq!(found, expected.map(Some));
     }
 
     /// Runs systemctl and needs root for the descriptors of sshd. In a VM
