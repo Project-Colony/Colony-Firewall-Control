@@ -30,7 +30,7 @@ use super::*;
 use crate::local_net::{self, Peer};
 use crate::prompts::can_be_named;
 use crate::question::{is_person, Origin};
-use crate::receivers::{Receiver, Receivers, Who};
+use crate::receivers::{Receiver, Receivers, Who, TWO_PASSES};
 use crate::sock_diag::{self, LocalSocket, Lookup, SockInfo};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -40,8 +40,9 @@ use std::ops::RangeInclusive;
 // connection when it is too small.
 
 /// How long a packet waits until the programs that hold its socket are found.
-/// Longer than the 2 s a file that has just changed needs to settle.
-pub(super) const SEARCH_TIME: Duration = Duration::from_secs(3);
+/// Longer than the 2 s a file that has just changed needs to settle, and than
+/// the passes that another user makes last as long as they can.
+pub(super) const SEARCH_TIME: Duration = TWO_PASSES.saturating_add(Duration::from_secs(1));
 
 /// The least time a program is quiet after a question, whatever
 /// `[prompts] quiet_secs` says. Other machines choose when the next
@@ -184,7 +185,7 @@ impl Network for System {
 /// Who holds the sockets of this computer; a stub in the tests.
 pub(super) trait Holders {
     /// See [`Receivers::look`].
-    fn look(&self, socket: &SockInfo) -> Option<Arc<Receiver>>;
+    fn look(&self, socket: &SockInfo, since: Option<Instant>) -> Option<Arc<Receiver>>;
     /// See [`Receiver::still_receives`].
     fn still_receives(&self, receiver: &Receiver, now: &SockInfo) -> bool;
     /// Every UDP socket, as of [`UDP_SOCKETS_TTL`] ago at most. Empty when
@@ -209,8 +210,8 @@ impl Searcher {
 }
 
 impl Holders for Searcher {
-    fn look(&self, socket: &SockInfo) -> Option<Arc<Receiver>> {
-        self.receivers.look(socket)
+    fn look(&self, socket: &SockInfo, since: Option<Instant>) -> Option<Arc<Receiver>> {
+        self.receivers.look(socket, since)
     }
 
     fn still_receives(&self, receiver: &Receiver, now: &SockInfo) -> bool {
@@ -263,6 +264,8 @@ pub(super) struct Searching<M> {
     /// The socket the packet is for, or all that get a copy of it.
     sockets: Vec<SockInfo>,
     pub(super) due: Instant,
+    /// When an answer let the packet in: nothing found before counts.
+    since: Option<Instant>,
     /// "Just this connection", for the program it was said about. The answer
     /// came first and the packet waits to be let in.
     answer: Option<(ProgramKey, Verdict)>,
@@ -546,6 +549,7 @@ impl<Q: PacketQueue> Worker<Q> {
             connection: conn,
             sockets: vec![socket],
             due: Instant::now() + SEARCH_TIME,
+            since: None,
             answer: None,
         };
         self.look_for_programs(search, false)
@@ -583,6 +587,7 @@ impl<Q: PacketQueue> Worker<Q> {
             connection: conn,
             sockets,
             due: Instant::now() + SEARCH_TIME,
+            since: None,
             answer: None,
         };
         self.look_for_programs(search, false)
@@ -591,6 +596,14 @@ impl<Q: PacketQueue> Worker<Q> {
     /// Judges a packet, or keeps it until the programs that hold its sockets
     /// are known. `held`: see [`Self::judge_found`].
     fn look_for_programs(&mut self, search: Searching<Q::Msg>, held: bool) -> anyhow::Result<()> {
+        // A retransmit of one that waits here waits with it. The answer that
+        // lets that one in is about both, and nobody is to be asked again.
+        let tuple = socket_tuple(&search.connection);
+        let waits = |other: &Searching<Q::Msg>| socket_tuple(&other.connection) == tuple;
+        let searching = self.inbound.as_ref().map(|inbound| &inbound.searching);
+        if !held && searching.is_some_and(|searching| searching.iter().any(waits)) {
+            return self.keep_searching(search);
+        }
         match self.judge_found(search, held)? {
             Some(search) => self.keep_searching(search),
             None => Ok(()),
@@ -631,7 +644,7 @@ impl<Q: PacketQueue> Worker<Q> {
             return self.judge_for_many(search, held, waits);
         }
         let found = match (&self.inbound, search.sockets.first()) {
-            (Some(inbound), Some(socket)) => inbound.holders.look(socket),
+            (Some(inbound), Some(socket)) => inbound.holders.look(socket, search.since),
             _ => None,
         };
         let judged = found.map(|receiver| {
@@ -693,7 +706,8 @@ impl<Q: PacketQueue> Worker<Q> {
         let mut first = None;
         let mut some_unknown = false;
         for socket in &search.sockets {
-            let found = self.inbound.as_ref().and_then(|i| i.holders.look(socket));
+            let found = self.inbound.as_ref();
+            let found = found.and_then(|i| i.holders.look(socket, search.since));
             let Some(receiver) = found.filter(|receiver| !receiver.partial) else {
                 some_unknown = true;
                 continue;
@@ -748,6 +762,10 @@ impl<Q: PacketQueue> Worker<Q> {
             .filter(|n| socket_tuple(&inbound.searching[*n].connection) == tuple);
         let oldest = copies.next();
         let held = usize::from(oldest.is_some()) + copies.count();
+        if let Some(old) = oldest.map(|n| &inbound.searching[n]) {
+            search.since = search.since.max(old.since);
+            search.answer = search.answer.or_else(|| old.answer.clone());
+        }
         if held < packets_per_connection(search.connection.protocol) && room {
             inbound.searching.push(search);
             return Ok(());
@@ -758,7 +776,6 @@ impl<Q: PacketQueue> Worker<Q> {
         };
         let old = inbound.searching.remove(oldest);
         search.due = search.due.min(old.due);
-        search.answer = search.answer.or(old.answer);
         inbound.searching.push(search);
         self.drop_unrecorded(old.message)
     }
@@ -924,11 +941,11 @@ impl<Q: PacketQueue> Worker<Q> {
         self.send_verdict(msg, NfqVerdict::Drop)
     }
 
-    /// Answers a packet that has waited behind a question. An Allow asks once
-    /// more who holds the socket, by the same search as for a new packet: the
-    /// question can have been open for a minute, and a program that has been
-    /// handed the socket since would get the connection. The daemon may have
-    /// refused the caller's next packet because of it already.
+    /// Answers a packet that has waited behind a question. An Allow has the
+    /// holders of the socket searched for once more, and waits for that: a
+    /// program that has been handed the socket since the search before the
+    /// question would get the connection. The daemon may have refused the
+    /// caller's next packet because of it already.
     pub(super) fn release_incoming(
         &mut self,
         packet: ParkedPacket<Q::Msg>,
@@ -957,6 +974,7 @@ impl<Q: PacketQueue> Worker<Q> {
             connection,
             sockets: vec![socket],
             due: Instant::now() + SEARCH_TIME,
+            since: Some(Instant::now()),
             answer: by_click.then_some((flow.program, verdict)),
         };
         self.look_for_programs(search, true)

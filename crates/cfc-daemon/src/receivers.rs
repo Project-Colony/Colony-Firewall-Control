@@ -60,12 +60,19 @@ const UID_BUDGET: Duration = Duration::from_secs(2);
 
 /// How long one pass spends on everybody, the lists of sockets and of
 /// processes included. One user can own processes under 65536 subordinate
-/// uids, and a held packet waits for 3 s at most.
+/// uids, and a held packet waits for [`TWO_PASSES`].
 const PASS_BUDGET: Duration = Duration::from_millis(2250);
 
 /// How long the end of a pass takes to name the programs of the sockets that
 /// could not be answered for on the way, then to renew known answers.
 const DESCRIBE_BUDGET: Duration = Duration::from_millis(250);
+
+/// The longest an answer takes when other users fill the passes: the end of
+/// the one that runs already, and the next. Whoever waits for less refuses
+/// connections to a program because of somebody else's.
+pub(crate) const TWO_PASSES: Duration = PASS_BUDGET
+    .saturating_add(DESCRIBE_BUDGET)
+    .saturating_mul(2);
 
 /// How long one check of the known holders takes. What does not fit has to
 /// be searched for again.
@@ -154,7 +161,8 @@ pub struct Receiver {
     /// The sockets the kernel may choose among for this one.
     cookies: Vec<u64>,
     holders: Vec<Holder>,
-    /// When it was found, and until when it is good.
+    /// When its pass started, when it was found, and until when it is good.
+    started: Instant,
     made: Instant,
     until: Instant,
     /// A packet asked for it since the last pass.
@@ -177,6 +185,7 @@ impl Receiver {
             partial: false,
             cookies: Vec::new(),
             holders: Vec::new(),
+            started: at,
             made,
             until,
             used: AtomicBool::new(false),
@@ -331,11 +340,15 @@ impl Receivers {
     ///
     /// Not for a packet the rules decide without the program, nor for a
     /// closed port: this is what starts a pass.
-    pub fn look(&self, socket: &SockInfo) -> Option<Arc<Receiver>> {
+    ///
+    /// With `since`, only an answer whose pass has started later counts: an
+    /// older one misses a program that was handed the socket after it.
+    pub fn look(&self, socket: &SockInfo, since: Option<Instant>) -> Option<Arc<Receiver>> {
         let cookie = socket.cookie?;
         let now = Instant::now();
         let mut state = self.shared.state.lock();
-        if let Some(known) = state.known.get(&cookie).filter(|r| now < r.until) {
+        let is_good = |r: &&Arc<Receiver>| now < r.until && since.is_none_or(|at| at <= r.started);
+        if let Some(known) = state.known.get(&cookie).filter(is_good) {
             known.used.store(true, Ordering::Relaxed);
             return Some(known.clone());
         }
@@ -1606,7 +1619,7 @@ mod tests {
     fn wait_for(receivers: &Receivers, socket: &SockInfo) -> Arc<Receiver> {
         let mut found = None;
         until("an answer", || {
-            found = receivers.look(socket);
+            found = receivers.look(socket, None);
             found.is_some()
         });
         found.unwrap()
@@ -1633,12 +1646,15 @@ mod tests {
         let sh = fs::canonicalize("/bin/sh").unwrap();
         let shell = hold(&sh, &listener);
         let socket = info_of(&listener);
-        assert!(receivers.look(&socket).is_none(), "nothing is known yet");
+        assert!(
+            receivers.look(&socket, None).is_none(),
+            "nothing is known yet"
+        );
         let both = wait_for(&receivers, &socket);
         assert_eq!(names(&both).len(), 2);
         assert!(both.still_receives(&socket));
         for _ in 0..10 {
-            assert!(receivers.look(&socket).is_some());
+            assert!(receivers.look(&socket, None).is_some());
         }
         assert_eq!(passes.load(Ordering::Relaxed), 1);
         assert!(receivers.works());
@@ -1647,7 +1663,7 @@ mod tests {
         drop(shell);
         assert!(!both.still_receives(&socket));
         until("the answer is forgotten", || {
-            receivers.look(&socket).is_none()
+            receivers.look(&socket, None).is_none()
         });
         let mine = wait_for(&receivers, &socket);
         assert_eq!(names(&mine).len(), 1);
@@ -1665,13 +1681,40 @@ mod tests {
 
         // A socket that is gone is searched for once and not again.
         until("the answer is forgotten", || {
-            receivers.look(&socket).is_none()
+            receivers.look(&socket, None).is_none()
         });
         let gone = wait_for(&receivers, &socket);
         assert_eq!(gone.who, Who::Unidentified(Why::Gone));
         std::thread::sleep(PASS_GAP * 2);
-        assert!(receivers.look(&socket).is_some());
+        assert!(receivers.look(&socket, None).is_some());
         assert_eq!(passes.load(Ordering::Relaxed), 3);
+    }
+
+    /// An answer is good for ten seconds, and a program can be handed the
+    /// socket in the meantime.
+    #[test]
+    fn an_answer_from_before_does_not_do_for_somebody_who_asks_for_a_new_one() {
+        if scan().is_none() {
+            return;
+        }
+        let (receivers, passes) = counted();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = info_of(&listener);
+        assert_eq!(names(&wait_for(&receivers, &socket)).len(), 1);
+        let sh = fs::canonicalize("/bin/sh").unwrap();
+        let _shell = hold(&sh, &listener);
+        let since = Some(Instant::now());
+        assert_eq!(names(&receivers.look(&socket, None).unwrap()).len(), 1);
+        assert!(receivers.look(&socket, since).is_none());
+        let mut found = None;
+        until("a new answer", || {
+            found = receivers.look(&socket, since);
+            found.is_some()
+        });
+        assert_eq!(names(&found.unwrap()).len(), 2);
+        assert_eq!(passes.load(Ordering::Relaxed), 2);
+        // It is what everybody gets from now on.
+        assert_eq!(names(&receivers.look(&socket, None).unwrap()).len(), 2);
     }
 
     #[test]
@@ -1687,7 +1730,7 @@ mod tests {
         wait_for(&receivers, &sockets[0]);
         // These four wait for the gap after the first pass to end.
         for socket in &sockets[1..] {
-            receivers.look(socket);
+            receivers.look(socket, None);
         }
         for socket in &sockets[1..] {
             wait_for(&receivers, socket);
@@ -1812,10 +1855,10 @@ mod tests {
         assert_eq!((&answer.who, answer.uid), (&failed, 1000));
 
         let dying = Receivers::spawn_with(|_, _| panic!("on purpose")).unwrap();
-        assert!(dying.look(&socket).is_none());
+        assert!(dying.look(&socket, None).is_none());
         until("the helper is dead", || dying.helper.is_finished());
         assert!(!dying.works());
-        assert_eq!(dying.look(&socket).unwrap().who, failed, "at once");
+        assert_eq!(dying.look(&socket, None).unwrap().who, failed, "at once");
     }
 
     /// A listener of this process that passes for one of the user `uid`, and
@@ -1859,7 +1902,7 @@ mod tests {
         let other = wait_for(&receivers, &loud);
         assert_eq!(names(&other).len(), 1);
         assert_eq!(orders.recv().unwrap(), [1002, 1001], "after those asked");
-        let still = receivers.look(&quiet).unwrap();
+        let still = receivers.look(&quiet, None).unwrap();
         assert!(Arc::ptr_eq(&known, &still), "with the age it had");
 
         // Nobody has asked for the first two since.
@@ -1963,7 +2006,10 @@ mod tests {
         let early = wait_for(&receivers, &first);
         assert_eq!((names(&early).len(), early.partial), (1, true));
         assert!(receivers.shared.state.lock().at_work.is_some());
-        assert!(receivers.look(&second).is_none(), "he is not read yet");
+        assert!(
+            receivers.look(&second, None).is_none(),
+            "he is not read yet"
+        );
         go.send(()).unwrap();
         assert_eq!(names(&wait_for(&receivers, &second)).len(), 1);
     }
@@ -2003,19 +2049,19 @@ mod tests {
             Ok(found(&sockets))
         })
         .unwrap();
-        assert!(receivers.look(&socket).is_none());
+        assert!(receivers.look(&socket, None).is_none());
         until("the pass has started", || {
             receivers.shared.state.lock().at_work.is_some()
         });
-        assert!(receivers.works() && receivers.look(&socket).is_none());
+        assert!(receivers.works() && receivers.look(&socket, None).is_none());
         receivers.shared.state.lock().at_work = Some(Instant::now() - STUCK);
         assert!(!receivers.works());
-        let answer = receivers.look(&socket).expect("at once");
+        let answer = receivers.look(&socket, None).expect("at once");
         assert_eq!(answer.who, Who::Unidentified(Why::Failed));
 
         go.send(()).unwrap();
         until("the program is named", || {
-            let answer = receivers.look(&socket);
+            let answer = receivers.look(&socket, None);
             answer.is_some_and(|a| matches!(a.who, Who::Programs(_)))
         });
         until("the helper rests", || receivers.works());
@@ -2118,7 +2164,7 @@ mod tests {
         let receivers = Receivers::spawn().unwrap();
         for _ in 0..8 {
             for socket in &sockets {
-                receivers.look(socket);
+                receivers.look(socket, None);
             }
             std::thread::sleep(PASS_GAP / 2);
             let alone = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2129,10 +2175,10 @@ mod tests {
             until("an answer", || {
                 let look = Instant::now();
                 for socket in &sockets {
-                    receivers.look(socket);
+                    receivers.look(socket, None);
                 }
                 looks = looks.max(look.elapsed());
-                answer = receivers.look(&alone).filter(|r| !r.partial);
+                answer = receivers.look(&alone, None).filter(|r| !r.partial);
                 answer.is_some()
             });
             let took = start.elapsed();
@@ -2193,20 +2239,19 @@ mod tests {
         std::os::unix::fs::fchown(&theirs, Some(54321), None).unwrap();
         let (theirs, mine) = (info_of(&theirs), info_of(&listener));
         let receivers = Receivers::spawn().unwrap();
-        receivers.look(&theirs);
+        receivers.look(&theirs, None);
         std::thread::sleep(PASS_GAP / 2);
         let start = Instant::now();
         let mut answer = None;
         until("an answer", || {
-            receivers.look(&theirs);
-            answer = receivers.look(&mine).filter(|r| !r.partial);
+            receivers.look(&theirs, None);
+            answer = receivers.look(&mine, None).filter(|r| !r.partial);
             answer.is_some()
         });
         println!("answered in {:?}", start.elapsed());
         assert_eq!(names(&answer.unwrap()).len(), 1);
-        // The end of the pass that was running, and one more. The packet that
-        // asked is refused by then, and the caller's next one finds the answer.
-        assert!(start.elapsed() < 2 * (PASS_BUDGET + DESCRIBE_BUDGET));
+        // Within what a held packet waits.
+        assert!(start.elapsed() < TWO_PASSES);
     }
 
     /// Loads the WireGuard module, so in a VM, as root:

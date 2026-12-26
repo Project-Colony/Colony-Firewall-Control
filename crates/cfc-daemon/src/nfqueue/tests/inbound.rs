@@ -41,6 +41,8 @@ struct State {
     /// What the helper thread has found, by cookie.
     found: HashMap<u64, Arc<SocketReceiver>>,
     udp: Vec<LocalSocket>,
+    /// `found` is from before anybody's answer, and nothing newer is there.
+    is_old: bool,
     /// Some holder runs something else by now, or is gone.
     holders_changed: bool,
     /// The interfaces receivers were asked for with.
@@ -134,9 +136,12 @@ impl Network for World {
 }
 
 impl Holders for World {
-    fn look(&self, socket: &SockInfo) -> Option<Arc<SocketReceiver>> {
+    fn look(&self, socket: &SockInfo, since: Option<Instant>) -> Option<Arc<SocketReceiver>> {
         let mut state = self.state();
         state.looks += 1;
+        if state.is_old && since.is_some() {
+            return None;
+        }
         state.found.get(&socket.cookie?).cloned()
     }
 
@@ -302,6 +307,7 @@ impl Gate {
     /// The helper thread has found out who holds `port`.
     fn found(&mut self, port: u16, uid: u32, who: Who) {
         self.world.listen(port, uid, who);
+        self.world.state().is_old = false;
         self.beat();
     }
 
@@ -804,6 +810,50 @@ fn an_answer_does_not_let_in_what_a_later_search_refuses() {
             assert!(gate.accepted().is_empty(), "{outcome:?}");
             assert_eq!(gate.dropped().last(), Some(&1));
             assert_eq!(gate.stats.connections_allowed(), 0);
+            gate.assert_not_asked();
+        }
+    }
+}
+
+/// What was found before the question is good for ten seconds. The program on
+/// the card can have handed the socket on within them.
+#[test]
+fn an_answer_waits_for_a_search_that_starts_after_it() {
+    const CHILD: &str = "/home/u/child";
+    for (by_rule, protocol) in [(false, SYN), (true, SYN), (false, 0)] {
+        let call = |id: u16| match protocol {
+            SYN => call(LAN, 1, PORT),
+            _ => {
+                let mut datagram = packet(LAN, 1, HERE, PORT, None);
+                datagram.extend(id.to_be_bytes());
+                datagram
+            }
+        };
+        for handed_on in [false, true] {
+            let mut gate = Gate::with_server(vec![], everything_open());
+            gate.receive(1, call(1));
+            let req = gate.only_prompt();
+            gate.world.state().is_old = true;
+            if by_rule {
+                let allow = program_rule(Action::Allow, SERVER, 1000, Some("any"));
+                gate.worker().engine.upsert_rule(allow);
+                gate.end(req.prompt_id, PromptOutcome::Rejudge { shown: None });
+            } else {
+                let once = PromptOutcome::ReleaseShown(user(Action::Allow));
+                gate.end(req.prompt_id, once);
+            }
+            gate.beat();
+            assert!(gate.accepted().is_empty() && gate.searching() == 1);
+            // The caller sends it again: no second question, and no way round.
+            gate.receive(2, call(2));
+            gate.beat();
+            assert!(gate.accepted().is_empty());
+            assert!(gate.prompt_rx.try_recv().is_err());
+            let mut holders = vec![test_process(77, SERVER)];
+            holders.extend(handed_on.then(|| test_process(78, CHILD)));
+            gate.found(PORT, 1000, Who::Programs(holders));
+            assert_eq!(gate.accepted().contains(&2), !handed_on);
+            assert_eq!(gate.accepted().is_empty(), handed_on);
             gate.assert_not_asked();
         }
     }
