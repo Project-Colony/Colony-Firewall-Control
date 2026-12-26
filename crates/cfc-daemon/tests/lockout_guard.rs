@@ -31,13 +31,15 @@ impl Guard {
         for (installed, ours) in [
             ("/usr/bin/colony-firewalld", "colony-firewalld"),
             ("/run/colony-firewall/inbound-checked", "inbound-checked"),
+            ("=/var/lib/colony-firewall\n", "state"),
         ] {
             assert_eq!(SCRIPT.matches(installed).count(), 1, "{installed}");
             guard.write(ours, "");
         }
         let script = SCRIPT
             .replace("/usr/bin/", &format!("{here}/"))
-            .replace("/run/colony-firewall/", &format!("{here}/"));
+            .replace("/run/colony-firewall/", &format!("{here}/"))
+            .replace("=/var/lib/colony-firewall", &format!("={here}/state"));
         guard.write("guard.sh", &script);
         guard.program("colony-firewalld", daemon);
         // Every file here is ours, and the script asks for root's.
@@ -69,10 +71,20 @@ impl Guard {
 
     /// Whether the rules load, and what the script says.
     fn loads(&self, force: &str) -> (bool, String) {
+        self.run(&[], force)
+    }
+
+    /// The same for what the unit runs before it, to skip the start.
+    fn has_state(&self, force: &str) -> (bool, String) {
+        self.run(&["state"], force)
+    }
+
+    fn run(&self, args: &[&str], force: &str) -> (bool, String) {
         let path = std::env::var("PATH").unwrap();
         let here = self.folder.path().to_str().unwrap();
         let done = Command::new("sh")
             .arg(self.path("guard.sh"))
+            .args(args)
             .env("PATH", format!("{here}:{path}"))
             .env("STAMP", self.path("stamp"))
             .env("CFC_INBOUND_FORCE", force)
@@ -124,6 +136,24 @@ fn it_can_be_told_to_look_away() {
     let (loads, said) = guard.loads("1");
     assert!(loads && said.contains("skipping"), "{said}");
     assert!(!guard.loads("yes").0);
+}
+
+/// /var/lib on an optional disk that is missing at boot. The table closed SSH,
+/// with no daemon and no file that says what stays open.
+#[test]
+fn without_the_folder_of_the_daemon_nothing_is_loaded() {
+    let guard = Guard::new(LOSS);
+    let state = guard.path("state");
+    std::fs::remove_file(&state).unwrap();
+    let (loads, said) = guard.has_state("0");
+    assert!(!loads && said.contains("NOT filtered"), "{said}");
+    assert!(said.contains("/state does not exist"), "{said}");
+    assert!(guard.has_state("1").0, "forced");
+    std::fs::create_dir(&state).unwrap();
+    assert_eq!(guard.has_state("0"), (true, String::new()));
+    let unit = include_str!("../../../packaging/systemd/colony-firewall-nft-inbound.service");
+    let asks = "\nExecCondition=/usr/lib/colony-firewall/inbound-lockout-guard.sh state\n";
+    assert!(unit.contains(asks), "a failure must not fail the unit");
 }
 
 /// The daemon has asked the user about what would be lost.

@@ -896,6 +896,12 @@ NetworkManager and systemd-networkd require the unit, so a refusal for any other
 reason would cost the machine its network at boot. At that point nobody is
 connected, and neither the configuration nor the database is opened.
 
+The unit runs the script once before that, with the word `state`, as its
+`ExecCondition=`. When `/var/lib/colony-firewall` does not exist, the start is
+skipped and counts as no failure: `inbound-open.nft` is not there, the daemon has no
+place for its state, and the table would close SSH to everybody. `After=` names the
+mounts that can hold the folder, so a slow disk is not taken for a missing one.
+
 ### The first start after an installation
 
 A first installation leaves an empty file, `/var/lib/colony-firewall/new-install`

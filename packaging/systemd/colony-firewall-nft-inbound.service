@@ -32,14 +32,20 @@ After=nftables.service
 Before=colony-firewalld.service network-pre.target NetworkManager.service systemd-networkd.service
 Wants=network-pre.target
 # No RequiresMountsFor= for /var/lib: on an optional disk that is missing, it
-# would keep the network managers from starting.
-#
+# would keep the network managers from starting. This only waits for the disk,
+# as the daemon does.
+After=var.mount var-lib.mount var-lib-colony\x2dfirewall.mount
 # With the default, systemd refuses the sixth start within ten seconds.
 StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+
+# Loads nothing, without failing, when /var/lib/colony-firewall does not exist:
+# neither the daemon nor the second file below is there then, and SSH would be
+# closed to everybody.
+ExecCondition=/usr/lib/colony-firewall/inbound-lockout-guard.sh state
 
 # Refuses the load when somebody who is connected over SSH could not come
 # back. The script has a limit for its own time. One here (TimeoutStartSec=)

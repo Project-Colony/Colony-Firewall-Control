@@ -433,6 +433,13 @@ These rules do not keep their port open while the daemon is down:
 A daemon that hangs closes these ports too, until systemd restarts it after 90
 seconds at most.
 
+When `/var/lib/colony-firewall` does not exist at a boot, because `/var/lib` is on a
+disk that is missing and that the boot goes on without (`nofail`), nobody knows which
+ports have to stay open and the daemon does not start. Incoming connections are then
+**not filtered** at that boot, so that SSH still answers. The journal of
+`colony-firewall-nft-inbound` says so. Filtering is back at the next boot with the
+disk, or after `sudo cfc inbound on` once the disk is mounted and the daemon runs.
+
 ## Floods
 
 The kernel drops connections to ports where nothing listens and does not pass

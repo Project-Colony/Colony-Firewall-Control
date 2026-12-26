@@ -17,6 +17,11 @@
 # So only one answer refuses: exit code 3, something would be lost. Everything
 # else, a missing or a broken daemon included, lets the rules load.
 #
+# Before that, the unit runs it with the word `state`, as its ExecCondition=. A
+# failure there skips the start and fails nothing. It says whether the folder of
+# the daemon exists. On a disk that is missing at boot, nobody knows which ports
+# have to stay open, and the daemon does not start: the table would close SSH.
+#
 # CFC_INBOUND_FORCE=1 skips the check. CFC_CONFIG names another configuration
 # file than /etc/colony-firewall/daemon.toml; the database is the one it names.
 set -u
@@ -28,6 +33,14 @@ say() {
 if [ "${CFC_INBOUND_FORCE:-0}" = 1 ]; then
     say "CFC_INBOUND_FORCE=1 set, skipping the check"
     exit 0
+fi
+
+state=/var/lib/colony-firewall
+if [ "${1:-}" = state ]; then
+    [ ! -d "$state" ] || exit 0
+    say "$state does not exist, and what must stay open is saved there. The rules" \
+        "are not loaded: incoming connections are NOT filtered until this unit is started again"
+    exit 1
 fi
 
 # `cfc inbound on` and the app do this check themselves, against the rules they

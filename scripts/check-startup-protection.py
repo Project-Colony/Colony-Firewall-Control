@@ -76,7 +76,12 @@ OPEN = "-/usr/bin/nft -f /var/lib/colony-firewall/inbound-open.nft"
 assert (lines(INBOUND, "ExecStart"), lines(INBOUND, "ExecStartPost")) == ([SHIPPED], [OPEN])
 assert lines(INBOUND, "ExecReload") == [SHIPPED, OPEN], \
     "A reload must load the open ports after the shipped rules"
-assert lines(INBOUND, "ExecStartPre") == ["/usr/lib/colony-firewall/inbound-lockout-guard.sh"]
+GUARD = "/usr/lib/colony-firewall/inbound-lockout-guard.sh"
+assert lines(INBOUND, "ExecStartPre") == [GUARD]
+assert lines(INBOUND, "ExecCondition") == [f"{GUARD} state"], \
+    "Without its state folder the table must stay out, and the unit must not fail"
+assert "var.mount var-lib.mount var-lib-colony\\x2dfirewall.mount" in lines(INBOUND, "After"), \
+    "A slow disk is not a missing one"
 assert lines(INBOUND, "StartLimitIntervalSec") == ["0"], "Switching often must not be refused"
 assert not lines(INBOUND, "TimeoutStartSec"), \
     "A limit in the unit fails it; the guard script has its own"

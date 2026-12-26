@@ -629,6 +629,12 @@ What the filter described in [Incoming connections](incoming.md) does not do:
   the daemon. If the daemon is already down, a blocked program that takes the port of a stopped
   service of root is reachable there.
 - **Nothing counts what gets in while the daemon is down.**
+- **Without its state folder there is no filter.** At a boot in which
+  `/var/lib/colony-firewall` does not exist, for example because its disk is missing,
+  the unit leaves the table out and every incoming connection gets in, see [While the
+  daemon is down](incoming.md#while-the-daemon-is-down). Whoever can detach that disk
+  can open the computer that way. Without `nofail` on its line in `/etc/fstab`, the
+  computer does not finish a boot without the disk.
 
 ### Next to other tools
 
