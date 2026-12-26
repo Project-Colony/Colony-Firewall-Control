@@ -404,3 +404,96 @@ async fn a_daemon_that_filters_nothing_has_no_switch() {
     let status = svc.get_status(request(StatusRequest {}, OFFICIAL)).await;
     assert_eq!(status.unwrap().into_inner().inbound, None);
 }
+
+/// Opens the port to everyone.
+fn ssh_rule(port: u16) -> Rule {
+    Rule {
+        name: format!("ssh {port}"),
+        ..rule(Action::Allow, |scope| {
+            scope.protocol = Some(Tcp);
+            scope.dst_port = Some(port);
+        })
+    }
+}
+
+async fn note_of_upsert(svc: &FirewallService, rule: RuleInfo) -> String {
+    let req = UpsertRuleRequest { rule: Some(rule) };
+    let reply = svc.upsert_rule(request(req, ROOT)).await;
+    reply.unwrap().into_inner().note
+}
+
+const LEFT_OUT: &str = "sshd listens on port 22 and no rule lets it in";
+
+/// Each way to change a rule. The session of whoever does it goes on, so the
+/// reply is the only one to tell them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reply_says_that_sshd_has_no_rule_any_more() {
+    let mut machine = computer();
+    machine.ssh.ports = [22, 2222].into();
+    let (svc, _world) = with(polkit_allows, machine, true).await;
+    // Nobody lets 2222 in, before and after, and nobody hears of it here.
+    let (ssh, web) = (ssh_rule(22), ssh_rule(8080));
+    let with_both = || {
+        has(&svc, &ssh);
+        has(&svc, &web);
+    };
+    let delete = async |rule: &Rule| {
+        let id = rule.id.to_string();
+        let reply = svc.delete_rule(request(DeleteRuleRequest { id }, ROOT));
+        reply.await.unwrap().into_inner().note
+    };
+    with_both();
+    assert_eq!(delete(&web).await, "");
+    assert_eq!(delete(&ssh).await, LEFT_OUT);
+
+    with_both();
+    let mut off = convert::rule_to_pb(&ssh);
+    off.enabled = false;
+    assert_eq!(note_of_upsert(&svc, off).await, LEFT_OUT);
+
+    with_both();
+    let import = ApplyRulesRequest {
+        rules: vec![convert::rule_to_pb(&web)],
+        replace: true,
+    };
+    let reply = svc.apply_rules(request(import, ROOT)).await.unwrap();
+    assert_eq!(reply.into_inner().note, LEFT_OUT);
+
+    // "Block" for the port, from the list of what was refused.
+    // The button had let somebody else in.
+    let mut button = ssh_rule(22);
+    button.name = "button-in-tcp-22".into();
+    button.scope.src_net = Some("203.0.113.0/24".parse().unwrap());
+    let sshd = crate::blocked::tests::service("sshd");
+    let id = incoming::entry(&svc, sshd, (Tcp, 22), true);
+    has(&svc, &button);
+    let deny = pb::Action::Deny;
+    let reply = incoming::decide_from(&svc, ROOT, &id, deny, Anywhere).await;
+    let note = reply.unwrap().note;
+    assert!(note.contains(LEFT_OUT), "{note}");
+}
+
+/// Nobody walks through /proc for a rule about outgoing connections, and a
+/// search that fails is not "all is well".
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ports_of_ssh_are_looked_for_when_an_incoming_rule_changes() {
+    let (mut svc, _world, machine) = with_machine(polkit_allows, computer(), true).await;
+    machine.0.lock().fails = true;
+    let ssh = ssh_rule(22);
+    let outbound = Rule {
+        scope: cfc_core::RuleScope {
+            direction: Some(cfc_core::Direction::Outbound),
+            ..ssh.scope.clone()
+        },
+        ..ssh_rule(1)
+    };
+    let note = async |svc: &FirewallService, rule: &Rule| {
+        note_of_upsert(svc, convert::rule_to_pb(rule)).await
+    };
+    assert_eq!(note(&svc, &outbound).await, "");
+    let unchecked = "whether a rule still lets sshd in could not be checked";
+    assert_eq!(note(&svc, &ssh).await, unchecked);
+    // A daemon under `--dry-run` closes nothing.
+    svc.switch = None;
+    assert_eq!(note(&svc, &ssh_rule(23)).await, "");
+}

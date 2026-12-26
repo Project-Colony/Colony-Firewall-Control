@@ -793,6 +793,11 @@ When the disk is too full for a new file and the rules have closed something,
 the old file is deleted, since it would open the port at the next boot, and the
 reply says so in `note`.
 
+`UpsertRule`, `ApplyRules`, `DeleteRule` and the refusals of a prompt or of the
+blocked list compare the rules before and after with the SSH ports. When a port
+had a rule and has none now, `note` says "sshd listens on port 22 and no rule lets
+it in".
+
 ### Switching it on and off
 
 `colony-firewall-nft-inbound.service` is the only owner of the table: enabled

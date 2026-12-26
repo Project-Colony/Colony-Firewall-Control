@@ -1074,7 +1074,8 @@ impl FirewallService {
         if !keeps_stored_exe(&self.engine.snapshot(), &rule) {
             resolve_exe_off_thread(&mut rule.scope).await?;
         }
-        self.mutate(move |engine, store| {
+        let before = self.engine.snapshot();
+        let write = self.mutate(move |engine, store| {
             // hit_count and created_at belong to the daemon: a client editing
             // a rule must not be able to rewrite its history, deliberately or
             // (as every read-modify-write client did) by echoing back a count
@@ -1095,8 +1096,10 @@ impl FirewallService {
                 "rule upserted"
             );
             Ok(UpsertRuleResponse { id, note })
-        })
-        .await
+        });
+        let mut reply = write.await?;
+        self.add_ssh_left_out(&before, &mut reply.note).await;
+        Ok(reply)
     }
 
     async fn apply_rules_checked(
@@ -1121,7 +1124,7 @@ impl FirewallService {
             pending.push(rule);
         }
         let replace = req.replace;
-        self.mutate(move |engine, store| {
+        let write = self.mutate(move |engine, store| {
             let existing = engine.snapshot();
             for rule in &mut pending {
                 refuse_timed_to_always(&existing, rule)?;
@@ -1150,8 +1153,10 @@ impl FirewallService {
                 removed: u32::try_from(removed).unwrap_or(u32::MAX),
                 note,
             })
-        })
-        .await
+        });
+        let mut reply = write.await?;
+        self.add_ssh_left_out(&stored, &mut reply.note).await;
+        Ok(reply)
     }
 
     /// Runs a rule-set change on the blocking pool, under the engine's
@@ -1320,7 +1325,8 @@ impl Firewall for FirewallService {
         let id_str = req.into_inner().id;
         let id = uuid::Uuid::parse_str(&id_str)
             .map_err(|e| Status::invalid_argument(format!("bad uuid: {e}")))?;
-        let (deleted, note) = self
+        let before = self.engine.snapshot();
+        let (deleted, mut note) = self
             .mutate(move |engine, store| {
                 let Changed { removed, note } = change_rules(engine, store, Change::Delete(id))?;
                 let deleted = removed > 0;
@@ -1338,6 +1344,7 @@ impl Firewall for FirewallService {
             })
             .await
             .inspect_err(|status| log_refusal("DeleteRule", peer, status))?;
+        self.add_ssh_left_out(&before, &mut note).await;
         Ok(Response::new(DeleteRuleResponse { deleted, note }))
     }
 

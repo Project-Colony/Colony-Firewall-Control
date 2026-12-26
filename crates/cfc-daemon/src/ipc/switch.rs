@@ -4,15 +4,16 @@
 //! answer is older than [`FACTS_AGE`]; one that does not come in time is
 //! "unknown", never the one before.
 
-use super::incoming::{programs_named, Subject};
+use super::incoming::{programs_named, push_note, Subject};
 use super::list_inbound::{loss_to_pb, Lists};
 use super::*;
 use crate::inbound::switch::{Facts, NotOn, Switch};
 use crate::inbound::table::State;
+use crate::inbound::writer::changes_inbound;
 use crate::inbound::Transport;
 use crate::prompts::compute_binding;
 use crate::question::{Origin, ProgramKey};
-use crate::reachable::{ssh_ports_without_rule, Port, Reachable};
+use crate::reachable::{ssh_left_out, ssh_ports_without_rule, Port, Reachable};
 use crate::ssh_ports::SshPorts;
 use cfc_core::{Action, Direction, Rule, RuleSet};
 use cfc_proto::v1 as pb;
@@ -235,7 +236,6 @@ impl FirewallService {
     /// nothing.
     pub(super) async fn inbound_status(&self, peer: PeerId) -> Option<pb::InboundStatus> {
         let switch = self.switch.clone()?;
-        let machine = self.inbound.machine.clone();
         // What the rules open goes with the rules of now.
         let changes = *self.engine.changes().borrow();
         let facts = {
@@ -243,14 +243,8 @@ impl FirewallService {
             let read = async move { switch.facts().await };
             self.readings.facts.get(changes, read)
         };
-        let ssh = self.readings.ssh.get(0, async move {
-            let found = tokio::task::spawn_blocking(move || machine.ssh()).await;
-            let found = found.unwrap_or_else(|e| Err(std::io::Error::other(e)));
-            let warn = |e: &std::io::Error| warn!("the ports of SSH could not be looked for: {e}");
-            found.inspect_err(warn).ok()
-        });
-        let (facts, ssh) = tokio::join!(facts, ssh);
-        let ssh = ssh.flatten().unwrap_or_default();
+        let (facts, ssh) = tokio::join!(facts, self.ssh_ports());
+        let ssh = ssh.unwrap_or_default();
         let without_rule = ssh_ports_without_rule(&self.engine.snapshot(), &ssh);
 
         let blocked = self.router.blocked();
@@ -291,6 +285,40 @@ impl FirewallService {
         status.cannot_ask_reason = switch.cannot_ask(on_first_queue).unwrap_or_default();
         status.can_ask = status.cannot_ask_reason.is_empty();
         Some(status)
+    }
+
+    /// The ports of SSH, looked for within the last minute. `None` when that
+    /// fails or takes too long.
+    async fn ssh_ports(&self) -> Option<SshPorts> {
+        let machine = self.inbound.machine.clone();
+        let read = async move {
+            let found = tokio::task::spawn_blocking(move || machine.ssh()).await;
+            let found = found.unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            let warn = |e: &std::io::Error| warn!("the ports of SSH could not be looked for: {e}");
+            found.inspect_err(warn).ok()
+        };
+        self.readings.ssh.get(0, read).await.flatten()
+    }
+
+    /// Adds to `note` the ports of SSH that a rule let somebody in on with the
+    /// rules `before`, and none does now. The session of whoever has just done
+    /// that goes on, so nothing else would tell them. Looking can take two
+    /// seconds, so it comes after the change.
+    pub(super) async fn add_ssh_left_out(&self, before: &RuleSet, note: &mut String) {
+        let now = self.engine.snapshot();
+        if self.switch.is_none() || !changes_inbound(&before.rules, &now.rules) {
+            return;
+        }
+        let parts = match self.ssh_ports().await {
+            Some(ssh) => {
+                let had_none = ssh_ports_without_rule(before, &ssh);
+                let mut left_out = ssh_ports_without_rule(&now, &ssh);
+                left_out.retain(|port| !had_none.contains(port));
+                left_out.into_iter().map(ssh_left_out).collect()
+            }
+            None => vec!["whether a rule still lets sshd in could not be checked".into()],
+        };
+        push_note(note, parts);
     }
 }
 

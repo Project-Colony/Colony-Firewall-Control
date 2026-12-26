@@ -490,6 +490,7 @@ impl FirewallService {
         // that hangs up must not leave it half done.
         let service = self.clone();
         tokio::spawn(async move {
+            let before = service.engine.snapshot();
             let blocked = service.router.blocked();
             let entry = blocked
                 .settle(id, service.viewer(peer), &service.engine)
@@ -516,6 +517,7 @@ impl FirewallService {
             service.router.rule_stored(program);
             if let Some(subject) = blocked {
                 service.add_what_stays_open(&subject, &mut reply.note).await;
+                service.add_ssh_left_out(&before, &mut reply.note).await;
             }
             Ok(reply)
         })

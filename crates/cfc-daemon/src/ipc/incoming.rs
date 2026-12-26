@@ -386,6 +386,7 @@ impl FirewallService {
             Some(password) => self.password_for_prompt(peer, password, &mut claim).await,
             None => Ok(()),
         };
+        let before = self.engine.snapshot();
         let stored = match allowed {
             Ok(()) => {
                 self.store_answer_rule(peer, "SubmitVerdict", &req.prompt_id, answer, None)
@@ -414,6 +415,10 @@ impl FirewallService {
                 reply.persist_note = note;
                 if let Some(subject) = button.filter(|_| !allow) {
                     self.add_what_stays_open(&subject, &mut reply.persist_note)
+                        .await;
+                }
+                if !allow {
+                    self.add_ssh_left_out(&before, &mut reply.persist_note)
                         .await;
                 }
             }

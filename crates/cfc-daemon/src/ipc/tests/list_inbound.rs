@@ -50,7 +50,11 @@ impl Machine for Stub {
     }
 
     fn ssh(&self) -> std::io::Result<SshPorts> {
-        let found = self.0.lock().seen.as_ref().map(|seen| seen.ssh.clone());
+        let state = self.0.lock();
+        if state.fails {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let found = state.seen.as_ref().map(|seen| seen.ssh.clone());
         Ok(found.unwrap_or_default())
     }
 }

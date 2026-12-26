@@ -588,6 +588,11 @@ pub fn ssh_ports_without_rule(rules: &RuleSet, ssh: &SshPorts) -> Vec<u16> {
     ports
 }
 
+/// What to tell the user about one of them.
+pub fn ssh_left_out(port: u16) -> String {
+    format!("sshd listens on port {port} and no rule lets it in")
+}
+
 /// A lasting rule that opens a port by its number, whatever program listens
 /// there. `from`: `None` for everyone, which every version can read.
 pub fn port_rule(name: String, (protocol, port): Port, from: Option<SrcNet>) -> Rule {
