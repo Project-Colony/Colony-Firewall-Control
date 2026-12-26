@@ -271,6 +271,8 @@ journalctl -u colony-firewalld -b -g 'opening rule store|durable storage require
 - `newer than this daemon supports`: the package was downgraded. Reinstall
   the newer one, or restore a backup of `rules.db` that the older version
   wrote.
+- `database is locked`: another daemon runs with the same database, or a program
+  is writing to it.
 - Any other error under `opening rule store` or `purging transient rules`:
   usually a full `/var`. Free space and start the daemon again.
 

@@ -887,9 +887,10 @@ a minute. It waits 2 s for them. After that the state is unknown.
 
 `colony-firewalld --check-inbound` (`inbound/guard.rs`) runs before the unit
 loads its table, through `scripts/inbound-lockout-guard.sh`. It uses the same
-`losses` with the rules of the database, opened read-only, and exits with 3 when
-somebody who is connected over SSH could not come back, also when nobody reads its
-standard error. When nobody would be cut
+`losses` with the rules of the database, opened read-only, or with those that
+`ListRules` gives when a daemon runs and has the database locked. It exits with 3
+when somebody who is connected over SSH could not come back, also when nobody reads
+its standard error. When nobody would be cut
 off, but SSH is in use on a port that nobody can vouch for, it exits with 1 and
 says so in the journal. The script refuses the load on 3 and on nothing else.
 NetworkManager and systemd-networkd require the unit, so a refusal for any other
@@ -1111,7 +1112,11 @@ drop these lines. See [hardening](../guide/hardening.md).
   The worker queues refusals into it after their verdict and never waits for
   it; rows it cannot take are counted and logged.
 - **storage** - sqlite behind a mutex. Reads are served from the in-memory
-  `RuleSet`. Production startup requires WAL with synchronous=FULL. The packet
+  `RuleSet`. Production startup requires WAL with synchronous=FULL. The daemon
+  opens the database with `locking_mode=EXCLUSIVE`: the index of the WAL is then in
+  its memory and not in a mapped `rules.db-shm`, where a write ends the process with
+  SIGBUS when a btrfs disk is full. Nobody else can read the database meanwhile. When
+  another program has it open at the start, the daemon shares it instead. The packet
   path never touches it. Event-log queries, rule writes, the hit-count flush,
   rule expiry and the in-kernel resync run on the blocking pool, never on the
   async runtime workers.

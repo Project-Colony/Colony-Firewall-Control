@@ -99,7 +99,9 @@ allow colony_firewalld_t self:capability2 { bpf perfmon };
 
 allow colony_firewalld_t self:process { getsched setsched signal_perms };
 allow colony_firewalld_t self:fifo_file rw_fifo_file_perms;
-allow colony_firewalld_t self:unix_stream_socket create_stream_socket_perms;
+# connectto: the guard of the inbound unit is the same program and asks the
+# daemon for its rules.
+allow colony_firewalld_t self:unix_stream_socket { create_stream_socket_perms connectto };
 allow colony_firewalld_t self:unix_dgram_socket create_socket_perms;
 
 ########################################
@@ -424,10 +426,8 @@ allow colony_firewalld_t colony_firewall_conf_t:dir list_dir_perms;
 manage_dirs_pattern(colony_firewalld_t, colony_firewall_var_lib_t, colony_firewall_var_lib_t)
 manage_files_pattern(colony_firewalld_t, colony_firewall_var_lib_t, colony_firewall_var_lib_t)
 # map is not part of manage_file_perms, and SQLite in WAL mode mmaps the
-# -shm file next to the database. The pragma is advisory (storage.rs tune):
-# denied, the store silently keeps the slow journal mode at debug level -
-# a 2.5x write regression that exists only on the module target platform
-# and never surfaces as an error anywhere.
+# -shm file next to the database when another program had it open before the
+# daemon started (storage.rs tune). Denied, the daemon does not start then.
 allow colony_firewalld_t colony_firewall_var_lib_t:file map;
 files_var_lib_filetrans(colony_firewalld_t, colony_firewall_var_lib_t, { dir file })
 

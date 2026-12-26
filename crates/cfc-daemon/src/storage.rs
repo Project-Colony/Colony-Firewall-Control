@@ -256,13 +256,39 @@ fn quarantine_reason(rule: &Rule) -> Option<String> {
 ///
 /// Production storage requires WAL and FULL before the datapath can start.
 /// Only the test-only in-memory store may keep its memory journal.
+///
+/// The daemon has the database for itself (`locking_mode = EXCLUSIVE`), and
+/// SQLite then keeps the index of the WAL in its own memory. Otherwise it is in
+/// `rules.db-shm`, which every connection maps. btrfs gives a mapped page new
+/// room each time it is written, and when the disk is full the write ends the
+/// process with SIGBUS. Whoever wants the rules besides asks the daemon, as the
+/// guard of the inbound rules does.
 fn tune(conn: &Connection, durable: bool) -> anyhow::Result<()> {
+    if durable {
+        conn.busy_timeout(std::time::Duration::from_secs(1))?;
+        conn.pragma_update(None, "locking_mode", "EXCLUSIVE")
+            .context("asking sqlite for the database alone")?;
+    }
     // `query_row`, not `execute`: journal_mode returns the mode it settled on,
     // and rusqlite treats a row-returning statement passed to `execute` as an
     // error - which would turn a successful tuning into a logged failure.
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
-        .context("requiring sqlite WAL journal")?;
+    let wal = || -> anyhow::Result<String> {
+        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .context("requiring sqlite WAL journal")
+    };
+    let mode = match wal() {
+        // An sqlite3 shell somebody left open. No daemon is worse.
+        Err(e) if durable && is_locked(&e) => {
+            conn.pragma_update(None, "locking_mode", "NORMAL")?;
+            let mode = wal()?;
+            tracing::warn!(
+                "another program has the rule database open; on a full btrfs disk the daemon \
+                 can crash until it is restarted without that program"
+            );
+            mode
+        }
+        mode => mode?,
+    };
     if durable && !mode.eq_ignore_ascii_case("wal") {
         anyhow::bail!("durable storage requires WAL; sqlite selected {mode}");
     }
@@ -275,6 +301,14 @@ fn tune(conn: &Connection, durable: bool) -> anyhow::Result<()> {
     );
     conn.busy_timeout(std::time::Duration::from_millis(250))?;
     Ok(())
+}
+
+/// Whether the database could not be read because somebody has it locked.
+pub(crate) fn is_locked(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    let code = error.downcast_ref::<rusqlite::Error>();
+    let code = code.and_then(rusqlite::Error::sqlite_error_code);
+    matches!(code, Some(DatabaseBusy | DatabaseLocked))
 }
 
 impl RuleStore {
@@ -343,7 +377,8 @@ impl RuleStore {
     /// daemon: the guard of the inbound rules runs before the daemon and
     /// beside it. Neither makes the file nor changes it, so an older one stays
     /// as it is; the rules that [`add_event_direction`] would switch off are
-    /// left out. Gives up when somebody has the database locked.
+    /// left out. Gives up when somebody has the database locked, as a daemon
+    /// that runs does.
     pub fn read_rules(path: &Path) -> anyhow::Result<RuleSet> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags).context("opening sqlite")?;
@@ -1003,7 +1038,7 @@ impl RuleStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn production_storage_requires_a_file_and_bounded_sqlite_contention() {
@@ -1034,12 +1069,51 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
     }
 
+    /// A store whose database somebody else had open before it, and that one.
+    pub(crate) fn beside_a_shell(path: &Path) -> (RuleStore, Connection) {
+        drop(RuleStore::open(path).unwrap());
+        let shell = Connection::open(path).unwrap();
+        let version = shell.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
+        assert_eq!(version.unwrap(), SCHEMA_VERSION);
+        (RuleStore::open(path).unwrap(), shell)
+    }
+
+    /// The index of the WAL in a file that is mapped ended the daemon with
+    /// SIGBUS on a full btrfs, at the next write to the database.
+    #[test]
+    fn the_index_of_the_wal_is_in_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let store = RuleStore::open(&path).unwrap();
+        store.upsert(&sample_rule("one")).unwrap();
+        let exists = |ending: &str| dir.path().join(format!("rules.db{ending}")).exists();
+        assert!(exists("-wal") && !exists("-shm"));
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        assert!(!maps.contains(dir.path().to_str().unwrap()), "{maps}");
+        // Nobody else gets at it, and is told so soon.
+        let started = std::time::Instant::now();
+        assert!(is_locked(&RuleStore::read_rules(&path).unwrap_err()));
+        assert!(is_locked(&RuleStore::open(&path).map(drop).unwrap_err()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        drop(store);
+        assert_eq!(RuleStore::read_rules(&path).unwrap().rules.len(), 1);
+    }
+
+    /// `sqlite3 rules.db` in a forgotten terminal must not keep the network
+    /// down.
+    #[test]
+    fn a_shell_that_has_the_database_open_does_not_keep_the_daemon_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, shell) = beside_a_shell(&dir.path().join("rules.db"));
+        store.upsert(&sample_rule("one")).unwrap();
+        let rules = shell.query_row("SELECT COUNT(*) FROM rules", [], |row| row.get::<_, i64>(0));
+        assert_eq!(rules.unwrap(), 1);
+    }
+
     #[test]
     fn event_commit_bounds_contention_from_another_sqlite_writer() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit.db");
-        let store = RuleStore::open(&path).unwrap();
-        let writer = Connection::open(&path).unwrap();
+        let (store, writer) = beside_a_shell(&dir.path().join("audit.db"));
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         let started = std::time::Instant::now();
         let result = store.insert_events(&[sample_event(1, "test", "Reject")]);
@@ -1132,6 +1206,7 @@ mod tests {
             .unwrap();
 
         // Reopen: this is the load path a daemon restart takes.
+        drop(store);
         let reopened = RuleStore::open(&dir.path().join("rules.db")).unwrap();
         let names: Vec<String> = reopened
             .snapshot()
@@ -1216,6 +1291,7 @@ mod tests {
             .unwrap();
 
         // Reopen: the load path a daemon restart takes.
+        drop(store);
         let reopened = RuleStore::open(&dir.path().join("rules.db")).unwrap();
         let names: Vec<String> = reopened
             .snapshot()
@@ -1262,6 +1338,7 @@ mod tests {
             .upsert(&Rule::new("allow-nc-from-bash", Action::Allow, deny_scope))
             .unwrap();
 
+        drop(store);
         let reopened = RuleStore::open(&path).unwrap();
         let mut set = reopened.snapshot().unwrap();
         assert_eq!(reopened.skipped_rules(), 1, "only the Allow is quarantined");
@@ -1390,13 +1467,12 @@ mod tests {
     fn hit_counts_persist_and_a_failed_merge_is_retried_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rules.db");
-        let store = RuleStore::open(&path).unwrap();
+        let (store, writer) = beside_a_shell(&path);
         let rule = sample_rule("counted");
         let gone = sample_rule("deleted");
         store.upsert(&rule).unwrap();
         let hits = |n: u64| [(rule.id, n), (gone.id, 1)].into_iter().collect();
-        let stored_count =
-            || RuleStore::open(&path).unwrap().snapshot().unwrap().rules[0].hit_count;
+        let stored_count = || RuleStore::read_rules(&path).unwrap().rules[0].hit_count;
 
         // A deleted rule is skipped, not an error.
         store.merge_hit_counts(&hits(2)).unwrap();
@@ -1404,7 +1480,6 @@ mod tests {
         assert_eq!(stored_count(), 5);
 
         // Another writer holds the database past the busy timeout.
-        let writer = Connection::open(&path).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         assert!(store.merge_hit_counts(&hits(4)).is_err());
         writer.execute_batch("ROLLBACK").unwrap();
@@ -1478,6 +1553,7 @@ mod tests {
             .upsert(&with_digest("not-hex", Action::Allow, &"zz".repeat(32)))
             .unwrap();
 
+        drop(store);
         let reopened = RuleStore::open(&path).unwrap();
         let set = reopened.snapshot().unwrap();
         assert_eq!(reopened.skipped_rules(), 2);
@@ -2348,10 +2424,12 @@ mod tests {
             conn.execute_batch("DROP TRIGGER full; BEGIN").unwrap();
             conn.execute("DELETE FROM rules", []).unwrap();
         }
-        assert_eq!(
-            RuleStore::open(&path).unwrap().snapshot().unwrap().rules,
-            before
-        );
+        let dead = tempfile::tempdir().unwrap();
+        for name in ["rules.db", "rules.db-wal"] {
+            std::fs::copy(path.with_file_name(name), dead.path().join(name)).unwrap();
+        }
+        let next = RuleStore::open(&dead.path().join("rules.db")).unwrap();
+        assert_eq!(next.snapshot().unwrap().rules, before);
         store.conn.lock().execute_batch("ROLLBACK").unwrap();
 
         change(&store).unwrap();

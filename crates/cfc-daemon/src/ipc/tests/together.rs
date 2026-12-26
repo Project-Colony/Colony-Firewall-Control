@@ -38,6 +38,21 @@ struct Together {
     _folder: tempfile::TempDir,
 }
 
+/// The control socket of a daemon.
+fn serve(svc: &FirewallService, path: &std::path::Path) -> JoinHandle<()> {
+    let listening = tokio::net::UnixListener::bind(path).unwrap();
+    let connections = Quota::new("connection", 8, 8);
+    let accepted = tokio_stream::wrappers::UnixListenerStream::new(listening);
+    let accepted = accepted.filter_map(move |stream| {
+        let connections = connections.clone();
+        async move { admit(stream, &connections, OWN_UID).await }
+    });
+    let server = tonic::transport::Server::builder()
+        .add_service(FirewallServer::new(svc.clone()))
+        .serve_with_incoming(accepted);
+    tokio::spawn(async move { server.await.unwrap() })
+}
+
 impl Drop for Together {
     fn drop(&mut self) {
         self.server.abort();
@@ -76,17 +91,7 @@ impl Together {
 
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("cfc.sock");
-        let listening = tokio::net::UnixListener::bind(&path).unwrap();
-        let connections = Quota::new("connection", 8, 8);
-        let accepted = tokio_stream::wrappers::UnixListenerStream::new(listening);
-        let accepted = accepted.filter_map(move |stream| {
-            let connections = connections.clone();
-            async move { admit(stream, &connections, OWN_UID).await }
-        });
-        let server = tonic::transport::Server::builder()
-            .add_service(FirewallServer::new(svc.clone()))
-            .serve_with_incoming(accepted);
-        let server = tokio::spawn(async move { server.await.unwrap() });
+        let server = serve(&svc, &path);
         let client = Client::connect_interactive(&path).await.unwrap();
         Self {
             questions: svc.router.spawn_inbound_pump(),
@@ -421,4 +426,52 @@ async fn a_rule_for_a_program_that_answers_local_names_stays_as_it_is() {
         let ports: Vec<_> = kept.iter().map(|kept| kept.ports[0].port).collect();
         assert_eq!(ports, [22], "{from:?}");
     }
+}
+
+/// `systemctl start colony-firewall-nft-inbound` over SSH, with the daemon
+/// running. It has the database for itself, and without its answer the guard
+/// would let the table close SSH.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_guard_asks_the_daemon_that_has_the_database() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = |name: &str| folder.path().join(name);
+    let (mut svc, _worker) = service_parts(false, polkit_allows);
+    svc.store = RuleStore::open(&path("rules.db")).unwrap();
+    let named = rule(cfc_core::Action::Allow, |scope| {
+        scope.exe_path = Some("/usr/bin/sshd".into());
+        scope.uid = Some(0);
+        scope.src_net = Some(cfc_core::SrcNet::Local);
+    });
+    let refused = rule(cfc_core::Action::Deny, |scope| {
+        scope.protocol = Some(Tcp);
+        scope.dst_port = Some(22);
+        scope.src_net = Some("203.0.113.0/24".parse().unwrap());
+    });
+    for rule in [&named, &refused] {
+        has(&svc, rule);
+    }
+    let config = format!("[storage]\npath = {:?}\n", path("rules.db"));
+    std::fs::write(path("daemon.toml"), config).unwrap();
+    let daemon = crate::inbound::guard::Daemon {
+        config: path("daemon.toml"),
+        socket: path("cfc.sock"),
+    };
+    let ask = || {
+        let daemon = daemon.clone();
+        tokio::task::spawn_blocking(move || crate::inbound::guard::rules_of(&daemon))
+    };
+    assert!(ask().await.unwrap().unwrap_err().contains("locked"));
+    let server = serve(&svc, &daemon.socket);
+    let mut rules = ask().await.unwrap().unwrap().rules;
+    rules.sort_by_key(|rule| rule.id);
+    let mut expected = vec![named, refused];
+    expected.sort_by_key(|rule| rule.id);
+    let told = |rules: &[cfc_core::Rule]| -> Vec<_> {
+        let rules = rules.iter();
+        rules
+            .map(|r| (r.id, r.enabled, r.action, r.duration, r.scope.clone()))
+            .collect()
+    };
+    assert_eq!(told(&rules), told(&expected));
+    server.abort();
 }

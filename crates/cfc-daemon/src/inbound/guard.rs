@@ -12,11 +12,12 @@
 //! journal.
 
 use crate::config::Config;
+use crate::convert;
 use crate::reachable::{is_connected, losses, Loss, LossKind, Machine, System};
-use crate::storage::RuleStore;
+use crate::storage::{self, RuleStore};
 use cfc_core::RuleSet;
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
@@ -28,19 +29,30 @@ const UNKNOWN: i32 = 1;
 /// journal says what happened.
 const LIMIT: Duration = Duration::from_secs(8);
 
+/// Where the daemon is found.
+#[derive(Debug, Clone)]
+pub(crate) struct Daemon {
+    /// Its configuration, which names the database.
+    pub(crate) config: PathBuf,
+    pub(crate) socket: PathBuf,
+}
+
 /// Runs the check and returns the exit code. `config` is the file of the
-/// daemon, which names the database.
+/// daemon.
 pub fn run(config: &Path) -> i32 {
-    run_on(is_connected, System, config)
+    let daemon = Daemon {
+        config: config.into(),
+        socket: cfc_proto::DEFAULT_SOCKET_PATH.into(),
+    };
+    run_on(is_connected, System, daemon)
 }
 
 fn run_on(
     is_connected: impl FnOnce() -> io::Result<bool> + Send + 'static,
     machine: impl Machine + 'static,
-    config: &Path,
+    daemon: Daemon,
 ) -> i32 {
-    let config = config.to_path_buf();
-    verdict(LIMIT, move || check(is_connected(), &machine, &config))
+    verdict(LIMIT, move || check(is_connected(), &machine, &daemon))
 }
 
 /// The exit code for what `check` finds, which is also said on standard error.
@@ -84,7 +96,7 @@ fn say(text: &str) {
 fn check(
     is_connected: io::Result<bool>,
     machine: &dyn Machine,
-    config: &Path,
+    daemon: &Daemon,
 ) -> Result<Vec<Loss>, String> {
     let is_connected = is_connected.map_err(|e| format!("reading the open connections: {e}"))?;
     if !is_connected {
@@ -93,7 +105,7 @@ fn check(
     let seen = machine.reachable(0);
     let mut lost = Vec::new();
     if seen.has_logins() {
-        lost = losses(&stored_rules(config)?, &seen);
+        lost = losses(&rules_of(daemon)?, &seen);
         // Nobody is cut off from a tunnel that carries no session.
         lost.retain(|loss| loss.sessions > 0);
     }
@@ -107,17 +119,40 @@ fn check(
     Ok(lost)
 }
 
-/// The rules the daemon starts with.
-fn stored_rules(config: &Path) -> Result<RuleSet, String> {
+/// The rules the daemon starts with, or those it has now when it runs: it lets
+/// nobody else read the database.
+pub(crate) fn rules_of(daemon: &Daemon) -> Result<RuleSet, String> {
     // Without a configuration nobody knows where the rules are.
-    let config = Config::load_or_default(config).map_err(|e| format!("{e:#}"))?;
+    let config = Config::load_or_default(&daemon.config).map_err(|e| format!("{e:#}"))?;
     let path = &config.storage.path;
-    match std::fs::metadata(path) {
+    let is_missing = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
+    if std::fs::metadata(path).is_err_and(is_missing) {
         // The daemon has never run, and will start without any rule.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RuleSet::default()),
-        _ => RuleStore::read_rules(path)
-            .map_err(|e| format!("reading the rules in {}: {e:#}", path.display())),
+        return Ok(RuleSet::default());
     }
+    RuleStore::read_rules(path).or_else(|e| {
+        let why = format!("reading the rules in {}: {e:#}", path.display());
+        if !storage::is_locked(&e) {
+            return Err(why);
+        }
+        ask_for_the_rules(&daemon.socket).map_err(|e| format!("{why}; asking the daemon: {e}"))
+    })
+}
+
+fn ask_for_the_rules(socket: &Path) -> Result<RuleSet, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let listed = runtime.block_on(async {
+        let mut daemon = cfc_client::Client::connect(socket).await?;
+        daemon.list_rules().await
+    });
+    let listed = listed.map_err(|e| e.to_string())?;
+    let rules: Result<_, _> = listed.iter().map(convert::rule_from_pb).collect();
+    let mut rules = RuleSet { rules: rules? };
+    rules.sort_deterministic();
+    Ok(rules)
 }
 
 fn refusal(lost: &[Loss]) -> String {
@@ -165,7 +200,6 @@ mod tests {
     use crate::ssh_ports::SshPorts;
     use cfc_core::{Action, Duration as Lasts, Protocol, Rule, SrcNet};
     use rusqlite::Connection;
-    use std::path::PathBuf;
 
     /// A computer that looks like this, or must not be looked at.
     struct Computer(Option<Reachable>);
@@ -221,12 +255,20 @@ mod tests {
             self.folder.path().join("daemon.toml")
         }
 
+        /// Nobody listens on the socket.
+        fn daemon(&self) -> Daemon {
+            Daemon {
+                config: self.config(),
+                socket: self.folder.path().join("cfc.sock"),
+            }
+        }
+
         fn database(&self) -> PathBuf {
             self.folder.path().join("rules.db")
         }
 
         fn check(&self, seen: Reachable) -> Result<Vec<(String, u32)>, String> {
-            let lost = check(Ok(true), &Computer(Some(seen)), &self.config())?;
+            let lost = check(Ok(true), &Computer(Some(seen)), &self.daemon())?;
             Ok(lost.iter().map(|l| (l.id(), l.sessions)).collect())
         }
     }
@@ -242,7 +284,10 @@ mod tests {
     /// Without anybody connected, nothing about the daemon matters.
     #[test]
     fn a_boot_needs_neither_the_configuration_nor_the_database() {
-        let nowhere = Path::new("/no/such/config");
+        let nowhere = &Daemon {
+            config: "/no/such/config".into(),
+            socket: "/no/such/socket".into(),
+        };
         assert_eq!(check(Ok(false), &Computer(None), nowhere), Ok(vec![]));
         let refused = check(
             Err(io::ErrorKind::PermissionDenied.into()),
@@ -387,14 +432,14 @@ mod tests {
     fn a_session_nobody_lets_in_again_ends_in_the_code_for_a_loss() {
         let run = |connected: bool, rules: &[Rule]| {
             let machine = Computer(connected.then(in_use));
-            run_on(move || Ok(connected), machine, &Disk::with(rules).config())
+            run_on(move || Ok(connected), machine, Disk::with(rules).daemon())
         };
         assert_eq!(run(true, &[]), 3);
         assert_eq!(run(true, &[ssh(None)]), 0);
         assert_eq!(run(false, &[]), 0);
         let broken = Disk::new();
         std::fs::write(broken.config(), "[storage\n").unwrap();
-        let run = run_on(|| Ok(true), Computer(Some(in_use())), &broken.config());
+        let run = run_on(|| Ok(true), Computer(Some(in_use())), broken.daemon());
         assert_eq!(run, 1);
         // The script does not wait for longer than ten seconds.
         let script = include_str!("../../../../scripts/inbound-lockout-guard.sh");
@@ -436,13 +481,11 @@ mod tests {
         assert!(Disk::with(&[ssh(None)]).check(seen).is_err());
     }
 
-    /// The daemon runs, writes, or was killed.
+    /// The daemon was killed, writes with the settings of 0.11, or runs. That
+    /// one is asked: `ipc::tests::together` has it answer.
     #[test]
     fn a_database_in_use_is_read() {
-        let disk = Disk::new();
-        let store = RuleStore::open(&disk.database()).unwrap();
-        store.apply_rules(&[ssh(None)], false).unwrap();
-        assert_eq!(disk.check(in_use()), Ok(vec![]));
+        let disk = Disk::with(&[ssh(None)]);
         let writer = Connection::open(disk.database()).unwrap();
         writer
             .execute_batch("BEGIN IMMEDIATE; DELETE FROM rules;")
@@ -455,16 +498,16 @@ mod tests {
             std::fs::copy(disk.folder.path().join(name), copy).unwrap();
         }
         assert_eq!(dead.check(in_use()), Ok(vec![]));
-        drop((writer, store));
+        drop(writer);
 
-        // Locked by a program that lets nobody read.
-        let locked = Disk::new();
-        let conn = Connection::open(locked.database()).unwrap();
-        conn.execute_batch("CREATE TABLE rules (id, enabled, data); BEGIN EXCLUSIVE;")
-            .unwrap();
+        // One that runs and does not answer.
+        let store = RuleStore::open(&disk.database()).unwrap();
         let started = std::time::Instant::now();
-        assert!(locked.check(in_use()).unwrap_err().contains("locked"));
+        let why = disk.check(in_use()).unwrap_err();
+        assert!(why.contains("locked; asking the daemon: "), "{why}");
         assert!(started.elapsed() < Duration::from_secs(5));
+        drop(store);
+        assert_eq!(disk.check(in_use()), Ok(vec![]));
     }
 
     /// Of 0.11 and before: the daemon switches some of its rules off when it

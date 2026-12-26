@@ -48,6 +48,7 @@ ebpf = ["dep:aya"]
 [dependencies]
 cfc-core = { workspace = true }
 cfc-proto = { workspace = true }
+cfc-client = { workspace = true }
 # POD event types shared with the kernel-side crate. Unconditional: the
 # kernel process table is compiled (and unit-tested) in every configuration,
 # it is simply never fed without the `ebpf` feature. The crate is
@@ -95,5 +96,4 @@ proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 # tests/ipc_integration.rs drives the daemon through the same client the UI
 # and CLI use, over a socket in a temp dir.
-cfc-client = { workspace = true }
 tempfile = { workspace = true }

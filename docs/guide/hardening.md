@@ -1074,7 +1074,8 @@ Retention is a row cap, not a time window:
 if you want a longer history, and remember the table lives in
 `/var/lib/colony-firewall/rules.db` - back it up or ship it off the host
 if the log matters for forensics, because an attacker with root can
-rewrite it.
+rewrite it. While the daemon runs, `sqlite3` answers `database is locked`: stop
+the daemon before you open or copy the file, or page through `sudo cfc log --json`.
 
 Verdicts that were *not* blocks are also recorded, so the log answers
 "what did this app contact?", not just "what did we stop?".

@@ -441,9 +441,8 @@ async fn a_customized_rule_for_more_than_ones_own_program_needs_the_password() {
 /// A service whose store is a file that another process can lock.
 fn on_disk(dir: &tempfile::TempDir) -> (FirewallService, rusqlite::Connection, Worker) {
     let (mut svc, worker) = service_and_worker(polkit_allows);
-    let path = dir.path().join("rules.db");
-    svc.store = RuleStore::open(&path).unwrap();
-    let other = rusqlite::Connection::open(&path).unwrap();
+    let (store, other) = crate::storage::tests::beside_a_shell(&dir.path().join("rules.db"));
+    svc.store = store;
     (svc, other, worker)
 }
 type Worker = std::sync::mpsc::Receiver<RouterMessage>;

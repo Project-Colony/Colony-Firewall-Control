@@ -71,9 +71,17 @@ struct TestDaemonBuilder {
     /// `Some(max_rows)` also spawns the event-persistence pipeline, the way
     /// `main` does.
     event_pipeline: Option<u32>,
+    /// Whether another program had the database open first, which the daemon
+    /// then shares.
+    has_shell: bool,
 }
 
 impl TestDaemonBuilder {
+    fn beside_a_shell(mut self) -> Self {
+        self.has_shell = true;
+        self
+    }
+
     fn policy(mut self, policy: DefaultPolicy) -> Self {
         self.policy = policy;
         self
@@ -102,6 +110,13 @@ impl TestDaemonBuilder {
         let db = dir.path().join("rules.db");
         let socket = dir.path().join("cfc.sock");
 
+        let shell = self.has_shell.then(|| {
+            drop(RuleStore::open(&db).expect("making the database"));
+            let shell = rusqlite::Connection::open(&db).expect("opening it directly");
+            let rules = shell.query_row("SELECT COUNT(*) FROM rules", [], |r| r.get::<_, i64>(0));
+            assert_eq!(rules, Ok(0));
+            shell
+        });
         let store = RuleStore::open(&db).expect("opening rule store");
         let policy: SharedPolicy = Arc::new(parking_lot::RwLock::new(self.policy));
         let engine = Engine::new(store.snapshot().expect("initial snapshot"), policy.clone());
@@ -156,6 +171,7 @@ impl TestDaemonBuilder {
             blocked,
             verdicts,
             ipc: handle,
+            shell,
             _dir: dir,
         }
     }
@@ -172,6 +188,7 @@ struct TestDaemon {
     blocked: BlockedSink,
     verdicts: Receiver<RouterMessage>,
     ipc: JoinHandle<()>,
+    shell: Option<rusqlite::Connection>,
     /// Deleted last, when the fixture drops.
     _dir: TempDir,
 }
@@ -185,6 +202,16 @@ struct Told {
 }
 
 impl TestDaemon {
+    /// The store that a daemon would open after this one was killed. This one
+    /// lets nobody else read its files.
+    fn as_after_a_crash(&self) -> RuleStore {
+        let copy = self.db.with_file_name("copy.db");
+        std::fs::copy(&self.db, &copy).expect("copying the database");
+        let wal = |db: &Path| PathBuf::from(format!("{}-wal", db.display()));
+        std::fs::copy(wal(&self.db), wal(&copy)).expect("copying its log");
+        RuleStore::open(&copy).expect("opening the copy")
+    }
+
     fn builder() -> TestDaemonBuilder {
         TestDaemonBuilder {
             // Deny/Deny makes an accidental fallback obvious; the long
@@ -200,6 +227,7 @@ impl TestDaemon {
             require_group: false,
             pause_default_secs: 600,
             event_pipeline: None,
+            has_shell: false,
         }
     }
 
@@ -555,7 +583,7 @@ async fn prompt_round_trip_answers_the_worker_and_persists_the_rule() {
     assert_eq!(rules[0].action, pb::Action::Allow as i32);
     assert_eq!(rules[0].scope.as_ref().expect("scope").dst_port, 443);
     // Persisted, not just held in the engine: a reopened store sees it too.
-    let reopened = RuleStore::open(&d.db).expect("reopening the store");
+    let reopened = d.as_after_a_crash();
     assert_eq!(reopened.snapshot().expect("snapshot").rules.len(), 1);
 }
 
@@ -656,7 +684,7 @@ async fn a_persist_scope_the_boundary_refuses_degrades_to_a_one_shot_verdict() {
     d.assert_no_verdict();
     // ...and nothing was persisted, in memory or on disk.
     assert!(client.list_rules().await.expect("listing rules").is_empty());
-    let reopened = RuleStore::open(&d.db).expect("reopening the store");
+    let reopened = d.as_after_a_crash();
     assert!(reopened.snapshot().expect("snapshot").rules.is_empty());
 }
 
@@ -799,7 +827,7 @@ async fn an_incoming_connection_is_asked_about_and_let_in_over_the_socket() {
     let scope = rules[0].scope.as_ref().expect("scope");
     assert_eq!(scope.direction(), pb::Direction::Inbound);
     assert_eq!((scope.src_net.as_str(), scope.has_uid), ("local", true));
-    let reopened = RuleStore::open(&d.db).expect("reopening the store");
+    let reopened = d.as_after_a_crash();
     let engine = Engine::new(reopened.snapshot().expect("snapshot"), d.policy.clone());
     let gets_in = |conn: &Connection| {
         matches!(
@@ -1249,7 +1277,7 @@ async fn rules_crud_round_trip_and_deterministic_order() {
     assert!(left.contains(&specific_allow));
     assert!(left.contains(&broad_deny));
     // The deletion reached sqlite, not just the engine.
-    let reopened = RuleStore::open(&d.db).expect("reopening the store");
+    let reopened = d.as_after_a_crash();
     assert_eq!(reopened.snapshot().expect("snapshot").rules.len(), 2);
 }
 
@@ -1633,6 +1661,7 @@ async fn observed_connections_reach_list_events_through_the_pipeline() {
 #[tokio::test]
 async fn status_reports_rules_policy_and_skipped_rows() {
     let d = TestDaemon::builder()
+        .beside_a_shell()
         .policy(DefaultPolicy {
             no_ui_action: Action::Allow,
             timeout_action: Action::Reject,
@@ -1684,8 +1713,9 @@ async fn status_reports_rules_policy_and_skipped_rows() {
 
     // A rule row that no longer deserializes must be *counted*, not hidden:
     // it means rules exist on disk that are not being enforced.
-    rusqlite::Connection::open(&d.db)
-        .expect("opening the db directly")
+    d.shell
+        .as_ref()
+        .expect("a shell")
         .execute(
             "INSERT INTO rules(id, enabled, data) VALUES('bad-row', 1, '{\"not\":\"a rule\"}')",
             [],

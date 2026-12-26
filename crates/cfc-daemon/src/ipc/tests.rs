@@ -1801,7 +1801,7 @@ async fn event_queries_are_bounded_per_uid_and_run_off_the_workers() {
 async fn a_failing_store_costs_counted_rows_never_a_stall() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.db");
-    let store = RuleStore::open(&path).unwrap();
+    drop(RuleStore::open(&path).unwrap());
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch(
@@ -1809,6 +1809,7 @@ async fn a_failing_store_costs_counted_rows_never_a_stall() {
              BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
         )
         .unwrap();
+    let store = RuleStore::open(&path).unwrap();
     let (tx, _rx) = broadcast::channel(64);
     let sink = spawn_event_pipeline(store.clone(), &tx, 1000);
     let blocked = observed(80, cfc_core::Action::Deny);
