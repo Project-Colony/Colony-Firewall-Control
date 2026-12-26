@@ -72,7 +72,8 @@ INBOUND = "colony-firewall-nft-inbound.service"
 SHIPPED = "/usr/bin/nft -f /usr/share/colony-firewall/nftables-inbound.conf"
 # The ports that stay open when the daemon does not start. The file may be
 # missing or broken, and a reload puts the shipped rules back without it.
-OPEN = "-/usr/bin/nft -f /var/lib/colony-firewall/inbound-open.nft"
+FILE = "/var/lib/colony-firewall/inbound-open.nft"
+OPEN = f"-/bin/sh -c 'test ! -e {FILE} || exec /usr/bin/nft -f {FILE}'"
 assert (lines(INBOUND, "ExecStart"), lines(INBOUND, "ExecStartPost")) == ([SHIPPED], [OPEN])
 assert lines(INBOUND, "ExecReload") == [SHIPPED, OPEN], \
     "A reload must load the open ports after the shipped rules"
@@ -146,7 +147,7 @@ with tempfile.TemporaryDirectory(prefix="cfc-startup-check-") as directory:
         definition = unit(name)
         before = definition["Unit"]["Before"].split()
         assert {"colony-firewalld.service", "network-pre.target", *MANAGERS} <= set(before)
-        assert "nftables.service" in definition["Unit"]["After"].split()
+        assert "nftables.service" in " ".join(lines(name, "After")).split()
         assert "is-active" not in definition["Service"].get("ExecStartPre", "")
         subprocess.run(["systemctl", "--root", str(stage), "enable", name], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)

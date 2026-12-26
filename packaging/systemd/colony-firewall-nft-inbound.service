@@ -54,11 +54,13 @@ ExecCondition=/usr/lib/colony-firewall/inbound-lockout-guard.sh state
 ExecStartPre=/usr/lib/colony-firewall/inbound-lockout-guard.sh
 
 # The second file holds the ports that stay open without the daemon. It
-# belongs on top of the first, at a reload too, and may be missing.
+# belongs on top of the first, at a reload too. While the daemon switches the
+# filtering on, it is not there, and an error of nft about that would look like
+# a fault in the journal.
 ExecStart=/usr/bin/nft -f /usr/share/colony-firewall/nftables-inbound.conf
-ExecStartPost=-/usr/bin/nft -f /var/lib/colony-firewall/inbound-open.nft
+ExecStartPost=-/bin/sh -c 'test ! -e /var/lib/colony-firewall/inbound-open.nft || exec /usr/bin/nft -f /var/lib/colony-firewall/inbound-open.nft'
 ExecReload=/usr/bin/nft -f /usr/share/colony-firewall/nftables-inbound.conf
-ExecReload=-/usr/bin/nft -f /var/lib/colony-firewall/inbound-open.nft
+ExecReload=-/bin/sh -c 'test ! -e /var/lib/colony-firewall/inbound-open.nft || exec /usr/bin/nft -f /var/lib/colony-firewall/inbound-open.nft'
 # add, then delete: a table that is already gone must not leave the unit failed.
 ExecStop=/usr/bin/nft "add table inet colony_firewall_inbound; delete table inet colony_firewall_inbound"
 
