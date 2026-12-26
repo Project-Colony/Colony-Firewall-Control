@@ -11,7 +11,9 @@ pub use state::{
 
 use crate::error::{CliError, CliResult};
 use crate::output::{self, opt, OutputFormat};
-use cfc_client::incoming::{filters, in_order, is_open_in_part, is_published, is_temporary};
+use cfc_client::incoming::{
+    filters, in_order, is_late, is_open_in_part, is_published, is_temporary,
+};
 use cfc_client::{convert, proto, Client, ClientError};
 use proto::{InboundFrom, InboundListener, InboundLoss, InboundState};
 
@@ -295,7 +297,7 @@ fn loss_text(loss: &InboundLoss) -> String {
              OpenVPN or PPTP, the loss has to be accepted",
             output::terminal_safe(&loss.interface)
         )
-    } else if loss.sessions == 0 {
+    } else if is_late(loss) {
         format!(
             "SSH on port {}: it was not in the list above, and no rule lets anybody in. Run the \
              same command again: the port is in the list then, and stays open. If the loss is \

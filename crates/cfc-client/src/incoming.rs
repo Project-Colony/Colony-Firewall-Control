@@ -151,6 +151,12 @@ pub fn shown_tcp_ports(list: &proto::ListInboundResponse) -> Vec<u32> {
     ports.into_iter().collect()
 }
 
+/// Whether a port of SSH is lost because the list did not have it: the next
+/// list does.
+pub fn is_late(loss: &proto::InboundLoss) -> bool {
+    loss.kind() != proto::InboundLossKind::Tunnel && loss.port != 0 && loss.sessions == 0
+}
+
 /// Whether the other end of `session` can connect again once each listener is
 /// open to whom `from` says, besides what `rules` say.
 pub fn comes_back(

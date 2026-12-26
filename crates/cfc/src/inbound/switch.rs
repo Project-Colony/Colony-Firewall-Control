@@ -12,8 +12,8 @@ use crate::error::{CliError, CliResult};
 use crate::output::{self, OutputFormat};
 use anyhow::Context;
 use cfc_client::incoming::{
-    comes_back, in_order, is_open_in_part, is_published, is_temporary, is_to_last, keep, proposed,
-    refusal_that_wins, refused, shown_tcp_ports, Refused,
+    comes_back, in_order, is_late, is_open_in_part, is_published, is_temporary, is_to_last, keep,
+    proposed, refusal_that_wins, refused, shown_tcp_ports, Refused,
 };
 use cfc_client::{convert, proto, Client, ClientError};
 use proto::{InboundFrom, InboundListener, InboundState, InboundStatus};
@@ -498,8 +498,12 @@ pub(super) async fn on(client: &mut Client, args: OnArgs, format: OutputFormat) 
             let ids: String = ids
                 .map(|loss| format!(" --accept-loss {}", loss.id))
                 .collect();
+            let again = match answer.losses.iter().any(is_late) {
+                true => " Run the same command again to have the port in the list.",
+                false => "",
+            };
             return Err(CliError::runtime(format!(
-                "nothing was changed. To switch on anyway, add{ids}"
+                "nothing was changed.{again} To switch on anyway, add{ids}"
             )));
         }
         accepted.extend(answer.losses.into_iter().map(|loss| loss.id));

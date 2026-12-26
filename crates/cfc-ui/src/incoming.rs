@@ -11,7 +11,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::app::PROMPT_ARM_MS;
 use crate::i18n::{t, t_fmt};
-use cfc_client::incoming::{comes_back, filters, is_to_last, keep, proposed, shown_tcp_ports};
+use cfc_client::incoming::{
+    comes_back, filters, is_late, is_to_last, keep, proposed, shown_tcp_ports,
+};
 pub use cfc_client::incoming::{in_order, is_open_in_part, is_published, is_temporary};
 
 /// Ports named for one program; the others are counted.
@@ -380,7 +382,7 @@ pub fn loss_text(loss: &proto::InboundLoss) -> (String, String) {
             say("in_loss_ssh_unknown"),
             say("in_loss_ssh_unknown_detail"),
         ),
-        _ if loss.sessions == 0 => (say("in_loss_ssh_late"), say("in_loss_ssh_late_detail")),
+        _ if is_late(loss) => (say("in_loss_ssh_late"), say("in_loss_ssh_late_detail")),
         _ => (say("in_loss_ssh"), say("in_loss_ssh_detail")),
     }
 }

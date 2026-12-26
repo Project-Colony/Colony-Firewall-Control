@@ -2801,7 +2801,9 @@ async fn a_way_in_that_would_close_is_accepted_by_name_only() {
     let (_, out) = switch_on("in-loss-late", late, &["--yes"]).await;
     let (stdout, stderr) = texts(&out);
     assert!(stdout.contains("Run the same command again"), "{stdout}");
-    assert!(stderr.contains("--accept-loss ssh-2222"), "{stderr}");
+    let again = "Run the same command again to have the port in the list. To switch on anyway, \
+                 add --accept-loss ssh-2222";
+    assert!(stderr.contains(again), "{stderr}");
 
     // sshd is enabled and does not run: nobody knows its port.
     let mut unknown = fake();
