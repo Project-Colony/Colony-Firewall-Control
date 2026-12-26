@@ -563,10 +563,20 @@ fn sessions(
 // ---- What the rules say about it ----
 
 /// Addresses kept for examples (RFC 5737 and 3849), for "a machine anywhere".
+/// The last of their networks, which no machine has in a lab either.
 const STRANGERS: [IpAddr; 2] = [
-    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 255)),
+    IpAddr::V6(Ipv6Addr::new(
+        0x2001, 0xdb8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+    )),
 ];
+
+/// Whether `rule` refuses one address in 256 or fewer. That says nothing about
+/// "a machine anywhere", and lists of bogus networks have those of [`STRANGERS`].
+fn refuses_few(rule: &Rule) -> bool {
+    let is_small = matches!(rule.scope.src_net, Some(SrcNet::Net(net)) if net.prefix_len() >= 8);
+    is_small && rule.action != Action::Allow
+}
 
 /// The next connection from `peer` to `port`. Its source port is 0, which no
 /// connection has: nobody knows the next one, so a rule that asks for some
@@ -590,8 +600,10 @@ fn let_in<'a>(
     considered: impl Fn(&Rule) -> bool,
 ) -> bool {
     let now = chrono::Utc::now().timestamp_millis();
+    let is_anybody = STRANGERS.contains(&call.src_ip);
+    let considered = |rule: &Rule| considered(rule) && !(is_anybody && refuses_few(rule));
     programs.into_iter().all(|program| {
-        let answer = rules.lookup_among(call, program, now, &considered);
+        let answer = rules.lookup_among(call, program, now, considered);
         matches!(answer, Match::Rule(rule) if rule.action == Action::Allow)
     })
 }
@@ -1864,6 +1876,41 @@ pub(crate) mod tests {
             open(2222, from("10.0.0.0/8")),
         ]);
         assert_eq!(ssh_ports_without_rule(&rules, &rented), [22]);
+    }
+
+    /// Lists of bogus networks have the example ones, and our "machine anywhere"
+    /// has an address of those: SSH was said to be closed to everybody.
+    #[test]
+    fn a_refusal_of_the_example_networks_closes_ssh_to_nobody() {
+        let refuse = |net: &str| {
+            rule(Action::Deny, |scope| {
+                scope.protocol = Some(Tcp);
+                scope.dst_port = Some(22);
+                scope.src_net = from(net);
+            })
+        };
+        let mut here = seen(vec![]);
+        here.sessions = vec![session("198.51.100.77", 22, 0)];
+        let open = port_rule("ssh".into(), (Tcp, 22), None);
+        let before = set(vec![open.clone()]);
+        let closes = |refused: &[&str]| {
+            let mut rules = vec![open.clone()];
+            rules.extend(refused.iter().map(|net| refuse(net)));
+            let after = set(rules);
+            let without = ssh_ports_without_rule(&after, &here.ssh);
+            (without, closed_by_change(&before, &after, &here, true))
+        };
+        let bogus = ["192.0.2.0/24", "2001:db8::/32", "192.0.0.0/8", "2001::/16"];
+        assert_eq!(closes(&bogus), (vec![], vec![]));
+        // All of the internet, or half of it.
+        for (net, family) in [("128.0.0.0/1", "IPv4"), ("2000::/3", "IPv6")] {
+            let (without, closed) = closes(&[net]);
+            assert!(without.is_empty());
+            let said = format!("closed to {family} addresses");
+            assert!(closed.iter().any(|c| c.contains(&said)), "{closed:?}");
+        }
+        let (without, _) = closes(&["0.0.0.0/0", "2000::/3"]);
+        assert_eq!(without, [22]);
     }
 
     /// This process in the place of sshd and of sslh.
