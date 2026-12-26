@@ -38,6 +38,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Incoming connections are not filtered",
     ),
     (
+        "status_in_ssh_unknown",
+        "SSH is in use, but its port was not found: start it, then switch the filtering on",
+    ),
+    (
         "status_in_drops_all",
         "Incoming connections: all dropped, except ports a rule opens by number",
     ),

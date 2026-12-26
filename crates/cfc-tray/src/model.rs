@@ -282,11 +282,15 @@ pub fn incoming_lines(view: &DaemonView) -> Vec<String> {
         InboundState::DropsAll => Some("status_in_drops_all"),
         _ => None,
     };
+    let left_off = state == Some("status_in_left_off");
+    let unknown_port = inbound.off_reason() == proto::InboundOffReason::SshPortUnknown;
+    let what_to_do = (left_off && unknown_port).then_some("status_in_ssh_unknown");
     let filters = filters(inbound);
     let closed = inbound.ssh_ports_without_rule.iter().filter(|_| filters);
     let closed = closed.map(|port| t_fmt("status_in_sshd_no_rule", &[("port", &port.to_string())]));
     state
         .into_iter()
+        .chain(what_to_do)
         .map(|key| t(key).to_string())
         .chain(closed)
         .collect()
@@ -2123,7 +2127,7 @@ mod tests {
 
     #[test]
     fn the_menu_has_a_line_about_incoming_connections_only_when_something_is_wrong() {
-        use proto::InboundOffReason::{None as NoReason, Tunnel};
+        use proto::InboundOffReason::{None as NoReason, SshPortUnknown, Tunnel};
         use InboundState::{DropsAll, Off, On, Unknown};
         let lines = |state: InboundState, on_at_boot, reason: proto::InboundOffReason, ssh| {
             let status = proto::StatusResponse {
@@ -2157,6 +2161,10 @@ mod tests {
             lines(Off, false, Tunnel, vec![]),
             ["Incoming connections are not filtered"]
         );
+        let said = lines(Off, false, SshPortUnknown, vec![]);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[1].contains("its port was not found: start it"));
+        assert_eq!(lines(Off, true, SshPortUnknown, vec![]).len(), 1);
         assert_eq!(
             lines(Off, true, NoReason, vec![]),
             ["Incoming connections are NOT filtered, although switched on"]

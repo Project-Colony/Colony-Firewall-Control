@@ -61,7 +61,8 @@ pub fn warnings(inbound: &InboundStatus) -> Vec<String> {
             InboundOffReason::None => None,
             InboundOffReason::SshPortUnknown => Some(
                 "incoming connections were left unfiltered at the installation: SSH is in use \
-                 and its port was not found"
+                 and its port was not found; check that SSH is running, then run sudo cfc \
+                 inbound on and keep its port open"
                     .to_string(),
             ),
             InboundOffReason::Tunnel => Some(format!(

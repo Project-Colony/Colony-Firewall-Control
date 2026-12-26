@@ -558,7 +558,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "in_paused",
         "Paused: nobody is asked, and connections that no rule allows are still refused.",
     ),
-    ("off_ssh_unknown", "Left off at the installation: SSH is in use and its port was not found."),
+    (
+        "off_ssh_unknown",
+        "Left off at the installation: SSH is in use and its port was not found. Check that SSH \
+         is running, then press \"Switch on...\" and keep its port open.",
+    ),
     (
         "off_tunnel",
         "Left off at the installation: SSH may be reached through {interface}, and no rule \
@@ -660,6 +664,16 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_accepted", "Accepted"),
     ("in_loss_ssh", "SSH on port {port}: whoever no rule lets in cannot connect again"),
     ("in_loss_ssh_detail", "Connected now: {count}. An open session stays up."),
+    (
+        "in_loss_ssh_unknown",
+        "SSH is in use, but its port was not found: the service is enabled, and nothing listens \
+         for other machines",
+    ),
+    (
+        "in_loss_ssh_unknown_detail",
+        "Start the SSH service, press \"Read again\" and keep its port open. If you accept the \
+         loss instead, nobody gets in over SSH until a rule opens its port.",
+    ),
     (
         "in_loss_tunnel",
         "SSH through {interface} may be lost: no rule is known to open the port of that VPN",

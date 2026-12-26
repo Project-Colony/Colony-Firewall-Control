@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::app::PROMPT_ARM_MS;
 use crate::i18n::{t, t_fmt};
+use cfc_client::incoming::{filters, let_in_again, proposed};
 pub use cfc_client::incoming::{in_order, is_open_in_part, is_temporary};
-use cfc_client::incoming::{let_in_again, proposed};
 
 /// Ports named for one program; the others are counted.
 const PORTS_NAMED: usize = 6;
@@ -74,11 +74,6 @@ fn cannot_ask(inbound: &proto::InboundStatus) -> String {
         reason
     };
     t_fmt("in_cannot_ask", &[("reason", &reason)])
-}
-
-/// Whether the kernel refuses anything at the moment.
-fn filters(inbound: &proto::InboundStatus) -> bool {
-    matches!(inbound.state(), InboundState::On | InboundState::DropsAll)
 }
 
 /// What the user should know besides [`headline`].
@@ -190,7 +185,8 @@ pub struct Setup {
     /// What the daemon refused to switch on for.
     pub losses: Vec<proto::InboundLoss>,
     accepted: HashSet<String>,
-    /// A choice was changed since `losses` came: they may be answered by it.
+    /// A choice or the list has changed since `losses` came: they may be
+    /// answered by it.
     changed: bool,
     /// Why the last try failed.
     pub error: Option<String>,
@@ -220,13 +216,15 @@ impl Setup {
             let mut old = before.iter().filter(|old| same_row(old, new));
             old.find_map(|old| self.keep.get(&old.id).copied())
         };
-        let keep = now
+        let keep: HashMap<_, _> = now
             .iter()
             .map(|new| {
                 let from = chosen(new).unwrap_or_else(|| proposed(new, rules));
                 (new.id.clone(), from)
             })
             .collect();
+        // sshd was started meanwhile, for example.
+        self.changed |= keep != self.keep;
         self.keep = keep;
     }
 
@@ -329,10 +327,15 @@ pub fn loss_text(loss: &proto::InboundLoss) -> (String, String) {
         ];
         t_fmt(key, &vars)
     };
-    if loss.kind() == proto::InboundLossKind::Tunnel {
-        (say("in_loss_tunnel"), say("in_loss_tunnel_detail"))
-    } else {
-        (say("in_loss_ssh"), say("in_loss_ssh_detail"))
+    match (loss.kind(), loss.port) {
+        (proto::InboundLossKind::Tunnel, _) => {
+            (say("in_loss_tunnel"), say("in_loss_tunnel_detail"))
+        }
+        (_, 0) => (
+            say("in_loss_ssh_unknown"),
+            say("in_loss_ssh_unknown_detail"),
+        ),
+        _ => (say("in_loss_ssh"), say("in_loss_ssh_detail")),
     }
 }
 
@@ -749,6 +752,33 @@ pub(crate) mod tests {
         let (title, detail) = loss_text(&tunnel);
         assert!(title.contains("through wg0"), "{title}");
         assert!(detail.contains("two minutes"), "{detail}");
+    }
+
+    /// sshd is enabled and does not run: nobody knows its port, and the app
+    /// said "SSH on port 0".
+    #[test]
+    fn a_port_of_ssh_that_was_not_found_can_be_found_before_the_next_try() {
+        let mut list = list();
+        let ssh = list.listeners.pop().unwrap();
+        let mut setup = setup(&list);
+        let unknown = proto::InboundLoss {
+            id: "ssh-unknown".into(),
+            kind: proto::InboundLossKind::SshPort as i32,
+            ..Default::default()
+        };
+        let (title, detail) = loss_text(&unknown);
+        assert!(title.contains("its port was not found"), "{title}");
+        assert!(detail.contains("Start the SSH service"), "{detail}");
+        assert!(!format!("{title}{detail}").contains('0'));
+
+        setup.refused_for(vec![unknown]);
+        setup.follow(&list.listeners, &list.listeners, &[]);
+        assert!(!setup.is_ready(&list), "it would say the same");
+        let before = list.listeners.clone();
+        list.listeners.push(ssh);
+        setup.follow(&before, &list.listeners, &[]);
+        assert!(setup.is_ready(&list));
+        assert!(kept(&setup, &list).contains(&("ssh".to_string(), InboundFrom::Anywhere)));
     }
 
     #[test]

@@ -761,7 +761,8 @@ message InboundSession {
 enum InboundLossKind {
   INBOUND_LOSS_KIND_UNSPECIFIED = 0;
   // Somebody is connected to SSH on `port`, and no rule would let them in
-  // again.
+  // again. Without a port: SSH is in use, and nothing listens for it that other
+  // machines can reach, so nobody knows which port to keep open.
   INBOUND_LOSS_KIND_SSH_PORT = 1;
   // SSH may be reached through the VPN interface `interface`, and no rule opens
   // the port of that VPN.
@@ -774,7 +775,7 @@ message InboundLoss {
   // For SetInboundRequest.accept_loss.
   string id = 1;
   InboundLossKind kind = 2;
-  // INBOUND_LOSS_KIND_SSH_PORT.
+  // INBOUND_LOSS_KIND_SSH_PORT; 0 when it was not found.
   uint32 port = 3;
   // INBOUND_LOSS_KIND_TUNNEL.
   string interface = 4;

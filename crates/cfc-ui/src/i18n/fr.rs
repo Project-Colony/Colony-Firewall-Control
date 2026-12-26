@@ -640,7 +640,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "off_ssh_unknown",
-        "Laissé désactivé à l'installation : SSH est utilisé et son port n'a pas été trouvé.",
+        "Laissé désactivé à l'installation : SSH est utilisé et son port n'a pas été trouvé. \
+         Vérifiez que SSH est lancé, puis cliquez sur « Activer... » et gardez son port ouvert.",
     ),
     (
         "off_tunnel",
@@ -755,6 +756,17 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          connecter",
     ),
     ("in_loss_ssh_detail", "Connectés en ce moment : {count}. Une session ouverte le reste."),
+    (
+        "in_loss_ssh_unknown",
+        "SSH est utilisé, mais son port n'a pas été trouvé : le service est activé, et rien \
+         n'écoute pour d'autres machines",
+    ),
+    (
+        "in_loss_ssh_unknown_detail",
+        "Démarrez le service SSH, cliquez sur « Relire » et gardez son port ouvert. Si vous \
+         acceptez plutôt la perte, personne ne pourra se connecter par SSH tant qu'aucune règle \
+         n'ouvrira son port.",
+    ),
     (
         "in_loss_tunnel",
         "SSH par {interface} peut être perdu : aucune règle connue n'ouvre le port de ce VPN",

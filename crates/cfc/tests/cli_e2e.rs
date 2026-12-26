@@ -2686,6 +2686,16 @@ async fn a_way_in_that_would_close_is_accepted_by_name_only() {
     assert_eq!(v["inbound"]["state"], "off");
     assert_eq!(v["losses"][0]["id"], "ssh-22");
 
+    // sshd is enabled and does not run: nobody knows its port.
+    let mut unknown = fake();
+    (unknown.losses[0].id, unknown.losses[0].port) = ("ssh-unknown".into(), 0);
+    let (_, out) = switch_on("in-loss-unknown", unknown, &["--yes"]).await;
+    let (stdout, stderr) = texts(&out);
+    assert!(stdout.contains("its port was not found"), "{stdout}");
+    assert!(stdout.contains("sudo systemctl start sshd"), "{stdout}");
+    assert!(!stdout.contains("port 0"), "{stdout}");
+    assert!(stderr.contains("--accept-loss ssh-unknown"), "{stderr}");
+
     let args = &["--yes", "--no-default-keep", "--accept-loss", "ssh-22"];
     let (asked, out) = switch_on("in-loss-accepted", fake(), args).await;
     assert!(out.status.success(), "{:?}", texts(&out));

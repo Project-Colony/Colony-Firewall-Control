@@ -390,15 +390,13 @@ pub async fn decide(client: &mut Client, cmd: BlockedCmd, format: OutputFormat) 
             "note": opt(&decided.note),
         }));
     }
-    let what = if by_port {
-        let port = program.targets.first().cloned().unwrap_or_default();
-        format!(
+    let what = match program.targets.first().filter(|_| by_port) {
+        Some(target) => format!(
             "port {} {}, whatever program listens there",
-            port.port,
-            convert::protocol_label(port.protocol)
-        )
-    } else {
-        exe(program)
+            target.port,
+            convert::protocol_label(target.protocol)
+        ),
+        None => exe(program),
     };
     let open = is_inbound(program).then(|| inbound::not_refused(state));
     let open = open.flatten();
