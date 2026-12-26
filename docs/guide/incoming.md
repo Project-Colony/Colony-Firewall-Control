@@ -436,9 +436,13 @@ seconds at most.
 When `/var/lib/colony-firewall` does not exist at a boot, because `/var/lib` is on a
 disk that is missing and that the boot goes on without (`nofail`), nobody knows which
 ports have to stay open and the daemon does not start. Incoming connections are then
-**not filtered** at that boot, so that SSH still answers. The journal of
+**not filtered** at that boot, so that SSH is not closed. The journal of
 `colony-firewall-nft-inbound` says so. Filtering is back at the next boot with the
 disk, or after `sudo cfc inbound on` once the disk is mounted and the daemon runs.
+
+A login over SSH can take two minutes then, with or without Colony Firewall Control:
+`systemd-logind` keeps its own state under `/var/lib` and does not start, and
+`pam_systemd` waits 120 seconds for it (seen with systemd 262).
 
 ## Floods
 
