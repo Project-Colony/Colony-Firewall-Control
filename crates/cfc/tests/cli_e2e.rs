@@ -2836,6 +2836,7 @@ async fn a_way_in_that_would_close_is_accepted_by_name_only() {
     let (stdout, stderr) = texts(&out);
     assert!(stdout.contains("its port was not found"), "{stdout}");
     assert!(stdout.contains("sudo systemctl start sshd"), "{stdout}");
+    assert!(stdout.contains("on 127.0.0.1 only, nothing closes"));
     assert!(!stdout.contains("port 0"), "{stdout}");
     assert!(stderr.contains("--accept-loss ssh-unknown"), "{stderr}");
 

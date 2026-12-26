@@ -954,7 +954,8 @@ pub(crate) mod tests {
         let (title, detail) = loss_text(&unknown);
         assert!(title.contains("its port was not found"), "{title}");
         assert!(detail.contains("Start the SSH service"), "{detail}");
-        assert!(!format!("{title}{detail}").contains('0'));
+        assert!(!format!("{title}{detail}").contains("port 0"));
+        assert!(detail.ends_with("on 127.0.0.1 only, nothing closes."));
 
         setup.refused_for(vec![unknown]);
         setup.follow(&list.listeners, &list.listeners, &[]);

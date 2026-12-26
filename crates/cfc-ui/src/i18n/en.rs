@@ -715,7 +715,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "in_loss_ssh_unknown_detail",
         "Start the SSH service, press \"Read again\" and keep its port open. If you accept the \
-         loss instead, nobody gets in over SSH until a rule opens its port.",
+         loss instead, nobody gets in over SSH until a rule opens its port. Where it listens on \
+         127.0.0.1 only, nothing closes.",
     ),
     (
         "in_loss_tunnel",

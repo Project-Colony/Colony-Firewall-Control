@@ -810,7 +810,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "in_loss_ssh_unknown_detail",
         "Démarrez le service SSH, cliquez sur « Relire » et gardez son port ouvert. Si vous \
          acceptez plutôt la perte, personne ne pourra se connecter par SSH tant qu'aucune règle \
-         n'ouvrira son port.",
+         n'ouvrira son port. S'il n'écoute que sur 127.0.0.1, rien ne se ferme.",
     ),
     (
         "in_loss_tunnel",

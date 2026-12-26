@@ -293,7 +293,7 @@ fn loss_text(loss: &InboundLoss) -> String {
          for other machines. Start it first (sudo systemctl start sshd, or ssh on Debian and \
          Ubuntu), and its port stays open. If the loss is accepted instead, nobody gets in over \
          SSH until a rule opens its port: sudo cfc rules add --name ssh --direction in --protocol \
-         tcp --dst-port PORT --src-net any"
+         tcp --dst-port PORT --src-net any. Where it listens on 127.0.0.1 only, nothing closes"
             .to_string()
     } else if loss.kind() == proto::InboundLossKind::Tunnel {
         format!(
