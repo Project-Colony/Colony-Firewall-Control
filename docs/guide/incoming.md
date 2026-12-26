@@ -174,9 +174,10 @@ look for the port of SSH, it stores nothing, and the next start tries again.
 An upgrade switches nothing on or off. Restart the app and the tray after it:
 until then nobody is asked about incoming connections. A script that reads
 `/var/lib/colony-firewall/rules.db` with `sqlite3` gets `database is locked` from 0.12
-on, for as long as the daemon runs. Use `sudo cfc log --json` and
-`sudo cfc rules export` there, or stop the daemon first. If the filter was already
-on, what 0.11.1 let in still gets in, except above [the flood limits](#floods)
+on, for as long as the daemon runs. Use `sudo cfc rules export` and
+`sudo cfc log --json` there. The log gives the newest 50 records, up to 1000 with
+`--limit 1000`, and `--offset` skips the ones you have. For a full copy, stop the
+daemon first. If the filter was already on, what 0.11.1 let in still gets in, except above [the flood limits](#floods)
 on a port that no rule opens by protocol and number, and three things open that
 were closed before: DHCP answers, DNS and DHCP for virtual machines, and answers
 to questions this computer asks the network. They are listed
