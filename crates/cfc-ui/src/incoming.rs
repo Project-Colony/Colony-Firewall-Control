@@ -11,6 +11,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::app::PROMPT_ARM_MS;
 use crate::i18n::{t, t_fmt};
+pub use cfc_client::incoming::{in_order, is_open_in_part, is_temporary};
+use cfc_client::incoming::{let_in_again, proposed};
 
 /// Ports named for one program; the others are counted.
 const PORTS_NAMED: usize = 6;
@@ -161,24 +163,6 @@ pub fn ports_label(ports: &[proto::ListeningPort]) -> String {
     named.join(", ")
 }
 
-/// Whether all its ports may be gone soon: a client's, not a server's.
-pub fn is_temporary(listener: &InboundListener) -> bool {
-    !listener.ports.is_empty() && listener.ports.iter().all(|p| p.maybe_temporary)
-}
-
-/// The listeners in the order they are shown: what is proposed, then what
-/// somebody is connected to, then the others as the daemon sorted them. The
-/// temporary ones come last, under a title of their own.
-pub fn in_order(list: &proto::ListInboundResponse) -> Vec<&InboundListener> {
-    let mut listeners: Vec<_> = list.listeners.iter().collect();
-    listeners.sort_by_key(|l| {
-        let connected = list.sessions.iter().any(|s| s.listener_id == l.id);
-        let proposed = l.suggested() != InboundFrom::Unspecified;
-        (is_temporary(l), !proposed, !connected)
-    });
-    listeners
-}
-
 /// Whether the row of `old` is that of `new` after the list was read again: the
 /// same program of the same user, or the same port when the rule is about it.
 /// The id is not enough. It changes with the ports of a program, and with
@@ -196,56 +180,6 @@ fn same_row(old: &InboundListener, new: &InboundListener) -> bool {
         || owner(old) == owner(new)
             && old.by_port == new.by_port
             && (!new.by_port || ports(old) == ports(new))
-}
-
-/// The scope of `rule` when it lets somebody reach `listener` on one of its
-/// ports at least.
-fn opens<'a>(
-    rule: &'a proto::RuleInfo,
-    listener: &InboundListener,
-) -> Option<&'a proto::RuleScope> {
-    let scope = rule.scope.as_ref()?;
-    let process = listener.process.as_ref();
-    let on_port = |p: &proto::ListeningPort| {
-        (!scope.has_dst_port || scope.dst_port == p.port)
-            && (!scope.has_protocol || scope.protocol == p.protocol)
-    };
-    let opens = rule.enabled
-        && rule.action() == proto::Action::Allow
-        && scope.has_direction
-        && scope.direction() == proto::Direction::Inbound
-        && !scope.has_src_port
-        && (scope.exe_path.is_empty() || process.is_some_and(|p| p.exe == scope.exe_path))
-        && (!scope.has_uid || process.and_then(|p| p.uid) == Some(scope.uid))
-        && listener.ports.iter().any(on_port);
-    opens.then_some(scope)
-}
-
-/// Whether a rule lets some machines reach `listener`, or on some of its ports,
-/// which the daemon's list does not tell: it only knows of the local network
-/// and of everybody.
-pub fn is_open_in_part(listener: &InboundListener, rules: &[proto::RuleInfo]) -> bool {
-    listener.allowed_from() == InboundFrom::Unspecified
-        && rules.iter().any(|rule| opens(rule, listener).is_some())
-}
-
-/// Whether `rule` would let the other end of `session`, which is connected to
-/// `listener`, in again.
-fn lets_in(rule: &proto::RuleInfo, session: &InboundSession, listener: &InboundListener) -> bool {
-    let Some(scope) = opens(rule, listener) else {
-        return false;
-    };
-    let on_port = (!scope.has_dst_port || scope.dst_port == session.port)
-        && (!scope.has_protocol || scope.protocol() == proto::Protocol::Tcp);
-    on_port
-        && match scope.src_net.as_str() {
-            "local" => session.peer_is_local,
-            "" | "any" => true,
-            net => matches!(
-                (net.parse::<ipnet::IpNet>(), session.peer_ip.parse()),
-                (Ok(net), Ok(peer)) if net.contains::<&std::net::IpAddr>(&peer)
-            ),
-        }
 }
 
 /// The panel before switching on.
@@ -289,14 +223,8 @@ impl Setup {
         let keep = now
             .iter()
             .map(|new| {
-                let decided =
-                    new.allowed_from() != InboundFrom::Unspecified || is_open_in_part(new, rules);
-                let proposed = if decided {
-                    new.allowed_from()
-                } else {
-                    new.suggested()
-                };
-                (new.id.clone(), chosen(new).unwrap_or(proposed))
+                let from = chosen(new).unwrap_or_else(|| proposed(new, rules));
+                (new.id.clone(), from)
             })
             .collect();
         self.keep = keep;
@@ -385,12 +313,7 @@ impl Setup {
             // Nothing listens there any more.
             return false;
         };
-        let kept = match self.choice(listener) {
-            InboundFrom::Anywhere => true,
-            InboundFrom::LocalNetwork => session.peer_is_local,
-            InboundFrom::Unspecified => false,
-        };
-        kept || rules.iter().any(|rule| lets_in(rule, session, listener))
+        let_in_again(session, listener, self.choice(listener), rules)
     }
 }
 

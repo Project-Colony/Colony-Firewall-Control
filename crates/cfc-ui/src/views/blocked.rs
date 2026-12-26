@@ -6,13 +6,13 @@
 //! refused the way out: the user's own programs, then the services of the
 //! computer, which nobody is asked about.
 
+use cfc_client::incoming::temporary_ports;
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
 use iced::widget::{button, column, container, row, scrollable, stack, text::Wrapping, Space};
 use iced::{Color, Element, Length, Padding};
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
-use std::sync::LazyLock;
 
 use crate::app::Message;
 use crate::format;
@@ -153,22 +153,6 @@ pub fn receiver_label(p: &proto::BlockedProgram, action: proto::Action) -> Strin
             t_fmt("blocked_port", &[("port", &port)])
         },
     )
-}
-
-/// The UDP ports the kernel hands out by itself, which belong to programs that
-/// called out. Read here because the daemon does not say it of a refusal.
-fn temporary_ports() -> &'static RangeInclusive<u32> {
-    static PORTS: LazyLock<RangeInclusive<u32>> = LazyLock::new(|| {
-        let text = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range");
-        let text = text.unwrap_or_default();
-        let mut ports = text.split_whitespace().map(|port| port.parse().ok());
-        match (ports.next().flatten(), ports.next().flatten()) {
-            (Some(first), Some(last)) => first..=last,
-            // What the kernel starts with.
-            _ => 32_768..=60_999,
-        }
-    });
-    &PORTS
 }
 
 /// What the user should know before deciding, besides the lines every entry

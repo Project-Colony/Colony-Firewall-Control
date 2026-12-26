@@ -16,6 +16,7 @@ use tower::service_fn;
 pub mod app_icon;
 pub mod asking;
 pub mod convert;
+pub mod incoming;
 
 pub use cfc_proto::v1 as proto;
 pub use cfc_proto::{PROMPT_NOT_DELIVERED_DENIAL, READ_ONLY_DENIAL};
