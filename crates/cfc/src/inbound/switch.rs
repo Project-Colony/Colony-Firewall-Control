@@ -5,16 +5,19 @@
 
 use super::state::{other_firewalls, state_cell, state_json, warnings};
 use super::{
-    explain, is_refusal, losses_json, ports, print_losses, program, session_line, uid, whom,
-    TOO_OLD,
+    explain, is_refusal, losses_json, ports, print_losses, program, raw_program, session_line, uid,
+    whom, TOO_OLD,
 };
 use crate::error::{CliError, CliResult};
 use crate::output::{self, OutputFormat};
 use anyhow::Context;
-use cfc_client::incoming::{in_order, is_open_in_part, is_temporary, let_in_again, proposed};
+use cfc_client::incoming::{
+    in_order, is_open_in_part, is_temporary, let_in_again, proposed, refusal_that_wins, refused,
+    Refused,
+};
 use cfc_client::{convert, proto, Client, ClientError};
 use proto::{InboundFrom, InboundListener, InboundState, InboundStatus};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 
@@ -25,8 +28,9 @@ pub struct OnArgs {
     /// Can be given several times.
     ///
     /// `=local` lets the local network in (Wi-Fi or cable, without VPNs),
-    /// `=anywhere` any address, the internet included. With neither, it is
-    /// what the daemon proposes for it, or `local` where it proposes nothing.
+    /// `=anywhere` any address, the internet included. With neither, nobody is
+    /// added where a rule says already who may connect. Elsewhere it is what
+    /// the daemon proposes, or `local` where it proposes nothing.
     ///
     /// A program of a person gets one rule for all its ports. A service gets
     /// one for each port it listens on, whatever program listens there.
@@ -104,9 +108,16 @@ fn parse_keep(input: &str) -> Result<Keep, String> {
     Ok(Keep { what, from })
 }
 
-/// Who may reach each listener once it is on, by its id.
+/// Who may reach each listener once it is on.
 #[derive(Debug)]
-struct Plan(HashMap<String, InboundFrom>);
+struct Plan {
+    /// By the id of the listener.
+    from: HashMap<String, InboundFrom>,
+    /// The ids that --keep names. Their rule is stored although another one
+    /// lets the same machines in: that one can be about to end, or name the
+    /// program, which keeps nothing open while the daemon is down.
+    named: HashSet<String>,
+}
 
 impl Plan {
     fn new(
@@ -114,30 +125,48 @@ impl Plan {
         list: &proto::ListInboundResponse,
         rules: &[proto::RuleInfo],
     ) -> CliResult<Self> {
-        let mut plan = HashMap::new();
+        let mut plan = Self {
+            from: HashMap::new(),
+            named: HashSet::new(),
+        };
         for listener in &list.listeners {
             let from = if args.no_default_keep {
                 listener.allowed_from()
             } else {
                 proposed(listener, rules)
             };
-            plan.insert(listener.id.clone(), from);
+            plan.from.insert(listener.id.clone(), from);
         }
+        let mut said: HashMap<&str, Option<InboundFrom>> = HashMap::new();
         for keep in &args.keep {
             for listener in named(keep, list)? {
-                let from = keep.from.unwrap_or(match listener.suggested() {
-                    InboundFrom::Unspecified => InboundFrom::LocalNetwork,
-                    suggested => suggested,
-                });
-                plan.insert(listener.id.clone(), from);
+                let before = said.entry(&listener.id).or_default();
+                if before.is_some() && keep.from.is_some() && *before != keep.from {
+                    return Err(CliError::usage(format!(
+                        "nothing was changed: one --keep says =local and another =anywhere for {}",
+                        raw_program(listener)
+                    )));
+                }
+                *before = before.or(keep.from);
             }
         }
-        Ok(Self(plan))
+        for listener in &list.listeners {
+            let Some(said) = said.get(listener.id.as_str()) else {
+                continue;
+            };
+            let from = said.unwrap_or_else(|| unless_said(listener, rules));
+            if from != InboundFrom::Unspecified && refused(listener, rules) == Refused::Everywhere {
+                return Err(refused_all_the_same(listener, rules));
+            }
+            plan.named.insert(listener.id.clone());
+            plan.from.insert(listener.id.clone(), from);
+        }
+        Ok(plan)
     }
 
     /// Not less than the rules say already: this only adds rules.
     fn from(&self, listener: &InboundListener) -> InboundFrom {
-        let planned = self.0.get(&listener.id).copied();
+        let planned = self.from.get(&listener.id).copied();
         let planned = planned.unwrap_or(InboundFrom::Unspecified);
         if listener.allowed_from > planned as i32 {
             listener.allowed_from()
@@ -148,7 +177,11 @@ impl Plan {
 
     /// Whether a rule is stored for it.
     fn adds(&self, listener: &InboundListener) -> bool {
-        self.from(listener) as i32 > listener.allowed_from
+        let planned = self.from.get(&listener.id).copied().unwrap_or_default();
+        let as_wide = planned != InboundFrom::Unspecified
+            && planned as i32 == listener.allowed_from
+            && self.named.contains(&listener.id);
+        planned as i32 > listener.allowed_from || as_wide
     }
 
     fn request(
@@ -180,8 +213,12 @@ impl Plan {
             } else {
                 "new rule for all its ports"
             };
+            let except = match refused(listener, rules) {
+                Refused::SomePorts => ", except where your own rules refuse",
+                _ => "",
+            };
             println!(
-                "  {}, uid {}, {}: open to {} ({covers})",
+                "  {}, uid {}, {}: open to {}{except} ({covers})",
                 program(listener),
                 uid(listener),
                 ports(listener, listener.by_port),
@@ -214,8 +251,13 @@ impl Plan {
         if !closed.is_empty() {
             println!("what is blocked until you allow it:");
             for listener in closed {
+                let by_a_rule = match refused(listener, rules) {
+                    Refused::No => "",
+                    Refused::SomePorts => ": your own rules refuse some of its ports",
+                    Refused::Everywhere | Refused::UntilKept => ": your own rules refuse it",
+                };
                 println!(
-                    "  {}, uid {}, {}",
+                    "  {}, uid {}, {}{by_a_rule}",
                     program(listener),
                     uid(listener),
                     ports(listener, false)
@@ -249,6 +291,34 @@ impl Plan {
             );
         }
     }
+}
+
+/// Who a bare `--keep` lets in. It names no address, so it adds none to those
+/// that a rule names, and opens nothing to everybody that a rule refuses.
+fn unless_said(listener: &InboundListener, rules: &[proto::RuleInfo]) -> InboundFrom {
+    let allowed = listener.allowed_from();
+    if allowed != InboundFrom::Unspecified || is_open_in_part(listener, rules) {
+        return allowed;
+    }
+    match (listener.suggested(), refused(listener, rules)) {
+        (InboundFrom::Unspecified, _) | (_, Refused::Everywhere | Refused::UntilKept) => {
+            InboundFrom::LocalNetwork
+        }
+        (suggested, _) => suggested,
+    }
+}
+
+/// `--keep` would store a rule that opens nothing.
+fn refused_all_the_same(listener: &InboundListener, rules: &[proto::RuleInfo]) -> CliError {
+    let mut ports = listener.ports.iter();
+    let rule = ports.find_map(|port| refusal_that_wins(listener, port, rules));
+    let (name, id) = rule.map_or(("", ""), |rule| (&rule.name, &rule.id));
+    CliError::runtime(format!(
+        "nothing was changed: your rule {name:?} refuses connections to {}, and wins over what \
+         --keep would store. Disable it first (sudo cfc rules disable {id}), or leave this \
+         --keep out",
+        raw_program(listener)
+    ))
 }
 
 /// The listeners `keep` names. Keeping one open covers every port it listens
@@ -289,14 +359,15 @@ fn named<'a>(
                 (exe, process.uid, process.service)
             };
             if found.iter().any(|l| of(l) != of(found[0])) {
-                let names: String = found
+                // On one line, as every error is printed.
+                let names = found
                     .iter()
-                    .map(|l| format!("\n  {}, uid {}", program(l), uid(l)))
-                    .collect();
+                    .map(|l| format!("{}, uid {}", raw_program(l), uid(l)));
+                let names = names.collect::<Vec<_>>().join("; ");
                 return Err(CliError::runtime(format!(
-                    "nothing was changed: {name:?} is the name of several programs:{names}\nGive \
+                    "nothing was changed: {name:?} is the name of several programs: {names}. Give \
                      the whole path or the name of the service, or allow the one you mean first: \
-                     cfc rules add --direction in --exe PATH --uid UID --src-net local"
+                     sudo cfc rules add --direction in --exe PATH --uid UID --src-net local"
                 )));
             }
             // A rule about a port that the kernel handed out would soon be
@@ -330,8 +401,8 @@ fn more_than_asked(keep: &Keep, port: &proto::ListeningPort, l: &InboundListener
         Some(p) => format!(
             "{what} belongs to {}, which listens on {all}, and all of it would be kept open. \
              Write --keep {} if that is what you want, or open this port alone first",
-            program(l),
-            output::terminal_safe(&p.exe)
+            raw_program(l),
+            p.exe
         ),
         None => format!(
             "{what} is listed with others that have no program ({all}), and all of them would be \
@@ -343,8 +414,8 @@ fn more_than_asked(keep: &Keep, port: &proto::ListeningPort, l: &InboundListener
         _ => "local",
     };
     CliError::runtime(format!(
-        "nothing was changed: {why}: cfc rules add --direction in --protocol {} --dst-port {} \
-         --src-net {from}",
+        "nothing was changed: {why}: sudo cfc rules add --direction in --protocol {} --dst-port \
+         {} --src-net {from}",
         convert::protocol_label(port.protocol),
         port.port
     ))
@@ -419,8 +490,7 @@ pub(super) async fn on(client: &mut Client, args: OnArgs, format: OutputFormat) 
                 .map(|loss| format!(" --accept-loss {}", loss.id))
                 .collect();
             return Err(CliError::runtime(format!(
-                "nothing was changed. To switch on anyway, add{}",
-                output::terminal_safe(&ids)
+                "nothing was changed. To switch on anyway, add{ids}"
             )));
         }
         accepted.extend(answer.losses.into_iter().map(|loss| loss.id));

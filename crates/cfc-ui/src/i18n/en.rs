@@ -632,6 +632,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_partly", "A rule already lets in some addresses, or some of its ports"),
     ("in_refused", "One of your rules refuses connections to it, so nothing is proposed."),
     (
+        "in_refused_some",
+        "One of your rules refuses connections to some of its ports, whatever is chosen here.",
+    ),
+    (
         "in_refused_wins",
         "One of your rules refuses connections to it, whatever is chosen here.",
     ),

@@ -103,7 +103,10 @@ pub fn in_order(list: &proto::ListInboundResponse) -> Vec<&InboundListener> {
 pub fn proposed(listener: &InboundListener, rules: &[proto::RuleInfo]) -> InboundFrom {
     let decided = listener.allowed_from() != InboundFrom::Unspecified
         || is_open_in_part(listener, rules)
-        || is_refused(listener, rules);
+        || matches!(
+            refused(listener, rules),
+            Refused::Everywhere | Refused::UntilKept
+        );
     if decided {
         listener.allowed_from()
     } else {
@@ -182,11 +185,36 @@ fn refuses<'a>(
     about(rule, listener, port).filter(|scope| refusal && for_everybody(scope))
 }
 
-/// Whether a rule of the user refuses everybody on one of the ports of
-/// `listener` at least.
-pub fn is_refused(listener: &InboundListener, rules: &[proto::RuleInfo]) -> bool {
-    let mut ports = listener.ports.iter();
-    ports.any(|port| rules.iter().any(|r| refuses(r, listener, port).is_some()))
+/// What the user's own refusals of everybody leave of `listener` once a rule
+/// keeps it open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    No,
+    /// They close some of its ports, and the rest can be kept open.
+    SomePorts,
+    /// They close all of it, whatever is kept.
+    Everywhere,
+    /// They close it now, and would lose to the rule that keeps it open.
+    UntilKept,
+}
+
+pub fn refused(listener: &InboundListener, rules: &[proto::RuleInfo]) -> Refused {
+    let closed = |port: &&proto::ListeningPort| {
+        let mut rules = rules.iter();
+        rules.any(|rule| refuses(rule, listener, port).is_some())
+    };
+    let stays_closed =
+        |port: &proto::ListeningPort| refusal_that_wins(listener, port, rules).is_some();
+    let closed: Vec<_> = listener.ports.iter().filter(closed).collect();
+    if closed.is_empty() {
+        Refused::No
+    } else if !closed.iter().all(|port| stays_closed(port)) {
+        Refused::UntilKept
+    } else if closed.len() < listener.ports.len() {
+        Refused::SomePorts
+    } else {
+        Refused::Everywhere
+    }
 }
 
 /// The rule that refuses everybody on this port of `listener` even after the
@@ -309,16 +337,25 @@ mod tests {
     // to every address against the user's own rule.
     #[test]
     fn nothing_is_proposed_where_a_rule_refuses_everybody() {
-        let from = |rules: &[proto::RuleInfo]| proposed(&sshd(), rules);
-        assert_eq!(from(&[]), InboundFrom::Anywhere);
-        for refusal in [
+        let from = |rules: &[proto::RuleInfo]| (refused(&sshd(), rules), proposed(&sshd(), rules));
+        let nothing = InboundFrom::Unspecified;
+        assert_eq!(from(&[]), (Refused::No, InboundFrom::Anywhere));
+        let both_ports = [rule(Reject, |s| tcp(s, 22)), rule(Deny, |s| tcp(s, 2222))];
+        assert_eq!(from(&both_ports), (Refused::Everywhere, nothing));
+        assert_eq!(from(&[rule(Deny, of_sshd)]), (Refused::Everywhere, nothing));
+        for loses in [
             rule(Deny, |_| {}),
-            rule(Reject, |s| tcp(s, 22)),
-            rule(Deny, of_sshd),
             rule(Deny, |s| s.src_net = "any".into()),
+            // Without a protocol it says less than the rule to come.
+            rule(Deny, |s| (s.has_dst_port, s.dst_port) = (true, 2222)),
         ] {
-            assert_eq!(from(&[refusal]), InboundFrom::Unspecified);
+            assert_eq!(from(&[loses]), (Refused::UntilKept, nothing));
         }
+        // The other port is no less needed for it.
+        assert_eq!(
+            from(&both_ports[1..]),
+            (Refused::SomePorts, InboundFrom::Anywhere)
+        );
         for other in [
             rule(Deny, |s| tcp(s, 23)),
             rule(Deny, |s| s.exe_path = "/usr/bin/smbd".into()),
@@ -331,7 +368,7 @@ mod tests {
                 ..rule(Deny, |_| {})
             },
         ] {
-            assert_eq!(from(&[other]), InboundFrom::Anywhere);
+            assert_eq!(from(&[other]), (Refused::No, InboundFrom::Anywhere));
         }
     }
 

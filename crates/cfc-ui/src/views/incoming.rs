@@ -1,7 +1,7 @@
 //! The "Incoming connections" tab: what happens to them, the switch, what
 //! other machines can reach here, and the panel before switching on.
 
-use cfc_client::incoming::{is_refused, refusal_that_wins};
+use cfc_client::incoming::{refused, Refused};
 use cfc_client::{convert, proto};
 use colony_ui::{widgets, Palette, Typography};
 use iced::widget::{button, column, container, row, scrollable, text::Wrapping, Id};
@@ -474,11 +474,11 @@ fn notes(
     let allowed = listener.allowed_from() != InboundFrom::Unspecified;
     // The daemon proposes "anywhere" for SSH and for nothing else.
     let ssh = listener.suggested() == InboundFrom::Anywhere;
-    let mut ports = listener.ports.iter();
-    let refused = if ports.any(|port| refusal_that_wins(listener, port, rules).is_some()) {
-        Some("in_refused_wins")
-    } else {
-        is_refused(listener, rules).then_some("in_refused")
+    let refused = match refused(listener, rules) {
+        Refused::No => None,
+        Refused::SomePorts => Some("in_refused_some"),
+        Refused::Everywhere => Some("in_refused_wins"),
+        Refused::UntilKept => Some("in_refused"),
     };
     [
         allowed.then_some("in_already"),

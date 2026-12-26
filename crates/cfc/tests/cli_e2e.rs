@@ -2507,33 +2507,141 @@ async fn a_name_that_would_open_more_than_it_says_opens_nothing() {
         let (stdout, stderr) = texts(&out);
         assert_eq!(out.status.code(), Some(code), "{keep}: {stderr}");
         assert!(stderr.contains(says), "{keep}: {stderr}");
+        // Every error is made safe where it is printed, line breaks included.
+        assert!(!stderr.contains("\\n"), "{keep}: {stderr}");
         assert!(asked.is_empty(), "{keep}: {asked:?}");
         assert!(stdout.is_empty(), "{keep}: {stdout}");
     }
 }
 
-// "SSH from my office" must not become "SSH from anywhere".
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn what_a_rule_has_decided_is_not_proposed_again() {
-    let fake = with_inbound();
-    fake.existing.lock().unwrap().push(pb::RuleInfo {
-        name: "ssh from the office".into(),
+/// An inbound rule, for tcp/22 when `ssh`, else for every port and program.
+fn rule_in(name: &str, action: pb::Action, ssh: bool, src_net: &str) -> pb::RuleInfo {
+    pb::RuleInfo {
+        id: format!("id-of-{name}"),
+        name: name.into(),
         enabled: true,
-        action: pb::Action::Allow as i32,
+        action: action as i32,
         duration: pb::Duration::Always as i32,
         scope: Some(pb::RuleScope {
             direction: pb::Direction::Inbound as i32,
             has_direction: true,
             protocol: pb::Protocol::Tcp as i32,
-            has_protocol: true,
+            has_protocol: ssh,
             dst_port: 22,
-            has_dst_port: true,
-            src_net: "198.51.100.0/24".into(),
+            has_dst_port: ssh,
+            src_net: src_net.into(),
             ..Default::default()
         }),
         ..Default::default()
-    });
-    let (asked, out) = switch_on("in-office", fake, &["--yes"]).await;
+    }
+}
+
+fn with_rule(rule: pb::RuleInfo) -> FakeDaemon {
+    let fake = with_inbound();
+    fake.existing.lock().unwrap().push(rule);
+    fake
+}
+
+const FROM_THE_OFFICE: &str = "198.51.100.0/24";
+
+// `--keep 22` names no address, and it opened SSH to all of them where a rule
+// named one network, or the local one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_kept_by_its_number_alone_lets_nobody_in_whom_no_rule_lets_in() {
+    use pb::InboundFrom::{Anywhere, LocalNetwork};
+    type Case = (
+        &'static [&'static str],
+        &'static [(&'static str, pb::InboundFrom)],
+    );
+    let office = || with_rule(rule_in("office", pb::Action::Allow, true, FROM_THE_OFFICE));
+    let cases: [Case; 5] = [
+        (&["--keep", "22"], &[]),
+        (&["--keep", "22=local"], &[("ssh", LocalNetwork)]),
+        (&["--keep", "22=anywhere"], &[("ssh", Anywhere)]),
+        // In either order: a bare one takes nothing back.
+        (
+            &["--keep", "22=local", "--keep", "sshd"],
+            &[("ssh", LocalNetwork)],
+        ),
+        (
+            &["--keep", "sshd", "--keep", "22=local"],
+            &[("ssh", LocalNetwork)],
+        ),
+    ];
+    for (keep, expected) in cases {
+        let args = [&["--yes", "--no-default-keep"], keep].concat();
+        let (asked, out) = switch_on("in-bare", office(), &args).await;
+        assert!(out.status.success(), "{:?}", texts(&out));
+        assert_eq!(kept(&asked[0]), expected, "{keep:?}");
+    }
+    let args = &["--yes", "--keep", "22=local", "--keep", "sshd=anywhere"];
+    let (asked, out) = switch_on("in-both", with_inbound(), args).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(asked.is_empty());
+    assert!(texts(&out)
+        .1
+        .contains("another =anywhere for /usr/bin/sshd"));
+
+    // What another rule lets in already gets a rule of its own when it is
+    // named: that one can name the program, and SSH counts as lost then.
+    for (allowed, keep, expected) in [
+        (Anywhere, "22=anywhere", Anywhere),
+        (Anywhere, "22", Anywhere),
+        (LocalNetwork, "22", LocalNetwork),
+    ] {
+        let mut fake = with_inbound();
+        for listener in &mut fake.listening.as_mut().unwrap().listeners {
+            if listener.id == "ssh" {
+                listener.allowed_from = allowed as i32;
+            }
+        }
+        let args = &["--yes", "--no-default-keep", "--keep", keep];
+        let (asked, _) = switch_on("in-again-named", fake, args).await;
+        assert_eq!(kept(&asked[0]), [("ssh", expected)], "{keep}");
+    }
+}
+
+// A refusal of everything ranks below the rule that is proposed for SSH, which
+// opened it to every address. One of port 22 wins, and SSH was listed as open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_is_not_proposed_where_the_user_refuses_it() {
+    use pb::Action::Deny;
+    let mdns = [("mdns", pb::InboundFrom::LocalNetwork)];
+    for (tag, refusal, others) in [
+        ("in-deny-all", rule_in("shut", Deny, false, ""), &[][..]),
+        ("in-deny-ssh", rule_in("no-ssh", Deny, true, ""), &mdns[..]),
+    ] {
+        let (asked, out) = switch_on(tag, with_rule(refusal), &["--yes"]).await;
+        let (stdout, stderr) = texts(&out);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(kept(&asked[0]), others, "{tag}");
+        let closed = stdout.split("what is blocked").nth(1).unwrap();
+        assert!(
+            closed.contains("/usr/bin/sshd, uid 0, 22 tcp: your own rules refuse it"),
+            "{stdout}"
+        );
+    }
+    // The new rule would open nothing.
+    let refusal = rule_in("no-ssh", Deny, true, "");
+    let args = &["--yes", "--keep", "22=anywhere"];
+    let (asked, out) = switch_on("in-deny-keep", with_rule(refusal), args).await;
+    let (_, stderr) = texts(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(asked.is_empty());
+    assert!(stderr.contains("your rule \"no-ssh\" refuses"), "{stderr}");
+    assert!(stderr.contains("disable id-of-no-ssh"), "{stderr}");
+    // It wins over this one, for the local network until the user says more.
+    let refusal = rule_in("shut", Deny, false, "");
+    let args = &["--yes", "--keep", "22"];
+    let (asked, _) = switch_on("in-deny-all-keep", with_rule(refusal), args).await;
+    assert_eq!(kept(&asked[0]), [("ssh", pb::InboundFrom::LocalNetwork)]);
+}
+
+// "SSH from my office" must not become "SSH from anywhere".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_rule_has_decided_is_not_proposed_again() {
+    let office = rule_in("office", pb::Action::Allow, true, FROM_THE_OFFICE);
+    let (asked, out) = switch_on("in-office", with_rule(office), &["--yes"]).await;
     let (stdout, _) = texts(&out);
     assert_eq!(
         kept(&asked[0]),
@@ -2562,6 +2670,11 @@ async fn a_way_in_that_would_close_is_accepted_by_name_only() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(asked.len(), 1, "not asked again");
     assert!(stdout.contains("whoever no rule lets in"), "{stdout}");
+    // `--keep 22` is refused when sshd listens on another port as well.
+    assert!(
+        stdout.contains("sudo cfc rules add --name ssh-22 --direction in --protocol tcp"),
+        "{stdout}"
+    );
     assert!(!stdout.contains("now blocked"), "{stdout}");
     assert!(stderr.contains("--accept-loss ssh-22"), "{stderr}");
 

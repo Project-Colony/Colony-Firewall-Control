@@ -719,6 +719,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_partly", "Une règle laisse déjà entrer certaines adresses, ou certains de ses ports"),
     ("in_refused", "Une de vos règles refuse les connexions vers lui : rien n'est proposé."),
     (
+        "in_refused_some",
+        "Une de vos règles refuse les connexions vers certains de ses ports, quel que soit le \
+         choix fait ici.",
+    ),
+    (
         "in_refused_wins",
         "Une de vos règles refuse les connexions vers lui, quel que soit le choix fait ici.",
     ),

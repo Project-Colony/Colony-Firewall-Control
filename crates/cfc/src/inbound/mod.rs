@@ -217,20 +217,30 @@ pub fn whom(from: InboundFrom) -> &'static str {
 /// The program other machines reach or were refused, safe to print. The uid
 /// stands beside it.
 pub fn receiver(process: Option<&proto::ProcessInfo>, owner: proto::ListenerOwner) -> String {
+    output::terminal_safe(&raw_receiver(process, owner))
+}
+
+fn raw_receiver(process: Option<&proto::ProcessInfo>, owner: proto::ListenerOwner) -> String {
     let named = process.filter(|p| convert::exe_is_rule_scopable(&p.exe));
     let name = match (named, owner) {
-        (Some(process), _) => output::terminal_safe(&process.exe),
-        (None, proto::ListenerOwner::OtherUser) => "a program of another user".into(),
-        (None, _) => "no program found (WireGuard, for example, runs in the kernel)".into(),
+        (Some(process), _) => process.exe.as_str(),
+        (None, proto::ListenerOwner::OtherUser) => "a program of another user",
+        (None, _) => "no program found (WireGuard, for example, runs in the kernel)",
     };
     match process.and_then(|p| opt(&p.service)) {
-        Some(service) => format!("{name} ({})", output::terminal_safe(service)),
-        None => name,
+        Some(service) => format!("{name} ({service})"),
+        None => name.into(),
     }
 }
 
 fn program(listener: &InboundListener) -> String {
     receiver(listener.process.as_ref(), listener.owner())
+}
+
+/// [`program`] for an error, which is made safe as a whole where it is
+/// printed. Twice would show another name.
+fn raw_program(listener: &InboundListener) -> String {
+    raw_receiver(listener.process.as_ref(), listener.owner())
 }
 
 /// Temporary ports named for one listener; the others are counted.
@@ -261,16 +271,21 @@ fn ports(listener: &InboundListener, all: bool) -> String {
 fn loss_text(loss: &InboundLoss) -> String {
     if loss.kind() == proto::InboundLossKind::Tunnel {
         format!(
-            "SSH through {} may be lost: no rule opens the port of that VPN. An open session \
-             stays up. It is lost when the VPN is silent for two minutes, or when the other \
-             machine changes address or port. A rule for the UDP port of the VPN avoids it: \
-             cfc rules add --direction in --protocol udp --dst-port PORT --src-net any",
+            "SSH through {} may be lost: no rule is known to open the port of that VPN. An open \
+             session stays up. It is lost when the VPN is silent for two minutes, or when the \
+             other machine changes address or port. With WireGuard or IPsec, a rule for its UDP \
+             port avoids it: sudo cfc rules add --direction in --protocol udp --dst-port PORT \
+             --src-net any. With another VPN, such as Tailscale or OpenVPN, the loss has to be \
+             accepted",
             output::terminal_safe(&loss.interface)
         )
     } else {
+        // Not --keep: sshd can listen on several ports, and keeping one of
+        // them that way is refused.
         format!(
             "SSH on port {}: whoever no rule lets in cannot connect again. Connected now: {}. An \
-             open session stays up. --keep {0}=anywhere keeps it open",
+             open session stays up. This keeps it open to every address: sudo cfc rules add \
+             --name ssh-{0} --direction in --protocol tcp --dst-port {0} --src-net any",
             loss.port, loss.sessions
         )
     }
