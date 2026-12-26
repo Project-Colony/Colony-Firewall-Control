@@ -769,21 +769,29 @@ connections arrive than the daemon can judge. SSH therefore stays reachable
 when the daemon is dead. A refusal that could win over the Allow takes the port
 out again, or closes it to one network through `shut4` and `shut6`. A refusal
 for one user's program is ignored on the ports of root that no program of this
-user holds.
+user holds. A UDP rule with the source `local` stays out of the sets, so its
+port closes with the daemon: the sets do not know which card a packet came
+through, and one datagram with a forged source would be enough. For TCP, `local`
+stands for the private networks the computer is on.
 
 One task (`writer.rs`) runs every `nft` that writes the table, four times a
-second at most, always with a whole text. Every minute it compares the table
-with what it would write, and repairs it. It also keeps
-`/var/lib/colony-firewall/inbound-open.nft`, the short text for the first
-queue, meant for a boot in which the daemon does not start.
+second at most, always with a whole text. Every minute, and 5 and 15 seconds
+after a start, it compares the table with what it would write, and repairs it.
+It also keeps `/var/lib/colony-firewall/inbound-open.nft`, the short text for
+the first queue, meant for a boot in which the daemon does not start. The daemon
+starts before the network and stops after it and after sshd, so this file goes
+by what was there last (`remembered.rs`): a network stays in it until the
+computer is on another one, and a port stays root's until somebody else holds
+it.
 
 Rule changes go through `rule_change::apply`. A change that closes one of these
 ports is written to the file and to the kernel first, then to the database, then
 to the kernel again, because until the database has it the daemon still accepts
-with the old rules. When nft refuses, the rule stays and the client gets the
-error. Other changes are stored first. When the disk is too full for a new
-file, the old one is deleted, since it would open the port at the next boot,
-and the reply says so in `note`.
+with the old rules. When nft refuses, or does not answer within five seconds,
+the rule stays and the client gets the error. Other changes are stored first.
+When the disk is too full for a new file and the rules have closed something,
+the old file is deleted, since it would open the port at the next boot, and the
+reply says so in `note`.
 
 ## Event log
 

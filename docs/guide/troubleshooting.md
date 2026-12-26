@@ -93,14 +93,20 @@ down too. Two things can still cut you off:
 
 - **The inbound table** (`colony-firewall-nft-inbound`, opt-in). It queues
   every new inbound connection, SSH included, and only an inbound Allow rule
-  admits one. The shipped file queues without `bypass`, so while no daemon
-  listens it drops every new inbound connection whatever the rules say. The
-  session you enabled it from survives; the next one does not. Its lockout
-  guard (see above) refuses that start when no inbound Allow rule could admit
-  an established session, but the unit stays enabled and loads at the next
-  boot, the guard does not check the rule's source network, and no rule
-  admits anything while the daemon is down. A rule that names a program or a
-  user does not count for the guard, whatever its port.
+  admits one. The session you enabled it from survives; the next one does
+  not. Its lockout guard (see above) refuses that start when no inbound Allow
+  rule could admit an established session, but the unit stays enabled and loads
+  at the next boot, and the guard does not check the rule's source network. A
+  rule that names a program or a user does not count for the guard, whatever
+  its port.
+
+  While the daemon is down, new inbound connections drop, except on the ports
+  that a lasting rule opens by number. The daemon writes those into the loaded
+  table, and the kernel then accepts them by itself, without a record of who
+  connected. So `systemctl stop colony-firewalld` does not close a port that
+  `allow tcp/8080` opens: disable the rule first. The shipped file has no such
+  ports. Until a daemon has run over it, after a boot in which the daemon does
+  not start for example, every new inbound connection drops, SSH included.
 - **Outbound lookups your login makes.** `sshd` and its PAM and NSS stack
   can open new outbound flows while you log in: reverse DNS with
   `UseDNS yes`, an LDAP, Kerberos, SSSD or RADIUS server. They are root
@@ -476,7 +482,8 @@ tables: firewalld's `ftp`, `sip` and `tftp` services, an administrator's
 6.0. With a helper attached, FTP data and SIP media connections need a rule
 or a prompt answer: outbound, a prompt or a rule that covers the program and
 the data port; inbound, with the inbound table on, an inbound rule. While
-the daemon is down they drop, except outbound loopback ones.
+the daemon is down they drop, except outbound loopback ones and inbound ones
+to a port that a lasting rule opens by number.
 
 ## Changing the shipped ruleset
 

@@ -62,16 +62,17 @@ profile = "balanced"
 # timeout_action = "Deny"
 # # How long a prompt waits for an answer, in seconds.
 # prompt_timeout_secs = 30
-# # What an INBOUND flow gets when no rule matches. Only consulted when the
-# # inbound chain is loaded (`systemctl enable --now colony-firewall-nft-inbound`);
-# # without that unit nothing is queued from the input hook and this is inert.
+# # What an INBOUND flow gets when no rule matches and nobody is asked. Only
+# # consulted when the inbound chain is loaded
+# # (`systemctl enable --now colony-firewall-nft-inbound`); without that unit
+# # nothing is queued from the input hook and this is inert.
 # #
-# # This is deliberately NOT no_ui_action. That one means "nobody is there to
-# # ask"; this one means "we are not asking, by design". Inbound never
-# # prompts: an exposed machine is scanned continuously, the traffic is not
-# # caused by anything you did, and a bubble per inbound SYN would be a denial
-# # of service on your attention. Authorising inbound traffic is what rules
-# # are for:
+# # The daemon asks about a program of a person on this machine that another
+# # machine reaches, once for all its ports. This setting is for the rest: a
+# # closed port, a system service, a program that cannot be identified, a
+# # pause, a question nobody answers, and a time when nobody can be asked.
+# # no_ui_action and timeout_action are about outbound flows only.
+# # A rule lets a service in:
 # #
 # #     sudo cfc rules add --direction in --action allow --protocol tcp \
 # #         --dst-port 22 --src-net 192.168.1.0/24 --name ssh-from-lan

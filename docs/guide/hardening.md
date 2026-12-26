@@ -507,7 +507,8 @@ Each limit above in more detail, and the ones the table does not list:
   6.0). With one attached, those connections need a rule or a prompt answer:
   outbound, one that covers the program and the data port; inbound, with the
   inbound table on, an inbound rule. While the daemon is down they drop, except
-  outbound loopback ones.
+  outbound loopback ones and inbound ones to a port that a lasting rule opens by
+  number.
 - **Mount namespaces and same-user code**: a process reports its executable
   path as its own mount namespace sees it. When that path names a different
   file in the daemon's view (a container's or `unshare -rm` user's
@@ -1065,9 +1066,11 @@ daemon: whether the kernel drops or accepts new connections when nobody
 is answering the queue. The shipped snippet is fail-closed for everything
 except new loopback flows, which are allowed while no daemon listens. That
 is the safer default, and also the one that cuts a box off from everything
-it reaches out to, including any network lookup an SSH login needs (the
-opt-in inbound table drops new SSH sessions outright while the daemon is down).
-The full matrix - daemon up or down, table loaded or not, with and
+it reaches out to, including any network lookup an SSH login needs. The
+opt-in inbound table drops new connections as well while the daemon is down,
+except on the ports that a lasting rule opens by number. The daemon writes
+those into the loaded table, and without the daemon the kernel accepts them
+and nothing records who connected. The full matrix - daemon up or down, table loaded or not, with and
 without `bypass` - is in
 [troubleshooting](troubleshooting.md#fail-open-vs-fail-closed-matrix).
 Read it before enabling enforcement on a machine you only reach over SSH.

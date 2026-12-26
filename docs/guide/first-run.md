@@ -278,8 +278,9 @@ cfc status     # "enforcing yes", and it warns on stderr when it is not
 > while no daemon listens. If the daemon is down while the rule is loaded,
 > **all new non-loopback outbound connections drop**. Inbound SSH still
 > connects, but a login that needs the network (LDAP, Kerberos, reverse DNS)
-> can fail, and the opt-in inbound table drops new SSH sessions outright
-> while the daemon is down. Read
+> can fail. With the opt-in inbound table loaded, new SSH sessions drop while
+> the daemon is down, unless a lasting rule opens the port by its number and
+> the daemon has written it into the table. Read
 > [troubleshooting](troubleshooting.md#testing-over-ssh-without-locking-yourself-out) -
 > specifically the dead-man's switch - *before* enabling enforcement
 > remotely.
