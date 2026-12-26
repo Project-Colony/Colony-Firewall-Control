@@ -94,7 +94,9 @@ impl SshPorts {
 /// Looks at this machine. Runs systemctl and reads every process, so it is
 /// for the blocking pool. An error is not "SSH is not in use".
 pub fn find() -> anyhow::Result<SshPorts> {
-    let connections = sock_diag::connections().context("listing the open connections")?;
+    let mut connections = sock_diag::connections().context("listing the open connections")?;
+    // Those SSH can have. A busy server has 100,000 others.
+    connections.retain(|connection| connection.info.uid == 0);
     let scan = Scan::read_also(&[0], &connections);
     find_in(
         &scan.context("listing the sockets that listen")?,
@@ -767,8 +769,8 @@ broken
     }
 
     /// Real sockets and a real process named `sshd-session`, all of this user:
-    /// first this process listens in the place of xinetd, then nobody does,
-    /// then the one that serves the login.
+    /// first this process listens in the place of xinetd, then the one that
+    /// serves the login does, then nobody.
     #[test]
     fn a_login_is_told_by_the_process_that_serves_it() {
         let listener = TcpListener::bind("0.0.0.0:0").unwrap();
@@ -788,7 +790,6 @@ broken
             )
         };
         let nothing = || fs::File::open("/dev/null").unwrap().into();
-        let mut child = serve(nothing());
         let connection = |port| {
             let connections = match sock_diag::connections() {
                 Ok(connections) => connections,
@@ -802,6 +803,7 @@ broken
         let Some(connection) = connection(port) else {
             return;
         };
+        let mut child = serve(nothing());
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
         // Until the copy runs and may be looked at. Another test's fork can have
@@ -812,7 +814,7 @@ broken
             let mut found = None;
             while found != expected && Instant::now() < deadline {
                 let scan = Scan::read_also(&[uid], &[connection]).unwrap();
-                found = login(&scan, &connection, &(1..=0));
+                found = login(&scan, &connection, &(0..=0));
             }
             assert_eq!(found, expected);
         };
@@ -837,7 +839,7 @@ broken
             },
             ..connection
         };
-        assert_eq!(login(&scan, &stranger, &(1..=0)), None);
+        assert_eq!(login(&scan, &stranger, &(0..=0)), None);
         let _ = child.kill();
         let _ = child.wait();
     }
