@@ -60,6 +60,12 @@ pub struct ListArgs<'a> {
     pub new_while_paused: usize,
 }
 
+/// Whether another machine opened the connection. The destination is this
+/// computer then.
+fn is_inbound(c: &proto::ConnectionInfo) -> bool {
+    c.direction() == proto::Direction::Inbound
+}
+
 /// Free-text match over process name, executable path, hostname and
 /// address, plus the verdict filter. Case-insensitive.
 pub fn matches(ev: &proto::ConnectionEvent, needle: &str, verdict: VerdictFilter) -> bool {
@@ -86,6 +92,9 @@ pub fn matches(ev: &proto::ConnectionEvent, needle: &str, verdict: VerdictFilter
             return true;
         }
         if c.dst_ip.to_ascii_lowercase().contains(&needle) {
+            return true;
+        }
+        if is_inbound(c) && c.src_ip.to_ascii_lowercase().contains(&needle) {
             return true;
         }
         if c.dst_port.to_string().contains(&needle) {
@@ -295,10 +304,15 @@ fn live_row(ev: &proto::ConnectionEvent) -> Element<'_, Message> {
     }
 }
 
-/// The destination as the feed shows it. A name the daemon only saw in a DNS
+/// The other end as the feed shows it: who connected and to which port here,
+/// or the destination. A name the daemon only saw in a DNS
 /// answer, which any host replying from port 53 can plant, is marked, as the
 /// prompt marks it.
 fn dest_label(c: &proto::ConnectionInfo) -> String {
+    if is_inbound(c) {
+        let port = c.dst_port.to_string();
+        return t_fmt("live_from_peer", &[("peer", &c.src_ip), ("port", &port)]);
+    }
     let dest = format::dest_display(&c.dst_host, &c.dst_ip, c.dst_port);
     if c.dst_host.is_empty() || c.dst_host_verified {
         dest
@@ -366,6 +380,25 @@ mod tests {
             verdict: verdict as i32,
             rule_id: String::new(),
         }
+    }
+
+    #[test]
+    fn an_incoming_row_names_the_caller_and_can_be_found_by_it() {
+        let mut e = ev("/usr/bin/sshd", "", "10.0.0.2", 22, proto::Action::Deny);
+        let c = e.connection.as_mut().unwrap();
+        c.src_ip = "192.168.1.20".into();
+        let outgoing = e.clone();
+        e.connection
+            .as_mut()
+            .unwrap()
+            .set_direction(proto::Direction::Inbound);
+        let label = dest_label(e.connection.as_ref().unwrap());
+        assert_eq!(label, "from 192.168.1.20 to port 22");
+        assert!(matches(&e, "192.168.1", VerdictFilter::All));
+        assert!(
+            !matches(&outgoing, "192.168.1", VerdictFilter::All),
+            "every outgoing row starts at this computer"
+        );
     }
 
     #[test]

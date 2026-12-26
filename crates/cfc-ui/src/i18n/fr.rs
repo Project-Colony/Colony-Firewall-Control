@@ -662,7 +662,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("live_col_time", "heure"),
     ("live_col_proto", "proto"),
     ("live_col_process", "processus"),
-    ("live_col_dest", "dest."),
+    ("live_col_dest", "vers / depuis"),
+    ("live_from_peer", "depuis {peer} vers le port {port}"),
     ("live_col_verdict", "verdict"),
     ("live_no_traffic", "(aucun trafic observé pour l'instant)"),
     ("live_no_match", "(aucune ligne ne correspond au filtre)"),
@@ -682,7 +683,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "stats_paused_body",
-        "Tout est accepté sans consulter les règles : {resume}.",
+        "Les connexions sortantes qu'aucune règle ne tranche passent sans question : {resume}. \
+         Les règles s'appliquent toujours, et la pause n'ouvre rien aux autres machines.",
     ),
     ("stats_daemon_version", "version du démon"),
     ("stats_uptime", "en service depuis"),
@@ -692,8 +694,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("stats_allowed", "autorisées"),
     ("stats_denied", "refusées"),
     ("stats_prompt_timeout", "délai des demandes"),
-    ("stats_on_timeout", "à l'expiration"),
-    ("stats_no_ui", "sans interface"),
+    ("stats_on_timeout", "sortant, à l'expiration"),
+    ("stats_no_ui", "sortant, sans interface"),
     (
         "stats_session_note",
         "Les répartitions ci-dessous couvrent uniquement cette session ({count} événements \
@@ -724,10 +726,18 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_section_timeout", "Demandes sans réponse"),
     ("preferences_timeout_desc", "Réglé dans la configuration du démon, /etc/colony-firewall/daemon.toml, et affiché ici pour information."),
     ("preferences_timeout", "Sans réponse"),
-    ("preferences_timeout_row_desc", "Une demande affichée dans cette application ou par l'icône."),
+    (
+        "preferences_timeout_row_desc",
+        "Une demande affichée dans cette application ou par l'icône. Une question sans réponse \
+         sur une connexion entrante finit toujours par un refus.",
+    ),
     ("preferences_timeout_value", "{verdict} après {secs} s"),
     ("preferences_no_ui", "Sans application ni icône lancée"),
-    ("preferences_no_ui_row_desc", "Rien ne peut afficher la demande : le démon répond aussitôt."),
+    (
+        "preferences_no_ui_row_desc",
+        "Rien ne peut afficher la demande : le démon répond aussitôt. Une connexion entrante \
+         qui demanderait une question est refusée.",
+    ),
     ("preferences_not_connected", "démon non connecté"),
     ("preferences_section_tray", "Façon de demander"),
     ("preferences_tray_desc", "C'est l'icône de notification qui pose les demandes : elle doit être lancée. Elle lit ce réglage à son démarrage : quittez-la depuis son menu et relancez-la pour appliquer un changement."),

@@ -593,7 +593,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("live_col_time", "time"),
     ("live_col_proto", "proto"),
     ("live_col_process", "process"),
-    ("live_col_dest", "dest"),
+    ("live_col_dest", "to / from"),
+    ("live_from_peer", "from {peer} to port {port}"),
     ("live_col_verdict", "verdict"),
     ("live_no_traffic", "(no traffic observed yet)"),
     ("live_no_match", "(no rows match the current filter)"),
@@ -612,7 +613,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "stats_paused_body",
-        "Everything is being accepted without consulting rules - {resume}.",
+        "Outgoing connections that no rule decides go through without a question - {resume}. \
+         Rules still apply, and a pause opens nothing to other machines.",
     ),
     ("stats_daemon_version", "daemon version"),
     ("stats_uptime", "uptime"),
@@ -622,8 +624,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("stats_allowed", "allowed"),
     ("stats_denied", "denied"),
     ("stats_prompt_timeout", "prompt timeout"),
-    ("stats_on_timeout", "on timeout"),
-    ("stats_no_ui", "with no UI"),
+    ("stats_on_timeout", "outgoing, on timeout"),
+    ("stats_no_ui", "outgoing, with no UI"),
     (
         "stats_session_note",
         "Breakdowns below cover this UI session only ({count} events observed since the \
@@ -654,10 +656,18 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_section_timeout", "Unanswered prompts"),
     ("preferences_timeout_desc", "Set in the daemon's configuration, /etc/colony-firewall/daemon.toml, and shown here for reference."),
     ("preferences_timeout", "When nobody answers"),
-    ("preferences_timeout_row_desc", "A prompt shown in this app or by the tray."),
+    (
+        "preferences_timeout_row_desc",
+        "A prompt shown in this app or by the tray. An unanswered question about an incoming \
+         connection always ends in a refusal.",
+    ),
     ("preferences_timeout_value", "{verdict} after {secs} s"),
     ("preferences_no_ui", "When no app or tray is running"),
-    ("preferences_no_ui_row_desc", "Nothing can show the prompt, so the daemon answers at once."),
+    (
+        "preferences_no_ui_row_desc",
+        "Nothing can show the prompt, so the daemon answers at once. An incoming connection \
+         that would need a question is refused.",
+    ),
     ("preferences_not_connected", "daemon not connected"),
     ("preferences_section_tray", "How to ask"),
     ("preferences_tray_desc", "The tray does the asking, so it has to be running. It reads this when it starts: quit it from its menu and start it again to apply a change."),

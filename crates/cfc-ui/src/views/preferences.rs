@@ -281,3 +281,38 @@ fn value<'a>(typo: &Typography, text: String) -> Element<'a, Message> {
         .color(Palette::TEXT_SECONDARY())
         .into()
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Every text about unanswered prompts is whole. Called for every
+    /// language, font and text size. In larger letters than these the value
+    /// beside a description leaves no room for a long word, on any page.
+    pub(crate) fn check_unanswered(case: &str) {
+        if colony_ui::font_scale() > 1.2 {
+            return;
+        }
+        let (config, socket) = (Config::default(), Path::new("/x"));
+        let expanded = HashSet::from(["timeout".to_string()]);
+        let status = proto::StatusResponse {
+            prompt_timeout_secs: 60,
+            timeout_action: proto::Action::Deny as i32,
+            no_ui_action: proto::Action::Deny as i32,
+            ..Default::default()
+        };
+        let args = Args {
+            config: &config,
+            category: 3,
+            expanded: &expanded,
+            status: Some(&status),
+            official: true,
+            socket,
+        };
+        let typo = Typography::current();
+        // The page has the list of categories where the others have padding.
+        let list = 180.0 * colony_ui::font_scale() + 24.0;
+        let width = crate::views::rooms()[0] - list;
+        crate::views::check_texts(prompts(&typo, &args), width, case);
+    }
+}
