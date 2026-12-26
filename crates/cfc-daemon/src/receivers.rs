@@ -147,6 +147,10 @@ pub struct Receiver {
     /// The unit the socket was created in, for display.
     pub unit: Option<Unit>,
     pub who: Who,
+    /// Only the processes of the socket's own user have been read. A program
+    /// of somebody else may hold it too, a service that has given up root for
+    /// example, so this may refuse a connection and never let one in.
+    pub partial: bool,
     /// The sockets the kernel may choose among for this one.
     cookies: Vec<u64>,
     holders: Vec<Holder>,
@@ -170,6 +174,7 @@ impl Receiver {
             uid,
             unit,
             who,
+            partial: false,
             cookies: Vec::new(),
             holders: Vec::new(),
             made,
@@ -273,8 +278,9 @@ impl State {
         let now = Instant::now();
         let known = self.known.get(&cookie).filter(|old| now < old.until);
         // A pass that somebody else's processes used up says nothing against
-        // what an earlier one found.
-        if receiver.is_incomplete() && known.is_some_and(|old| !old.is_incomplete()) {
+        // what an earlier one found to its end.
+        if receiver.is_incomplete() && known.is_some_and(|old| !old.partial && !old.is_incomplete())
+        {
             return;
         }
         if let Some(old) = known {
@@ -315,7 +321,8 @@ impl Receivers {
     }
 
     /// What is known about the socket the kernel named for a packet. `None`
-    /// while it is searched for: hold the packet and ask again.
+    /// while it is searched for: hold the packet and ask again. The same goes
+    /// for a [`Receiver::partial`] answer that does not refuse the packet.
     ///
     /// Reads nothing but the answer. The helper checks the holders of the
     /// known sockets every [`PASS_GAP`], and later during a long pass, so an
@@ -443,11 +450,13 @@ fn run(shared: &Shared, mut scan: impl FnMut(&[u32], &mut AfterUser) -> io::Resu
             }
         }
         let scan = scan(&first, &mut |scan, uid, deadline| {
-            // A program that holds a socket of its own user is an answer
-            // already, completed at the end with other users' programs. That
-            // nobody holds it is one only then.
+            // A program that holds a socket of its own user is enough for a
+            // refusal already. Programs of other users are added at the end,
+            // and that nobody holds it is known only then. Files are hashed
+            // here, on their own user's time.
             for (cookie, _) in batch.iter().filter(|(_, u)| *u == uid) {
-                let (receiver, unsettled) = scan.describe(*cookie, uid, deadline);
+                let (mut receiver, unsettled) = scan.describe(*cookie, uid, deadline);
+                receiver.partial = true;
                 if matches!(receiver.who, Who::Programs(_)) && unsettled.is_none() {
                     shared.state.lock().publish(*cookie, receiver);
                 }
@@ -1870,6 +1879,65 @@ mod tests {
         assert_eq!(lasts(Who::Kernel), ENTRY_TTL);
     }
 
+    /// A master of one user listens, and a worker that runs as another one
+    /// has inherited the socket, like those of a mail server.
+    #[test]
+    fn an_answer_without_the_other_users_programs_says_so() {
+        const MASTER: u32 = 0;
+        const WORKER: u32 = 125;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sh = fs::canonicalize("/bin/sh").unwrap();
+        let worker = hold(&sh, &listener);
+        // The real processes, with made-up owners.
+        let proc = tempfile::tempdir().unwrap();
+        for (pid, uid) in [(std::process::id(), MASTER), (worker.0.id(), WORKER)] {
+            let dir = proc.path().join(pid.to_string());
+            fs::create_dir(&dir).unwrap();
+            for name in ["fd", "stat", "exe", "mountinfo"] {
+                symlink(format!("/proc/{pid}/{name}"), dir.join(name)).unwrap();
+            }
+            let status = format!("PPid:\t1\nUid:\t{uid}\t0\t0\t0\nGid:\t0\t0\t0\t0\n");
+            fs::write(dir.join("status"), status).unwrap();
+        }
+        let socket = listener_of(MASTER, inode(&listener));
+        let (go, wait) = mpsc::channel::<()>();
+        let receivers = Receivers::spawn_with(move |first, after| {
+            let mut scan = Scan::new(Instant::now(), vec![socket]);
+            let mut held_up = |scan: &Scan, uid, deadline| {
+                after(scan, uid, deadline);
+                wait.recv().unwrap();
+            };
+            scan.walk(proc.path(), first, &Instant::now, &mut held_up)?;
+            Ok(scan)
+        })
+        .unwrap();
+        let me = fs::read_link("/proc/self/exe").unwrap();
+        let early = wait_for(&receivers, &socket.info);
+        assert_eq!((names(&early), early.partial), (vec![me.clone()], true));
+        go.send(()).unwrap();
+        let mut whole = early;
+        until("the end of the pass", || {
+            whole = wait_for(&receivers, &socket.info);
+            !whole.partial
+        });
+        let mut both = [me, sh];
+        both.sort();
+        assert_eq!(names(&whole), both);
+    }
+
+    /// What was found before the end does not stand when the end says that it
+    /// is not known.
+    #[test]
+    fn a_partial_answer_gives_way_to_any_later_one() {
+        let start = Instant::now();
+        let mut state = State::default();
+        let mut early = Receiver::new(start, 5, None, Who::Programs(vec![Process::unknown(7)]));
+        early.partial = true;
+        state.publish(1, early);
+        state.publish(1, Receiver::unidentified(start, 5, Why::Incomplete));
+        assert_eq!(state.known[&1].who, Who::Unidentified(Why::Incomplete));
+    }
+
     #[test]
     fn a_users_answer_does_not_wait_for_the_end_of_the_pass() {
         let sockets = [mine(1001), mine(1002)];
@@ -1892,7 +1960,8 @@ mod tests {
             .extend([first, second].map(|s| (s.cookie.unwrap(), s.uid)));
         drop(state);
         receivers.shared.wake.notify_one();
-        assert_eq!(names(&wait_for(&receivers, &first)).len(), 1);
+        let early = wait_for(&receivers, &first);
+        assert_eq!((names(&early).len(), early.partial), (1, true));
         assert!(receivers.shared.state.lock().at_work.is_some());
         assert!(receivers.look(&second).is_none(), "he is not read yet");
         go.send(()).unwrap();
@@ -2063,7 +2132,7 @@ mod tests {
                     receivers.look(socket);
                 }
                 looks = looks.max(look.elapsed());
-                answer = receivers.look(&alone);
+                answer = receivers.look(&alone).filter(|r| !r.partial);
                 answer.is_some()
             });
             let took = start.elapsed();
@@ -2130,12 +2199,14 @@ mod tests {
         let mut answer = None;
         until("an answer", || {
             receivers.look(&theirs);
-            answer = receivers.look(&mine);
+            answer = receivers.look(&mine).filter(|r| !r.partial);
             answer.is_some()
         });
         println!("answered in {:?}", start.elapsed());
         assert_eq!(names(&answer.unwrap()).len(), 1);
-        assert!(start.elapsed() < Duration::from_secs(3));
+        // The end of the pass that was running, and one more. The packet that
+        // asked is refused by then, and the caller's next one finds the answer.
+        assert!(start.elapsed() < 2 * (PASS_BUDGET + DESCRIBE_BUDGET));
     }
 
     /// Loads the WireGuard module, so in a VM, as root:

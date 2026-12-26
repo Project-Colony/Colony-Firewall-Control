@@ -591,21 +591,23 @@ impl<Q: PacketQueue> Worker<Q> {
             (Some(inbound), Some(socket)) => inbound.holders.look(socket),
             _ => None,
         };
-        let uid = search.uid();
-        let Searching {
-            message,
-            connection,
-            ..
-        } = match found {
-            None if waits => return Ok(Some(search)),
-            _ => search,
-        };
-        let Some(receiver) = found else {
-            self.refuse_unidentified(message, connection, owned_by(uid), None)?;
+        let judged = found.map(|receiver| {
+            let (process, decision) = self.judge_holders(&search.connection, &receiver);
+            (receiver, process, decision)
+        });
+        // One more program can only make the answer stricter, so a refusal
+        // stands before all of them are found, and nothing else does.
+        let judged =
+            judged.filter(|(receiver, _, decision)| !receiver.partial || weight(decision) > 1);
+        let Some((receiver, process, decision)) = judged else {
+            if waits {
+                return Ok(Some(search));
+            }
+            let owner = owned_by(search.uid());
+            self.refuse_unidentified(search.message, search.connection, owner, None)?;
             return Ok(None);
         };
-        let (process, decision) = self.judge_holders(&connection, &receiver);
-        let packet = ParkedPacket::incoming(message, connection, process, receiver);
+        let packet = ParkedPacket::incoming(search.message, search.connection, process, receiver);
         match decision {
             Decision::Resolved(verdict) if held => self.release(packet, verdict, None)?,
             Decision::Resolved(verdict) => self.deliver_incoming(
@@ -640,7 +642,7 @@ impl<Q: PacketQueue> Worker<Q> {
         let mut some_unknown = false;
         for socket in &search.sockets {
             let found = self.inbound.as_ref().and_then(|i| i.holders.look(socket));
-            let Some(receiver) = found else {
+            let Some(receiver) = found.filter(|receiver| !receiver.partial) else {
                 some_unknown = true;
                 continue;
             };

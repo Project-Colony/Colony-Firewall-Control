@@ -61,6 +61,15 @@ impl World {
         self.state().found.insert(cookie, Arc::new(receiver));
     }
 
+    /// The same, before the processes of other users have been read.
+    fn listen_so_far(&self, port: u16, uid: u32, who: Who) {
+        self.open(port, uid);
+        let cookie = u64::from(port);
+        let mut receiver = SocketReceiver::for_test(uid, &[cookie], who, Vec::new());
+        receiver.partial = true;
+        self.state().found.insert(cookie, Arc::new(receiver));
+    }
+
     /// A socket nobody has searched for yet.
     fn open(&self, port: u16, uid: u32) {
         let socket = socket(uid, u64::from(port));
@@ -740,6 +749,59 @@ fn every_program_that_holds_the_socket_must_be_allowed() {
     assert_eq!(judged(vec![allow(SERVER)], with_unknown), (0, unasked));
 }
 
+/// A root master listens, and a worker that runs as another user has
+/// inherited the socket. The processes of root are read first, and what is
+/// known then lets nobody in.
+#[test]
+fn a_program_of_another_user_is_waited_for_before_anybody_gets_in() {
+    const MASTER: &str = "/usr/bin/master";
+    const WORKER: &str = "/usr/bin/smtpd";
+    let both = || Who::Programs(vec![test_process(77, MASTER), test_process(78, WORKER)]);
+    let open_port = || port_rule(Action::Allow, 25);
+    let allow = |exe| program_rule(Action::Allow, exe, 0, Some("any"));
+    let block = |exe| program_rule(Action::Deny, exe, 0, None);
+    for (rules, gets_in) in [
+        (vec![open_port(), block(WORKER)], false),
+        (vec![allow(MASTER)], false),
+        (vec![allow(MASTER), allow(WORKER)], true),
+    ] {
+        let mut gate = Gate::new(rules, everything_open());
+        gate.world.listen_so_far(25, 0, one(MASTER));
+        gate.receive(1, call(STRANGER, 1, 25));
+        gate.beat();
+        assert!(gate.verdicts().is_empty(), "not known yet");
+        gate.found(25, 0, both());
+        assert_eq!((gate.accepted().len(), gate.dropped().len()), {
+            let let_in = usize::from(gets_in);
+            (let_in, 1 - let_in)
+        });
+    }
+
+    // The search ends without the rest: refused.
+    let mut gate = Gate::new(vec![open_port(), block(WORKER)], everything_open());
+    gate.world.listen_so_far(25, 0, one(MASTER));
+    gate.receive(1, call(STRANGER, 1, 25));
+    gate.worker().inbound.as_mut().unwrap().searching[0].due -= SEARCH_TIME;
+    gate.beat();
+    assert_eq!(gate.dropped(), [1]);
+
+    // A refusal does not have to wait: no other program can turn it.
+    let mut gate = Gate::new(vec![open_port(), block(MASTER)], everything_open());
+    gate.world.listen_so_far(25, 0, one(MASTER));
+    gate.receive(1, call(STRANGER, 1, 25));
+    assert_eq!(gate.dropped(), [1]);
+
+    // Nor is a person asked about one program of two.
+    let mut gate = Gate::new(vec![], dp_deny());
+    gate.world.listen_so_far(PORT, 1000, one(SERVER));
+    gate.receive(1, call(LAN, 1, PORT));
+    assert!(gate.prompt_rx.try_recv().is_err());
+    let two = Who::Programs(vec![test_process(77, SERVER), test_process(78, WORKER)]);
+    gate.found(PORT, 1000, two);
+    assert_eq!(gate.dropped(), [1]);
+    gate.assert_not_asked();
+}
+
 /// Nobody is asked about these, and only a rule about the port could let
 /// them in, so that is what they are listed under.
 #[test]
@@ -1005,27 +1067,30 @@ fn an_announcement_waits_only_while_a_listener_that_may_have_it_is_unknown() {
 
     let mut waits = gate(false);
     assert_eq!(waits.searching(), 1);
-    let found = |gate: &mut Gate, cookie, exe| {
-        let receiver = SocketReceiver::for_test(1000, &[cookie], one(exe), vec![]);
+    let found = |gate: &mut Gate, cookie, exe, partial| {
+        let mut receiver = SocketReceiver::for_test(1000, &[cookie], one(exe), vec![]);
+        receiver.partial = partial;
         let mut state = gate.world.state();
         state.found.insert(cookie, Arc::new(receiver));
         drop(state);
         gate.beat();
     };
-    found(&mut waits, 1, "/usr/bin/other");
+    found(&mut waits, 1, "/usr/bin/other", false);
     assert_eq!(waits.searching(), 1, "one is not known yet");
-    found(&mut waits, 2, SERVER);
+    found(&mut waits, 2, SERVER, true);
+    assert_eq!(waits.searching(), 1, "another user may hold it as well");
+    found(&mut waits, 2, SERVER, false);
     assert_eq!(waits.accepted(), [1]);
 
     let mut nobody = gate(false);
-    found(&mut nobody, 1, "/usr/bin/other");
-    found(&mut nobody, 2, "/usr/bin/other");
+    found(&mut nobody, 1, "/usr/bin/other", false);
+    found(&mut nobody, 2, "/usr/bin/other", false);
     assert_eq!(nobody.dropped(), [1]);
     assert!(nobody.reported().is_empty());
 
     let mut changed = gate(false);
     changed.world.state().holders_changed = true;
-    found(&mut changed, 2, SERVER);
+    found(&mut changed, 2, SERVER, false);
     assert_eq!(changed.dropped(), [1]);
     changed.assert_nothing_recorded();
 }
