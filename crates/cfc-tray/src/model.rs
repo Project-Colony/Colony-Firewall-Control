@@ -2,7 +2,7 @@
 //! the menu. Everything in this module is I/O-free so it can be unit
 //! tested without a daemon, a D-Bus session, or a clock.
 
-use cfc_client::incoming::{is_by_port, is_inbound};
+use cfc_client::incoming::{blocked_programs, filters, is_by_port, is_inbound};
 use cfc_client::{convert, proto, ClientError};
 use proto::InboundState;
 use std::collections::HashMap;
@@ -85,13 +85,13 @@ pub enum DaemonView {
 
 impl From<proto::StatusResponse> for DaemonView {
     fn from(s: proto::StatusResponse) -> Self {
-        let incoming = s.inbound.as_ref().map_or(0, |i| i.blocked);
+        let blocked_programs = blocked_programs(&s);
         DaemonView::Reachable {
             enforcing: s.enforcing,
             paused: s.paused,
             resume_at_unix_ms: s.resume_at_unix_ms,
             prompts_pending: s.prompts_pending,
-            blocked_programs: s.blocked_programs + incoming,
+            blocked_programs,
             quiet_seconds: s.quiet_seconds,
             inbound: s.inbound,
         }
@@ -282,7 +282,7 @@ pub fn incoming_lines(view: &DaemonView) -> Vec<String> {
         InboundState::DropsAll => Some("status_in_drops_all"),
         _ => None,
     };
-    let filters = matches!(inbound.state(), InboundState::On | InboundState::DropsAll);
+    let filters = filters(inbound);
     let closed = inbound.ssh_ports_without_rule.iter().filter(|_| filters);
     let closed = closed.map(|port| t_fmt("status_in_sshd_no_rule", &[("port", &port.to_string())]));
     state
@@ -2139,9 +2139,15 @@ mod tests {
                 ..Default::default()
             };
             let menu = menu_model(&status.into(), 0);
-            // Both lists.
+            // Both lists, while the second is about something: everybody
+            // reaches those programs once the filtering is off.
             let blocked = menu.blocked_line.unwrap();
-            assert!(blocked.starts_with("3 programs blocked"), "{blocked}");
+            let count = if matches!(state, On | DropsAll) {
+                "3 programs"
+            } else {
+                "1 program"
+            };
+            assert!(blocked.starts_with(count), "{state:?}: {blocked}");
             menu.incoming_lines
         };
         assert_eq!(lines(On, true, NoReason, vec![]), [""; 0]);

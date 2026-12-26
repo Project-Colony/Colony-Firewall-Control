@@ -5,7 +5,7 @@ use crate::humantime;
 use crate::inbound;
 use crate::output::{self, opt, OutputFormat};
 use crate::rules::DurationArg;
-use cfc_client::incoming::temporary_ports;
+use cfc_client::incoming::{block_may_be_by_port, is_stored_by_port, temporary_ports};
 use cfc_client::{convert, proto, Client, ClientError};
 use std::time::Duration;
 
@@ -192,7 +192,8 @@ fn is_inbound(b: &proto::BlockedProgram) -> bool {
 
 /// Whether the rule for this incoming entry is about its port, whatever
 /// program listens there. A refusal can name a program that an Allow cannot,
-/// but not one that was not found, and a service gets rules by port only.
+/// but not one that was not found, and a service gets rules by port only. Of a
+/// refusal it is not always known: see [`block_may_be_by_port`].
 fn is_by_port(b: &proto::BlockedProgram, action: proto::Action) -> bool {
     let named = b
         .process
@@ -219,6 +220,8 @@ fn subject(b: &proto::BlockedProgram) -> String {
     }
     let by_port = if is_by_port(b, proto::Action::Deny) {
         " (by port)"
+    } else if block_may_be_by_port(b) {
+        " (allow by port, and block may be by port too: no allow can name it)"
     } else if is_by_port(b, proto::Action::Allow) {
         " (allow by port: its file could not be identified)"
     } else {
@@ -284,6 +287,13 @@ pub async fn list(client: &mut Client, format: OutputFormat) -> CliResult {
     if programs.is_empty() {
         println!("(no blocked programs)");
         return Ok(());
+    }
+    // The daemon keeps these entries when the filtering ends.
+    if programs.iter().any(is_inbound) {
+        let status = client.status().await?;
+        if let Some(why) = inbound::not_refused(status.inbound.as_ref()) {
+            println!("the entries marked \"in\" were refused before: {why}\n");
+        }
     }
     println!(
         "{:<8}  {:<3}  {:<5}  {:>7}  {:<19}  {:<16}  {:<11}  {:<28}  program",
@@ -379,16 +389,27 @@ pub async fn decide(client: &mut Client, cmd: BlockedCmd, format: OutputFormat) 
         .map_err(explain)?;
 
     let allowed = action == proto::Action::Allow;
+    // The rule is stored whether or not the daemon answers these.
+    let unsure = !allowed && block_may_be_by_port(program);
+    let by_port =
+        is_by_port(program, action) || unsure && is_stored_by_port(client, &decided.rule_id).await;
+    let status = match is_inbound(program) {
+        true => client.status().await.ok(),
+        false => None,
+    };
+    let state = status.as_ref().and_then(|s| s.inbound.as_ref());
     if format.is_json() {
         return output::print_json(&serde_json::json!({
             "rule_id": decided.rule_id,
             "action": convert::action_label(action as i32),
             "exe": program.process.as_ref().and_then(|p| opt(&p.exe)),
             "from": if allowed { inbound::from_word(from) } else { None },
+            "by_port": by_port,
+            "inbound_state": inbound::state_word(state),
             "note": opt(&decided.note),
         }));
     }
-    let what = if is_by_port(program, action) {
+    let what = if by_port {
         let port = program.targets.first().cloned().unwrap_or_default();
         format!(
             "port {} {}, whatever program listens there",
@@ -398,16 +419,24 @@ pub async fn decide(client: &mut Client, cmd: BlockedCmd, format: OutputFormat) 
     } else {
         exe(program)
     };
+    let open = is_inbound(program).then(|| inbound::not_refused(state));
+    let open = open.flatten();
     let done = match (is_inbound(program), allowed) {
         (false, true) => format!("allowed {what}"),
         (false, false) => format!("blocked {what}"),
         (true, true) => format!("{} can reach {what}", inbound::whom(from)),
+        (true, false) if open.is_some() => format!("stored a rule that refuses {what}"),
         (true, false) => format!("no other machine can reach {what}"),
     };
     println!("{done} (rule {})", decided.rule_id);
     output::print_note(&decided.note);
+    if let Some(open) = open {
+        println!("warning: {open}");
+    }
     if is_inbound(program) && allowed {
-        inbound::print_other_firewalls(client).await;
+        for line in inbound::other_firewalls(state) {
+            println!("note: {line}");
+        }
     }
     Ok(())
 }

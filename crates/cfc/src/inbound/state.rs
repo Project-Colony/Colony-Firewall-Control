@@ -5,6 +5,7 @@
 //! asked of it.
 
 use crate::output::{self, opt};
+use cfc_client::incoming::filters;
 use cfc_client::{convert, proto, Client};
 use proto::{InboundOffReason, InboundState, InboundStatus};
 
@@ -19,9 +20,31 @@ pub fn state_cell(inbound: Option<&InboundStatus>) -> &'static str {
     }
 }
 
-/// Whether the kernel refuses anything at the moment.
-pub fn filters(inbound: &InboundStatus) -> bool {
-    matches!(inbound.state(), InboundState::On | InboundState::DropsAll)
+/// The same as one word of the JSON output; `None` for a daemon that does not
+/// say.
+pub fn state_word(inbound: Option<&InboundStatus>) -> Option<&'static str> {
+    Some(match inbound?.state() {
+        InboundState::Unknown => "unknown",
+        InboundState::Off => "off",
+        InboundState::On => "on",
+        InboundState::DropsAll => "drops_all",
+    })
+}
+
+/// Why something that a rule or a list calls refused may be reached all the
+/// same at this moment.
+pub fn not_refused(inbound: Option<&InboundStatus>) -> Option<&'static str> {
+    match inbound {
+        Some(inbound) if filters(inbound) => None,
+        Some(inbound) if inbound.state() == InboundState::Off => Some(
+            "incoming connections are NOT filtered, so every machine still gets in; \
+             sudo cfc inbound on filters them",
+        ),
+        _ => Some(
+            "whether incoming connections are filtered is unknown, so every machine may still \
+             get in",
+        ),
+    }
 }
 
 /// What the user has to know about the state, in both output modes.
@@ -84,7 +107,8 @@ pub fn warnings(inbound: &InboundStatus) -> Vec<String> {
         }
         for port in &inbound.ssh_ports_unprotected {
             lines.push(format!(
-                "SSH on port {port} closes if Colony Firewall stops, because of another rule"
+                "SSH on port {port} closes if Colony Firewall stops: its rule is not a lasting \
+                 one for TCP and this port alone, or another rule could refuse it"
             ));
         }
     }
@@ -171,12 +195,7 @@ pub struct StateJson<'a> {
 
 pub fn state_json(inbound: &InboundStatus) -> StateJson<'_> {
     StateJson {
-        state: match inbound.state() {
-            InboundState::Unknown => "unknown",
-            InboundState::Off => "off",
-            InboundState::On => "on",
-            InboundState::DropsAll => "drops_all",
-        },
+        state: state_word(Some(inbound)).unwrap_or_default(),
         on_at_boot: inbound.on_at_boot,
         can_ask: inbound.can_ask,
         cannot_ask_reason: opt(&inbound.cannot_ask_reason),

@@ -96,9 +96,7 @@ fn quiet_lines(s: &proto::StatusResponse) -> Vec<String> {
     } else {
         humantime::format_secs(s.quiet_seconds.into())
     };
-    // Both lists: those refused on the way out, and those other machines were
-    // refused.
-    let blocked = s.blocked_programs + s.inbound.as_ref().map_or(0, |i| i.blocked);
+    let blocked = cfc_client::incoming::blocked_programs(s);
     let hint = if blocked == 0 {
         ""
     } else {
@@ -316,6 +314,18 @@ mod tests {
                 "blocked programs 3 (cfc blocked lists them)"
             ]
         );
+        // The entries stay when the filtering ends, and nothing is refused.
+        for (state, count) in [(proto::InboundState::On, 5), (proto::InboundState::Off, 3)] {
+            s.inbound = Some(proto::InboundStatus {
+                state: state as i32,
+                blocked: 2,
+                ..Default::default()
+            });
+            assert_eq!(
+                quiet_lines(&s)[1],
+                format!("blocked programs {count} (cfc blocked lists them)")
+            );
+        }
     }
 
     #[test]

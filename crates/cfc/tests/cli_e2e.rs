@@ -3065,3 +3065,91 @@ async fn allowing_a_blocked_service_takes_who_may_connect() {
     );
     assert!(stdout.contains("ufw also filters"), "{stdout}");
 }
+
+/// Samba, refused to 192.168.1.20 while the filtering was in this state.
+fn refused_samba(state: pb::InboundState) -> FakeDaemon {
+    let mut samba = blocked_program("1f0a5c7e-1111", "/usr/bin/smbd");
+    samba.direction = pb::Direction::Inbound as i32;
+    samba.owner = pb::ListenerOwner::System as i32;
+    samba.cannot_allow_program = true;
+    samba.reason = pb::BlockedReason::NeverAsked as i32;
+    samba.targets[0].port = 445;
+    let mut fake = with_inbound();
+    fake.inbound.as_mut().unwrap().state = state as i32;
+    fake.blocked = vec![samba];
+    fake
+}
+
+// "no other machine can reach port 445" with exit code 0, while the kernel let
+// every machine in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_promises_nothing_while_nothing_is_filtered() {
+    use pb::InboundState::{DropsAll, Off, On, Unknown};
+    let block = &["blocked", "block", "1f0a"];
+    for state in [On, DropsAll] {
+        let (out, _) = run_against("in-shut", refused_samba(state), block).await;
+        let (stdout, stderr) = texts(&out);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            stdout.contains("no other machine can reach port 445 tcp"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("warning"), "{stdout}");
+        let (out, _) = run_against("in-shut-list", refused_samba(state), &["blocked"]).await;
+        assert!(!texts(&out).0.contains("were refused before"));
+    }
+    for (state, says) in [
+        (Off, "NOT filtered, so every machine still gets in"),
+        (Unknown, "is unknown, so every machine may still get in"),
+    ] {
+        let (out, _) = run_against("in-open", refused_samba(state), block).await;
+        let (stdout, _) = texts(&out);
+        assert!(!stdout.contains("no other machine"), "{stdout}");
+        assert!(
+            stdout.contains("stored a rule that refuses port 445 tcp"),
+            "{stdout}"
+        );
+        assert!(stdout.contains(says), "{stdout}");
+        let (out, _) = run_against("in-open-list", refused_samba(state), &["blocked"]).await;
+        let (stdout, _) = texts(&out);
+        assert!(stdout.contains("were refused before"), "{stdout}");
+        assert!(stdout.contains(says), "{stdout}");
+    }
+    let json = &["blocked", "block", "1f0a", "--json"];
+    let (out, _) = run_against("in-open-json", refused_samba(Off), json).await;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["inbound_state"], "off");
+    assert_eq!(v["by_port"], true);
+}
+
+// Two programs of one person hold the socket: the daemon blocks the port, and
+// only the rule it stores says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_names_the_port_when_the_stored_rule_is_about_it() {
+    let stored = |exe: &str| {
+        let mut fake = refused_samba(pb::InboundState::On);
+        fake.blocked[0].owner = pb::ListenerOwner::Self_ as i32;
+        fake.existing.lock().unwrap().push(pb::RuleInfo {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            scope: Some(pb::RuleScope {
+                exe_path: exe.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        fake
+    };
+    let block = &["blocked", "block", "1f0a"];
+    let (out, _) = run_against("in-shared", stored(""), block).await;
+    let (stdout, _) = texts(&out);
+    assert!(
+        stdout.contains("can reach port 445 tcp, whatever program listens there"),
+        "{stdout}"
+    );
+    let (out, _) = run_against("in-own", stored("/usr/bin/smbd"), block).await;
+    let (stdout, _) = texts(&out);
+    assert!(stdout.contains("can reach /usr/bin/smbd (rule"), "{stdout}");
+    let (out, _) = run_against("in-shared-list", stored(""), &["blocked"]).await;
+    let (stdout, _) = texts(&out);
+    assert!(stdout.contains("block may be by port too"), "{stdout}");
+}

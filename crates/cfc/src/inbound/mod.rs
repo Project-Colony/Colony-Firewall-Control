@@ -4,14 +4,16 @@
 mod state;
 mod switch;
 
-pub use state::{kernel_lines, print_other_firewalls, state_cell, state_json, warnings, StateJson};
+pub use state::{
+    kernel_lines, not_refused, other_firewalls, print_other_firewalls, state_cell, state_json,
+    state_word, warnings, StateJson,
+};
 
 use crate::error::{CliError, CliResult};
 use crate::output::{self, opt, OutputFormat};
-use cfc_client::incoming::{in_order, is_open_in_part, is_temporary};
+use cfc_client::incoming::{filters, in_order, is_open_in_part, is_temporary};
 use cfc_client::{convert, proto, Client, ClientError};
 use proto::{InboundFrom, InboundListener, InboundLoss, InboundState};
-use state::{filters, other_firewalls};
 
 #[derive(Debug, clap::Subcommand)]
 pub enum InboundCmd {
