@@ -1,0 +1,427 @@
+//! `colony-firewalld --check-inbound`: what loading the inbound rules would
+//! cut off.
+//!
+//! `colony-firewall-nft-inbound.service` asks before it loads the table (see
+//! `scripts/inbound-lockout-guard.sh`), at each boot and when an administrator
+//! starts it by hand. A session that is open survives the load, and its owner
+//! finds out that no rule lets them in when they come back.
+//!
+//! The unit does not start when the answer is yes, and the network managers
+//! require it. So the answer is yes for one reason only, a loss that was found.
+//! Whatever could not be found out lets the table load, with a line in the
+//! journal.
+
+use crate::config::Config;
+use crate::reachable::{is_connected, losses, Loss, LossKind, Machine, System};
+use crate::storage::RuleStore;
+use cfc_core::RuleSet;
+use std::io;
+use std::path::Path;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
+
+/// The exit code for a loss, the only one that keeps the table out.
+const LOSS: i32 = 3;
+const UNKNOWN: i32 = 1;
+
+/// The script kills the check after ten seconds. This is sooner, so that the
+/// journal says what happened.
+const LIMIT: Duration = Duration::from_secs(8);
+
+/// Runs the check and returns the exit code. `config` is the file of the
+/// daemon, which names the database.
+pub fn run(config: &Path) -> i32 {
+    let config = config.to_path_buf();
+    verdict(LIMIT, move || check(is_connected(), &System, &config))
+}
+
+/// The exit code for what `check` finds, which is also said on standard error.
+fn verdict(
+    limit: Duration,
+    check: impl FnOnce() -> Result<Vec<Loss>, String> + Send + 'static,
+) -> i32 {
+    let (done, answer) = mpsc::channel();
+    std::thread::spawn(move || done.send(check()));
+    let found = answer.recv_timeout(limit).unwrap_or_else(|why| {
+        Err(match why {
+            RecvTimeoutError::Timeout => format!("no answer within {} seconds", limit.as_secs()),
+            RecvTimeoutError::Disconnected => "the check failed".into(),
+        })
+    });
+    match found {
+        Ok(lost) if lost.is_empty() => 0,
+        Ok(lost) => {
+            eprint!("{}", refusal(&lost));
+            LOSS
+        }
+        Err(why) => {
+            eprintln!("cannot tell whether the inbound rules cut anybody off: {why}");
+            UNKNOWN
+        }
+    }
+}
+
+/// The ways in that somebody uses at this moment and that would close.
+///
+/// The connections come first. At boot there is none, and then neither the
+/// configuration nor the database is needed.
+fn check(
+    is_connected: io::Result<bool>,
+    machine: &dyn Machine,
+    config: &Path,
+) -> Result<Vec<Loss>, String> {
+    let is_connected = is_connected.map_err(|e| format!("reading the open connections: {e}"))?;
+    if !is_connected {
+        return Ok(Vec::new());
+    }
+    let seen = machine.reachable(0);
+    let over_ssh = seen
+        .sessions
+        .iter()
+        .any(|s| seen.ssh.ports.contains(&s.port));
+    let mut lost = Vec::new();
+    if over_ssh {
+        lost = losses(&stored_rules(config)?, &seen);
+        // Nobody is cut off from a tunnel that carries no session.
+        lost.retain(|loss| loss.sessions > 0);
+    }
+    if lost.is_empty() && !seen.problems.is_empty() {
+        return Err(seen.problems.join("; "));
+    }
+    Ok(lost)
+}
+
+/// The rules the daemon starts with.
+fn stored_rules(config: &Path) -> Result<RuleSet, String> {
+    // Without a configuration nobody knows where the rules are.
+    let config = Config::load_or_default(config).map_err(|e| format!("{e:#}"))?;
+    let path = &config.storage.path;
+    match std::fs::metadata(path) {
+        // The daemon has never run, and will start without any rule.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RuleSet::default()),
+        _ => RuleStore::read_rules(path)
+            .map_err(|e| format!("reading the rules in {}: {e:#}", path.display())),
+    }
+}
+
+fn refusal(lost: &[Loss]) -> String {
+    let mut text = String::from(
+        "REFUSING to load the inbound rules. These SSH sessions are open, and no lasting rule \
+         would let them in again:\n",
+    );
+    for Loss { kind, sessions } in lost {
+        text += &match kind {
+            LossKind::SshPort(port) => format!("  {sessions} on port {port}\n"),
+            LossKind::Tunnel(name) => {
+                format!("  {sessions} through {name}, and no rule opens the port that carries it\n")
+            }
+        };
+    }
+    text += "\
+Switch the filtering on with this command, which keeps SSH open and asks about
+the rest:
+  sudo cfc inbound on
+Or add a rule first, for example:
+  sudo cfc rules add --direction in --action allow --protocol tcp \\
+      --dst-port 22 --name ssh-inbound
+Or, with a screen and a keyboard on this machine:
+  systemctl set-environment CFC_INBOUND_FORCE=1
+
+A start that fails does not undo `systemctl enable`. If the unit is enabled,
+the next boot loads the rules while nobody is connected, and only a rule lets
+a new connection in. Until then, starting NetworkManager or systemd-networkd
+runs this check too and fails with it. To stay without the filtering:
+  systemctl disable colony-firewall-nft-inbound
+";
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reachable::tests::{rule, seen, session};
+    use crate::reachable::{port_rule, Listener, Reachable, Tunnel};
+    use crate::ssh_ports::SshPorts;
+    use cfc_core::{Action, Duration as Lasts, Protocol, Rule, SrcNet};
+    use rusqlite::Connection;
+    use std::path::PathBuf;
+
+    /// A computer that looks like this, or must not be looked at.
+    struct Computer(Option<Reachable>);
+
+    impl Machine for Computer {
+        fn reachable(&self, _: u32) -> Reachable {
+            self.0.clone().expect("looked at for nothing")
+        }
+        fn listeners(&self, _: u32) -> io::Result<Vec<Listener>> {
+            unreachable!()
+        }
+        fn ssh(&self) -> io::Result<SshPorts> {
+            unreachable!()
+        }
+    }
+
+    /// Two people connected to sshd on 22, one from the local network, and
+    /// one to a web server.
+    fn in_use() -> Reachable {
+        let mut seen = seen(Vec::new());
+        seen.sessions = vec![
+            session("192.168.1.20", 22, 0),
+            session("203.0.113.9", 22, 0),
+            session("203.0.113.9", 443, 1),
+        ];
+        seen
+    }
+
+    struct Disk {
+        folder: tempfile::TempDir,
+    }
+
+    impl Disk {
+        /// A daemon's files, without a database yet.
+        fn new() -> Self {
+            let disk = Self {
+                folder: tempfile::tempdir().unwrap(),
+            };
+            let path = disk.database();
+            let text = format!("[storage]\npath = {:?}\n", path.to_str().unwrap());
+            std::fs::write(disk.config(), text).unwrap();
+            disk
+        }
+
+        fn with(rules: &[Rule]) -> Self {
+            let disk = Self::new();
+            let store = RuleStore::open(&disk.database()).unwrap();
+            store.apply_rules(rules, false).unwrap();
+            disk
+        }
+
+        fn config(&self) -> PathBuf {
+            self.folder.path().join("daemon.toml")
+        }
+
+        fn database(&self) -> PathBuf {
+            self.folder.path().join("rules.db")
+        }
+
+        fn check(&self, seen: Reachable) -> Result<Vec<(String, u32)>, String> {
+            let lost = check(Ok(true), &Computer(Some(seen)), &self.config())?;
+            Ok(lost.iter().map(|l| (l.id(), l.sessions)).collect())
+        }
+    }
+
+    fn ssh(from: Option<SrcNet>) -> Rule {
+        port_rule("ssh".into(), (Protocol::Tcp, 22), from)
+    }
+
+    fn lost(sessions: u32) -> Result<Vec<(String, u32)>, String> {
+        Ok(vec![("ssh-22".into(), sessions)])
+    }
+
+    /// Without anybody connected, nothing about the daemon matters.
+    #[test]
+    fn a_boot_needs_neither_the_configuration_nor_the_database() {
+        let nowhere = Path::new("/no/such/config");
+        assert_eq!(check(Ok(false), &Computer(None), nowhere), Ok(vec![]));
+        let refused = check(
+            Err(io::ErrorKind::PermissionDenied.into()),
+            &Computer(None),
+            nowhere,
+        );
+        assert!(refused.unwrap_err().contains("open connections"));
+        // Connected, but not over SSH.
+        let disk = Disk::new();
+        std::fs::write(disk.config(), "not toml").unwrap();
+        std::fs::write(disk.database(), "not a database").unwrap();
+        let mut web = in_use();
+        web.sessions.drain(..2);
+        assert_eq!(disk.check(web.clone()), Ok(vec![]));
+        web.problems = vec!["x could not be read".into()];
+        assert_eq!(disk.check(web), Err("x could not be read".into()));
+    }
+
+    #[test]
+    fn only_a_lasting_rule_for_the_port_vouches_for_a_session() {
+        let everyone = Disk::with(&[ssh(None)]);
+        assert_eq!(everyone.check(in_use()), Ok(vec![]));
+        let local = Disk::with(&[ssh(Some(SrcNet::Local))]);
+        assert_eq!(local.check(in_use()), lost(1));
+
+        let owned = |change: fn(&mut cfc_core::RuleScope)| rule(Action::Allow, change);
+        let others = [
+            // For one program or one user, even one that names no port.
+            owned(|s| {
+                s.exe_path = Some("/usr/bin/syncthing".into());
+                s.uid = Some(1000);
+                s.src_net = Some(SrcNet::Any);
+            }),
+            owned(|s| {
+                s.uid = Some(1000);
+                s.dst_port = Some(22);
+            }),
+            // Gone at the next start of the daemon.
+            Rule {
+                duration: Lasts::UntilRestart,
+                ..ssh(None)
+            },
+            Rule {
+                enabled: false,
+                ..ssh(None)
+            },
+            port_rule("other port".into(), (Protocol::Tcp, 2222), None),
+            port_rule("other protocol".into(), (Protocol::Udp, 22), None),
+            owned(|s| s.protocol = Some(Protocol::Icmp)),
+        ];
+        for other in others {
+            let disk = Disk::with(std::slice::from_ref(&other));
+            assert_eq!(disk.check(in_use()), lost(2), "{other:?}");
+        }
+        let refused = rule(Action::Deny, |s| {
+            s.protocol = Some(Protocol::Tcp);
+            s.dst_port = Some(22);
+        });
+        assert_eq!(Disk::with(&[ssh(None), refused]).check(in_use()), lost(2));
+    }
+
+    /// Nobody is cut off from a VPN without a session, and a refusal at boot
+    /// would cost the network.
+    #[test]
+    fn a_tunnel_counts_when_a_session_goes_through_it() {
+        let mut seen = in_use();
+        seen.tunnels = vec![Tunnel {
+            name: "wg0".into(),
+            ports: vec![51820],
+        }];
+        let disk = Disk::with(&[ssh(None)]);
+        assert_eq!(disk.check(seen.clone()), Ok(vec![]));
+        seen.sessions[0].tunnel = Some("wg0".into());
+        assert_eq!(disk.check(seen.clone()), Ok(vec![("tunnel-wg0".into(), 1)]));
+        let wg = port_rule("wg".into(), (Protocol::Udp, 51820), None);
+        assert_eq!(Disk::with(&[ssh(None), wg]).check(seen), Ok(vec![]));
+    }
+
+    /// The daemon has never run, so it has no rule.
+    #[test]
+    fn a_missing_database_holds_no_rule() {
+        let disk = Disk::new();
+        assert_eq!(disk.check(in_use()), lost(2));
+        assert!(!disk.database().exists(), "it is the daemon's to make");
+    }
+
+    /// Whatever is wrong with the files, the reason is not a loss.
+    #[test]
+    fn rules_that_cannot_be_read_are_no_loss() {
+        let disk = Disk::with(&[ssh(None)]);
+        std::fs::write(disk.config(), "[storage\n").unwrap();
+        assert!(disk.check(in_use()).unwrap_err().contains("daemon.toml"));
+        let disk = Disk::new();
+        for broken in [&b"unreadable rule database"[..], b""] {
+            std::fs::write(disk.database(), broken).unwrap();
+            assert!(disk.check(in_use()).unwrap_err().contains("rules.db"));
+        }
+        std::fs::remove_file(disk.database()).unwrap();
+        std::fs::create_dir(disk.database()).unwrap();
+        assert!(disk.check(in_use()).is_err());
+        // Of a daemon after this one.
+        let disk = Disk::with(&[]);
+        let conn = Connection::open(disk.database()).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        assert!(disk.check(in_use()).unwrap_err().contains("newer"));
+        // Read in part, and still a loss.
+        let mut seen = in_use();
+        seen.problems = vec!["the network interfaces could not be read".into()];
+        assert_eq!(Disk::with(&[]).check(seen.clone()), lost(2));
+        assert!(Disk::with(&[ssh(None)]).check(seen).is_err());
+    }
+
+    /// The daemon runs, writes, or was killed.
+    #[test]
+    fn a_database_in_use_is_read() {
+        let disk = Disk::new();
+        let store = RuleStore::open(&disk.database()).unwrap();
+        store.apply_rules(&[ssh(None)], false).unwrap();
+        assert_eq!(disk.check(in_use()), Ok(vec![]));
+        let writer = Connection::open(disk.database()).unwrap();
+        writer
+            .execute_batch("BEGIN IMMEDIATE; DELETE FROM rules;")
+            .unwrap();
+        assert_eq!(disk.check(in_use()), Ok(vec![]), "not committed");
+        // The files as a daemon leaves them that dies now.
+        let dead = Disk::new();
+        for name in ["rules.db", "rules.db-wal"] {
+            let copy = dead.folder.path().join(name);
+            std::fs::copy(disk.folder.path().join(name), copy).unwrap();
+        }
+        assert_eq!(dead.check(in_use()), Ok(vec![]));
+        drop((writer, store));
+
+        // Locked by a program that lets nobody read.
+        let locked = Disk::new();
+        let conn = Connection::open(locked.database()).unwrap();
+        conn.execute_batch("CREATE TABLE rules (id, enabled, data); BEGIN EXCLUSIVE;")
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert!(locked.check(in_use()).unwrap_err().contains("locked"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Of 0.11 and before: the daemon switches some of its rules off when it
+    /// opens it next.
+    #[test]
+    fn a_database_of_an_older_daemon_is_read_and_left_alone() {
+        let old = |rules: &[Rule]| {
+            let disk = Disk::new();
+            let conn = Connection::open(disk.database()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE rules (id TEXT PRIMARY KEY, enabled INTEGER, data TEXT)",
+            )
+            .unwrap();
+            for rule in rules {
+                let data = serde_json::to_string(rule).unwrap();
+                let row = rusqlite::params![rule.id.to_string(), data];
+                conn.execute("INSERT INTO rules VALUES (?1, 1, ?2)", row)
+                    .unwrap();
+            }
+            disk
+        };
+        let disk = old(&[ssh(None)]);
+        let before = std::fs::read(disk.database()).unwrap();
+        assert_eq!(disk.check(in_use()), Ok(vec![]));
+        assert_eq!(std::fs::read(disk.database()).unwrap(), before);
+        let mut of_root = ssh(None);
+        of_root.scope.uid = Some(0);
+        assert_eq!(old(std::slice::from_ref(&of_root)).check(in_use()), lost(2));
+        // The same rule counts once this version has written it.
+        assert_eq!(Disk::with(&[of_root]).check(in_use()), Ok(vec![]));
+    }
+
+    /// Nothing but a loss keeps the table out, and nothing takes long.
+    #[test]
+    fn the_exit_code_says_whether_something_would_be_lost() {
+        let loss = |kind| Loss { kind, sessions: 2 };
+        let long = Duration::from_secs(60);
+        assert_eq!(verdict(long, || Ok(vec![])), 0);
+        let port = move || Ok(vec![loss(LossKind::SshPort(22))]);
+        assert_eq!(verdict(long, port), LOSS);
+        assert_eq!(verdict(long, || Err("x".into())), UNKNOWN);
+        assert_eq!(verdict(long, || panic!("on purpose")), UNKNOWN);
+        let hangs = || {
+            std::thread::sleep(Duration::from_secs(600));
+            Ok(vec![])
+        };
+        assert_eq!(verdict(Duration::from_millis(50), hangs), UNKNOWN);
+        let said = refusal(&[
+            loss(LossKind::SshPort(22)),
+            loss(LossKind::Tunnel("wg0".into())),
+        ]);
+        for part in [
+            "2 on port 22\n",
+            "2 through wg0",
+            "sudo cfc inbound on",
+            "CFC_INBOUND_FORCE=1",
+            "systemctl disable colony-firewall-nft-inbound",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+}

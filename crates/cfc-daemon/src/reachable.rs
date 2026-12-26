@@ -210,6 +210,16 @@ impl Machine for System {
     }
 }
 
+/// Whether this computer has any TCP connection with another one, opened by
+/// either. Cheap, and asks nobody but the kernel: at boot there is none.
+pub fn is_connected() -> io::Result<bool> {
+    let connections = sock_diag::connections()?;
+    Ok(connections.iter().any(|connection| {
+        let peer = connection.remote.0.to_canonical();
+        !peer.is_loopback() && !local_net::is_own(peer)
+    }))
+}
+
 /// Runs `work` as a packet thread would run it: files are read within a
 /// budget, and not again and again while somebody changes them.
 fn on_its_own_thread<T: Send + 'static>(

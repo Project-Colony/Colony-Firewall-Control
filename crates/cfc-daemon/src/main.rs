@@ -56,6 +56,14 @@ struct Args {
     /// any packets and never emits Live/Prompt events.
     #[arg(long)]
     dry_run: bool,
+
+    /// Do not start. Say whether loading the inbound rules would cut off
+    /// somebody who is connected over SSH: exit code 3 if it would, 0 if not,
+    /// anything else when that could not be found out. Reads the rules from
+    /// the database that --config names; for the script that
+    /// colony-firewall-nft-inbound.service runs first.
+    #[arg(long)]
+    check_inbound: bool,
 }
 
 /// Owns the runtime explicitly instead of using `#[tokio::main]`.
@@ -69,6 +77,9 @@ struct Args {
 /// hard ceiling on that: whatever the worker is doing, the process exits.
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if args.check_inbound {
+        std::process::exit(inbound::guard::run(&args.config));
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         // One worker per core is tokio's default and the wrong shape for this
         // daemon. Nothing CPU-bound runs on the runtime: the packet loop is a

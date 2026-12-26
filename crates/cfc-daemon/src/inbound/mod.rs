@@ -15,8 +15,10 @@
 //! - [`writer`] is the one task that writes, and [`crate::rule_change`] the
 //!   one way to change a rule, which goes through it.
 //! - [`switch`] has the unit load the table, or take it out.
+//! - [`guard`] looks, before the unit loads it, for what that would cut off.
 //! - [`other_firewalls`] names whoever else refuses incoming connections.
 
+pub mod guard;
 mod other_firewalls;
 mod remembered;
 pub mod sets;

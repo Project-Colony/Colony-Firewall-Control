@@ -9,7 +9,7 @@
 use anyhow::Context;
 use cfc_core::{Duration as RuleDuration, Rule, RuleSet};
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -328,11 +328,40 @@ impl RuleStore {
     fn from_conn(conn: Connection, durable: bool) -> anyhow::Result<Self> {
         tune(&conn, durable)?;
         migrate(&conn)?;
-        Ok(Self {
+        Ok(Self::over(conn))
+    }
+
+    fn over(conn: Connection) -> Self {
+        Self {
             conn: Arc::new(Mutex::new(conn)),
             skipped: Arc::new(AtomicUsize::new(0)),
             unmerged_hits: Arc::default(),
-        })
+        }
+    }
+
+    /// The rules in the database at `path`, for a program that is not the
+    /// daemon: the guard of the inbound rules runs before the daemon and
+    /// beside it. Neither makes the file nor changes it, so an older one stays
+    /// as it is; the rules that [`add_event_direction`] would switch off are
+    /// left out. Gives up when somebody has the database locked.
+    pub fn read_rules(path: &Path) -> anyhow::Result<RuleSet> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).context("opening sqlite")?;
+        conn.busy_timeout(std::time::Duration::from_millis(250))?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        anyhow::ensure!(
+            version <= SCHEMA_VERSION,
+            "database schema version {version} is newer than this program supports"
+        );
+        let is_older = !has_event_direction(&conn)?;
+        let mut rules = Self::over(conn).snapshot()?;
+        rules.rules.retain(|rule| {
+            let scope = &rule.scope;
+            let inbound = scope.direction == Some(cfc_core::Direction::Inbound);
+            !(is_older && inbound && scope.names_owner())
+        });
+        rules.sort_deterministic();
+        Ok(rules)
     }
 
     pub fn snapshot(&self) -> anyhow::Result<RuleSet> {
@@ -858,6 +887,15 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
     }
 }
 
+/// Whether [`add_event_direction`] has been here.
+fn has_event_direction(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name = 'direction')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 /// Adds the `direction` column of the event log, and switches off the inbound
 /// rules that name a program or a uid, once: in the same transaction.
 ///
@@ -873,12 +911,7 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
 /// would skip the second half.
 fn add_event_direction(conn: &Connection) -> anyhow::Result<()> {
     let tx = conn.unchecked_transaction()?;
-    let done: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name = 'direction')",
-        [],
-        |row| row.get(0),
-    )?;
-    if done {
+    if has_event_direction(&tx)? {
         return Ok(());
     }
     tx.execute("ALTER TABLE events ADD COLUMN direction TEXT", [])?;

@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Check startup dependencies and the inbound guard without touching host services."""
+"""Check startup dependencies without touching host services."""
 
 import configparser
-import json
 import os
 from pathlib import Path
 import shlex
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 
@@ -19,6 +17,12 @@ def unit(name):
     parser = configparser.ConfigParser(strict=False, interpolation=None)
     parser.read(ROOT / "packaging" / "systemd" / name)
     return parser
+
+
+def lines(name, key):
+    """Every value of `key`, in order. The parser keeps the last one only."""
+    text = (ROOT / "packaging" / "systemd" / name).read_text()
+    return [line.partition("=")[2] for line in text.splitlines() if line.startswith(key + "=")]
 
 
 daemon = unit("colony-firewalld.service")
@@ -55,6 +59,31 @@ inbound_rules = [line.strip() for line in
                  if line.strip() and not line.lstrip().startswith("#")]
 assert [line for line in inbound_rules if "queue" in line] == ["queue num 0"], \
     "The shipped inbound file must queue to 0, without bypass, and nowhere else"
+
+# The inbound unit. The network managers require it, so whatever fails it at
+# boot leaves the machine without a network.
+INBOUND = "colony-firewall-nft-inbound.service"
+SHIPPED = "/usr/bin/nft -f /usr/share/colony-firewall/nftables-inbound.conf"
+# The ports that stay open when the daemon does not start. The file may be
+# missing or broken, and a reload puts the shipped rules back without it.
+OPEN = "-/usr/bin/nft -f /var/lib/colony-firewall/inbound-open.nft"
+assert (lines(INBOUND, "ExecStart"), lines(INBOUND, "ExecStartPost")) == ([SHIPPED], [OPEN])
+assert lines(INBOUND, "ExecReload") == [SHIPPED, OPEN], \
+    "A reload must load the open ports after the shipped rules"
+assert lines(INBOUND, "ExecStartPre") == ["/usr/lib/colony-firewall/inbound-lockout-guard.sh"]
+assert lines(INBOUND, "StartLimitIntervalSec") == ["0"], "Switching often must not be refused"
+assert not lines(INBOUND, "TimeoutStartSec"), \
+    "A limit in the unit fails it; the guard script has its own"
+assert not lines(INBOUND, "RequiresMountsFor"), \
+    "A missing disk for /var/lib must not take the network with it"
+assert "\ntimeout -k 1 10 /usr/bin/colony-firewalld --check-inbound " in \
+    (ROOT / "scripts/inbound-lockout-guard.sh").read_text(), \
+    "A daemon that hangs must not hold up the boot"
+# A plain delete fails, and the unit with it, when the table is already gone.
+for name, table in (("colony-firewall-nft.service", "colony_firewall"),
+                    (INBOUND, "colony_firewall_inbound")):
+    assert lines(name, "ExecStop") == [
+        f'/usr/bin/nft "add table inet {table}; delete table inet {table}"'], name
 
 # An upgrade reenables the enabled units, and Also= would then switch inbound
 # filtering on for a machine that never asked for it.
@@ -144,72 +173,4 @@ with tempfile.TemporaryDirectory(prefix="cfc-startup-check-") as directory:
     subprocess.run(["systemctl", "--root", str(stage), "disable", "colony-firewalld.service"],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-    binaries = stage / "bin"
-    binaries.mkdir()
-    ss = binaries / "ss"
-    ss.write_text("#!/bin/sh\ncase \"$*\" in\n"
-                  "  -Hltn) echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:*' ;;\n"
-                  "  *) echo '0 0 192.0.2.1:22 192.0.2.2:50123' ;;\nesac\n")
-    ss.chmod(0o755)
-    db = stage / "rules.db"
-    with sqlite3.connect(db) as connection:
-        connection.execute("CREATE TABLE rules (id TEXT, enabled INTEGER, data TEXT)")
-        connection.execute("INSERT INTO rules VALUES ('ssh', 1, ?)", (json.dumps({
-            "action": "Allow", "duration": "Always", "enabled": True,
-            "scope": {"direction": "In", "dst_port": 22},
-        }),))
-    config = stage / "daemon.toml"
-    config.write_text('[storage]\npath = ' + json.dumps(str(db)) + '\n')
-    environment = dict(os.environ, PATH=str(binaries) + ":" + os.environ["PATH"],
-                       CFC_CONFIG=str(config))
-    environment.pop("CFC_INBOUND_FORCE", None)
-    environment.pop("CFC_RULES_DB", None)
-
-    def guard():
-        return subprocess.run(["sh", str(ROOT / "scripts/inbound-lockout-guard.sh")],
-                              env=environment, capture_output=True, text=True)
-
-    allowed = guard()
-    assert allowed.returncode == 0, allowed.stderr
-
-    def with_scope(enabled, **scope):
-        with sqlite3.connect(db) as connection:
-            connection.execute("UPDATE rules SET enabled = ?, data = ?", (enabled, json.dumps({
-                "action": "Allow", "duration": "Always", "enabled": True,
-                "scope": {"direction": "Inbound", **scope},
-            })))
-        return guard()
-
-    # A rule for one program or one user does not let the next SSH session in,
-    # even when it names no port.
-    for owner in ({"exe_path": "/usr/bin/syncthing", "uid": 1000, "src_net": "local"},
-                  {"exe_sha256": "ab" * 32, "uid": 1000, "src_net": "any"},
-                  {"uid": 1000, "dst_port": 22}):
-        assert with_scope(1, **owner).returncode != 0, f"{owner} cannot vouch for SSH"
-    # The daemon writes 0 in the column for the guard of 0.11, which cannot
-    # apply `local`. This version can, and reads the rule itself.
-    vouched = with_scope(0, dst_port=22, src_net="local", exe_path=None, exe_sha256=None, uid=None)
-    assert vouched.returncode == 0, vouched.stderr
-    environment["CFC_CONFIG"] = "/no/config"
-    environment["CFC_RULES_DB"] = str(db)
-    assert guard().returncode == 0, "Explicit database path must work without TOML parsing"
-    with sqlite3.connect(db) as connection:
-        connection.execute("UPDATE rules SET data = ?", (json.dumps({
-            "action": "Allow", "duration": "UntilRestart", "enabled": True,
-            "scope": {"direction": "In", "dst_port": 22},
-        }),))
-    refused = guard()
-    assert refused.returncode != 0, "Transient rules cannot admit persistent inbound filtering"
-    # enable --now keeps the unit enabled after this refusal, and the next boot
-    # passes the check with no session to see.
-    assert "systemctl disable colony-firewall-nft-inbound" in refused.stderr, \
-        "A refusal must say the unit stays enabled and how to disable it"
-    db.write_bytes(b"unreadable rule database")
-    unreadable = guard()
-    assert unreadable.returncode != 0, "Unreadable saved rules cannot vouch for remote access"
-    assert "systemctl disable colony-firewall-nft-inbound" in unreadable.stderr, \
-        "An unreadable-rules refusal must also say how to disable the enabled unit"
-    ss.write_text("#!/bin/sh\nexit 0\n")
-    assert guard().returncode == 0, "Boot filtering must not require a live daemon or rule database"
-
-print("startup dependencies and offline inbound guard passed")
+print("startup dependencies passed")
