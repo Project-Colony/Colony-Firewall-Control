@@ -326,6 +326,9 @@ mod tests {
         unsure(disk.check(seen.clone()));
         seen.sessions.push(session("203.0.113.9", 2222, 0));
         assert_eq!(disk.check(seen.clone()), Ok(vec![("ssh-2222".into(), 1)]));
+        // Nobody is connected to the one that is known.
+        seen.sessions.retain(|session| session.port != 22);
+        assert_eq!(disk.check(seen.clone()), Ok(vec![("ssh-2222".into(), 1)]));
         // Nobody knows any port, and somebody is connected to something.
         seen.ssh.ports.clear();
         seen.ssh.suspected.clear();
