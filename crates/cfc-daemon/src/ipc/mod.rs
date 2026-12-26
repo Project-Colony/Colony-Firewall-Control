@@ -121,7 +121,8 @@ mod switch;
 /// `PrivateTmp` an alias in `/home` or `/tmp` looks like a target that is not
 /// installed yet and is accepted. The CLI and GUI run the same check in the
 /// caller's namespace first. The stored path is still matched literally, so
-/// such a rule never applies to the alias's target.
+/// such a rule never applies to the alias's target. They also say when the
+/// target does not exist, which the daemon cannot know about those paths.
 async fn resolve_exe_off_thread(scope: &mut cfc_core::RuleScope) -> Result<(), Status> {
     let Some(current) = scope.exe_path.clone() else {
         return Ok(());
@@ -134,9 +135,6 @@ async fn resolve_exe_off_thread(scope: &mut cfc_core::RuleScope) -> Result<(), S
             ))
         })?
         .map_err(Status::invalid_argument)?;
-    if let Some(note) = outcome.note() {
-        info!("rule exe path: {note}");
-    }
     scope.exe_path = Some(outcome.into_path());
     Ok(())
 }

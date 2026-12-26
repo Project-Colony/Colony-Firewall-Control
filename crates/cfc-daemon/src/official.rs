@@ -131,11 +131,8 @@ fn inspect(pid: u32, uid: u32, sock_ino: u64, allowlist: &[PathBuf]) -> Result<P
         .map_err(|e| format!("the caller's /proc entry is unreadable ({e})"))?
         .uid();
     if owner != 0 {
-        return Err(
-            "the caller did not seal itself at startup (an old or modified build; \
-             restart the app after an upgrade)"
-                .into(),
-        );
+        let image = std::fs::read_link(proc.join("exe")).unwrap_or_default();
+        return Err(why_not_sealed(&image).into());
     }
     let matched = image_matches(&proc, allowlist)?;
     holds_connection(&proc, sock_ino)?;
@@ -147,6 +144,16 @@ fn inspect(pid: u32, uid: u32, sock_ino: u64, allowlist: &[PathBuf]) -> Result<P
         &mounts,
     )?;
     Ok(matched)
+}
+
+/// Why the caller running `image` is not one that sealed itself.
+fn why_not_sealed(image: &Path) -> &'static str {
+    // cfc never does, and there is nothing wrong with it.
+    if image.file_name().is_some_and(|name| name == "cfc") {
+        return "cfc changes nothing unless root runs it";
+    }
+    "the caller did not seal itself at startup (an old or modified build; \
+     restart the app after an upgrade)"
 }
 
 /// `TracerPid` is 0, no seccomp filter is installed and the effective uid
@@ -418,6 +425,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         child
+    }
+
+    #[test]
+    fn cfc_without_sudo_is_not_called_an_old_build() {
+        let why = |image| why_not_sealed(Path::new(image));
+        assert!(!why("/usr/bin/cfc").contains("old or modified build"));
+        assert!(why("/usr/bin/colony-firewall").contains("old or modified build"));
     }
 
     #[test]

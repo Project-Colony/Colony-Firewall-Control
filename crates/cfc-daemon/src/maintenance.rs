@@ -164,17 +164,34 @@ pub fn spawn_provenance_warmer() {
 /// ask nftables instead. Once a minute, on the blocking pool because it is
 /// a fork and an exec. An error leaves the previous answer standing: "could
 /// not ask" must never render as "the firewall is gone".
+///
+/// The journal gets a line when the table goes and when it is back.
 pub fn spawn_nft_presence_probe(stats: stats::Stats) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(NFT_PRESENCE_INTERVAL);
+        let mut was_gone = false;
         loop {
             tick.tick().await;
             match tokio::task::spawn_blocking(ebpf::nft_table_loaded).await {
-                Ok(Ok(present)) => stats.set_nft_table(if present {
-                    stats::TablePresence::Present
-                } else {
-                    stats::TablePresence::Absent
-                }),
+                Ok(Ok(present)) => {
+                    stats.set_nft_table(if present {
+                        stats::TablePresence::Present
+                    } else {
+                        stats::TablePresence::Absent
+                    });
+                    match (was_gone, present) {
+                        (false, false) => tracing::warn!(
+                            "the table colony_firewall is not loaded: outgoing connections are NOT \
+                             filtered. `nft flush ruleset` removes it, and the one for incoming \
+                             connections too; nftables.service of Fedora runs that when it is \
+                             stopped or reloaded. To have them back: systemctl reload \
+                             colony-firewall-nft, and colony-firewall-nft-inbound if it was on"
+                        ),
+                        (true, true) => info!("the table colony_firewall is loaded again"),
+                        _ => {}
+                    }
+                    was_gone = !present;
+                }
                 Ok(Err(e)) => tracing::debug!("could not ask nftables for its table: {e:#}"),
                 Err(e) => tracing::debug!("the nftables probe did not run: {e}"),
             }
