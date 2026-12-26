@@ -43,6 +43,7 @@ use std::ops::RangeInclusive;
 /// Longer than the 2 s a file that has just changed needs to settle, and than
 /// the passes that another user makes last as long as they can.
 pub(super) const SEARCH_TIME: Duration = TWO_PASSES.saturating_add(Duration::from_secs(1));
+const _: () = assert!(SEARCH_TIME.as_millis() > TWO_PASSES.as_millis());
 
 /// The least time a program is quiet after a question, whatever
 /// `[prompts] quiet_secs` says. Other machines choose when the next

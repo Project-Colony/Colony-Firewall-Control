@@ -283,13 +283,18 @@ struct State {
 
 impl State {
     fn publish(&mut self, cookie: u64, mut receiver: Receiver) {
-        self.busy.remove(&cookie);
         let now = Instant::now();
         let known = self.known.get(&cookie).filter(|old| now < old.until);
+        let is_whole = known.is_some_and(|old| !old.partial && !old.is_incomplete());
+        // The rest of this pass is still to come, for whoever wants an answer
+        // of now. The others go on with the one they have.
+        if receiver.partial && is_whole {
+            return;
+        }
+        self.busy.remove(&cookie);
         // A pass that somebody else's processes used up says nothing against
         // what an earlier one found to its end.
-        if receiver.is_incomplete() && known.is_some_and(|old| !old.partial && !old.is_incomplete())
-        {
+        if receiver.is_incomplete() && is_whole {
             return;
         }
         if let Some(old) = known {
@@ -1979,6 +1984,44 @@ mod tests {
         state.publish(1, early);
         state.publish(1, Receiver::unidentified(start, 5, Why::Incomplete));
         assert_eq!(state.known[&1].who, Who::Unidentified(Why::Incomplete));
+    }
+
+    /// A click has a new pass made for a socket that is known. Whoever else
+    /// calls it meanwhile is let in by what is known, and does not wait.
+    #[test]
+    fn a_partial_answer_does_not_take_the_place_of_a_whole_one() {
+        let sockets = [mine(1001)];
+        let socket = sockets[0].1.info;
+        let (go, wait) = mpsc::channel::<()>();
+        let (tell, at_the_end) = mpsc::channel();
+        let receivers = Receivers::spawn_with(move |_, after| {
+            let scan = found(&sockets);
+            after(&scan, 1001, later());
+            tell.send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(scan)
+        })
+        .unwrap();
+        assert!(receivers.look(&socket, None).is_none());
+        go.send(()).unwrap();
+        let mut known = wait_for(&receivers, &socket);
+        until("the end of the pass", || {
+            known = wait_for(&receivers, &socket);
+            !known.partial
+        });
+        at_the_end.recv().unwrap();
+
+        let click = Some(Instant::now());
+        assert!(receivers.look(&socket, click).is_none());
+        at_the_end.recv().unwrap();
+        let meanwhile = receivers.look(&socket, None).unwrap();
+        assert!(Arc::ptr_eq(&known, &meanwhile));
+        assert!(receivers.look(&socket, click).is_none(), "still searched");
+        assert!(receivers.shared.state.lock().asked.is_empty(), "not twice");
+        go.send(()).unwrap();
+        until("the answer to the click", || {
+            receivers.look(&socket, click).is_some()
+        });
     }
 
     #[test]
