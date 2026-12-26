@@ -721,6 +721,90 @@ fn an_answer_goes_to_nobody_else() {
     assert_eq!(gate.accepted(), [2]);
 }
 
+/// The program on the card starts another one, which inherits the listening
+/// socket, while the question is open. The holders that were judged are all
+/// still there, and the new one is found by a later search.
+#[test]
+fn an_answer_does_not_let_in_what_a_later_search_refuses() {
+    const CHILD: &str = "/home/u/child";
+    let both = || Who::Programs(vec![test_process(77, SERVER), test_process(78, CHILD)]);
+    let once = || PromptOutcome::ReleaseShown(user(Action::Allow));
+    let by_rule = || PromptOutcome::Rejudge { shown: None };
+    let block = || program_rule(Action::Deny, CHILD, 1000, None);
+    let cases = [
+        (vec![], once()),
+        (vec![], by_rule()),
+        (vec![block()], once()),
+        (vec![block()], by_rule()),
+    ];
+    for (rules, outcome) in cases {
+        // The caller sent its packet again, and that one was judged by the
+        // new answer. Or it did not, and nobody has looked since.
+        for known in [true, false] {
+            let mut gate = Gate::with_server(rules.clone(), everything_open());
+            gate.receive(1, call(LAN, 1, PORT));
+            let req = gate.only_prompt();
+            if known {
+                gate.world.listen(PORT, 1000, both());
+                gate.receive(2, call(LAN, 1, PORT));
+                assert_eq!(gate.dropped(), [2]);
+            } else {
+                gate.world.state().found.clear();
+            }
+            if let PromptOutcome::Rejudge { .. } = outcome {
+                let allow = program_rule(Action::Allow, SERVER, 1000, Some("any"));
+                gate.worker().engine.upsert_rule(allow);
+            }
+            gate.end(req.prompt_id, outcome);
+            if !known {
+                assert_eq!(gate.searching(), 1, "looked up again");
+                gate.found(PORT, 1000, both());
+            }
+            assert!(gate.accepted().is_empty(), "{outcome:?}");
+            assert_eq!(gate.dropped().last(), Some(&1));
+            assert_eq!(gate.stats.connections_allowed(), 0);
+            gate.assert_not_asked();
+        }
+    }
+}
+
+/// The same program is found again: the packet gets in, on the rule or on the
+/// click, and a retransmit that comes during the search does not have to be
+/// asked about.
+#[test]
+fn an_answered_packet_gets_in_once_its_programs_are_found_again() {
+    for by_rule in [false, true] {
+        let mut gate = Gate::with_server(vec![], dp_deny());
+        gate.receive(1, call(LAN, 1, PORT));
+        let req = gate.only_prompt();
+        gate.world.state().found.clear();
+        if by_rule {
+            let allow = program_rule(Action::Allow, SERVER, 1000, Some("local"));
+            gate.worker().engine.upsert_rule(allow);
+            gate.end(req.prompt_id, PromptOutcome::Rejudge { shown: None });
+        } else {
+            let once = PromptOutcome::ReleaseShown(user(Action::Allow));
+            gate.end(req.prompt_id, once);
+        }
+        gate.receive(2, call(LAN, 1, PORT));
+        assert_eq!((gate.searching(), gate.dropped()), (1, vec![1]));
+        gate.found(PORT, 1000, one(SERVER));
+        assert_eq!(gate.accepted(), [2]);
+        assert_eq!(gate.stats.connections_allowed(), 1);
+        gate.assert_not_asked();
+    }
+    // Nobody can say any more who holds it.
+    let mut gate = Gate::with_server(vec![], everything_open());
+    gate.receive(1, call(LAN, 1, PORT));
+    let req = gate.only_prompt();
+    gate.world.state().found.clear();
+    let once = PromptOutcome::ReleaseShown(user(Action::Allow));
+    gate.end(req.prompt_id, once);
+    gate.worker().inbound.as_mut().unwrap().searching[0].due -= SEARCH_TIME;
+    gate.beat();
+    assert_eq!(gate.dropped(), [1]);
+}
+
 /// Any of them can take the connection.
 #[test]
 fn every_program_that_holds_the_socket_must_be_allowed() {
@@ -947,7 +1031,8 @@ fn the_receiver_is_looked_up_with_the_interface_of_the_packet() {
         req.prompt_id,
         PromptOutcome::ReleaseShown(user(Action::Allow)),
     );
-    assert_eq!(gate.world.state().indevs, [2, 2]);
+    // For the packet, then before and after the last look for its programs.
+    assert_eq!(gate.world.state().indevs, [2, 2, 2]);
 }
 
 #[test]

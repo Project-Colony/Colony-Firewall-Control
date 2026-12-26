@@ -1356,8 +1356,7 @@ impl<Q: PacketQueue> Worker<Q> {
         undecided: Option<uuid::Uuid>,
     ) -> anyhow::Result<()> {
         if self.inbound.is_some() {
-            let recheck = inbound::Recheck::ByPacket;
-            return self.release_incoming(packet, verdict, undecided, recheck);
+            return self.release_incoming(packet, verdict, undecided);
         }
         // Only a rule whose answer was applied gets the hit.
         if let VerdictSource::Rule(id) = verdict.source {

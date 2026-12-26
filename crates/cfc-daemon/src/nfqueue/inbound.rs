@@ -251,6 +251,9 @@ pub(super) struct Searching<M> {
     /// The socket the packet is for, or all that get a copy of it.
     sockets: Vec<SockInfo>,
     pub(super) due: Instant,
+    /// "Just this connection", for the program it was said about. The answer
+    /// came first and the packet waits to be let in.
+    answer: Option<(ProgramKey, Verdict)>,
 }
 
 impl<M> Searching<M> {
@@ -277,6 +280,14 @@ impl<M> ParkedPacket<M> {
             process,
             receiver: Some(receiver),
         }
+    }
+
+    /// Whether `program` is all there is behind the socket. Its digest may
+    /// have become known since the question.
+    fn is_only_for(&self, program: &ProgramKey) -> bool {
+        let receiver = self.receiver.as_ref();
+        let now = receiver.and_then(|r| program_of_a_person(&self.connection, r));
+        now.is_some_and(|now| now.quiet_key() == program.quiet_key())
     }
 }
 
@@ -331,7 +342,7 @@ fn asks_for_address(conn: &Connection) -> bool {
 /// How to make sure, before an Allow, that a packet still goes to the
 /// programs that were judged. Somebody can have stopped the server while it
 /// waited, and another user taken its port.
-pub(super) enum Recheck {
+enum Recheck {
     /// It has not waited.
     Never,
     /// Ask the kernel again which socket the packet is for.
@@ -502,12 +513,14 @@ impl<Q: PacketQueue> Worker<Q> {
         if let Decision::Resolved(verdict) = self.engine.peek(&conn, &process) {
             return self.deliver_incoming(msg, conn, process, verdict, None);
         }
-        self.look_for_programs(Searching {
+        let search = Searching {
             message: msg,
             connection: conn,
             sockets: vec![socket],
             due: Instant::now() + SEARCH_TIME,
-        })
+            answer: None,
+        };
+        self.look_for_programs(search, false)
     }
 
     /// A packet sent to a multicast or broadcast address, which no rule that
@@ -537,18 +550,20 @@ impl<Q: PacketQueue> Worker<Q> {
         if sockets.is_empty() {
             return self.refuse_counted(msg);
         }
-        self.look_for_programs(Searching {
+        let search = Searching {
             message: msg,
             connection: conn,
             sockets,
             due: Instant::now() + SEARCH_TIME,
-        })
+            answer: None,
+        };
+        self.look_for_programs(search, false)
     }
 
-    /// Judges a packet that has just come, or keeps it until the programs
-    /// that hold its sockets are known.
-    fn look_for_programs(&mut self, search: Searching<Q::Msg>) -> anyhow::Result<()> {
-        match self.judge_found(search, false)? {
+    /// Judges a packet, or keeps it until the programs that hold its sockets
+    /// are known. `held`: see [`Self::judge_found`].
+    fn look_for_programs(&mut self, search: Searching<Q::Msg>, held: bool) -> anyhow::Result<()> {
+        match self.judge_found(search, held)? {
             Some(search) => self.keep_searching(search),
             None => Ok(()),
         }
@@ -609,7 +624,9 @@ impl<Q: PacketQueue> Worker<Q> {
         };
         let packet = ParkedPacket::incoming(search.message, search.connection, process, receiver);
         match decision {
-            Decision::Resolved(verdict) if held => self.release(packet, verdict, None)?,
+            Decision::Resolved(verdict) if held => {
+                self.let_in(packet, verdict, Recheck::ByPacket)?;
+            }
             Decision::Resolved(verdict) => self.deliver_incoming(
                 packet.message,
                 packet.connection,
@@ -619,7 +636,14 @@ impl<Q: PacketQueue> Worker<Q> {
             )?,
             Decision::NeedsPrompt {
                 undecided: None, ..
-            } => self.ask_incoming(packet)?,
+            } => match search.answer {
+                None => self.ask_incoming(packet)?,
+                Some((program, verdict)) if packet.is_only_for(&program) => {
+                    self.let_in(packet, verdict, Recheck::ByPacket)?;
+                }
+                // The click was not about whoever else holds the socket now.
+                Some(_) => self.drop_unrecorded(packet.message)?,
+            },
             // A rule may be against one of the programs, and an answer about
             // the other would let the connection reach it.
             Decision::NeedsPrompt { undecided, .. } => {
@@ -659,7 +683,7 @@ impl<Q: PacketQueue> Worker<Q> {
                         process,
                         receiver,
                     );
-                    self.release_incoming(packet, verdict, None, recheck)?;
+                    self.let_in(packet, verdict, recheck)?;
                     return Ok(None);
                 }
                 _ => first = first.or(Some(process)),
@@ -685,7 +709,7 @@ impl<Q: PacketQueue> Worker<Q> {
     }
 
     /// Keeps a packet whose programs are being looked for. A retransmit takes
-    /// the place of the copy before it and its deadline, as behind a question.
+    /// the place of the copy before it, its deadline and its answer.
     fn keep_searching(&mut self, mut search: Searching<Q::Msg>) -> anyhow::Result<()> {
         let room = self.has_packet_room(search.uid());
         let Some(inbound) = &mut self.inbound else {
@@ -706,6 +730,7 @@ impl<Q: PacketQueue> Worker<Q> {
         };
         let old = inbound.searching.remove(oldest);
         search.due = search.due.min(old.due);
+        search.answer = search.answer.or(old.answer);
         inbound.searching.push(search);
         self.drop_unrecorded(old.message)
     }
@@ -869,14 +894,75 @@ impl<Q: PacketQueue> Worker<Q> {
         self.send_verdict(msg, NfqVerdict::Drop)
     }
 
-    /// Answers and records a packet that may have waited for an answer or a
-    /// search. One that does not go to the same programs any more is dropped
-    /// without a record, and the caller's next one is judged afresh.
+    /// Answers a packet that has waited behind a question. An Allow asks once
+    /// more who holds the socket, by the same search as for a new packet: the
+    /// question can have been open for a minute, and a program that has been
+    /// handed the socket since would get the connection. The daemon may have
+    /// refused the caller's next packet because of it already.
     pub(super) fn release_incoming(
         &mut self,
         packet: ParkedPacket<Q::Msg>,
         verdict: Verdict,
         undecided: Option<uuid::Uuid>,
+    ) -> anyhow::Result<()> {
+        let ParkedPacket {
+            message,
+            connection,
+            process,
+            flow,
+            receiver,
+        } = packet;
+        if verdict.action != Action::Allow {
+            return self.deliver_incoming(message, connection, process, verdict, undecided);
+        }
+        let socket = self.socket_of(&message, &connection);
+        let Some(socket) = socket.filter(|now| self.still_receives(receiver.as_deref(), now))
+        else {
+            return self.drop_changed(message, &connection);
+        };
+        // A rule's Allow is judged again with the rest of the rules.
+        let by_click = verdict.source == VerdictSource::UserPrompt;
+        let search = Searching {
+            message,
+            connection,
+            sockets: vec![socket],
+            due: Instant::now() + SEARCH_TIME,
+            answer: by_click.then_some((flow.program, verdict)),
+        };
+        self.look_for_programs(search, true)
+    }
+
+    /// The socket the kernel names for a packet at this moment.
+    fn socket_of(&self, message: &Q::Msg, conn: &Connection) -> Option<SockInfo> {
+        match self.net.receiver(conn, message.indev()) {
+            Lookup::Found(socket) => Some(socket),
+            _ => None,
+        }
+    }
+
+    fn still_receives(&self, receiver: Option<&Receiver>, now: &SockInfo) -> bool {
+        match (&self.inbound, receiver) {
+            (Some(inbound), Some(receiver)) => inbound.holders.still_receives(receiver, now),
+            _ => false,
+        }
+    }
+
+    /// Drops a packet that does not go to the same programs any more, without
+    /// a record. The caller's next one is judged afresh.
+    fn drop_changed(&mut self, message: Q::Msg, conn: &Connection) -> anyhow::Result<()> {
+        debug!(
+            port = conn.dst_port,
+            "the socket or its programs changed while the connection waited; dropping it"
+        );
+        self.drop_unrecorded(message)
+    }
+
+    /// Answers and records a packet whose programs have just been found. It
+    /// may have waited for that.
+    fn let_in(
+        &mut self,
+        packet: ParkedPacket<Q::Msg>,
+        verdict: Verdict,
         recheck: Recheck,
     ) -> anyhow::Result<()> {
         let ParkedPacket {
@@ -888,26 +974,13 @@ impl<Q: PacketQueue> Worker<Q> {
         } = packet;
         let now = match recheck {
             Recheck::ByPacket if verdict.action == Action::Allow => {
-                match self.net.receiver(&connection, message.indev()) {
-                    Lookup::Found(socket) => Some(socket),
-                    _ => None,
-                }
+                self.socket_of(&message, &connection)
             }
             Recheck::Socket(socket) if verdict.action == Action::Allow => Some(socket),
-            _ => return self.deliver_incoming(message, connection, process, verdict, undecided),
+            _ => return self.deliver_incoming(message, connection, process, verdict, None),
         };
-        let still_receives = match (&self.inbound, receiver, now) {
-            (Some(inbound), Some(receiver), Some(now)) => {
-                inbound.holders.still_receives(&receiver, &now)
-            }
-            _ => false,
-        };
-        if !still_receives {
-            debug!(
-                port = connection.dst_port,
-                "the socket or its programs changed while the connection waited; dropping it"
-            );
-            return self.drop_unrecorded(message);
+        if !now.is_some_and(|now| self.still_receives(receiver.as_deref(), &now)) {
+            return self.drop_changed(message, &connection);
         }
         // What is left from earlier verdicts says nothing about this one.
         self.was_flushed();
@@ -923,7 +996,7 @@ impl<Q: PacketQueue> Worker<Q> {
             connection,
             process,
             verdict,
-            undecided,
+            undecided: None,
         });
         Ok(())
     }
