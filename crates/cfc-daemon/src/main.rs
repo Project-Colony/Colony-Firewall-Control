@@ -233,6 +233,17 @@ async fn run() -> anyhow::Result<()> {
     maintenance::spawn_nft_presence_probe(stats.clone());
     maintenance::spawn_watchdog(nfq.activity.clone(), args.dry_run);
 
+    // Persistent signal streams (not per-iteration futures) so nothing is
+    // dropped and re-registered while the SIGHUP arm of the loop below re-arms
+    // it. SignalKind::interrupt() is Ctrl-C; this daemon is Linux-only.
+    //
+    // Before READY=1: from then on systemd passes a reload on, and a SIGHUP
+    // without a handler ends the process. systemd takes that for a clean end
+    // and does not start it again. The streams keep a signal for the loop.
+    let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT handler")?;
+    let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
+    let mut sighup = signal(SignalKind::hangup()).context("installing SIGHUP handler")?;
+
     // Readiness / failure semantics under Type=notify: READY=1 goes out
     // only after ipc::spawn bound the control socket AND nfqueue::spawn
     // bound the queue. On a failed bind, spawn returns Err and main exits
@@ -295,13 +306,6 @@ async fn run() -> anyhow::Result<()> {
     // Publish it so `cfc status` can say where enforcement lives without anyone
     // having to go and read the journal.
     ebpf::set_enforcement_level(_ebpf.report.enforcement);
-
-    // Persistent signal streams (not per-iteration futures) so nothing is
-    // dropped and re-registered while the SIGHUP arm re-arms the loop.
-    // SignalKind::interrupt() is Ctrl-C; this daemon is Linux-only.
-    let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT handler")?;
-    let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
-    let mut sighup = signal(SignalKind::hangup()).context("installing SIGHUP handler")?;
 
     // SIGINT (foreground ^C) and SIGTERM (systemd stop) both take the
     // graceful shutdown path below. SIGHUP reloads the shared default

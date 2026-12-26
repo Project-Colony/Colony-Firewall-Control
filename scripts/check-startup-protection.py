@@ -29,6 +29,17 @@ assert "colony-firewall-nft.service" in daemon["Unit"].get("After", "").split()
 assert "colony-firewalld.service" not in outbound["Unit"].get("After", "").split()
 assert "colony-firewalld.service" not in outbound["Unit"].get("Requires", "").split()
 
+# With the default KillMode, systemd signals the nft child as well, which
+# writes the inbound rules that a stopped daemon leaves behind.
+assert daemon["Service"].get("KillMode") == "mixed", "SIGTERM must go to the daemon alone"
+assert daemon["Service"].get("ExecReload") == "/usr/bin/kill -HUP $MAINPID", \
+    "A reload must reach the daemon alone, for the same reason"
+# systemd passes a reload on as soon as the daemon is ready. Without a handler
+# SIGHUP ends it, which systemd takes for a clean stop.
+main = (ROOT / "crates/cfc-daemon/src/main.rs").read_text()
+assert main.index("signal(SignalKind::hangup())") < main.index('"READY=1"'), \
+    "The SIGHUP handler must be there before READY=1"
+
 # A missing path without "-" fails the daemon at 226/NAMESPACE, with the
 # fail-closed table already loaded and nothing listening on its queue.
 for line in (ROOT / "packaging/systemd/colony-firewalld.service").read_text().splitlines():
