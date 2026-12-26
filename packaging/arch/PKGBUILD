@@ -8,7 +8,7 @@ pkgname=colony-firewall-control
 pkgver=0.11.1
 # x-release-please-end
 pkgrel=1
-pkgdesc="Application-aware outbound firewall for Linux, written in Rust"
+pkgdesc="Application-aware firewall for Linux, written in Rust"
 arch=('x86_64')
 url="https://github.com/Project-Colony/Colony-Firewall-Control"
 license=('GPL-3.0-or-later')

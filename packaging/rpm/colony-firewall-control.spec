@@ -15,7 +15,7 @@ Name:           colony-firewall-control
 Version:        0.11.1
 # x-release-please-end
 Release:        1%{?dist}
-Summary:        Application-aware outbound firewall for Linux
+Summary:        Application-aware firewall for Linux
 
 License:        GPL-3.0-or-later
 URL:            %{forgeurl}
@@ -56,6 +56,9 @@ Recommends:     polkit
 %description
 Colony Firewall Control asks before a program is allowed to reach the network,
 the way Windows Firewall Control does, and remembers the answer per executable.
+It asks in the same way when another machine connects to a program of yours. A
+new installation filters incoming connections from its first start on, with SSH
+kept open, and an upgrade leaves that as it is.
 
 Filtering happens in nftables via NFQUEUE; the daemon attributes each flow to
 the process that opened it and either applies a stored rule or prompts. That

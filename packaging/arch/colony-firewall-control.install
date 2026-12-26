@@ -22,9 +22,10 @@ post_install() {
        then log out/in. The 'colony-firewall' group is created by
        systemd-sysusers from /usr/lib/sysusers.d/colony-firewall.conf
        (applied automatically by the pacman sysusers hook). Changes come
-       from the app and tray (pause, resume and rule import ask for an
-       administrator password through polkit) or from sudo cfc; any other
-       program of yours, including cfc without sudo, is read-only.
+       from the app and tray (pause, resume, rule import and the switch for
+       incoming connections ask for an administrator password through
+       polkit) or from sudo cfc; any other program of yours, including cfc
+       without sudo, is read-only.
 
 ==> The GUI autostarts for all desktop users via
     /etc/xdg/autostart/colony-firewall.desktop; per-user opt-out: copy it

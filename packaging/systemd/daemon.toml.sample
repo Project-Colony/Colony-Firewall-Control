@@ -63,8 +63,9 @@ profile = "balanced"
 # # How long a prompt waits for an answer, in seconds.
 # prompt_timeout_secs = 30
 # # What an INBOUND flow gets when no rule matches and nobody is asked. Only
-# # consulted while incoming connections are filtered (`sudo cfc inbound on`);
-# # without that nothing is queued from the input hook and this is inert.
+# # consulted while incoming connections are filtered, which `cfc inbound`
+# # tells and `sudo cfc inbound on` starts. A new installation does it by
+# # itself. Otherwise nothing is queued from the input hook and this is inert.
 # #
 # # The daemon asks about a program of a person on this machine that another
 # # machine reaches, once for all its ports. This setting is for the rest: a

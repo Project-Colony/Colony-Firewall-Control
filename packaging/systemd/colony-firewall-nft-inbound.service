@@ -10,7 +10,7 @@
 # loads this unit, and enables it when the table is there. Enabled means that
 # the next boot filters, and nothing else says so: an upgrade changes neither.
 # On a computer that has never had this package, the daemon switches it on by
-# itself at its first start.
+# itself at its first start, unless that could cut somebody off from SSH.
 #
 # Never a plain stop or restart: the network managers require this unit and
 # would stop with it. `systemctl disable --now` takes the table out, and a
