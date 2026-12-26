@@ -53,6 +53,11 @@ pub(crate) struct Fake {
     pub(crate) open_excess: u64,
     /// Whether nft can list anything.
     pub(crate) deaf: bool,
+    /// Whether nft lists the tables and cannot list ours.
+    pub(crate) deaf_to_ours: bool,
+    /// Somebody deletes the table that the unit has loaded, right before the
+    /// next write.
+    pub(crate) vanishes: bool,
     /// Listed in place of `loaded`, until the next write.
     listed: Option<String>,
     writes: Vec<Seen>,
@@ -105,6 +110,9 @@ impl Fake {
         if self.hang {
             return Err(Failed::Run(anyhow::anyhow!("nft did not finish")));
         }
+        if is_write && self.vanishes && matches!(self.loaded, Loaded::Shipped(_)) {
+            self.loaded = Loaded::Missing;
+        }
         let missing = matches!(self.loaded, Loaded::Missing);
         if is_write {
             let long = input.contains("chain excess {");
@@ -129,6 +137,9 @@ impl Fake {
             return Err(refused("Operation not permitted"));
         }
         match args {
+            ["-j", "-t", "list", "table", "inet", TABLE] if self.deaf_to_ours => {
+                Err(refused("Could not process rule: Invalid argument"))
+            }
             ["-j", "-t", "list", "table", "inet", TABLE] if self.listed.is_some() => {
                 Ok(self.listed.clone().unwrap())
             }
@@ -211,6 +222,8 @@ impl Bench {
             signals: 0,
             open_excess: 0,
             deaf: false,
+            deaf_to_ours: false,
+            vanishes: false,
             listed: None,
             writes: Vec::new(),
         }));
@@ -973,6 +986,24 @@ async fn there_are_four_writes_a_second_at_most() {
         let spread = five[4].at - five[0].at;
         assert!(spread > Duration::from_millis(900), "{spread:?}");
     }
+}
+
+/// The table is there, and what it does cannot be told. "Off" would be the
+/// worst guess.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_is_there_and_cannot_be_read_is_not_a_missing_one() {
+    let bench = Bench::wired(&[ssh()]).await;
+    let state = async || bench.writer().look().await.unwrap().state;
+    for answer in ["Error: syntax error", "{}"] {
+        bench.fake.lock().listed = Some(answer.into());
+        assert!(matches!(state().await, State::Unknown(_)), "{answer}");
+        bench.quiet().await;
+    }
+    bench.fake.lock().deaf_to_ours = true;
+    let State::Unknown(why) = state().await else {
+        panic!("it was not read");
+    };
+    assert!(why.contains("Invalid argument"), "{why}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

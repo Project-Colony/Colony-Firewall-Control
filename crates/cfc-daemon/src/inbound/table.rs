@@ -448,6 +448,22 @@ pub(super) mod tests {
             let found = state(&json, &[0]);
             assert!(matches!(found, State::Unknown(_)), "{found:?}");
         }
+        let not_open = {
+            let mut test = in_set("open");
+            test["match"]["op"] = json!("!=");
+            test
+        };
+        for (behind, is_on) in [
+            (in_set("open"), true),
+            (in_set("open4"), true),
+            (in_set("open6"), true),
+            (in_set("shut4"), false),
+            (not_open, false),
+        ] {
+            let found = state(&with_judge(vec![behind.clone(), bypass(0)]), &[0]);
+            assert_eq!(found == State::On, is_on, "{behind}");
+            assert_eq!(matches!(found, State::Unknown(_)), !is_on, "{behind}");
+        }
     }
 
     #[test]

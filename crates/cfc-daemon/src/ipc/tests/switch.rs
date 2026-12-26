@@ -300,6 +300,28 @@ async fn a_step_that_fails_is_an_error_with_its_reason() {
     assert_eq!(state(&svc).await, pb::InboundState::Off);
 }
 
+/// The user must not read that everything gets in while the kernel drops it,
+/// nor that nothing is filtered when the next boot does.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_off_that_did_not_do_all_of_it_is_an_error() {
+    let off = SetInboundRequest::default;
+    let (svc, world) = with(polkit_allows, computer(), true).await;
+    world.unit.lock().faults.insert("disable", Fault::Refuses);
+    world.unit.lock().stuck = true;
+    let error = set(&svc, ROOT, off()).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert!(error.message().contains("could not be deleted"), "{error}");
+    assert_eq!(state(&svc).await, pb::InboundState::On);
+
+    world.unit.lock().stuck = false;
+    let error = set(&svc, ROOT, off()).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    let said = "nothing is filtered now, but incoming connections may be filtered again";
+    assert!(error.message().starts_with(said), "{error}");
+    let status = status(&svc).await;
+    assert!(status.state() == pb::InboundState::Off && status.on_at_boot);
+}
+
 /// tonic drops the call when its client goes away.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_hangs_up_leaves_a_whole_switch() {

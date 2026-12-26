@@ -573,6 +573,23 @@ async fn whoever_decides_during_the_wait_has_the_last_word() {
     }
 }
 
+/// The table stays, and the decision counts all the same: once the table is
+/// gone, nothing may bring it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_off_that_fails_has_decided_about_the_first_start_too() {
+    let left = Left {
+        loaded: Loaded::Shipped(Q),
+        ..Left::new()
+    };
+    let life = Life::new(&left, computer(), Fate::default()).await;
+    life.world.fault("disable", Fault::Refuses);
+    life.world.unit.lock().stuck = true;
+    let why = life.world.switch.off().await.unwrap_err();
+    assert!(why.contains("Device or resource busy"), "{why}");
+    let left = life.after_a_power_cut();
+    assert!(left.files.is_empty(), "{left:?}");
+}
+
 /// Whoever stops the daemon has decided nothing. The writer goes first, and
 /// what fails because of that is no reason.
 #[tokio::test(flavor = "multi_thread")]

@@ -59,7 +59,7 @@ pub(crate) struct Unit {
     /// The line nft has against the file.
     complaint: Option<&'static str>,
     /// nft cannot delete the table.
-    stuck: bool,
+    pub(crate) stuck: bool,
     /// The answer to `nft -j -t list ruleset`.
     pub(crate) ruleset: String,
 }
@@ -559,6 +559,39 @@ async fn on_over_a_table_that_filters_loads_it_again() {
     assert_eq!(world.rules(), ["inbound-ssh-22", "web"]);
 }
 
+/// A rule of the same name that lets nobody in tomorrow is not the one that
+/// was asked for. Nobody is connected, so nothing else would notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_that_is_off_or_ends_is_not_the_one_to_keep() {
+    let off = Rule {
+        enabled: false,
+        ..ssh()
+    };
+    let for_an_hour = Rule {
+        duration: cfc_core::Duration::Seconds(3600),
+        ..ssh()
+    };
+    for earlier in [off, for_an_hour] {
+        let mut seen = computer();
+        seen.sessions.clear();
+        let world = World::on_computer(&[earlier], false, seen).await;
+        assert_eq!(world.on(&[ssh()]).await.unwrap(), ["inbound-ssh-22"]);
+        let rules = world.engine().snapshot().rules;
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].enabled && rules[0].duration == cfc_core::Duration::Always);
+        assert!(world.bench.kernel_opens(22));
+    }
+}
+
+/// By a daemon that was killed during a switch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_to_the_guard_that_was_left_does_not_block_the_switch() {
+    let world = World::with(&[], false).await;
+    std::fs::write(world.checked(), "").unwrap();
+    world.on(&[ssh()]).await.unwrap();
+    assert!(world.is_on() && !world.checked().exists());
+}
+
 /// Everything that can keep the switch from being tried. Nothing was changed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_switch_that_is_refused_has_changed_nothing() {
@@ -791,6 +824,16 @@ async fn success_is_what_the_kernel_shows() {
     assert!(why.contains("its rules filter nothing"), "{why}");
     assert!(world.is_off());
     assert_eq!(world.rules(), ["web"]);
+}
+
+/// Between the look at the table and the first text of the daemon.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_somebody_deletes_after_the_load_is_no_success() {
+    let world = World::with(&[web()], false).await;
+    world.bench.fake.lock().vanishes = true;
+    let why = world.fails(&[ssh()]).await;
+    assert!(why.contains("the table was removed meanwhile"), "{why}");
+    assert!(world.is_off() && world.rules() == ["web"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
