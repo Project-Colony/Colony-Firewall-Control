@@ -10,11 +10,11 @@ use super::*;
 use crate::inbound::switch::first_start::OffReason;
 use crate::inbound::switch::{Facts, NotOn, Switch};
 use crate::inbound::table::State;
-use crate::inbound::writer::changes_inbound;
-use crate::inbound::Transport;
+use crate::inbound::{Transport, Writer};
 use crate::prompts::compute_binding;
 use crate::question::{Origin, ProgramKey};
-use crate::reachable::{ssh_left_out, ssh_ports_without_rule, Port, Reachable};
+use crate::reachable::{closed_by_change, ssh_ports_without_rule, Port, Reachable};
+use crate::rule_change::only_opens;
 use crate::ssh_ports::SshPorts;
 use cfc_core::{Action, Direction, Rule, RuleSet};
 use cfc_proto::v1 as pb;
@@ -28,6 +28,9 @@ const FACTS_AGE: Duration = Duration::from_secs(10);
 /// and sshd rarely moves.
 const SSH_AGE: Duration = Duration::from_secs(60);
 
+/// The same with who is connected. A script changes many rules in a row.
+const REACHABLE_AGE: Duration = Duration::from_secs(2);
+
 /// How long `GetStatus` waits for a reading. The app and the tray ask every
 /// two or three seconds, and give up after five.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -37,6 +40,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 pub(super) struct Readings {
     facts: Fresh<Facts>,
     ssh: Fresh<Option<SshPorts>>,
+    /// Everything, for the changes of a rule that can close something.
+    reachable: Fresh<Arc<Reachable>>,
 }
 
 impl Default for Readings {
@@ -44,6 +49,7 @@ impl Default for Readings {
         Self {
             facts: Fresh::new(FACTS_AGE),
             ssh: Fresh::new(SSH_AGE),
+            reachable: Fresh::new(REACHABLE_AGE),
         }
     }
 }
@@ -312,24 +318,29 @@ impl FirewallService {
         self.readings.ssh.get(0, read).await.flatten()
     }
 
-    /// Adds to `note` the ports of SSH that a rule let somebody in on with the
-    /// rules `before`, and none does now. The session of whoever has just done
-    /// that goes on, so nothing else would tell them. Looking can take two
-    /// seconds, so it comes after the change.
-    pub(super) async fn add_ssh_left_out(&self, before: &RuleSet, note: &mut String) {
+    /// Adds to `note` the ways in to SSH that the rules `before` left open and
+    /// those of now do not. The session of whoever has just done that goes on,
+    /// so nothing else would tell them. Looking can take two seconds, so it
+    /// comes after the change.
+    pub(super) async fn add_what_closes(&self, before: &RuleSet, note: &mut String) {
         let now = self.engine.snapshot();
-        if self.switch.is_none() || !changes_inbound(&before.rules, &now.rules) {
+        if self.switch.is_none() || only_opens(&before.rules, &now.rules) {
             return;
         }
-        let parts = match self.ssh_ports().await {
-            Some(ssh) => {
-                let had_none = ssh_ports_without_rule(before, &ssh);
-                let mut left_out = ssh_ports_without_rule(&now, &ssh);
-                left_out.retain(|port| !had_none.contains(port));
-                left_out.into_iter().map(ssh_left_out).collect()
-            }
-            None => vec!["whether a rule still lets sshd in could not be checked".into()],
+        let machine = self.inbound.machine.clone();
+        let read = async move {
+            let read = tokio::task::spawn_blocking(move || machine.reachable(0)).await;
+            Arc::new(read.unwrap_or_else(|e| Reachable::nothing(e.to_string())))
         };
+        let seen = self.readings.reachable.get(0, read).await;
+        let seen = seen.unwrap_or_else(|| Arc::new(Reachable::nothing("no answer yet".into())));
+        // While nothing is filtered, everybody comes back.
+        let report = self.engine.inbound_writer().and_then(Writer::last_report);
+        let filters = report.is_none_or(|report| report.state != State::Off);
+        let mut parts = closed_by_change(before, &now, &seen, filters);
+        if !seen.problems.is_empty() {
+            parts.push("whether a rule still lets sshd in could not be checked".into());
+        }
         push_note(note, parts);
     }
 }

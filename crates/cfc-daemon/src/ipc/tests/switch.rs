@@ -554,9 +554,102 @@ async fn the_ports_of_ssh_are_looked_for_when_an_incoming_rule_changes() {
         note_of_upsert(svc, convert::rule_to_pb(rule)).await
     };
     assert_eq!(note(&svc, &outbound).await, "");
+    // Nor for one that can only let more in.
+    assert_eq!(note(&svc, &ssh).await, "");
+    let refusal = Rule {
+        action: Action::Deny,
+        ..ssh_rule(23)
+    };
     let unchecked = "whether a rule still lets sshd in could not be checked";
-    assert_eq!(note(&svc, &ssh).await, unchecked);
+    assert_eq!(note(&svc, &refusal).await, unchecked);
+    let narrower = Rule {
+        scope: cfc_core::RuleScope {
+            src_net: Some(SrcNet::Local),
+            ..ssh.scope.clone()
+        },
+        ..ssh.clone()
+    };
+    assert_eq!(note(&svc, &narrower).await, unchecked);
     // A daemon under `--dry-run` closes nothing.
     svc.switch = None;
-    assert_eq!(note(&svc, &ssh_rule(23)).await, "");
+    assert_eq!(note(&svc, &refusal).await, "");
+}
+
+/// Whoever is connected over the internet or through a VPN heard nothing when
+/// their own change shut them out: some rule still let somebody in.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reply_says_whom_a_change_shuts_out() {
+    let vpn = Rule {
+        name: "vpn".into(),
+        ..rule(Action::Allow, |scope| {
+            scope.protocol = Some(Udp);
+            scope.dst_port = Some(51820);
+        })
+    };
+    let from = |net: &str| {
+        let mut rule = ssh_rule(22);
+        rule.scope.src_net = Some(net.parse().unwrap());
+        rule
+    };
+    let through_vpn = |svc: &FirewallService, machine: &Stub| {
+        has(svc, &vpn);
+        let mut seen = computer();
+        seen.tunnels = vec![Tunnel {
+            name: "wg0".into(),
+            ports: vec![(Udp, 51820)],
+            ..Tunnel::default()
+        }];
+        machine.0.lock().seen = Some(seen);
+    };
+    let refused = |net: &str| Rule {
+        action: Action::Deny,
+        ..from(net)
+    };
+    const SHUT_OUT: &str = "1 open SSH session on port 22 could not connect again";
+    const NO_IPV4: &str =
+        "SSH on port 22 is closed to IPv4 addresses that no narrower rule lets in";
+    const NO_VPN: &str =
+        "SSH through wg0 may be lost: the rules do not open its port any more, or \
+                          SSH to its addresses";
+    for filters in [true, false] {
+        // To the local network, to an office, and to a mistyped network.
+        for net in ["local", "10.0.0.0/8", "203.0.114.0/24"] {
+            let (svc, _world) = with(polkit_allows, computer(), filters).await;
+            let ssh = ssh_rule(22);
+            has(&svc, &ssh);
+            let narrower = Rule {
+                id: ssh.id,
+                ..from(net)
+            };
+            let note = note_of_upsert(&svc, convert::rule_to_pb(&narrower)).await;
+            assert_eq!(note, if filters { SHUT_OUT } else { "" }, "{net}");
+        }
+        for (refused, expected) in [
+            (refused("0.0.0.0/0"), format!("{SHUT_OUT}; {NO_IPV4}")),
+            (refused("203.0.113.0/24"), SHUT_OUT.into()),
+            (refused("203.0.114.0/24"), String::new()),
+        ] {
+            let (svc, _world) = with(polkit_allows, computer(), filters).await;
+            has(&svc, &ssh_rule(22));
+            let note = note_of_upsert(&svc, convert::rule_to_pb(&refused)).await;
+            assert_eq!(note, if filters { &*expected } else { "" }, "{refused:?}");
+        }
+        // The port that carries the VPN, and SSH for whoever comes out of it.
+        let (svc, _world, machine) = with_machine(polkit_allows, computer(), filters).await;
+        let ssh = ssh_rule(22);
+        has(&svc, &ssh);
+        through_vpn(&svc, &machine);
+        let id = vpn.id.to_string();
+        let reply = svc.delete_rule(request(DeleteRuleRequest { id }, ROOT));
+        let note = reply.await.unwrap().into_inner().note;
+        assert_eq!(note, if filters { NO_VPN } else { "" });
+        through_vpn(&svc, &machine);
+        let narrower = Rule {
+            id: ssh.id,
+            ..from("local")
+        };
+        let note = note_of_upsert(&svc, convert::rule_to_pb(&narrower)).await;
+        let both = format!("{SHUT_OUT}; {NO_VPN}");
+        assert_eq!(note, if filters { &*both } else { "" });
+    }
 }

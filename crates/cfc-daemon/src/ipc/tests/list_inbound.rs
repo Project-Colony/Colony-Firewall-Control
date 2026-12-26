@@ -28,6 +28,9 @@ impl Machine for Stub {
         let (found, hold) = {
             let mut state = self.0.lock();
             state.readings += 1;
+            if state.fails {
+                return Reachable::nothing("it takes too long".into());
+            }
             (state.seen.clone(), state.hold.take())
         };
         if let Some(hold) = hold {

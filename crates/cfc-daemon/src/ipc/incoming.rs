@@ -424,10 +424,7 @@ impl FirewallService {
                     self.add_what_stays_open(&subject, &mut reply.persist_note)
                         .await;
                 }
-                if !allow {
-                    self.add_ssh_left_out(&before, &mut reply.persist_note)
-                        .await;
-                }
+                self.add_what_closes(&before, &mut reply.persist_note).await;
             }
             Err(error) => {
                 warn!(

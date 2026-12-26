@@ -517,8 +517,8 @@ impl FirewallService {
             service.router.rule_stored(program);
             if let Some(subject) = blocked {
                 service.add_what_stays_open(&subject, &mut reply.note).await;
-                service.add_ssh_left_out(&before, &mut reply.note).await;
             }
+            service.add_what_closes(&before, &mut reply.note).await;
             Ok(reply)
         })
         .await

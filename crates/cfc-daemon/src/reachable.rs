@@ -613,18 +613,23 @@ fn lets_in_to(
     })
 }
 
-/// Whether `rules` open `port` to everyone, for as long as they are there,
-/// whoever listens on it.
-fn opens_to_everyone(rules: &RuleSet, seen: &Reachable, port: Port) -> bool {
+/// Whether the rules `considered` keeps open `port` to everyone, whoever
+/// listens on it.
+fn opens_to_everyone(
+    rules: &RuleSet,
+    seen: &Reachable,
+    port: Port,
+    considered: impl Fn(&Rule) -> bool,
+) -> bool {
     let on_port = |listener: &&Listener| listener.ports.contains(&port);
     let behind: Vec<&Listener> = seen.listeners.iter().filter(on_port).collect();
     STRANGERS.iter().all(|stranger| {
         let call = next_call(port, *stranger, false);
         if behind.is_empty() {
-            return let_in(rules, &call, [&some_root_program()], is_lasting);
+            return let_in(rules, &call, [&some_root_program()], &considered);
         }
         let mut behind = behind.iter();
-        behind.all(|listener| lets_in_to(rules, listener, &call, is_lasting))
+        behind.all(|listener| lets_in_to(rules, listener, &call, &considered))
     })
 }
 
@@ -710,13 +715,22 @@ impl Loss {
 /// about to be added. Only lasting Allows count, and none that names a
 /// program: those need a daemon that runs and finds the program.
 pub fn losses(rules: &RuleSet, seen: &Reachable) -> Vec<Loss> {
+    losses_among(rules, seen, is_lasting)
+}
+
+/// [`losses`] by the rules that `considered` keeps.
+fn losses_among(
+    rules: &RuleSet,
+    seen: &Reachable,
+    considered: impl Fn(&Rule) -> bool,
+) -> Vec<Loss> {
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let mut losses = Vec::new();
     let ports: Vec<u16> = seen.ssh.all().collect();
     let comes_back = |session: &Session, port: u16| {
         let port = (Protocol::Tcp, port);
         let call = next_call(port, session.peer.0, session.peer_is_local);
-        lets_in_to_ssh(rules, &seen.ssh, &call, is_lasting)
+        lets_in_to_ssh(rules, &seen.ssh, &call, &considered)
     };
     for port in &ports {
         let is_lost = |session: &&Session| match session.listener {
@@ -742,9 +756,9 @@ pub fn losses(rules: &RuleSet, seen: &Reachable) -> Vec<Loss> {
         return losses;
     }
     // The other end of a VPN has an address of the VPN, never a local one.
-    let lets_vpn_in = ports.is_empty() || lets_in_from_afar(rules, seen);
+    let lets_vpn_in = ports.is_empty() || lets_in_from_afar(rules, seen, &considered);
     for tunnel in &seen.tunnels {
-        let is_open = |port: &Port| opens_to_everyone(rules, seen, *port);
+        let is_open = |port: &Port| opens_to_everyone(rules, seen, *port, &considered);
         let ends_here = tunnel.passed_on > 0 || lets_vpn_in;
         if ends_here && !tunnel.ports.is_empty() && tunnel.ports.iter().all(is_open) {
             continue;
@@ -759,9 +773,13 @@ pub fn losses(rules: &RuleSet, seen: &Reachable) -> Vec<Loss> {
     losses
 }
 
-/// Whether a lasting rule lets anybody in to SSH who is not on a local
-/// network.
-fn lets_in_from_afar(rules: &RuleSet, seen: &Reachable) -> bool {
+/// Whether one of the rules `considered` keeps lets anybody in to SSH who is
+/// not on a local network.
+fn lets_in_from_afar(
+    rules: &RuleSet,
+    seen: &Reachable,
+    considered: impl Fn(&Rule) -> bool,
+) -> bool {
     let is_near = |rule: &Rule| match rule.scope.src_net {
         Some(SrcNet::Local) => true,
         Some(SrcNet::Net(net)) => seen.networks.iter().any(|local| local.contains(&net)),
@@ -769,7 +787,7 @@ fn lets_in_from_afar(rules: &RuleSet, seen: &Reachable) -> bool {
     };
     seen.ssh.all().any(|port| {
         lets_somebody_in(rules, &seen.ssh, port, |rule| {
-            is_lasting(rule) && !(rule.action == Action::Allow && is_near(rule))
+            considered(rule) && !(rule.action == Action::Allow && is_near(rule))
         })
     })
 }
@@ -816,6 +834,63 @@ fn without_rule(rules: &RuleSet, ssh: &SshPorts, counts: impl Fn(&Rule) -> bool)
     ssh.all()
         .filter(|port| !lets_somebody_in(rules, ssh, *port, considered))
         .collect()
+}
+
+/// The ways in to SSH that a change of the rules from `before` to `after`
+/// closes, one clause for each. `filters`: whether anybody is refused now, or
+/// only when the filtering is on again.
+///
+/// A rule that ends counts: this is about the next connection, and
+/// [`ssh_ports_without_lasting_rule`] about later ones.
+pub fn closed_by_change(
+    before: &RuleSet,
+    after: &RuleSet,
+    seen: &Reachable,
+    filters: bool,
+) -> Vec<String> {
+    let had_none = ssh_ports_without_rule(before, &seen.ssh);
+    let mut left_out = ssh_ports_without_rule(after, &seen.ssh);
+    left_out.retain(|port| !had_none.contains(port));
+    let mut closed: Vec<String> = left_out.iter().copied().map(ssh_left_out).collect();
+    if !filters {
+        return closed;
+    }
+    let lost_before = losses_among(before, seen, |_| true);
+    for Loss { kind, sessions } in losses_among(after, seen, |_| true) {
+        let earlier = lost_before.iter().find(|loss| loss.kind == kind);
+        let more = sessions.saturating_sub(earlier.map_or(0, |loss| loss.sessions));
+        match kind {
+            LossKind::SshPort(port) if more > 0 && !left_out.contains(&port) => {
+                let sessions = if more == 1 { "session" } else { "sessions" };
+                closed.push(format!(
+                    "{more} open SSH {sessions} on port {port} could not connect again"
+                ));
+            }
+            LossKind::Tunnel(name) if earlier.is_none() => closed.push(format!(
+                "SSH through {name} may be lost: the rules do not open its port any more, or SSH \
+                 to its addresses"
+            )),
+            _ => {}
+        }
+    }
+    // A rule for everybody and a refusal of 0.0.0.0/0. Nobody has to be
+    // connected, and the other half of the internet still gets in.
+    for port in seen.ssh.all().filter(|port| !left_out.contains(port)) {
+        let is_closed = STRANGERS.map(|stranger| {
+            let call = next_call((Protocol::Tcp, port), stranger, false);
+            let gets_in = |rules| lets_in_to_ssh(rules, &seen.ssh, &call, |_| true);
+            (gets_in(before) && !gets_in(after), gets_in(after))
+        });
+        let family = match is_closed {
+            [(true, _), (_, true)] => "IPv4",
+            [(_, true), (true, _)] => "IPv6",
+            _ => continue,
+        };
+        closed.push(format!(
+            "SSH on port {port} is closed to {family} addresses that no narrower rule lets in"
+        ));
+    }
+    closed
 }
 
 /// What to tell the user about one of them.
@@ -1334,8 +1409,8 @@ pub(crate) mod tests {
             scope.src_net = Some(SrcNet::Any);
         });
         let rules = set([&open[..2], &[named]].concat());
-        assert!(!opens_to_everyone(&rules, &here, (Udp, 500)));
-        assert!(opens_to_everyone(&rules, &here, (Udp, 51820)));
+        assert!(!opens_to_everyone(&rules, &here, (Udp, 500), is_lasting));
+        assert!(opens_to_everyone(&rules, &here, (Udp, 51820), is_lasting));
     }
 
     #[test]

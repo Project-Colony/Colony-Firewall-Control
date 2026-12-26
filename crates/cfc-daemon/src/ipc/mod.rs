@@ -1099,7 +1099,7 @@ impl FirewallService {
             Ok(UpsertRuleResponse { id, note })
         });
         let mut reply = write.await?;
-        self.add_ssh_left_out(&before, &mut reply.note).await;
+        self.add_what_closes(&before, &mut reply.note).await;
         Ok(reply)
     }
 
@@ -1156,7 +1156,7 @@ impl FirewallService {
             })
         });
         let mut reply = write.await?;
-        self.add_ssh_left_out(&stored, &mut reply.note).await;
+        self.add_what_closes(&stored, &mut reply.note).await;
         Ok(reply)
     }
 
@@ -1345,7 +1345,7 @@ impl Firewall for FirewallService {
             })
             .await
             .inspect_err(|status| log_refusal("DeleteRule", peer, status))?;
-        self.add_ssh_left_out(&before, &mut note).await;
+        self.add_what_closes(&before, &mut note).await;
         Ok(Response::new(DeleteRuleResponse { deleted, note }))
     }
 

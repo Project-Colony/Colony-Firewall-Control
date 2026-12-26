@@ -133,6 +133,28 @@ pub(crate) fn is_replaced_by(earlier: &Rule, new: &Rule) -> bool {
     }
 }
 
+/// Whether the change from `before` to `after` can only let more connections in:
+/// every enabled inbound Allow is still there as it was, and no refusal is new.
+pub(crate) fn only_opens(before: &[Rule], after: &[Rule]) -> bool {
+    let counts = |rule: &&Rule| rule.enabled && rule.scope.direction == Some(Direction::Inbound);
+    let is_in = |rules: &[Rule], rule: &Rule| {
+        let same = |other: &Rule| {
+            (other.id, other.enabled, other.action) == (rule.id, true, rule.action)
+                && (other.duration, &other.scope) == (rule.duration, &rule.scope)
+        };
+        rules.iter().any(same)
+    };
+    let mut allows = before
+        .iter()
+        .filter(counts)
+        .filter(|r| r.action == Action::Allow);
+    let mut refusals = after
+        .iter()
+        .filter(counts)
+        .filter(|r| r.action != Action::Allow);
+    allows.all(|rule| is_in(after, rule)) && refusals.all(|rule| is_in(before, rule))
+}
+
 fn refuses_a_program_of_root(rule: &Rule) -> bool {
     let scope = &rule.scope;
     rule.enabled
