@@ -537,26 +537,22 @@ manage_files_pattern(colony_firewalld_t, colony_firewall_var_lib_t, colony_firew
 # -shm file next to the database when another program had it open before the
 # daemon started (storage.rs tune). Denied, the daemon does not start then.
 allow colony_firewalld_t colony_firewall_var_lib_t:file map;
-files_var_lib_filetrans(colony_firewalld_t, colony_firewall_var_lib_t, { dir file })
 
 manage_dirs_pattern(colony_firewalld_t, colony_firewall_runtime_t, colony_firewall_runtime_t)
 manage_files_pattern(colony_firewalld_t, colony_firewall_runtime_t, colony_firewall_runtime_t)
 manage_sock_files_pattern(colony_firewalld_t, colony_firewall_runtime_t, colony_firewall_runtime_t)
-# Raw statements, not an interface, and the history earns the verbosity.
-# The runtime spelling (files_runtime_filetrans) is an unknown token in both
-# CI containers' devel headers; the pid spelling exists but its deprecation
-# shim leaks a literal file:line into the m4 stream and breaks the parse;
-# and wrapping either in ifdef broke m4's own line counting. Three rounds,
-# three different failures, all inside interface machinery this module does
-# not control. var_run_t is a *type*, aliased across every rename, and raw
-# allow/type_transition statements owe nothing to any header's health.
+# systemd makes both folders (StateDirectory= and RuntimeDirectory= in the unit)
+# and labels them. The daemon creates nothing in /run or /var/lib itself: a file
+# in /run/tmpfiles.d is carried out as root at the next installation of a
+# package.
+#
+# Raw statements, not an interface: the names of those for /run differ between
+# releases, and the deprecated spelling breaks the build. var_run_t is a type,
+# aliased across every rename.
 require {
 	type var_run_t;
 }
-allow colony_firewalld_t var_run_t:dir { getattr search open read write add_name remove_name };
-type_transition colony_firewalld_t var_run_t:dir colony_firewall_runtime_t;
-type_transition colony_firewalld_t var_run_t:file colony_firewall_runtime_t;
-type_transition colony_firewalld_t var_run_t:sock_file colony_firewall_runtime_t;
+allow colony_firewalld_t var_run_t:dir list_dir_perms;
 # /run/colony-firewall-apps/<id>/manifest.json. `cfc applications run` writes
 # it from an admin shell, so it is var_run_t. The packet path reads it to
 # judge a confined tree's flows; denied, every flow of that tree is refused.
