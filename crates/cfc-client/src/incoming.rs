@@ -1,9 +1,10 @@
 //! Incoming connections: what the app, the tray and the command line have to
-//! agree on, about a question and before the filtering is switched on.
+//! agree on, about a question, about what was refused, and before the filtering
+//! is switched on.
 
-use crate::{convert, proto};
-use cfc_core::SrcNet;
-use proto::{InboundFrom, InboundListener, InboundSession};
+use crate::{convert, proto, Client};
+use cfc_core::{RuleScope, SrcNet};
+use proto::{BlockedReason, InboundFrom, InboundListener, InboundSession, InboundState};
 use std::ops::RangeInclusive;
 use std::sync::LazyLock;
 
@@ -21,6 +22,43 @@ pub fn is_by_port(ev: &proto::PromptEvent, allow: bool) -> bool {
     let process = ev.process.as_ref();
     let named = process.is_some_and(|p| convert::exe_is_rule_scopable(&p.exe));
     is_inbound(ev) && (!named || ev.cannot_block_program || allow && ev.cannot_allow_program)
+}
+
+/// Whether the kernel refuses anything at the moment. False also when nobody
+/// could read it: what is not known must not be called refused.
+pub fn filters(inbound: &proto::InboundStatus) -> bool {
+    matches!(inbound.state(), InboundState::On | InboundState::DropsAll)
+}
+
+/// How many programs are refused without a rule: those on their way out, and
+/// of those other machines were refused the ones that probably need the user.
+/// The daemon keeps the second list when the filtering ends, and everybody
+/// reaches those programs then.
+pub fn blocked_programs(status: &proto::StatusResponse) -> u64 {
+    let inbound = status.inbound.as_ref().filter(|i| filters(i));
+    status.blocked_programs + inbound.map_or(0, |i| i.blocked)
+}
+
+/// Whether nobody can tell, before the answer, if a Block of this incoming
+/// entry will be about the program it names or about its port. The port it is
+/// when several programs hold the socket, which the entry does not say. Such
+/// an entry is never asked about; the others that no Allow can name are.
+pub fn block_may_be_by_port(p: &proto::BlockedProgram) -> bool {
+    p.direction() == proto::Direction::Inbound
+        && p.cannot_allow_program
+        && matches!(
+            p.reason(),
+            BlockedReason::NeverAsked | BlockedReason::OutsideRule
+        )
+}
+
+/// Whether the stored rule `id` is about a port, whatever program listens
+/// there. Also when it cannot be read: that promises less.
+pub async fn is_stored_by_port(client: &mut Client, id: &str) -> bool {
+    let rules = client.list_rules().await.unwrap_or_default();
+    let scope = rules.into_iter().find(|rule| rule.id == id);
+    let scope = scope.and_then(|rule| rule.scope);
+    scope.is_none_or(|scope| scope.exe_path.is_empty() && scope.exe_sha256.is_empty())
 }
 
 /// The UDP ports the kernel hands out by itself, which belong to programs that
@@ -59,11 +97,13 @@ pub fn in_order(list: &proto::ListInboundResponse) -> Vec<&InboundListener> {
 
 /// Who `listener` stays open to unless the user says otherwise: what the daemon
 /// proposes, and nothing else is ever proposed. Not even that where a rule says
-/// already who may connect, or "SSH from my office" would become "from
-/// anywhere".
+/// already who may connect: "SSH from my office" would become "from anywhere",
+/// and a refusal of everybody would lose to the new rule, or win over it while
+/// the user reads that SSH stays open.
 pub fn proposed(listener: &InboundListener, rules: &[proto::RuleInfo]) -> InboundFrom {
-    let decided =
-        listener.allowed_from() != InboundFrom::Unspecified || is_open_in_part(listener, rules);
+    let decided = listener.allowed_from() != InboundFrom::Unspecified
+        || is_open_in_part(listener, rules)
+        || is_refused(listener, rules);
     if decided {
         listener.allowed_from()
     } else {
@@ -84,7 +124,38 @@ pub fn let_in_again(
         InboundFrom::LocalNetwork => session.peer_is_local,
         InboundFrom::Unspecified => false,
     };
-    kept || rules.iter().any(|rule| lets_in(rule, session, listener))
+    let port = proto::ListeningPort {
+        protocol: proto::Protocol::Tcp as i32,
+        port: session.port,
+        ..Default::default()
+    };
+    kept && refusal_that_wins(listener, &port, rules).is_none()
+        || rules.iter().any(|rule| lets_in(rule, session, listener))
+}
+
+/// The scope of `rule` when it is about somebody reaching `listener` on this
+/// port.
+fn about<'a>(
+    rule: &'a proto::RuleInfo,
+    listener: &InboundListener,
+    port: &proto::ListeningPort,
+) -> Option<&'a proto::RuleScope> {
+    let scope = rule.scope.as_ref()?;
+    let process = listener.process.as_ref();
+    // The daemon does not read the digest of every program it lists.
+    let is_this_file = |p: &proto::ProcessInfo| {
+        p.sha256 == scope.exe_sha256 || p.sha256.is_empty() && !scope.exe_path.is_empty()
+    };
+    let is_about = rule.enabled
+        && scope.has_direction
+        && scope.direction() == proto::Direction::Inbound
+        && !scope.has_src_port
+        && (scope.exe_path.is_empty() || process.is_some_and(|p| p.exe == scope.exe_path))
+        && (scope.exe_sha256.is_empty() || process.is_some_and(is_this_file))
+        && (!scope.has_uid || process.and_then(|p| p.uid) == Some(scope.uid))
+        && (!scope.has_dst_port || scope.dst_port == port.port)
+        && (!scope.has_protocol || scope.protocol == port.protocol);
+    is_about.then_some(scope)
 }
 
 /// The scope of `rule` when it lets somebody reach `listener` on one of its
@@ -93,21 +164,65 @@ fn opens<'a>(
     rule: &'a proto::RuleInfo,
     listener: &InboundListener,
 ) -> Option<&'a proto::RuleScope> {
-    let scope = rule.scope.as_ref()?;
-    let process = listener.process.as_ref();
-    let on_port = |p: &proto::ListeningPort| {
-        (!scope.has_dst_port || scope.dst_port == p.port)
-            && (!scope.has_protocol || scope.protocol == p.protocol)
+    let mut ports = listener.ports.iter();
+    let scope = ports.find_map(|port| about(rule, listener, port))?;
+    (rule.action() == proto::Action::Allow).then_some(scope)
+}
+
+/// The scope of `rule` when it refuses everybody on this port of `listener`.
+/// One that names a network leaves the others to the rest of the rules.
+fn refuses<'a>(
+    rule: &'a proto::RuleInfo,
+    listener: &InboundListener,
+    port: &proto::ListeningPort,
+) -> Option<&'a proto::RuleScope> {
+    let refusal = matches!(rule.action(), proto::Action::Deny | proto::Action::Reject);
+    let for_everybody =
+        |scope: &&proto::RuleScope| !matches!(scope.src_net.parse(), Ok(SrcNet::Net(_)));
+    about(rule, listener, port).filter(|scope| refusal && for_everybody(scope))
+}
+
+/// Whether a rule of the user refuses everybody on one of the ports of
+/// `listener` at least.
+pub fn is_refused(listener: &InboundListener, rules: &[proto::RuleInfo]) -> bool {
+    let mut ports = listener.ports.iter();
+    ports.any(|port| rules.iter().any(|r| refuses(r, listener, port).is_some()))
+}
+
+/// The rule that refuses everybody on this port of `listener` even after the
+/// one that keeps it open is stored: by the ranks of [`cfc_core::RuleSet`], and
+/// unless the daemon puts the new rule in its place.
+pub fn refusal_that_wins<'a>(
+    listener: &InboundListener,
+    port: &proto::ListeningPort,
+    rules: &'a [proto::RuleInfo],
+) -> Option<&'a proto::RuleInfo> {
+    // A program and its user, or a protocol and its port. A digest would add
+    // one, which the list does not tell: the refusal then only wins here.
+    const RANK_OF_THE_NEW: u8 = 2;
+    let protocol = convert::protocol_label(port.protocol);
+    let button = format!("button-in-{protocol}-{}", port.port);
+    let wins = |rule: &proto::RuleInfo, scope: &proto::RuleScope| {
+        let filled = |text: &String| (!text.is_empty()).then(|| text.clone());
+        let ranked = RuleScope {
+            exe_path: filled(&scope.exe_path).map(Into::into),
+            exe_sha256: filled(&scope.exe_sha256),
+            uid: scope.has_uid.then_some(scope.uid),
+            dst_port: scope.has_dst_port.then_some(port.port as u16),
+            protocol: scope.has_protocol.then_some(cfc_core::Protocol::Tcp),
+            ..RuleScope::any()
+        };
+        let names_program = ranked.names_program();
+        let on_a_port = scope.has_dst_port || scope.has_protocol;
+        let replaced = if listener.by_port {
+            !ranked.names_owner() && rule.name == button
+        } else {
+            ranked.exe_path.is_some() && scope.has_uid && !on_a_port
+        };
+        !replaced && (names_program && listener.by_port || ranked.specificity() >= RANK_OF_THE_NEW)
     };
-    let opens = rule.enabled
-        && rule.action() == proto::Action::Allow
-        && scope.has_direction
-        && scope.direction() == proto::Direction::Inbound
-        && !scope.has_src_port
-        && (scope.exe_path.is_empty() || process.is_some_and(|p| p.exe == scope.exe_path))
-        && (!scope.has_uid || process.and_then(|p| p.uid) == Some(scope.uid))
-        && listener.ports.iter().any(on_port);
-    opens.then_some(scope)
+    let mut rules = rules.iter();
+    rules.find(|rule| refuses(rule, listener, port).is_some_and(|scope| wins(rule, scope)))
 }
 
 /// Whether a rule lets some machines reach `listener`, or on some of its ports,
@@ -137,4 +252,172 @@ fn lets_in(rule: &proto::RuleInfo, session: &InboundSession, listener: &InboundL
                 }
                 Err(_) => false,
             })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::Action::{Deny, Reject};
+    use proto::Protocol::Tcp;
+
+    fn sshd() -> InboundListener {
+        let port = |port| proto::ListeningPort {
+            protocol: Tcp as i32,
+            port,
+            ..Default::default()
+        };
+        InboundListener {
+            process: Some(proto::ProcessInfo {
+                exe: "/usr/bin/sshd".into(),
+                uid: Some(0),
+                ..Default::default()
+            }),
+            ports: vec![port(22), port(2222)],
+            by_port: true,
+            suggested: InboundFrom::Anywhere as i32,
+            ..Default::default()
+        }
+    }
+
+    /// An inbound rule for every program, port and address, then `edit`.
+    fn rule(action: proto::Action, edit: fn(&mut proto::RuleScope)) -> proto::RuleInfo {
+        let mut scope = proto::RuleScope {
+            direction: proto::Direction::Inbound as i32,
+            has_direction: true,
+            ..Default::default()
+        };
+        edit(&mut scope);
+        proto::RuleInfo {
+            enabled: true,
+            action: action as i32,
+            scope: Some(scope),
+            ..Default::default()
+        }
+    }
+
+    fn tcp(scope: &mut proto::RuleScope, port: u32) {
+        (scope.has_protocol, scope.protocol) = (true, Tcp as i32);
+        (scope.has_dst_port, scope.dst_port) = (true, port);
+    }
+
+    fn of_sshd(scope: &mut proto::RuleScope) {
+        scope.exe_path = "/usr/bin/sshd".into();
+        (scope.has_uid, scope.uid) = (true, 0);
+    }
+
+    // "Refuse everything" ranks below the rule that is proposed, so SSH opened
+    // to every address against the user's own rule.
+    #[test]
+    fn nothing_is_proposed_where_a_rule_refuses_everybody() {
+        let from = |rules: &[proto::RuleInfo]| proposed(&sshd(), rules);
+        assert_eq!(from(&[]), InboundFrom::Anywhere);
+        for refusal in [
+            rule(Deny, |_| {}),
+            rule(Reject, |s| tcp(s, 22)),
+            rule(Deny, of_sshd),
+            rule(Deny, |s| s.src_net = "any".into()),
+        ] {
+            assert_eq!(from(&[refusal]), InboundFrom::Unspecified);
+        }
+        for other in [
+            rule(Deny, |s| tcp(s, 23)),
+            rule(Deny, |s| s.exe_path = "/usr/bin/smbd".into()),
+            rule(Deny, |s| s.exe_sha256 = "ab".repeat(32)),
+            // It keeps out one network, not everybody.
+            rule(Deny, |s| s.src_net = "198.51.100.0/24".into()),
+            rule(Deny, |s| s.direction = proto::Direction::Outbound as i32),
+            proto::RuleInfo {
+                enabled: false,
+                ..rule(Deny, |_| {})
+            },
+        ] {
+            assert_eq!(from(&[other]), InboundFrom::Anywhere);
+        }
+    }
+
+    #[test]
+    fn a_refusal_wins_by_its_rank_unless_the_new_rule_takes_its_place() {
+        let wins = |listener: &InboundListener, refusal: &proto::RuleInfo| {
+            let rules = std::slice::from_ref(refusal);
+            refusal_that_wins(listener, &listener.ports[0], rules).is_some()
+        };
+        let mut program = sshd();
+        program.by_port = false;
+        let everything = rule(Deny, |_| {});
+        let port = rule(Deny, |s| tcp(s, 22));
+        let whole_program = rule(Deny, of_sshd);
+        for (listener, refusal, expected) in [
+            (sshd(), &everything, false),
+            (sshd(), &port, true),
+            // It names a program, and a rule about a port does not.
+            (sshd(), &whole_program, true),
+            (program.clone(), &port, true),
+            (program.clone(), &whole_program, false),
+            (program, &everything, false),
+        ] {
+            assert_eq!(wins(&listener, refusal), expected, "{refusal:?}");
+        }
+        let button = proto::RuleInfo {
+            name: "button-in-tcp-22".into(),
+            ..port
+        };
+        assert!(!wins(&sshd(), &button));
+
+        // Whoever is connected cannot come back past it.
+        let session = InboundSession {
+            peer_ip: "203.0.113.9".into(),
+            port: 22,
+            ..Default::default()
+        };
+        let again = |rules: &[proto::RuleInfo]| {
+            let_in_again(&session, &sshd(), InboundFrom::Anywhere, rules)
+        };
+        assert!(again(&[everything]));
+        assert!(!again(&[whole_program]));
+    }
+
+    #[test]
+    fn what_was_refused_counts_only_while_something_is_filtered() {
+        let count = |state: Option<InboundState>| {
+            blocked_programs(&proto::StatusResponse {
+                blocked_programs: 1,
+                inbound: state.map(|state| proto::InboundStatus {
+                    state: state as i32,
+                    blocked: 3,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        for state in [InboundState::On, InboundState::DropsAll] {
+            assert_eq!(count(Some(state)), 4);
+        }
+        for state in [None, Some(InboundState::Off), Some(InboundState::Unknown)] {
+            assert_eq!(count(state), 1);
+        }
+    }
+
+    #[test]
+    fn only_what_is_never_asked_about_can_be_blocked_by_its_port_alone() {
+        let entry = |reason: BlockedReason, cannot_allow_program| proto::BlockedProgram {
+            direction: proto::Direction::Inbound as i32,
+            reason: reason as i32,
+            cannot_allow_program,
+            ..Default::default()
+        };
+        for reason in [BlockedReason::NeverAsked, BlockedReason::OutsideRule] {
+            assert!(block_may_be_by_port(&entry(reason, true)));
+            assert!(!block_may_be_by_port(&entry(reason, false)));
+        }
+        for reason in [
+            BlockedReason::ForNow,
+            BlockedReason::Unanswered,
+            BlockedReason::NoUi,
+        ] {
+            assert!(!block_may_be_by_port(&entry(reason, true)));
+        }
+        let mut outgoing = entry(BlockedReason::NeverAsked, true);
+        outgoing.direction = proto::Direction::Outbound as i32;
+        assert!(!block_may_be_by_port(&outgoing));
+    }
 }
