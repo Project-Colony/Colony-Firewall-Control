@@ -27,7 +27,13 @@ of the screen in use. It shows one prompt at a time, the oldest first, with
 "Not now" is the app's "Block for now", with the time it lasts beside it.
 "Details" opens the app, where Customize is.
 
-Two programs get other buttons:
+When another machine connects to a program of yours, the card names the program,
+the address and the port. Allow is for the local network then, and a third
+button above it and Block is "Allow from anywhere". "Not now" lasts until the
+program restarts.
+[Incoming connections](incoming.md#the-question) says what each one stores.
+
+Two programs get other buttons when they ask for an outgoing connection:
 
 - One whose file could not be identified gets "Allow once" in place of Allow,
   for the connection shown. No lasting Allow can be stored for it.
@@ -76,25 +82,32 @@ actions. With one that answers without actions, and no prompt window, the tray
 only shows how many prompts wait, for the rest of the run.
 
 Each prompt, and so each program, has one bubble. Allow and Block store a
-lasting rule for the program. "Not now" is the app's "Block for now": it
-refuses what waits and does not ask about the program again for the time the
-bubble gives. For a process the daemon could not identify, that holds for the
+lasting rule for the program. "Not now" is the app's "Block for now": it refuses
+what waits and does not ask about the program again for the time the bubble
+gives. For a process the daemon could not identify, that holds for the
 destination shown, and the bubble says so. When no lasting Allow can be stored
 for the program, Allow is replaced by "Allow once", which covers the connection
-shown. When the firewall refuses an answer or does not confirm it, a
-notification says so.
+shown. A bubble about an incoming connection has "Allow local network", "Allow
+from anywhere", "Block" and "Not now", in that order, because some desktops draw
+only the first three. When the firewall refuses an answer or does not confirm
+it, a notification says so.
 
 The number of waiting connections changes in place, and the bubble closes when
 the prompt is answered elsewhere or times out. At most 3 bubbles are up at
 once; the overflow bubble ("N more prompts waiting") counts the rest, and each
 of those takes a place that comes free while its deadline allows.
 
-"Details" on a bubble and "Open Colony Firewall" on the overflow bubble open
-the app window, which lists the prompts still waiting. On servers that
+"Details" on a bubble, a click on the bubble itself and "Open Colony Firewall" on
+the overflow bubble open the app window, which lists the prompts still waiting.
+None of them answers a prompt. On servers that
 broadcast button clicks (mako, for one), the buttons that allow or store a
 rule open the app window instead of answering, and "Not now" still answers.
 The tray's menu shows how many programs are blocked without a rule, and that
-line opens the app too. Bubbles still on screen when the connection to the
+line opens the app too. It has another line when something is wrong with
+[incoming connections](incoming.md): they are not filtered although the filter is
+on, the installation left them unfiltered, all of them are dropped, or no rule
+lets in a port that `sshd` listens on. That line opens the app on their tab.
+Bubbles still on screen when the connection to the
 daemon drops are closed, and the prompts still pending are shown again once it
 is back. In a bubble's headline, `<`, `>` and `&` in a program name are shown
 as `\u{3c}`, `\u{3e}` and `\u{26}`, so a notification server that renders the

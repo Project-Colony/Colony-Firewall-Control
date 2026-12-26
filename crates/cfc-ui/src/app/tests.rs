@@ -37,6 +37,7 @@ fn live_seeded_rule_is_sent_or_reported() {
         let (mut app, _) = App::new(Startup::default());
         let _ = app.update(Message::MakeRuleFromEvent {
             exe: exe.into(),
+            uid: Some(1000),
             src_ip: "10.0.0.2".into(),
             dst_ip: dst_ip.into(),
             dst_port,
@@ -131,7 +132,6 @@ fn which_saves_wait_on_the_administrator() {
     let mut ed = editor_with_scope();
     ed.carried_scope.direction = proto::Direction::Inbound as i32;
     ed.carried_scope.has_direction = true;
-    ed.carried_scope.src_net = "any".into();
     ed.carried_scope.has_uid = true;
     ed.carried_scope.uid = 1000;
     assert!(!asks(&ed));
@@ -335,6 +335,7 @@ fn done(prompt_id: &str, accepted: bool, wanted_rule: bool) -> VerdictDone {
         prompt_id: prompt_id.into(),
         accepted,
         wanted_rule,
+        allowed: true,
         note: None,
     }
 }
@@ -363,6 +364,7 @@ fn a_verdict_that_was_not_applied_leaves_the_prompt_answerable() {
         action: proto::Action::Deny,
         scope: None,
         duration: proto::Duration::Once,
+        inbound_from: proto::InboundFrom::Unspecified,
         keep_quiet: false,
     };
     assert_eq!(app.update(submit()).units(), 1);
@@ -626,6 +628,7 @@ fn a_card_that_moves_up_is_disarmed_again() {
         action: proto::Action::Allow,
         scope: None,
         duration: proto::Duration::Always,
+        inbound_from: proto::InboundFrom::Unspecified,
         keep_quiet: false,
     });
     let _ = app.update(Message::VerdictSubmitted(Ok(done("top", true, false))));
@@ -665,10 +668,10 @@ fn a_line_that_comes_or_goes_around_the_lists_disarms_their_buttons() {
         .push(PromptCard::new(prompt("p", "/usr/bin/curl"), 0));
     let moved = |app: &mut App, message| {
         app.prompts[0].armed_at_ms = 0;
-        app.blocked_armed_at_ms = 0;
+        app.buttons_armed_at_ms = 0;
         let _ = app.update(message);
         let card = !app.prompts[0].armed(app.now_ms);
-        assert_eq!(card, app.now_ms < app.blocked_armed_at_ms);
+        assert_eq!(card, app.now_ms < app.buttons_armed_at_ms);
         card
     };
     assert!(!moved(&mut app, Message::DeadlineTick));
@@ -1168,6 +1171,7 @@ fn the_verdict_keys_never_start_a_quiet_period() {
                     scope: None,
                     duration: proto::Duration::Once,
                     keep_quiet: false,
+                    ..
                 }) => {
                     assert_eq!(prompt_id, "top");
                     assert_eq!(sent, action);
@@ -1329,26 +1333,26 @@ fn blocked_programs_keep_their_rows_and_disarm_when_they_move() {
     };
     load(&mut app, &["a", "b"]);
     assert!(
-        app.now_ms < app.blocked_armed_at_ms,
+        app.now_ms < app.buttons_armed_at_ms,
         "the rows just appeared"
     );
     assert_eq!(app.status.as_ref().unwrap().blocked_programs, 2);
 
-    app.blocked_armed_at_ms = 0;
+    app.buttons_armed_at_ms = 0;
     load(&mut app, &["c", "b", "a"]);
     assert_eq!(blocked_ids(&app), ["a", "b", "c"], "new ones go below");
-    assert_eq!(app.blocked_armed_at_ms, 0, "no row moved");
+    assert_eq!(app.buttons_armed_at_ms, 0, "no row moved");
 
     load(&mut app, &["c", "b"]);
     assert_eq!(blocked_ids(&app), ["b", "c"]);
-    assert!(app.now_ms < app.blocked_armed_at_ms, "both rows moved up");
+    assert!(app.now_ms < app.buttons_armed_at_ms, "both rows moved up");
 
     // With the list scrolled to its end, the rows above the last one move
     // down when it goes.
-    app.blocked_armed_at_ms = 0;
+    app.buttons_armed_at_ms = 0;
     load(&mut app, &["b"]);
     assert_eq!(blocked_ids(&app), ["b"]);
-    assert!(app.now_ms < app.blocked_armed_at_ms, "the last row is gone");
+    assert!(app.now_ms < app.buttons_armed_at_ms, "the last row is gone");
 }
 
 #[test]
@@ -1359,6 +1363,7 @@ fn a_blocked_program_is_decided_once() {
     let decide = |id: &str| Message::DecideBlocked {
         id: id.into(),
         action: proto::Action::Allow,
+        inbound_from: proto::InboundFrom::Unspecified,
     };
     assert_eq!(app.update(decide("gone")).units(), 0);
     assert_eq!(app.update(decide("a")).units(), 1);
@@ -1387,7 +1392,7 @@ fn a_blocked_program_is_decided_once() {
 fn the_blocked_programs_are_only_there_with_a_daemon_that_lists_them() {
     let once = keyboard::Modifiers::empty();
     let (mut app, _) = App::new(Startup::default());
-    let _ = app.handle_key(key("5", once));
+    let _ = app.handle_key(key("6", once));
     assert_eq!(app.tab, Tab::Prompts, "no status yet");
     let handshake = |status| {
         Message::HandshakeDone(Ok(HandshakeData {
@@ -1397,11 +1402,14 @@ fn the_blocked_programs_are_only_there_with_a_daemon_that_lists_them() {
     };
     let _ = app.update(handshake(proto::StatusResponse::default()));
     let _ = app.handle_key(key("5", once));
-    assert_eq!(app.tab, Tab::Prompts);
+    assert_eq!(app.tab, Tab::Incoming, "the digits follow the sidebar");
 
     let _ = app.update(handshake(grouping_status()));
     assert_eq!(app.handle_key(key("5", once)).units(), 1, "reads the list");
     assert_eq!(app.tab, Tab::Blocked);
+    let _ = app.handle_key(key("6", once));
+    assert_eq!(app.tab, Tab::Incoming);
+    let _ = app.handle_key(key("5", once));
     assert_eq!(
         app.update(Message::StatusTick).units(),
         2,
@@ -1450,4 +1458,632 @@ fn the_icon_of_a_program_is_looked_up_once() {
     assert!(app.icons.get("/usr/bin/curl").is_none());
     let _ = app.update(Message::IconLoaded("/usr/bin/curl".into(), icon));
     assert!(app.icons.get("/usr/bin/curl").is_some());
+}
+
+/// An app with one armed card about an incoming connection.
+fn app_with_an_incoming_card() -> App {
+    let mut app = app_with_armed_card();
+    app.status = Some(grouping_status());
+    app.prompts[0].event = proto::PromptEvent {
+        prompt_id: "top".into(),
+        ..views::prompts::tests::inbound_event()
+    };
+    app
+}
+
+/// The other machine picks the moment its card appears: a letter typed then
+/// must not let it in.
+#[test]
+fn no_key_lets_another_machine_in() {
+    let once = keyboard::Modifiers::empty();
+    let shift = keyboard::Modifiers::SHIFT;
+    for (letter, modifiers) in [("a", once), ("A", shift)] {
+        let mut app = app_with_an_incoming_card();
+        for _ in 0..3 {
+            app.now_ms += PROMPT_ARM_MS;
+            assert_eq!(app.handle_key(key(letter, modifiers)).units(), 0);
+        }
+        assert!(!app.prompts[0].submitting);
+        assert!(app.pending_always.is_none());
+        assert!(logged(&app, "no key lets another machine in"));
+    }
+    // D is the button "Not now", and Shift+D twice the button "Block".
+    let mut app = app_with_an_incoming_card();
+    let letter = |letter, shift| update::verdict_key(letter, shift).unwrap();
+    let answer = |answer: Option<Message>| match answer {
+        Some(Message::SubmitVerdict {
+            action: proto::Action::Deny,
+            scope: None,
+            inbound_from,
+            keep_quiet,
+            ..
+        }) => (inbound_from, keep_quiet),
+        other => panic!("{other:?}"),
+    };
+    let not_now = app.key_answer(letter("d", false), None);
+    assert_eq!(answer(not_now), (proto::InboundFrom::Unspecified, true));
+    assert!(app.key_answer(letter("d", true), None).is_none());
+    let first = app.pending_always.take();
+    let block = app.key_answer(letter("d", true), first);
+    assert_eq!(answer(block), (proto::InboundFrom::Anywhere, false));
+}
+
+/// The sidebar said "D  block once" beside a card where D refuses the program
+/// until it restarts, and "A  allow once" where A does nothing.
+#[test]
+fn the_sidebar_says_what_the_keys_do_for_the_top_card() {
+    let mut app = app_with_an_incoming_card();
+    let texts = views::texts(app.view());
+    assert!(texts.contains("D  not now"), "{texts}");
+    assert!(texts.contains("Shift+D twice  always block"), "{texts}");
+    for wrong in ["allow once", "block once", "Shift+A"] {
+        assert!(!texts.contains(wrong), "{wrong}: {texts}");
+    }
+    // The keys go to the next card while the answer to the first is sent.
+    let outgoing = prompt("next", "/usr/bin/curl");
+    app.prompts.push(PromptCard::new(outgoing, 0));
+    app.prompts[0].submitting = true;
+    let texts = views::texts(app.view());
+    assert!(
+        texts.contains("A  allow once") && !texts.contains("D  not now"),
+        "{texts}"
+    );
+}
+
+#[test]
+fn text_about_an_incoming_prompt_names_the_caller_first() {
+    let ev = views::prompts::tests::inbound_event();
+    assert_eq!(prompt_label(&ev), "192.168.1.20 -> syncthing:22000");
+    let mut app = app_with_an_incoming_card();
+    app.status.as_mut().unwrap().timeout_action = proto::Action::Allow as i32;
+    app.prompts[0].event.waiting_connections = 0;
+    app.now_ms = i64::MAX / 2;
+    app.housekeeping();
+    assert!(logged(&app, "syncthing:22000: prompt expired -> denied"));
+}
+
+/// On a computer with firewalld the app said "allowed" and nothing got in.
+#[test]
+fn an_incoming_allow_names_the_firewall_that_may_still_refuse() {
+    let answered = |allowed, incoming| {
+        let mut app = if incoming {
+            app_with_an_incoming_card()
+        } else {
+            app_with_armed_card()
+        };
+        let mut status = grouping_status();
+        status.inbound = Some(proto::InboundStatus {
+            other_input_filters: vec!["firewalld".into()],
+            ..Default::default()
+        });
+        app.status = Some(status);
+        let _ = app.update(Message::VerdictSubmitted(Ok(VerdictDone {
+            allowed,
+            note: Some("replaced: \"x\"".into()),
+            ..done("top", true, true)
+        })));
+        assert!(logged(&app, "replaced"), "the note is shown");
+        logged(&app, "firewalld also filters incoming connections")
+    };
+    assert!(answered(true, true));
+    assert!(!answered(false, true), "a refusal needs no other firewall");
+    assert!(!answered(true, false));
+}
+
+#[test]
+fn an_answer_that_opens_a_port_says_it_waits_for_an_administrator() {
+    let waits = |choice, cannot_allow_program| {
+        let mut app = app_with_an_incoming_card();
+        app.prompts[0].event.cannot_allow_program = cannot_allow_program;
+        let sent = views::prompts::submit(choice, &app.prompts[0].event).unwrap();
+        assert_eq!(app.update(sent).units(), 1);
+        logged(&app, "administrator authorization")
+    };
+    assert!(waits(PromptAction::AllowLocal, true));
+    assert!(waits(PromptAction::AllowAnywhere, true));
+    assert!(!waits(PromptAction::BlockProgram, true));
+    assert!(
+        !waits(PromptAction::AllowAnywhere, false),
+        "the user's own program"
+    );
+}
+
+/// Enter is a key too, and the form of an incoming prompt starts with an Allow.
+#[test]
+fn enter_does_not_save_a_rule_that_lets_another_machine_in() {
+    let enter = || named(keyboard::key::Named::Enter, keyboard::Modifiers::empty());
+    let mut app = app_with_an_incoming_card();
+    let _ = app.update(Message::CustomizePromptRule("top".into()));
+    app.now_ms += 10 * PROMPT_ARM_MS;
+    assert_eq!(app.handle_key(enter()).units(), 0);
+    assert!(logged(&app, "click Save") && app.editor.is_some());
+    let _ = app.update(Message::EditorAction(proto::Action::Deny));
+    assert_eq!(app.handle_key(enter()).units(), 1);
+    assert!(app.prompts[0].submitting);
+}
+
+/// The rows of the list move when it is read again, and a click meant for the
+/// rule above opened a port.
+#[test]
+fn a_rule_that_lets_other_machines_in_is_switched_on_with_two_clicks() {
+    let rule = |id: &str, direction, action: proto::Action, enabled| proto::RuleInfo {
+        id: id.into(),
+        enabled,
+        action: action as i32,
+        scope: Some(proto::RuleScope {
+            direction: direction as i32,
+            has_direction: true,
+            dst_port: 22,
+            has_dst_port: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    use proto::Direction::{Inbound, Outbound};
+    let (mut app, _) = App::new(Startup::default());
+    app.rules = vec![
+        rule("opens", Inbound, proto::Action::Allow, false),
+        rule("refuses", Inbound, proto::Action::Deny, false),
+        rule("open", Inbound, proto::Action::Allow, true),
+        rule("out", Outbound, proto::Action::Allow, false),
+    ];
+    let toggle = |id: &str| Message::ToggleRuleEnabled(id.into());
+    for at_once in ["refuses", "open", "out"] {
+        assert_eq!(app.update(toggle(at_once)).units(), 1, "{at_once}");
+    }
+    assert_eq!(app.update(toggle("opens")).units(), 0);
+    assert!(!app.rules[0].enabled);
+    assert!(logged(
+        &app,
+        "click again to let other machines in: allow in * -> *:22"
+    ));
+    // The handler reads the clock itself, so the first click moves back.
+    let earlier = |app: &mut App, ms| app.pending_enable.as_mut().unwrap().1 -= ms;
+    // The second click of a double click, whatever the last tick said.
+    app.now_ms += 10 * PROMPT_ARM_MS;
+    for _ in 0..2 {
+        assert_eq!(app.update(toggle("opens")).units(), 0, "too early");
+    }
+    earlier(&mut app, PROMPT_ARM_MS - 200);
+    assert_eq!(app.update(toggle("opens")).units(), 0, "still too early");
+    // Another click in between, or a slow one, starts over.
+    assert_eq!(app.update(toggle("refuses")).units(), 1);
+    assert_eq!(app.update(toggle("opens")).units(), 0);
+    earlier(&mut app, PROMPT_ARM_MS + CONFIRM_MS + 1);
+    assert_eq!(app.update(toggle("opens")).units(), 0);
+    assert!(!app.rules[0].enabled);
+    earlier(&mut app, PROMPT_ARM_MS);
+    assert_eq!(app.update(toggle("opens")).units(), 1);
+    assert!(app.rules[0].enabled);
+}
+
+/// The rows of the other sections stand below: one more line above them slid
+/// Allow under a cursor that was about to click Block.
+#[test]
+fn a_row_that_grows_or_comes_above_another_disarms_the_list() {
+    use views::blocked::tests::{incoming, service};
+    let (mut app, _) = App::new(Startup::default());
+    app.status = Some(grouping_status());
+    let load = |app: &mut App, programs: Vec<proto::BlockedProgram>| {
+        app.buttons_armed_at_ms = 0;
+        let _ = app.update(Message::BlockedLoaded(Ok(programs)));
+        app.now_ms < app.buttons_armed_at_ms
+    };
+    assert!(load(&mut app, vec![service("s"), incoming("i")]));
+    assert_eq!(blocked_ids(&app), ["i", "s"], "the user's own come first");
+    assert_eq!(app.status.as_ref().unwrap().blocked_programs, 0);
+
+    let mut knocked = incoming("i");
+    knocked.refused = 7;
+    knocked.targets[0].ip = "2001:db8::1".into();
+    assert!(!load(&mut app, vec![knocked.clone(), service("s")]));
+    knocked.quiet_until_restart = true;
+    assert!(load(&mut app, vec![knocked.clone(), service("s")]));
+
+    let below = vec![service("t"), knocked.clone(), service("s")];
+    assert!(!load(&mut app, below), "it goes below the others");
+    assert_eq!(blocked_ids(&app), ["i", "s", "t"]);
+    let mut programs = vec![knocked, service("s"), service("t")];
+    programs.extend(blocked(&["o"]));
+    assert!(load(&mut app, programs));
+    assert_eq!(blocked_ids(&app), ["o", "i", "s", "t"]);
+    assert_eq!(app.status.as_ref().unwrap().blocked_programs, 1);
+}
+
+#[test]
+fn deciding_an_incoming_entry_says_who_may_connect() {
+    use proto::Action::{Allow, Deny};
+    use proto::InboundFrom::{Anywhere, LocalNetwork};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cfc.sock");
+    let daemon = crate::prompt_window::tests::daemon::Daemon::default();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let lines = runtime.block_on(async {
+        daemon.serve(&socket);
+        let listed = fetch_blocked(socket.clone()).await.unwrap();
+        assert_eq!(listed.len(), 1, "the incoming entries were asked for");
+        let said = OnceDecided {
+            saved: "saved".into(),
+            after: vec!["after".into()],
+            ..Default::default()
+        };
+        decide_blocked(socket, "i".into(), Allow, LocalNetwork, said).await
+    });
+    assert_eq!(lines.unwrap(), ["saved", "a note", "after"]);
+    let decided = &daemon.0.lock().unwrap().decided[0];
+    assert_eq!(decided.inbound_from(), LocalNetwork);
+    assert_eq!(decided.duration(), proto::Duration::Always);
+
+    let waits = |program: proto::BlockedProgram, action, inbound_from| {
+        let (mut app, _) = App::new(Startup::default());
+        app.blocked = Some(vec![program]);
+        let decide = Message::DecideBlocked {
+            id: "x".into(),
+            action,
+            inbound_from,
+        };
+        assert_eq!(app.update(decide).units(), 1);
+        logged(&app, "administrator authorization")
+    };
+    use views::blocked::tests::{incoming, service};
+    assert!(waits(service("x"), Allow, LocalNetwork));
+    assert!(!waits(service("x"), Deny, Anywhere));
+    assert!(!waits(incoming("x"), Allow, Anywhere));
+}
+
+/// The daemon blocks the port when several programs of the user hold it, and
+/// only the rule it stores says so. The log named the program all the same.
+#[test]
+fn a_block_that_was_stored_for_the_port_is_logged_as_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cfc.sock");
+    let daemon = crate::prompt_window::tests::daemon::Daemon::default();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut shared = views::blocked::tests::incoming("i");
+    shared.cannot_allow_program = true;
+    shared.reason = proto::BlockedReason::NeverAsked as i32;
+    let app = app_on_the_incoming_tab(crate::incoming::tests::on());
+    runtime.block_on(async { daemon.serve(&socket) });
+    let first_line = |exe: &str| {
+        daemon.0.lock().unwrap().rules = vec![proto::RuleInfo {
+            id: "rule".into(),
+            scope: Some(proto::RuleScope {
+                exe_path: exe.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let (deny, anywhere) = (proto::Action::Deny, proto::InboundFrom::Anywhere);
+        let said = app.said_once_decided(&shared, deny, anywhere);
+        let decided = decide_blocked(socket.clone(), "i".into(), deny, anywhere, said);
+        runtime.block_on(decided).unwrap().remove(0)
+    };
+    assert_eq!(
+        first_line(""),
+        "rule saved: incoming connections to port 22000 tcp are refused"
+    );
+    assert_eq!(
+        first_line("/usr/bin/syncthing"),
+        "rule saved: incoming connections to /usr/bin/syncthing are refused"
+    );
+}
+
+/// "Refused" after a click on Block, while every machine still got in.
+#[test]
+fn a_block_says_when_nothing_is_filtered() {
+    use proto::InboundState::{DropsAll, Off, On, Unknown};
+    let program = views::blocked::tests::incoming("i");
+    let said = |state: proto::InboundState| {
+        let app = app_on_the_incoming_tab(proto::InboundStatus {
+            state: state as i32,
+            on_at_boot: state == On,
+            can_ask: true,
+            ..Default::default()
+        });
+        let (deny, anywhere) = (proto::Action::Deny, proto::InboundFrom::Anywhere);
+        let said = app.said_once_decided(&program, deny, anywhere);
+        (said.saved, said.after.join("\n"))
+    };
+    let (saved, after) = said(On);
+    assert!(saved.ends_with("syncthing are refused"), "{saved}");
+    assert_eq!(after, "");
+    for (state, title) in [(Off, "Not filtered"), (Unknown, "Unknown")] {
+        let (saved, after) = said(state);
+        assert!(saved.ends_with("will be refused once they are filtered"));
+        assert_eq!(after, format!("incoming connections: {title}"));
+    }
+    let (saved, after) = said(DropsAll);
+    assert!(saved.ends_with("are refused") && after.contains("All dropped"));
+}
+
+/// What is said while nothing is filtered takes another height, and so does
+/// the warning above it.
+#[test]
+fn switching_the_filter_disarms_the_blocked_list() {
+    let mut app = app_on_the_incoming_tab(crate::incoming::tests::on());
+    app.buttons_armed_at_ms = 0;
+    let mut status = app.status.clone().unwrap();
+    let _ = app.update(Message::StatusLoaded(Ok(status.clone())));
+    assert_eq!(app.buttons_armed_at_ms, 0, "nothing changed");
+    status.inbound = Some(off());
+    let _ = app.update(Message::StatusLoaded(Ok(status)));
+    assert!(app.now_ms < app.buttons_armed_at_ms);
+}
+
+#[test]
+fn the_badge_counts_what_was_refused_both_ways() {
+    let (mut app, _) = App::new(Startup::default());
+    let mut status = grouping_status();
+    status.blocked_programs = 2;
+    let shown = |app: &App| app.blocked_badge();
+    app.status = Some(status.clone());
+    assert_eq!(
+        shown(&app),
+        Some(2),
+        "a daemon that says nothing of incoming"
+    );
+    status.inbound = Some(proto::InboundStatus {
+        blocked: 3,
+        ..crate::incoming::tests::on()
+    });
+    app.status = Some(status.clone());
+    assert_eq!(shown(&app), Some(5));
+    // The daemon keeps those entries, and everybody reaches the programs.
+    status.inbound.as_mut().unwrap().state = proto::InboundState::Off as i32;
+    app.status = Some(status);
+    assert_eq!(shown(&app), Some(2));
+    app.status = Some(proto::StatusResponse::default());
+    assert_eq!(shown(&app), None, "a daemon without the list");
+}
+
+/// An app connected to a daemon that says `inbound` about incoming
+/// connections, with the tab open and its list read.
+fn app_on_the_incoming_tab(inbound: proto::InboundStatus) -> App {
+    let (mut app, _) = App::new(Startup::default());
+    let mut status = grouping_status();
+    status.inbound = Some(inbound);
+    let _ = app.update(Message::HandshakeDone(Ok(HandshakeData {
+        status,
+        rules: Vec::new(),
+    })));
+    let read = app.update(Message::TabSelected(Tab::Incoming));
+    assert_eq!(read.units(), 1);
+    listed(&mut app);
+    app
+}
+
+fn listed(app: &mut App) {
+    let list = crate::incoming::tests::list();
+    let _ = app.update(Message::InboundListed(Ok(list)));
+}
+
+fn off() -> proto::InboundStatus {
+    proto::InboundStatus {
+        state: proto::InboundState::Off as i32,
+        can_ask: true,
+        ..Default::default()
+    }
+}
+
+/// The panel open, its list read and its second over.
+fn app_before_switching_on() -> App {
+    let mut app = app_on_the_incoming_tab(off());
+    assert_eq!(app.update(Message::OpenInboundSetup).units(), 1);
+    listed(&mut app);
+    app.now_ms += PROMPT_ARM_MS;
+    app
+}
+
+fn switched(state: proto::InboundState) -> proto::SetInboundResponse {
+    proto::SetInboundResponse {
+        inbound: Some(proto::InboundStatus {
+            state: state as i32,
+            on_at_boot: state == proto::InboundState::On,
+            can_ask: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_list_of_listeners_is_read_once_and_never_twice_at_a_time() {
+    let mut app = app_on_the_incoming_tab(off());
+    // No tick reads it again under the pointer: the status alone.
+    for _ in 1..RULES_REFRESH_EVERY_TICKS {
+        assert_eq!(app.update(Message::StatusTick).units(), 1);
+    }
+    assert_eq!(app.update(Message::ReadInbound).units(), 1);
+    assert_eq!(app.update(Message::ReadInbound).units(), 0, "on its way");
+    // The panel starts from a list of its own, this one here.
+    assert_eq!(app.update(Message::OpenInboundSetup).units(), 0);
+    assert!(app.inbound_list.is_none());
+    listed(&mut app);
+    assert!(app.inbound_list.is_some());
+
+    // Nobody to ask about it.
+    let mut old = app_on_the_incoming_tab(off());
+    let _ = old.update(Message::StatusLoaded(Ok(grouping_status())));
+    assert_eq!(old.update(Message::ReadInbound).units(), 0);
+    assert_eq!(old.update(Message::OpenInboundSetup).units(), 0);
+    assert!(old.inbound_setup.is_none());
+}
+
+/// A click meant for "Switch on..." or for a row that was there before.
+#[test]
+fn the_panel_takes_nothing_until_its_rows_have_stood_for_a_second() {
+    let mut app = app_on_the_incoming_tab(off());
+    let _ = app.update(Message::OpenInboundSetup);
+    app.now_ms += 10 * PROMPT_ARM_MS;
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 0, "no list");
+    listed(&mut app);
+    let keep = || Message::KeepInboundOpen("jellyfin".into(), proto::InboundFrom::Anywhere);
+    let kept = |app: &App| {
+        let (list, _) = app.inbound_list.as_ref().unwrap();
+        let request = app.inbound_setup.as_ref().unwrap().request(list);
+        request.keep.iter().any(|k| k.listener_id == "jellyfin")
+    };
+    let _ = app.update(keep());
+    assert!(!kept(&app));
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 0);
+    app.now_ms += PROMPT_ARM_MS;
+    let _ = app.update(keep());
+    assert!(kept(&app));
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 1);
+
+    // On its way, maybe behind a password dialog: everything waits.
+    assert!(logged(&app, "administrator authorization"));
+    let before = app.inbound_setup.clone().unwrap();
+    for message in [
+        Message::SwitchInboundOn,
+        Message::CloseInboundSetup,
+        Message::ReadInbound,
+        Message::AskSwitchInboundOff(true),
+        Message::KeepInboundOpen("ssh".into(), proto::InboundFrom::Unspecified),
+    ] {
+        // Not because something moved: that second is over.
+        app.now_ms = i64::MAX / 2;
+        let sent = app.update(message.clone()).units();
+        assert_eq!(sent, usize::from(matches!(message, Message::ReadInbound)));
+    }
+    let escape = named(keyboard::key::Named::Escape, keyboard::Modifiers::empty());
+    let _ = app.handle_key(escape);
+    let after = app.inbound_setup.as_ref().expect("still open");
+    let (list, _) = app.inbound_list.as_ref().unwrap();
+    assert_eq!(after.request(list), before.request(list));
+    assert!(app.inbound_confirm_off.is_none());
+}
+
+/// The daemon said nothing was switched, and the app that everything was.
+#[test]
+fn what_the_switch_did_is_what_the_kernel_says() {
+    use proto::InboundState::{DropsAll, Off, On, Unknown};
+    for (state, says) in [
+        (On, "are now blocked unless a rule allows them"),
+        (Off, "incoming connections: Not filtered"),
+        (DropsAll, "incoming connections: All dropped"),
+        (Unknown, "incoming connections: Unknown"),
+    ] {
+        let mut app = app_before_switching_on();
+        assert_eq!(app.update(Message::SwitchInboundOn).units(), 1);
+        let done = Message::InboundSwitched(true, Ok(switched(state)));
+        assert_eq!(app.update(done).units(), 2, "the rules and the list");
+        assert!(logged(&app, says), "{state:?}");
+        assert_eq!(app.inbound().unwrap().state(), state);
+        assert!(app.inbound_setup.is_none() && !app.inbound_switching);
+    }
+    let mut app = app_on_the_incoming_tab(crate::incoming::tests::on());
+    let _ = app.update(Message::SwitchInboundOff);
+    assert!(!app.inbound_switching, "nobody asked for it");
+    let _ = app.update(Message::AskSwitchInboundOff(true));
+    assert_eq!(app.update(Message::SwitchInboundOff).units(), 0, "too soon");
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(app.update(Message::SwitchInboundOff).units(), 1);
+    let _ = app.update(Message::InboundSwitched(false, Ok(switched(Off))));
+    assert!(logged(&app, "no longer filtered"));
+}
+
+#[test]
+fn a_switch_that_failed_keeps_the_choices_and_says_why() {
+    let mut app = app_before_switching_on();
+    let anywhere = proto::InboundFrom::Anywhere;
+    let _ = app.update(Message::KeepInboundOpen("jellyfin".into(), anywhere));
+    let _ = app.update(Message::SwitchInboundOn);
+    let why = "a program of the list is gone";
+    let failed = Message::InboundSwitched(true, Err(why.into()));
+    assert!(app.update(failed).units() > 1, "the list is read again");
+    assert!(app.inbound_reading && !app.inbound_switching);
+    assert!(logged(&app, why));
+    listed(&mut app);
+    let setup = app.inbound_setup.as_ref().unwrap();
+    assert_eq!(setup.error.as_deref(), Some(why));
+    let (list, _) = app.inbound_list.as_ref().unwrap();
+    let kept = setup.request(list).keep;
+    let mut kept = kept.iter().map(|k| (k.listener_id.as_str(), k.from()));
+    assert!(kept.any(|kept| kept == ("jellyfin", anywhere)));
+    // Reading it again failed: with the old list nothing is sent.
+    let _ = app.update(Message::ReadInbound);
+    let _ = app.update(Message::InboundListed(Err("busy".into())));
+    app.now_ms += 10 * PROMPT_ARM_MS;
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 0);
+}
+
+#[test]
+fn losses_open_the_panel_again_and_each_is_accepted_by_itself() {
+    let mut app = app_before_switching_on();
+    let _ = app.update(Message::SwitchInboundOn);
+    let refused = proto::SetInboundResponse {
+        losses: vec![views::incoming::tests::loss()],
+        ..switched(proto::InboundState::Off)
+    };
+    let _ = app.update(Message::InboundSwitched(true, Ok(refused)));
+    assert!(logged(&app, "were not changed"));
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(
+        app.update(Message::SwitchInboundOn).units(),
+        0,
+        "asked again"
+    );
+    let _ = app.update(Message::AcceptInboundLoss("tunnel-wg0".into()));
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 1);
+}
+
+/// The whole way over a socket, and with a daemon that has no such switch.
+#[test]
+fn the_switch_sends_what_was_chosen_and_an_older_daemon_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cfc.sock");
+    let daemon = crate::prompt_window::tests::daemon::Daemon::default();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let app = app_before_switching_on();
+    let (list, _) = app.inbound_list.as_ref().unwrap();
+    let request = app.inbound_setup.as_ref().unwrap().request(list);
+    runtime.block_on(async {
+        daemon.serve(&socket);
+        let old = list_inbound(socket.clone()).await.unwrap_err();
+        assert!(old.contains("older than this app"), "{old}");
+        let old = set_inbound(socket.clone(), request.clone()).await;
+        assert!(old.unwrap_err().contains("older than this app"));
+        {
+            let mut state = daemon.0.lock().unwrap();
+            state.listening = Some(list.clone());
+            state.switch_answers = vec![
+                Ok(switched(proto::InboundState::On)),
+                Err(tonic::Status::failed_precondition("nft\nfailed")),
+            ];
+        }
+        assert_eq!(list_inbound(socket.clone()).await.unwrap(), *list);
+        let done = set_inbound(socket.clone(), request.clone()).await.unwrap();
+        assert_eq!(done, switched(proto::InboundState::On));
+        let failed = set_inbound(socket, request.clone()).await.unwrap_err();
+        assert_eq!(failed, "nft\\nfailed", "the reason alone, on one line");
+    });
+    assert_eq!(daemon.0.lock().unwrap().switched[1], request);
+}
+
+#[test]
+fn the_tray_can_open_the_app_on_the_incoming_tab() {
+    let (mut app, _) = App::new(Startup {
+        tab: Tab::Incoming,
+        ..Startup::default()
+    });
+    let mut status = grouping_status();
+    status.inbound = Some(off());
+    let connected = Message::HandshakeDone(Ok(HandshakeData {
+        status,
+        rules: Vec::new(),
+    }));
+    assert_eq!(app.update(connected).units(), 1, "reads what listens");
+    assert_eq!(app.tab, Tab::Incoming);
+}
+
+/// A banner that comes above the panel pushes its buttons down.
+#[test]
+fn a_line_around_the_panel_holds_the_switch() {
+    let mut app = app_before_switching_on();
+    let _ = app.update(Message::RuleDeleted(Err("busy".into())));
+    app.now_ms += PROMPT_ARM_MS - 100;
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 0);
+    app.now_ms += 100;
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 1);
 }

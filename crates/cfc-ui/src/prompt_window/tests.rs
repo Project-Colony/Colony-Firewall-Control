@@ -60,6 +60,20 @@ fn prompt(id: &str) -> proto::PromptEvent {
     }
 }
 
+/// The same program here, called by another machine.
+fn incoming(id: &str) -> proto::PromptEvent {
+    proto::PromptEvent {
+        connection: Some(proto::ConnectionInfo {
+            direction: proto::Direction::Inbound as i32,
+            src_ip: "192.168.1.20".into(),
+            dst_port: 22_000,
+            peer_is_local: true,
+            ..Default::default()
+        }),
+        ..prompt(id)
+    }
+}
+
 /// A window with these prompts, connected and drawn once.
 fn window(prompts: &[&str]) -> (PromptWindow, Pipe) {
     let pipe = Pipe::default();
@@ -161,6 +175,96 @@ fn a_pointer_at_rest_is_on_the_same_button_of_a_card_of_another_height() {
     }
 }
 
+/// A pointer that rests on Allow, Block or "Not now" finds the same on a card
+/// about an incoming connection, whose third Allow stands above those.
+#[test]
+fn a_pointer_at_rest_on_block_does_not_let_the_next_machine_in() {
+    use proto::{Action, InboundFrom};
+    let mut painter = painter();
+    for (side, meant) in [
+        (Side::Allow, (Action::Allow, InboundFrom::LocalNetwork)),
+        (Side::Block, (Action::Deny, InboundFrom::Anywhere)),
+        (Side::NotNow, (Action::Deny, InboundFrom::Unspecified)),
+    ] {
+        let (mut window, _) = window(&["1"]);
+        tell(&mut window, ForApp::PromptEvent(incoming("2")));
+        pass(&mut window, 2);
+        press(&mut painter, &window, side);
+        over(&mut window, "1");
+        window.drawn();
+        // Neither the release of that press nor a click within the second.
+        assert!(release(&mut painter, &window, side).is_empty());
+        assert!(click(&mut painter, &window, side).is_empty());
+        pass(&mut window, 2);
+        let sent = click(&mut painter, &window, side);
+        assert_eq!(incoming_answer(&sent), Some(meant));
+    }
+}
+
+/// The same for every place on the card, not only for the middle of its
+/// buttons.
+#[test]
+fn no_place_on_an_outgoing_card_answers_more_on_an_incoming_one() {
+    use proto::{Action, InboundFrom};
+    let ready = |ev: proto::PromptEvent| {
+        let (mut window, _) = window(&[]);
+        tell(&mut window, ForApp::PromptEvent(ev));
+        window.drawn();
+        pass(&mut window, 2);
+        window
+    };
+    let nameless = proto::PromptEvent {
+        cannot_allow_program: true,
+        cannot_block_program: true,
+        ..incoming("2")
+    };
+    let outgoing = ready(prompt("1"));
+    let scale = colony_ui::font_scale();
+    for next in [ready(incoming("2")), ready(nameless)] {
+        let (mut one, mut other) = (painter(), painter());
+        let (mut refusals, mut allows, mut anywhere) = (0, 0, 0);
+        for up in (2..160).step_by(5) {
+            for x in (2..400).step_by(4) {
+                let point = Point::new(x as f32 * scale, -(up as f32) * scale);
+                let after = incoming_answer(&click_at(&mut other, &next, point));
+                anywhere += i32::from(after == Some((Action::Allow, InboundFrom::Anywhere)));
+                match answer(click_at(&mut one, &outgoing, point)) {
+                    Some((_, Action::Deny)) => {
+                        refusals += 1;
+                        let refused = after.is_none_or(|(action, _)| action == Action::Deny);
+                        assert!(refused, "{point:?}: {after:?}");
+                    }
+                    Some(_) => {
+                        allows += 1;
+                        let local = Some((Action::Allow, InboundFrom::LocalNetwork));
+                        assert_eq!(after, local, "{point:?}");
+                    }
+                    None => {}
+                }
+            }
+        }
+        assert!(refusals > 100 && allows > 100 && anywhere > 100);
+    }
+}
+
+/// What the one answer in `messages` about an incoming connection says.
+fn incoming_answer(messages: &[Message]) -> Option<(proto::Action, proto::InboundFrom)> {
+    match messages {
+        [] | [Message::Details(_)] => None,
+        [Message::App(ForApp::SubmitVerdict {
+            prompt_id,
+            action,
+            scope: None,
+            inbound_from,
+            ..
+        })] => {
+            assert_eq!(prompt_id, "2");
+            Some((*action, *inbound_from))
+        }
+        other => panic!("not one answer: {other:?}"),
+    }
+}
+
 /// The prompt and what the one answer in `messages` does to it: the action,
 /// whether it stores a rule, and whether it is "Not now".
 fn meant(messages: &[Message]) -> (String, (proto::Action, bool, bool)) {
@@ -183,12 +287,25 @@ fn click(painter: &mut Painter, window: &PromptWindow, side: Side) -> Vec<Messag
     sent
 }
 
+/// Pressed and released at a place counted from the bottom left corner.
+fn click_at(painter: &mut Painter, window: &PromptWindow, point: Point) -> Vec<Message> {
+    let size = painter.size(window).unwrap();
+    let left = mouse::Button::Left;
+    let events = [
+        mouse::Event::ButtonPressed(left),
+        mouse::Event::ButtonReleased(left),
+    ];
+    let events = events.map(|event| at(point, event)).to_vec();
+    painter.handle(window, size, events).0
+}
+
 /// The prompt and the action of the one answer in `messages`.
 fn answer(messages: Vec<Message>) -> Option<(String, proto::Action)> {
-    let mut answers = messages.into_iter().map(|message| match message {
+    let mut answers = messages.into_iter().filter_map(|message| match message {
         Message::App(ForApp::SubmitVerdict {
             prompt_id, action, ..
-        }) => (prompt_id, action),
+        }) => Some((prompt_id, action)),
+        Message::Details(_) => None,
         other => panic!("not an answer: {other:?}"),
     });
     let first = answers.next();
@@ -673,6 +790,7 @@ fn an_answer_that_worked_is_silent_and_any_other_is_said() {
             prompt_id: id.into(),
             accepted: true,
             wanted_rule: true,
+            allowed: true,
             note: None,
         }))
     };
@@ -708,6 +826,32 @@ fn an_answer_that_worked_is_silent_and_any_other_is_said() {
     window.outcome_at = Some(Instant::now() - OUTCOME);
     let _ = window.update(Message::Tick);
     assert!(window.is_empty());
+}
+
+/// What the daemon says about the rule, then the firewall that may refuse the
+/// same connections: together they need more lines than the window has.
+#[test]
+fn everything_there_is_to_say_about_an_answer_is_said_in_turn() {
+    let (mut window, _) = window(&[]);
+    let inbound = proto::InboundStatus {
+        other_input_filters: vec!["firewalld".into()],
+        ..Default::default()
+    };
+    window.app.status.as_mut().unwrap().inbound = Some(inbound);
+    tell(&mut window, ForApp::PromptEvent(incoming("1")));
+    let done = VerdictDone {
+        prompt_id: "1".into(),
+        accepted: true,
+        wanted_rule: true,
+        allowed: true,
+        note: Some("replaced: \"incoming curl\"".into()),
+    };
+    tell(&mut window, ForApp::VerdictSubmitted(Ok(done)));
+    let said: Vec<&str> = window.outcomes.iter().map(|o| o.text.as_str()).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with("replaced"), "{said:?}");
+    assert!(said[1].starts_with("firewalld also filters"), "{said:?}");
+    assert_eq!(window.outcomes[0].about, "192.168.1.20 -> curl:22000");
 }
 
 #[test]
@@ -769,8 +913,8 @@ fn a_hovered_button_is_drawn_again_and_shows_a_hand() {
     assert!(changed);
 }
 
-mod daemon {
-    //! As much of the daemon as the window talks to.
+pub(crate) mod daemon {
+    //! As much of the daemon as the window and the app's switch talk to.
 
     use super::proto::firewall_server::{Firewall, FirewallServer};
     use super::*;
@@ -786,6 +930,13 @@ mod daemon {
         pub answers: Vec<proto::VerdictRequest>,
         /// Why it stores no rule.
         pub persist_error: String,
+        pub decided: Vec<proto::DecideBlockedProgramRequest>,
+        pub rules: Vec<proto::RuleInfo>,
+        /// What listens; `None` as before 0.12.
+        pub listening: Option<proto::ListInboundResponse>,
+        pub switched: Vec<proto::SetInboundRequest>,
+        /// What it answers to those, in turn. As before 0.12 with none left.
+        pub switch_answers: Vec<Result<proto::SetInboundResponse, Status>>,
         client: Option<UnboundedSender<Result<proto::PromptEvent, Status>>>,
     }
 
@@ -814,7 +965,8 @@ mod daemon {
             &self,
             request: Request<proto::SubscribeRequest>,
         ) -> Result<Response<Events>, Status> {
-            assert!(request.into_inner().updates);
+            let request = request.into_inner();
+            assert!(request.updates && request.inbound && !request.unattended);
             let (client, events) = unbounded_channel();
             let mut state = self.0.lock().unwrap();
             // A prompt that came before its client is sent to it.
@@ -862,7 +1014,8 @@ mod daemon {
             &self,
             _: Request<proto::ListRulesRequest>,
         ) -> Result<Response<proto::ListRulesResponse>, Status> {
-            Ok(Response::new(Default::default()))
+            let rules = self.0.lock().unwrap().rules.clone();
+            Ok(Response::new(proto::ListRulesResponse { rules }))
         }
 
         async fn stream_connections(
@@ -909,30 +1062,48 @@ mod daemon {
 
         async fn list_blocked_programs(
             &self,
-            _: Request<proto::ListBlockedProgramsRequest>,
+            request: Request<proto::ListBlockedProgramsRequest>,
         ) -> Result<Response<proto::ListBlockedProgramsResponse>, Status> {
-            unreachable!()
+            let programs = if request.into_inner().inbound {
+                vec![proto::BlockedProgram::default()]
+            } else {
+                Vec::new()
+            };
+            Ok(Response::new(proto::ListBlockedProgramsResponse {
+                programs,
+            }))
         }
 
         async fn decide_blocked_program(
             &self,
-            _: Request<proto::DecideBlockedProgramRequest>,
+            request: Request<proto::DecideBlockedProgramRequest>,
         ) -> Result<Response<proto::DecideBlockedProgramResponse>, Status> {
-            unreachable!()
+            self.0.lock().unwrap().decided.push(request.into_inner());
+            Ok(Response::new(proto::DecideBlockedProgramResponse {
+                rule_id: "rule".into(),
+                note: "a note".into(),
+            }))
         }
 
         async fn list_inbound(
             &self,
             _: Request<proto::ListInboundRequest>,
         ) -> Result<Response<proto::ListInboundResponse>, Status> {
-            unreachable!()
+            let listening = self.0.lock().unwrap().listening.clone();
+            let listening = listening.ok_or_else(|| Status::unimplemented(""))?;
+            Ok(Response::new(listening))
         }
 
         async fn set_inbound(
             &self,
-            _: Request<proto::SetInboundRequest>,
+            request: Request<proto::SetInboundRequest>,
         ) -> Result<Response<proto::SetInboundResponse>, Status> {
-            unreachable!()
+            let mut state = self.0.lock().unwrap();
+            state.switched.push(request.into_inner());
+            if state.switch_answers.is_empty() {
+                return Err(Status::unimplemented(""));
+            }
+            state.switch_answers.remove(0).map(Response::new)
         }
     }
 }
@@ -944,7 +1115,7 @@ fn prompts_that_waited_before_it_started_are_shown_and_answered_in_turn() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("cfc.sock");
     let daemon = daemon::Daemon::default();
-    daemon.0.lock().unwrap().open = vec![prompt("1"), prompt("2")];
+    daemon.0.lock().unwrap().open = vec![prompt("1"), incoming("2")];
 
     let pipe = Pipe::default();
     let mut engine = Engine::new().unwrap();
@@ -989,9 +1160,14 @@ fn prompts_that_waited_before_it_started_are_shown_and_answered_in_turn() {
     for (answer, id) in answers.iter().zip(["1", "2"]) {
         assert_eq!(answer.prompt_id, id);
         assert_eq!(answer.action, proto::Action::Allow as i32);
-        let scope = answer.persist_scope.as_ref().unwrap();
-        assert_eq!(scope.exe_path, "/usr/bin/curl");
+        assert_eq!(answer.duration, proto::Duration::Always as i32);
     }
+    let scope = answers[0].persist_scope.as_ref().unwrap();
+    assert_eq!(scope.exe_path, "/usr/bin/curl");
+    assert_eq!(answers[0].inbound_from(), proto::InboundFrom::Unspecified);
+    // Of the incoming one the daemon writes the scope.
+    assert_eq!(answers[1].persist_scope, None);
+    assert_eq!(answers[1].inbound_from(), proto::InboundFrom::LocalNetwork);
     let order: Vec<&str> = shown.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(order, ["1", "2"], "the oldest first");
     let said = pipe.lines();
@@ -1077,6 +1253,13 @@ fn every_card_fits_in_every_language_font_and_text_size() {
                     config.apply();
                     let case = format!("{language:?} {font_size:?} {text_size:?} {dyslexia_font}");
                     card::tests::check_every_card(&case);
+                    crate::views::prompts::tests::check_incoming_cards(&case);
+                    crate::views::rules::tests::check_incoming_forms(&case);
+                    crate::views::blocked::tests::check_incoming_rows(&case);
+                    crate::views::incoming::tests::check_tab(&case);
+                    crate::views::sidebar::tests::check_names(&case);
+                    crate::views::stats::tests::check_policy(&case);
+                    crate::views::preferences::tests::check_unanswered(&case);
                 }
             }
         }

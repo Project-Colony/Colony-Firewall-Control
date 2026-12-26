@@ -155,7 +155,7 @@ fn stat_card<'a>(label: &'a str, value: String) -> Element<'a, Message> {
 fn stat_small<'a>(label: &'a str, value: String) -> Element<'a, Message> {
     container(column![ui_text(label).size(sz(10)), ui_text(value).size(sz(14))].spacing(2))
         .padding(8)
-        .width(theme::scaled(150.0))
+        .width(theme::scaled(170.0))
         .style(theme::panel)
         .into()
 }
@@ -234,8 +234,22 @@ fn humanize_seconds(s: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// What the page says about a pause and about nobody answering is whole.
+    /// Called for every language, font and text size.
+    pub(crate) fn check_policy(case: &str) {
+        let body = t_fmt("stats_paused_body", &[("resume", "?")]);
+        for width in crate::views::rooms() {
+            let paused = banner(theme::banner_warn, t("badge_paused"), &body);
+            crate::views::check_texts(paused, width - 40.0, case);
+            for label in ["stats_on_timeout", "stats_no_ui"] {
+                let card = stat_small(t(label), t("action_reject").to_string());
+                crate::views::check_texts(card, width - 40.0, case);
+            }
+        }
+    }
 
     #[test]
     fn uptime_picks_the_coarsest_useful_unit() {

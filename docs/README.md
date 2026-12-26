@@ -8,6 +8,7 @@ Sorted by who is reading, not by subject.
 |---|---|
 | [guide/first-run.md](guide/first-run.md) | installing a source build by hand, and the steps every install needs before it protects anything |
 | [guide/quick-start.md](guide/quick-start.md) | the app and `cfc` in practice, who may change what, scripting with `--json` |
+| [guide/incoming.md](guide/incoming.md) | incoming connections: switching the filter on and off, what a new install does, SSH, VPNs, containers, and going back to 0.11.1 |
 | [guide/preferences.md](guide/preferences.md) | language, theme, accent, text size, accessibility, prompt and notification options, and the file they are saved in |
 | [guide/profiles.md](guide/profiles.md) | the relaxed, balanced and strict presets, and what each one decides |
 | [guide/hardening.md](guide/hardening.md) | moving to a locked-down profile, the socket trust model, the audit trail, and what the firewall does not protect against |

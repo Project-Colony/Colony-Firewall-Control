@@ -198,6 +198,20 @@ end to end on kernel 7.1.8.
 - [x] Persistent verdict log (`cfc log`)
 - [ ] Publish to the AUR
 
+## Phase 6 - Incoming connections [done]
+
+- [x] A queue and a worker of their own, so that a flood of incoming
+      connections does not hold up the outgoing ones
+- [x] The program behind a listening socket, found through `sock_diag` and
+      `/proc/*/fd` on a thread of its own
+- [x] One question per program and user, answered for the local network or for
+      any address
+- [x] Closed ports and floods stopped in the kernel, and ports opened by number
+      kept open while the daemon is down
+- [x] The switch in the app and `cfc inbound`, with a check of SSH and VPNs
+      before it closes anything
+- [x] On from the first start of a new install, with SSH kept open
+
 ## Open work
 
 Found by using it, ordered by what would change the most.

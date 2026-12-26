@@ -1,0 +1,806 @@
+//! The switch for incoming connections: what its state is called, and the
+//! choices made before it is switched on.
+//!
+//! Every word about the state comes from what the daemon read in the kernel,
+//! never from what was asked of it. With an older daemon, without one, or when
+//! the kernel could not be read, the app says that it does not know.
+
+use cfc_client::{convert, proto};
+use proto::{InboundFrom, InboundListener, InboundOffReason, InboundSession, InboundState};
+use std::collections::{HashMap, HashSet};
+
+use crate::app::PROMPT_ARM_MS;
+use crate::i18n::{t, t_fmt};
+pub use cfc_client::incoming::{in_order, is_open_in_part, is_temporary};
+use cfc_client::incoming::{let_in_again, proposed};
+
+/// Ports named for one program; the others are counted.
+const PORTS_NAMED: usize = 6;
+
+/// How good the news is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Fine,
+    Warning,
+    /// Not what the saved setting says, or nothing gets in.
+    Alarm,
+}
+
+/// What happens to incoming connections, in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Headline {
+    pub title: &'static str,
+    pub text: String,
+    pub tone: Tone,
+}
+
+/// `inbound` is what the daemon says, `None` when it predates the question.
+/// `connected` is false while nobody answers at all.
+pub fn headline(connected: bool, inbound: Option<&proto::InboundStatus>) -> Headline {
+    let say = |title, text, tone| Headline {
+        title: t(title),
+        text: t(text).to_string(),
+        tone,
+    };
+    let unknown = |text| say("in_unknown_title", text, Tone::Warning);
+    if !connected {
+        return unknown("in_not_connected");
+    }
+    let Some(inbound) = inbound else {
+        return unknown("in_old_daemon");
+    };
+    match (inbound.state(), inbound.on_at_boot) {
+        (InboundState::Unknown, _) => unknown("in_unknown_text"),
+        (InboundState::Off, false) => say("in_off_title", "in_off_text", Tone::Warning),
+        (InboundState::Off, true) => say("in_not_loaded_title", "in_not_loaded_text", Tone::Alarm),
+        (InboundState::On, false) => {
+            say("in_until_boot_title", "in_until_boot_text", Tone::Warning)
+        }
+        (InboundState::On, true) if inbound.can_ask => say("in_on_title", "in_on_text", Tone::Fine),
+        (InboundState::On, true) => Headline {
+            title: t("in_on_title"),
+            text: cannot_ask(inbound),
+            tone: Tone::Warning,
+        },
+        (InboundState::DropsAll, _) => say("in_drops_title", "in_drops_text", Tone::Alarm),
+    }
+}
+
+fn cannot_ask(inbound: &proto::InboundStatus) -> String {
+    let reason = convert::display_safe(&inbound.cannot_ask_reason);
+    let reason = if reason.is_empty() {
+        t("unknown").to_string()
+    } else {
+        reason
+    };
+    t_fmt("in_cannot_ask", &[("reason", &reason)])
+}
+
+/// Whether the kernel refuses anything at the moment.
+fn filters(inbound: &proto::InboundStatus) -> bool {
+    matches!(inbound.state(), InboundState::On | InboundState::DropsAll)
+}
+
+/// What the user should know besides [`headline`].
+pub fn warnings(paused: bool, inbound: &proto::InboundStatus) -> Vec<String> {
+    let mut lines = Vec::new();
+    let filters = filters(inbound);
+    let detail = convert::display_safe(&inbound.off_detail);
+    let left_off = match inbound.off_reason() {
+        InboundOffReason::None => None,
+        InboundOffReason::SshPortUnknown => Some("off_ssh_unknown"),
+        InboundOffReason::Tunnel => Some("off_tunnel"),
+        InboundOffReason::Failed => Some("off_failed"),
+        InboundOffReason::BootNotFinished => Some("off_boot"),
+    };
+    // It says why the installation left it off, not whether it is off.
+    if let Some(key) = left_off.filter(|_| inbound.state() == InboundState::Off) {
+        lines.push(t_fmt(key, &[("interface", &detail), ("error", &detail)]));
+    }
+    if inbound.state() == InboundState::DropsAll && !inbound.on_at_boot {
+        lines.push(t("in_until_boot_text").into());
+    }
+    if inbound.state() == InboundState::On && !inbound.on_at_boot && !inbound.can_ask {
+        lines.push(cannot_ask(inbound));
+    }
+    if filters && paused {
+        lines.push(t("in_paused").into());
+    }
+    for name in &inbound.other_input_filters {
+        let name = convert::display_safe(name);
+        lines.push(t_fmt("incoming_other_firewall", &[("name", &name)]));
+    }
+    if filters {
+        let about = |key, port: &u32| t_fmt(key, &[("port", &port.to_string())]);
+        let closed = inbound.ssh_ports_without_rule.iter();
+        lines.extend(closed.map(|port| about("incoming_sshd_no_rule", port)));
+        let unprotected = inbound.ssh_ports_unprotected.iter();
+        lines.extend(unprotected.map(|port| about("incoming_ssh_unprotected", port)));
+    }
+    lines
+}
+
+/// Which of the two buttons are there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Buttons {
+    pub on: bool,
+    pub off: bool,
+    /// They are pale otherwise: nobody can say what they would do.
+    pub usable: bool,
+}
+
+pub fn buttons(connected: bool, inbound: Option<&proto::InboundStatus>) -> Buttons {
+    let known = inbound.filter(|i| connected && i.state() != InboundState::Unknown);
+    let Some(inbound) = known else {
+        return Buttons {
+            on: true,
+            off: true,
+            usable: false,
+        };
+    };
+    // A switch that is on and saved has nothing to switch on. One that is only
+    // saved, or only loaded, can go both ways.
+    Buttons {
+        on: inbound.state() != InboundState::On || !inbound.on_at_boot,
+        off: inbound.state() != InboundState::Off || inbound.on_at_boot,
+        usable: true,
+    }
+}
+
+/// `"22000 tcp, 21027 udp, +3"`: the ports that stay first.
+pub fn ports_label(ports: &[proto::ListeningPort]) -> String {
+    let mut ports: Vec<_> = ports.iter().collect();
+    ports.sort_by_key(|p| (p.maybe_temporary, p.port, p.protocol));
+    let mut named: Vec<String> = ports
+        .iter()
+        .take(PORTS_NAMED)
+        .map(|p| format!("{} {}", p.port, convert::protocol_label(p.protocol)))
+        .collect();
+    let others = ports.len().saturating_sub(PORTS_NAMED);
+    if others > 0 {
+        named.push(format!("+{others}"));
+    }
+    named.join(", ")
+}
+
+/// Whether the row of `old` is that of `new` after the list was read again: the
+/// same program of the same user, or the same port when the rule is about it.
+/// The id is not enough. It changes with the ports of a program, and with
+/// every start of the daemon.
+fn same_row(old: &InboundListener, new: &InboundListener) -> bool {
+    let owner = |l: &InboundListener| {
+        let process = l.process.clone().unwrap_or_default();
+        (process.exe, process.uid, process.service, l.owner)
+    };
+    let ports = |l: &InboundListener| -> HashSet<(i32, u32)> {
+        let fixed = l.ports.iter().filter(|p| !p.maybe_temporary);
+        fixed.map(|p| (p.protocol, p.port)).collect()
+    };
+    old.id == new.id
+        || owner(old) == owner(new)
+            && old.by_port == new.by_port
+            && (!new.by_port || ports(old) == ports(new))
+}
+
+/// The panel before switching on.
+#[derive(Debug, Clone, Default)]
+pub struct Setup {
+    /// Who may reach each listener of the list, by its id.
+    keep: HashMap<String, InboundFrom>,
+    /// What the daemon refused to switch on for.
+    pub losses: Vec<proto::InboundLoss>,
+    accepted: HashSet<String>,
+    /// A choice was changed since `losses` came: they may be answered by it.
+    changed: bool,
+    /// Why the last try failed.
+    pub error: Option<String>,
+    /// Wall clock before which nothing here can be clicked: it just appeared,
+    /// or its rows did.
+    pub armed_at_ms: i64,
+}
+
+impl Setup {
+    /// Holds every control for a moment: a click on its way was meant for
+    /// what was here before.
+    pub fn hold(&mut self, now_ms: i64) {
+        self.armed_at_ms = now_ms.saturating_add(PROMPT_ARM_MS);
+    }
+
+    /// Takes the rows of `now` in place of those of `before`. A choice stays
+    /// with its row. A new row starts with what the daemon proposes, and
+    /// nothing else is ever proposed: not even that where a rule says already
+    /// who may connect, or "SSH from my office" would become "from anywhere".
+    pub fn follow(
+        &mut self,
+        before: &[InboundListener],
+        now: &[InboundListener],
+        rules: &[proto::RuleInfo],
+    ) {
+        let chosen = |new: &InboundListener| {
+            let mut old = before.iter().filter(|old| same_row(old, new));
+            old.find_map(|old| self.keep.get(&old.id).copied())
+        };
+        let keep = now
+            .iter()
+            .map(|new| {
+                let from = chosen(new).unwrap_or_else(|| proposed(new, rules));
+                (new.id.clone(), from)
+            })
+            .collect();
+        self.keep = keep;
+    }
+
+    /// Who may reach `listener` once it is on. Not less than the rules say
+    /// already.
+    pub fn choice(&self, listener: &InboundListener) -> InboundFrom {
+        let chosen = self.keep.get(&listener.id).copied();
+        let chosen = chosen.unwrap_or(InboundFrom::Unspecified);
+        if listener.allowed_from > chosen as i32 {
+            listener.allowed_from()
+        } else {
+            chosen
+        }
+    }
+
+    pub fn choose(&mut self, id: String, from: InboundFrom) {
+        self.changed = true;
+        self.keep.insert(id, from);
+    }
+
+    pub fn is_accepted(&self, id: &str) -> bool {
+        self.accepted.contains(id)
+    }
+
+    pub fn toggle_loss(&mut self, id: String) {
+        if !self.accepted.remove(&id) {
+            self.accepted.insert(id);
+        }
+    }
+
+    /// The daemon switched nothing on, because of these.
+    pub fn refused_for(&mut self, losses: Vec<proto::InboundLoss>) {
+        self.accepted
+            .retain(|id| losses.iter().any(|loss| loss.id == *id));
+        self.losses = losses;
+        self.changed = false;
+        self.error = None;
+    }
+
+    /// Whether to ask the daemon. Not again for the same losses: it asks for
+    /// the password first, and would give the same answer.
+    pub fn is_ready(&self, list: &proto::ListInboundResponse) -> bool {
+        let accepted = self.losses.iter().all(|loss| self.is_accepted(&loss.id));
+        !list.incomplete && (accepted || self.changed)
+    }
+
+    /// Whether the user agreed to lose something: the button says so.
+    pub fn accepts_a_loss(&self) -> bool {
+        self.losses.iter().any(|loss| self.is_accepted(&loss.id))
+    }
+
+    pub fn request(&self, list: &proto::ListInboundResponse) -> proto::SetInboundRequest {
+        let more = |l: &&InboundListener| self.choice(l) as i32 > l.allowed_from;
+        proto::SetInboundRequest {
+            on: true,
+            keep: list
+                .listeners
+                .iter()
+                .filter(more)
+                .map(|l| proto::KeepOpen {
+                    listener_id: l.id.clone(),
+                    from: self.choice(l) as i32,
+                })
+                .collect(),
+            accept_loss: self
+                .losses
+                .iter()
+                .map(|loss| loss.id.clone())
+                .filter(|id| self.is_accepted(id))
+                .collect(),
+        }
+    }
+
+    /// Whether the other end of `session` can connect again with the rules and
+    /// the choices made here.
+    pub fn comes_back(
+        &self,
+        session: &InboundSession,
+        list: &proto::ListInboundResponse,
+        rules: &[proto::RuleInfo],
+    ) -> bool {
+        let mut listeners = list.listeners.iter();
+        let Some(listener) = listeners.find(|l| l.id == session.listener_id) else {
+            // Nothing listens there any more.
+            return false;
+        };
+        let_in_again(session, listener, self.choice(listener), rules)
+    }
+}
+
+/// What the user agrees to with one loss, and what it means.
+pub fn loss_text(loss: &proto::InboundLoss) -> (String, String) {
+    let interface = convert::display_safe(&loss.interface);
+    let (port, count) = (loss.port.to_string(), loss.sessions.to_string());
+    let say = |key| {
+        let vars = [
+            ("port", &*port),
+            ("interface", &interface),
+            ("count", &count),
+        ];
+        t_fmt(key, &vars)
+    };
+    if loss.kind() == proto::InboundLossKind::Tunnel {
+        (say("in_loss_tunnel"), say("in_loss_tunnel_detail"))
+    } else {
+        (say("in_loss_ssh"), say("in_loss_ssh_detail"))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use proto::ListenerOwner::{None as Nobody, OtherUser, Self_, System};
+
+    /// What the daemon says while it filters and everything is well.
+    pub(crate) fn on() -> proto::InboundStatus {
+        proto::InboundStatus {
+            state: InboundState::On as i32,
+            on_at_boot: true,
+            can_ask: true,
+            kernel_filter: true,
+            ..Default::default()
+        }
+    }
+
+    fn port(protocol: proto::Protocol, port: u32, maybe_temporary: bool) -> proto::ListeningPort {
+        proto::ListeningPort {
+            protocol: protocol as i32,
+            port,
+            maybe_temporary,
+        }
+    }
+
+    fn listener(
+        id: &str,
+        owner: proto::ListenerOwner,
+        exe: &str,
+        ports: Vec<proto::ListeningPort>,
+    ) -> InboundListener {
+        InboundListener {
+            id: id.into(),
+            owner: owner as i32,
+            process: Some(proto::ProcessInfo {
+                exe: exe.into(),
+                uid: Some(if owner == Self_ { 1000 } else { 0 }),
+                ..Default::default()
+            }),
+            ports,
+            ..Default::default()
+        }
+    }
+
+    fn session(peer: &str, local: bool, port: u32, id: &str) -> InboundSession {
+        InboundSession {
+            peer_ip: peer.into(),
+            peer_port: 50_000,
+            peer_is_local: local,
+            port,
+            listener_id: id.into(),
+        }
+    }
+
+    /// A desktop with sshd, Avahi, two programs of the user's, a WireGuard
+    /// server and a browser; somebody is connected to sshd and to Syncthing.
+    pub(crate) fn list() -> proto::ListInboundResponse {
+        use proto::Protocol::{Tcp, Udp};
+        let mut ssh = listener("ssh", System, "/usr/bin/sshd", vec![port(Tcp, 22, false)]);
+        ssh.by_port = true;
+        ssh.suggested = InboundFrom::Anywhere as i32;
+        ssh.process.as_mut().unwrap().service = "sshd.service".into();
+        let mut avahi = listener(
+            "mdns",
+            System,
+            "/usr/bin/avahi-daemon",
+            vec![port(Udp, 5353, false)],
+        );
+        avahi.by_port = true;
+        avahi.suggested = InboundFrom::LocalNetwork as i32;
+        let syncthing = listener(
+            "syncthing",
+            Self_,
+            "/usr/bin/syncthing",
+            vec![port(Udp, 21_027, false), port(Tcp, 22_000, false)],
+        );
+        let jellyfin = listener(
+            "jellyfin",
+            Self_,
+            "/usr/bin/jellyfin",
+            vec![port(Tcp, 8096, false)],
+        );
+        let mut wireguard = listener(
+            "kernel",
+            Nobody,
+            cfc_core::UNKNOWN_EXE,
+            vec![port(Udp, 51_820, false)],
+        );
+        wireguard.by_port = true;
+        let mut neighbour = listener(
+            "neighbour",
+            OtherUser,
+            cfc_core::UNKNOWN_EXE,
+            vec![port(Tcp, 8000, false)],
+        );
+        neighbour.by_port = true;
+        neighbour.process.as_mut().unwrap().uid = Some(1001);
+        let firefox = listener(
+            "firefox",
+            Self_,
+            "/usr/lib/firefox/firefox",
+            (0..9).map(|n| port(Udp, 40_000 + n, true)).collect(),
+        );
+        proto::ListInboundResponse {
+            listeners: vec![
+                firefox, jellyfin, syncthing, wireguard, neighbour, avahi, ssh,
+            ],
+            sessions: vec![
+                session("203.0.113.9", false, 22, "ssh"),
+                session("192.168.1.20", true, 22_000, "syncthing"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn setup(list: &proto::ListInboundResponse) -> Setup {
+        let mut setup = Setup::default();
+        setup.follow(&[], &list.listeners, &[]);
+        setup
+    }
+
+    fn kept(setup: &Setup, list: &proto::ListInboundResponse) -> Vec<(String, InboundFrom)> {
+        let request = setup.request(list);
+        let kept = request.keep.iter();
+        kept.map(|k| (k.listener_id.clone(), k.from())).collect()
+    }
+
+    /// "Blocked" beside an open computer is the worst thing the app can say.
+    #[test]
+    fn the_title_never_says_blocked_unless_the_kernel_filters() {
+        let states = [
+            InboundState::Unknown,
+            InboundState::Off,
+            InboundState::On,
+            InboundState::DropsAll,
+        ];
+        for state in states {
+            for on_at_boot in [false, true] {
+                for can_ask in [false, true] {
+                    let status = proto::InboundStatus {
+                        state: state as i32,
+                        on_at_boot,
+                        can_ask,
+                        ..Default::default()
+                    };
+                    let said = headline(true, Some(&status));
+                    let refuses =
+                        said.title.starts_with("Blocked") || said.title.starts_with("All dropped");
+                    let filters = matches!(state, InboundState::On | InboundState::DropsAll);
+                    assert_eq!(refuses, filters, "{state:?} {on_at_boot}: {}", said.title);
+                    let well = state == InboundState::On && on_at_boot && can_ask;
+                    assert_eq!(said.tone == Tone::Fine, well, "{status:?}");
+                    // Without the daemon it is unknown, whatever it said last.
+                    assert_eq!(headline(false, Some(&status)).title, "Unknown");
+                }
+            }
+        }
+        let old = headline(true, None);
+        assert_eq!((old.title, old.tone), ("Unknown", Tone::Warning));
+        assert!(old.text.contains("older than this app"), "{}", old.text);
+        let lost = proto::InboundStatus {
+            on_at_boot: true,
+            state: InboundState::Off as i32,
+            ..Default::default()
+        };
+        assert_eq!(headline(true, Some(&lost)).tone, Tone::Alarm);
+    }
+
+    #[test]
+    fn a_daemon_that_cannot_ask_says_why() {
+        let status = proto::InboundStatus {
+            can_ask: false,
+            cannot_ask_reason: "queue 3324 is taken".into(),
+            ..on()
+        };
+        let said = headline(true, Some(&status));
+        assert!(said.text.ends_with("Reason: queue 3324 is taken."));
+        // The title is about the next boot then, and the reason goes below.
+        let status = proto::InboundStatus {
+            on_at_boot: false,
+            ..status
+        };
+        let warnings = warnings(false, &status);
+        assert!(warnings[0].contains("queue 3324 is taken"), "{warnings:?}");
+    }
+
+    #[test]
+    fn what_threatens_ssh_and_other_firewalls_are_named() {
+        let status = proto::InboundStatus {
+            other_input_filters: vec!["firewalld".into(), "ufw".into()],
+            ssh_ports_without_rule: vec![2222],
+            ssh_ports_unprotected: vec![22],
+            off_reason: InboundOffReason::Tunnel as i32,
+            off_detail: "wg0".into(),
+            ..on()
+        };
+        let said = warnings(true, &status).join("\n");
+        for part in [
+            "Paused: nobody is asked",
+            "firewalld also filters",
+            "ufw also filters",
+            "sshd listens on port 2222 and no rule lets it in",
+            "SSH on port 22 closes if Colony Firewall stops",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains("wg0"), "it was switched on since");
+
+        // Nothing is filtered: no pause refuses anybody, no rule is missing.
+        let off = proto::InboundStatus {
+            state: InboundState::Off as i32,
+            on_at_boot: false,
+            ..status
+        };
+        let said = warnings(true, &off).join("\n");
+        assert!(said.contains("SSH may be reached through wg0"), "{said}");
+        assert!(said.contains("firewalld"), "{said}");
+        assert!(!said.contains("sshd") && !said.contains("Paused"), "{said}");
+        for (reason, says) in [
+            (InboundOffReason::SshPortUnknown, "its port was not found"),
+            (InboundOffReason::Failed, "installation: wg0"),
+            (InboundOffReason::BootNotFinished, "after 5 minutes"),
+        ] {
+            let status = proto::InboundStatus {
+                off_reason: reason as i32,
+                ..off.clone()
+            };
+            assert!(warnings(false, &status)[0].contains(says), "{reason:?}");
+        }
+        assert!(warnings(false, &on()).is_empty());
+    }
+
+    #[test]
+    fn the_buttons_are_there_for_what_can_change() {
+        let shown = |state, on_at_boot| {
+            let status = proto::InboundStatus {
+                state: state as i32,
+                on_at_boot,
+                ..Default::default()
+            };
+            let buttons = buttons(true, Some(&status));
+            (buttons.on, buttons.off, buttons.usable)
+        };
+        use InboundState::{DropsAll, Off, On, Unknown};
+        assert_eq!(shown(On, true), (false, true, true));
+        assert_eq!(shown(On, false), (true, true, true), "save it, or end it");
+        assert_eq!(shown(Off, false), (true, false, true));
+        assert_eq!(shown(Off, true), (true, true, true));
+        assert_eq!(shown(DropsAll, true), (true, true, true));
+        assert!(!shown(Unknown, true).2);
+        assert!(!buttons(false, Some(&on())).usable);
+        assert!(!buttons(true, None).usable);
+    }
+
+    #[test]
+    fn only_what_the_daemon_proposes_is_chosen_at_first() {
+        let list = list();
+        let setup = setup(&list);
+        assert_eq!(
+            kept(&setup, &list),
+            [
+                ("mdns".to_string(), InboundFrom::LocalNetwork),
+                ("ssh".to_string(), InboundFrom::Anywhere)
+            ],
+            "nor what somebody is connected to"
+        );
+        assert!(setup.request(&list).on && setup.is_ready(&list));
+        // Those come first, then what is in use, and the browser's ports last.
+        let shown: Vec<_> = in_order(&list).iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(shown[..3], ["ssh", "mdns", "syncthing"]);
+        assert_eq!(shown[6], "firefox");
+    }
+
+    #[test]
+    fn a_rule_that_is_there_already_is_neither_sent_nor_lowered() {
+        let mut list = list();
+        list.listeners[1].allowed_from = InboundFrom::LocalNetwork as i32;
+        list.listeners[6].allowed_from = InboundFrom::Anywhere as i32;
+        let mut setup = setup(&list);
+        let sent = |setup: &Setup| kept(setup, &list);
+        assert_eq!(
+            sent(&setup),
+            [("mdns".to_string(), InboundFrom::LocalNetwork)]
+        );
+        setup.choose("jellyfin".into(), InboundFrom::Unspecified);
+        assert_eq!(
+            setup.choice(&list.listeners[1]),
+            InboundFrom::LocalNetwork,
+            "the rule still lets the local network in"
+        );
+        setup.choose("jellyfin".into(), InboundFrom::Anywhere);
+        assert!(sent(&setup).contains(&("jellyfin".to_string(), InboundFrom::Anywhere)));
+    }
+
+    /// An Allow for port 22 from one network, which the daemon's list does not
+    /// tell.
+    fn ssh_from_the_office() -> proto::RuleInfo {
+        proto::RuleInfo {
+            enabled: true,
+            action: proto::Action::Allow as i32,
+            scope: Some(proto::RuleScope {
+                direction: proto::Direction::Inbound as i32,
+                has_direction: true,
+                src_net: "203.0.113.0/24".into(),
+                dst_port: 22,
+                has_dst_port: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The panel opened with "Anywhere" chosen for it.
+    #[test]
+    fn a_rule_that_says_who_may_connect_is_not_widened_by_a_proposal() {
+        let rules = [ssh_from_the_office()];
+        let mut list = list();
+        let ssh = list.listeners[6].clone();
+        assert!(is_open_in_part(&ssh, &rules));
+        assert!(!is_open_in_part(&list.listeners[1], &rules));
+        let mut setup = Setup::default();
+        setup.follow(&[], &list.listeners, &rules);
+        let mdns = ("mdns".to_string(), InboundFrom::LocalNetwork);
+        assert_eq!(kept(&setup, &list), std::slice::from_ref(&mdns));
+
+        list.listeners[6].allowed_from = InboundFrom::LocalNetwork as i32;
+        assert!(!is_open_in_part(&list.listeners[6], &rules), "it is told");
+        let mut setup = Setup::default();
+        setup.follow(&[], &list.listeners, &[]);
+        assert_eq!(kept(&setup, &list), [mdns]);
+        // Whoever wants more says so.
+        setup.choose("ssh".into(), InboundFrom::Anywhere);
+        assert_eq!(kept(&setup, &list).len(), 2);
+    }
+
+    /// The daemon draws the secret of its ids at each start, and a program
+    /// opens and closes ports while the user chooses.
+    #[test]
+    fn a_choice_stays_with_its_program_and_goes_to_no_other() {
+        let before = list();
+        let mut setup = setup(&before);
+        for id in ["jellyfin", "kernel", "neighbour"] {
+            setup.choose(id.into(), InboundFrom::Anywhere);
+        }
+        setup.choose("ssh".into(), InboundFrom::Unspecified);
+        let mut now = before.clone();
+        for listener in &mut now.listeners {
+            listener.id = format!("new-{}", listener.id);
+        }
+        let find = |list: &mut proto::ListInboundResponse, id: &str| {
+            let place = list.listeners.iter().position(|l| l.id == id);
+            place.expect("listed")
+        };
+        // Jellyfin has one more port: the rule names the program.
+        let jellyfin = find(&mut now, "new-jellyfin");
+        let more = port(proto::Protocol::Tcp, 8920, false);
+        now.listeners[jellyfin].ports.push(more);
+        // Another program took the port of the neighbour's.
+        let neighbour = find(&mut now, "new-neighbour");
+        now.listeners[neighbour].process.as_mut().unwrap().uid = Some(1002);
+        // A rule about a port follows no other port.
+        let kernel = find(&mut now, "new-kernel");
+        now.listeners[kernel].ports[0].port = 51_821;
+        setup.follow(&before.listeners, &now.listeners, &[]);
+        assert_eq!(
+            kept(&setup, &now),
+            [
+                ("new-jellyfin".to_string(), InboundFrom::Anywhere),
+                ("new-mdns".to_string(), InboundFrom::LocalNetwork)
+            ],
+            "sshd stays closed, as chosen"
+        );
+    }
+
+    #[test]
+    fn a_loss_is_accepted_by_itself_or_answered_by_another_choice() {
+        let list = list();
+        let mut setup = setup(&list);
+        let loss = |id: &str, kind: proto::InboundLossKind| proto::InboundLoss {
+            id: id.into(),
+            kind: kind as i32,
+            port: 22,
+            interface: "wg0".into(),
+            sessions: 2,
+        };
+        let ssh = loss("ssh-22", proto::InboundLossKind::SshPort);
+        let tunnel = loss("tunnel-wg0", proto::InboundLossKind::Tunnel);
+        setup.refused_for(vec![ssh.clone(), tunnel.clone()]);
+        assert!(!setup.is_ready(&list) && !setup.accepts_a_loss());
+        setup.toggle_loss("ssh-22".into());
+        assert!(!setup.is_ready(&list), "one of the two");
+        assert_eq!(setup.request(&list).accept_loss, ["ssh-22"]);
+        setup.toggle_loss("tunnel-wg0".into());
+        assert!(setup.is_ready(&list) && setup.accepts_a_loss());
+
+        // What was accepted stays accepted, and nothing else becomes so.
+        setup.refused_for(vec![tunnel.clone(), loss("ssh-2222", ssh.kind())]);
+        assert!(!setup.is_ready(&list));
+        assert_eq!(setup.request(&list).accept_loss, ["tunnel-wg0"]);
+        setup.toggle_loss("tunnel-wg0".into());
+        setup.choose("kernel".into(), InboundFrom::Anywhere);
+        assert!(setup.is_ready(&list), "the daemon has to say");
+        assert!(setup.request(&list).accept_loss.is_empty());
+
+        let mut half = list;
+        half.incomplete = true;
+        assert!(!setup.is_ready(&half));
+
+        let (title, detail) = loss_text(&ssh);
+        assert!(title.starts_with("SSH on port 22"), "{title}");
+        assert!(detail.starts_with("Connected now: 2."), "{detail}");
+        let (title, detail) = loss_text(&tunnel);
+        assert!(title.contains("through wg0"), "{title}");
+        assert!(detail.contains("two minutes"), "{detail}");
+    }
+
+    #[test]
+    fn who_could_not_connect_again_depends_on_the_choices_and_the_rules() {
+        let list = list();
+        let [ssh, syncthing] = &list.sessions[..] else {
+            panic!("two sessions");
+        };
+        let mut setup = setup(&list);
+        assert!(setup.comes_back(ssh, &list, &[]));
+        assert!(!setup.comes_back(syncthing, &list, &[]));
+        setup.choose("syncthing".into(), InboundFrom::LocalNetwork);
+        assert!(setup.comes_back(syncthing, &list, &[]));
+        setup.choose("ssh".into(), InboundFrom::LocalNetwork);
+        assert!(!setup.comes_back(ssh, &list, &[]), "from the internet");
+
+        // A rule for the address of the caller is not in the daemon's list.
+        let rule = |edit: fn(&mut proto::RuleInfo)| {
+            let mut rule = ssh_from_the_office();
+            edit(&mut rule);
+            [rule]
+        };
+        assert!(setup.comes_back(ssh, &list, &rule(|_| {})));
+        let others: [fn(&mut proto::RuleInfo); 7] = [
+            |r| r.enabled = false,
+            |r| r.action = proto::Action::Deny as i32,
+            |r| r.scope.as_mut().unwrap().has_direction = false,
+            |r| r.scope.as_mut().unwrap().src_net = "10.0.0.0/8".into(),
+            |r| r.scope.as_mut().unwrap().src_net = "local".into(),
+            |r| r.scope.as_mut().unwrap().dst_port = 2222,
+            |r| r.scope.as_mut().unwrap().exe_path = "/usr/bin/curl".into(),
+        ];
+        for other in others {
+            assert!(!setup.comes_back(ssh, &list, &rule(other)));
+        }
+        let mut gone = ssh.clone();
+        gone.listener_id.clear();
+        assert!(!setup.comes_back(&gone, &list, &[]));
+    }
+
+    #[test]
+    fn many_ports_are_counted_and_the_lasting_ones_come_first() {
+        use proto::Protocol::{Tcp, Udp};
+        let mut ports: Vec<_> = (0..40).map(|n| port(Udp, 40_000 + n, true)).collect();
+        ports.push(port(Tcp, 65_000, false));
+        let label = ports_label(&ports);
+        assert!(label.starts_with("65000 tcp, 40000 udp, "), "{label}");
+        assert!(label.ends_with(", +35"), "{label}");
+        assert_eq!(ports_label(&[port(Tcp, 22, false)]), "22 tcp");
+        let program = |ports| listener("x", Self_, "/x", ports);
+        assert!(!is_temporary(&program(ports.clone())));
+        ports.pop();
+        assert!(is_temporary(&program(ports)));
+    }
+}

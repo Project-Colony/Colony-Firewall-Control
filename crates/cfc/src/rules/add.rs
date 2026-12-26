@@ -28,11 +28,14 @@ pub struct AddArgs {
     /// all of them. Admitting traffic into this machine needs `--direction in`,
     /// always.
     ///
-    /// Inbound rules are how you authorise traffic *into* this machine:
-    /// nothing gets in without one. Note that inbound, `--dst-port` is the
-    /// port on THIS host and `--src-net` is the peer - `--dst-net` is refused,
-    /// because inbound the destination is you. With `--exe`, an inbound rule
-    /// also needs `--uid`, and to allow, `--src-net`.
+    /// Inbound rules count once incoming connections are filtered
+    /// (`cfc inbound`). Note that inbound, `--dst-port` is the port on THIS
+    /// host and `--src-net` is the peer - `--dst-net` is refused, because
+    /// inbound the destination is you. With `--exe`, an inbound rule also needs
+    /// `--uid`, and to allow, `--src-net`. A rule with `--protocol` and
+    /// `--dst-port` and no program keeps the port open while the daemon is
+    /// down, which one with `--exe` does not. Ping has no program and no port:
+    /// `--protocol icmp`.
     #[arg(long, value_enum)]
     pub direction: Option<DirectionArg>,
 
@@ -40,7 +43,8 @@ pub struct AddArgs {
     ///
     /// The inbound counterpart of --dst-net: "who may reach us". Inbound it
     /// also takes two words: `local`, the network this machine is on when the
-    /// packet arrives (to allow only), and `any`, the internet included.
+    /// packet arrives (to allow only; Wi-Fi or cable, without VPNs), and `any`,
+    /// the internet included.
     /// Neither word makes a rule more specific, as a network does: beside a
     /// refusal of the same port, `local` lets nobody in. Name the network
     /// there.

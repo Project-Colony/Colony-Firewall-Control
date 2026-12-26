@@ -2,17 +2,48 @@
 
 use crate::error::{CliError, CliResult};
 use crate::humantime;
+use crate::inbound;
 use crate::output::{self, opt, OutputFormat};
 use crate::rules::DurationArg;
+use cfc_client::incoming::{block_may_be_by_port, is_stored_by_port, temporary_ports};
 use cfc_client::{convert, proto, Client, ClientError};
 use std::time::Duration;
 
 #[derive(Debug, clap::Subcommand)]
 pub enum BlockedCmd {
     /// Store a rule that allows the program (needs sudo).
-    Allow(DecideArgs),
+    ///
+    /// For an entry marked "in", say who may connect with --from.
+    Allow(AllowArgs),
     /// Store a rule that blocks the program (needs sudo).
     Block(DecideArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AllowArgs {
+    #[command(flatten)]
+    pub decide: DecideArgs,
+
+    /// Who may connect, for an entry about incoming connections: the local
+    /// network (Wi-Fi or cable, without VPNs), or any address, the internet
+    /// included.
+    #[arg(long, value_enum)]
+    pub from: Option<FromArg>,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum FromArg {
+    Local,
+    Anywhere,
+}
+
+impl FromArg {
+    fn to_proto(self) -> proto::InboundFrom {
+        match self {
+            FromArg::Local => proto::InboundFrom::LocalNetwork,
+            FromArg::Anywhere => proto::InboundFrom::Anywhere,
+        }
+    }
 }
 
 #[derive(Debug, clap::Args)]
@@ -51,9 +82,15 @@ pub struct TargetJson<'a> {
     protocol: &'static str,
     host: Option<&'a str>,
     host_verified: bool,
+    /// Only for a peer, whose `port` is the one it asked for here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer_is_local: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer_is_guest: Option<bool>,
 }
 
-pub fn targets_json(targets: &[proto::PromptTarget]) -> Vec<TargetJson<'_>> {
+/// `inbound`: the targets are peers.
+pub fn targets_json(targets: &[proto::PromptTarget], inbound: bool) -> Vec<TargetJson<'_>> {
     targets
         .iter()
         .map(|t| TargetJson {
@@ -62,6 +99,8 @@ pub fn targets_json(targets: &[proto::PromptTarget]) -> Vec<TargetJson<'_>> {
             protocol: convert::protocol_label(t.protocol),
             host: opt(&t.host),
             host_verified: t.host_verified,
+            peer_is_local: inbound.then_some(t.peer_is_local),
+            peer_is_guest: inbound.then_some(t.peer_is_guest),
         })
         .collect()
 }
@@ -78,7 +117,10 @@ struct BlockedJson<'a> {
     package: Option<&'a str>,
     provenance: Option<&'a str>,
     direction: &'static str,
-    /// One of "for_now" | "unanswered" | "no_ui" | "unknown".
+    /// The systemd service, for an incoming entry.
+    service: Option<&'a str>,
+    /// One of "for_now" | "unanswered" | "no_ui" | "never_asked" |
+    /// "outside_rule" | "unknown".
     reason: &'static str,
     refused: u64,
     first_unix_ms: i64,
@@ -90,6 +132,10 @@ struct BlockedJson<'a> {
     /// 0 when the program's next connection raises a prompt.
     quiet_until_unix_ms: i64,
     quiet_until: Option<String>,
+    /// Refused without a question until the program restarts, and at least
+    /// until `quiet_until`.
+    quiet_until_restart: bool,
+    /// For an incoming entry, an Allow is about the port then.
     cannot_allow_program: bool,
 }
 
@@ -107,6 +153,7 @@ fn to_json(b: &proto::BlockedProgram) -> BlockedJson<'_> {
         package: proc.and_then(|p| opt(&p.package)),
         provenance: proc.map(|p| convert::provenance_token(p.provenance)),
         direction: convert::direction_label(b.direction),
+        service: proc.and_then(|p| opt(&p.service)),
         reason: match b.reason() {
             proto::BlockedReason::ForNow => "for_now",
             proto::BlockedReason::Unanswered => "unanswered",
@@ -120,9 +167,10 @@ fn to_json(b: &proto::BlockedProgram) -> BlockedJson<'_> {
         first: output::rfc3339(b.first_unix_ms),
         last_unix_ms: b.last_unix_ms,
         last: output::rfc3339(b.last_unix_ms),
-        targets: targets_json(&b.targets),
+        targets: targets_json(&b.targets, is_inbound(b)),
         quiet_until_unix_ms: b.quiet_until_unix_ms,
         quiet_until: output::rfc3339(b.quiet_until_unix_ms),
+        quiet_until_restart: b.quiet_until_restart,
         cannot_allow_program: b.cannot_allow_program,
     }
 }
@@ -132,10 +180,78 @@ fn reason_label(reason: proto::BlockedReason) -> &'static str {
         proto::BlockedReason::ForNow => "blocked for now",
         proto::BlockedReason::Unanswered => "not answered",
         proto::BlockedReason::NoUi => "nobody to ask",
-        proto::BlockedReason::NeverAsked => "refused without asking",
-        proto::BlockedReason::OutsideRule => "not covered by its rule",
+        proto::BlockedReason::NeverAsked => "never asked",
+        proto::BlockedReason::OutsideRule => "outside its rule",
         proto::BlockedReason::Unspecified => "?",
     }
+}
+
+fn is_inbound(b: &proto::BlockedProgram) -> bool {
+    b.direction() == proto::Direction::Inbound
+}
+
+/// Whether the rule for this incoming entry is about its port, whatever
+/// program listens there. A refusal can name a program that an Allow cannot,
+/// but not one that was not found, and a service gets rules by port only. Of a
+/// refusal it is not always known: see [`block_may_be_by_port`].
+fn is_by_port(b: &proto::BlockedProgram, action: proto::Action) -> bool {
+    let named = b
+        .process
+        .as_ref()
+        .is_some_and(|p| convert::exe_is_rule_scopable(&p.exe));
+    let of_a_person = matches!(
+        b.owner(),
+        proto::ListenerOwner::Self_ | proto::ListenerOwner::OtherUser
+    );
+    is_inbound(b)
+        && b.cannot_allow_program
+        && (action == proto::Action::Allow || !named || !of_a_person)
+}
+
+/// What the entry is about, and what the user has to know before settling it.
+fn subject(b: &proto::BlockedProgram) -> String {
+    if !is_inbound(b) {
+        let block_only = if b.cannot_allow_program {
+            " (block only: its file could not be identified)"
+        } else {
+            ""
+        };
+        return format!("{}{block_only}", exe(b));
+    }
+    let by_port = if is_by_port(b, proto::Action::Deny) {
+        " (by port)"
+    } else if block_may_be_by_port(b) {
+        " (allow by port, and block may be by port too: no allow can name it)"
+    } else if is_by_port(b, proto::Action::Allow) {
+        " (allow by port: its file could not be identified)"
+    } else {
+        ""
+    };
+    let leftover = b.reason() == proto::BlockedReason::NeverAsked
+        && b.targets.first().is_some_and(|t| {
+            t.protocol() == proto::Protocol::Udp && temporary_ports().contains(&t.port)
+        });
+    let leftover = if leftover {
+        " (usually a leftover of a call or a web page: nothing to allow unless you run a server \
+         on this port)"
+    } else {
+        ""
+    };
+    let receiver = inbound::receiver(b.process.as_ref(), b.owner());
+    format!("{receiver}{by_port}{leftover}")
+}
+
+/// Where the program was going, or who was refused here. The port comes first
+/// then: it is what a rule by port is about, and an address can be cut.
+fn last_target(b: &proto::BlockedProgram) -> String {
+    let Some(t) = b.targets.first() else {
+        return "?".into();
+    };
+    let protocol = convert::protocol_label(t.protocol);
+    if is_inbound(b) {
+        return format!("{protocol} :{} from {}", t.port, t.ip);
+    }
+    format!("{protocol} {}:{}", opt(&t.host).unwrap_or(&t.ip), t.port)
 }
 
 fn exe(b: &proto::BlockedProgram) -> String {
@@ -164,7 +280,7 @@ fn explain(error: ClientError) -> CliError {
 }
 
 pub async fn list(client: &mut Client, format: OutputFormat) -> CliResult {
-    let programs = client.list_blocked_programs(false).await.map_err(explain)?;
+    let programs = client.list_blocked_programs(true).await.map_err(explain)?;
     if format.is_json() {
         return output::print_json(&programs.iter().map(to_json).collect::<Vec<_>>());
     }
@@ -172,34 +288,35 @@ pub async fn list(client: &mut Client, format: OutputFormat) -> CliResult {
         println!("(no blocked programs)");
         return Ok(());
     }
+    // The daemon keeps these entries when the filtering ends.
+    if programs.iter().any(is_inbound) {
+        let status = client.status().await?;
+        if let Some(why) = inbound::not_refused(status.inbound.as_ref()) {
+            println!("the entries marked \"in\" were refused before: {why}\n");
+        }
+    }
     println!(
-        "{:<8}  {:<5}  {:>7}  {:<19}  {:<15}  {:<11}  {:<28}  program",
-        "id", "uid", "refused", "last refused", "reason", "quiet until", "last target"
+        "{:<8}  {:<3}  {:<5}  {:>7}  {:<19}  {:<16}  {:<11}  {:<28}  program",
+        "id", "dir", "uid", "refused", "last refused", "reason", "quiet until", "last target"
     );
     for b in &programs {
         println!(
-            "{:<8}  {:<5}  {:>7}  {:<19}  {:<15}  {:<11}  {:<28}  {}{}",
+            "{:<8}  {:<3}  {:<5}  {:>7}  {:<19}  {:<16}  {:<11}  {:<28}  {}",
             b.id.chars().take(8).collect::<String>(),
+            convert::direction_label(b.direction),
             convert::uid_label(b.process.as_ref().and_then(|p| p.uid)),
             b.refused,
             output::local_datetime(b.last_unix_ms),
             reason_label(b.reason()),
-            if b.quiet_until_unix_ms > 0 {
+            if b.quiet_until_restart {
+                "its restart".into()
+            } else if b.quiet_until_unix_ms > 0 {
                 output::local_time(b.quiet_until_unix_ms)
             } else {
                 "-".into()
             },
-            b.targets.first().map_or("?".into(), |t| {
-                let host = opt(&t.host).unwrap_or(&t.ip);
-                let protocol = convert::protocol_label(t.protocol);
-                output::truncate(&format!("{protocol} {host}:{}", t.port), 28)
-            }),
-            exe(b),
-            if b.cannot_allow_program {
-                " (block only: its file could not be identified)"
-            } else {
-                ""
-            },
+            output::truncate(&last_target(b), 28),
+            subject(b),
         );
     }
     Ok(())
@@ -226,13 +343,35 @@ fn find<'a>(
     }
 }
 
+/// Who a rule about `program` lets in. A refusal is for everybody, and an
+/// Allow takes `--from`, which nobody but the user can choose.
+fn who_may_connect(
+    program: &proto::BlockedProgram,
+    action: proto::Action,
+    from: Option<FromArg>,
+) -> CliResult<proto::InboundFrom> {
+    match (is_inbound(program), action, from) {
+        (false, _, None) => Ok(proto::InboundFrom::Unspecified),
+        (false, _, Some(_)) => Err(CliError::usage(
+            "--from is for an entry about incoming connections, and this one is outgoing",
+        )),
+        (true, proto::Action::Allow, None) => Err(CliError::usage(
+            "other machines were refused here: say who may connect with --from local or --from \
+             anywhere",
+        )),
+        (true, proto::Action::Allow, Some(from)) => Ok(from.to_proto()),
+        (true, ..) => Ok(proto::InboundFrom::Anywhere),
+    }
+}
+
 pub async fn decide(client: &mut Client, cmd: BlockedCmd, format: OutputFormat) -> CliResult {
-    let (action, args) = match cmd {
-        BlockedCmd::Allow(args) => (proto::Action::Allow, args),
-        BlockedCmd::Block(args) => (proto::Action::Deny, args),
+    let (action, args, from) = match cmd {
+        BlockedCmd::Allow(args) => (proto::Action::Allow, args.decide, args.from),
+        BlockedCmd::Block(args) => (proto::Action::Deny, args, None),
     };
-    let programs = client.list_blocked_programs(false).await.map_err(explain)?;
+    let programs = client.list_blocked_programs(true).await.map_err(explain)?;
     let program = find(&programs, &args.id)?;
+    let from = who_may_connect(program, action, from)?;
     let (duration, duration_seconds) = match args.lifetime {
         // At most 30 days, checked by `rule_lifetime`.
         Some(lifetime) => (proto::Duration::Seconds, lifetime.as_secs() as u32),
@@ -244,26 +383,61 @@ pub async fn decide(client: &mut Client, cmd: BlockedCmd, format: OutputFormat) 
             action: action as i32,
             duration: duration as i32,
             duration_seconds,
-            ..Default::default()
+            inbound_from: from as i32,
         })
         .await
         .map_err(explain)?;
 
+    let allowed = action == proto::Action::Allow;
+    // The rule is stored whether or not the daemon answers these.
+    let unsure = !allowed && block_may_be_by_port(program);
+    let by_port =
+        is_by_port(program, action) || unsure && is_stored_by_port(client, &decided.rule_id).await;
+    let status = match is_inbound(program) {
+        true => client.status().await.ok(),
+        false => None,
+    };
+    let state = status.as_ref().and_then(|s| s.inbound.as_ref());
     if format.is_json() {
         return output::print_json(&serde_json::json!({
             "rule_id": decided.rule_id,
             "action": convert::action_label(action as i32),
             "exe": program.process.as_ref().and_then(|p| opt(&p.exe)),
+            "from": if allowed { inbound::from_word(from) } else { None },
+            "by_port": by_port,
+            "inbound_state": inbound::state_word(state),
             "note": opt(&decided.note),
         }));
     }
-    let done = if action == proto::Action::Allow {
-        "allowed"
+    let what = if by_port {
+        let port = program.targets.first().cloned().unwrap_or_default();
+        format!(
+            "port {} {}, whatever program listens there",
+            port.port,
+            convert::protocol_label(port.protocol)
+        )
     } else {
-        "blocked"
+        exe(program)
     };
-    println!("{done} {} (rule {})", exe(program), decided.rule_id);
+    let open = is_inbound(program).then(|| inbound::not_refused(state));
+    let open = open.flatten();
+    let done = match (is_inbound(program), allowed) {
+        (false, true) => format!("allowed {what}"),
+        (false, false) => format!("blocked {what}"),
+        (true, true) => format!("{} can reach {what}", inbound::whom(from)),
+        (true, false) if open.is_some() => format!("stored a rule that refuses {what}"),
+        (true, false) => format!("no other machine can reach {what}"),
+    };
+    println!("{done} (rule {})", decided.rule_id);
     output::print_note(&decided.note);
+    if let Some(open) = open {
+        println!("warning: {open}");
+    }
+    if is_inbound(program) && allowed {
+        for line in inbound::other_firewalls(state) {
+            println!("note: {line}");
+        }
+    }
     Ok(())
 }
 
@@ -316,6 +490,7 @@ mod tests {
                 "package": null,
                 "provenance": "unknown",
                 "direction": "out",
+                "service": null,
                 "reason": "for_now",
                 "refused": 12,
                 "first_unix_ms": 1_700_000_000_000i64,
@@ -331,6 +506,7 @@ mod tests {
                 }],
                 "quiet_until_unix_ms": 1_700_000_600_000i64,
                 "quiet_until": "2023-11-14T22:23:20+00:00",
+                "quiet_until_restart": false,
                 "cannot_allow_program": true,
             })
         );
@@ -341,6 +517,85 @@ mod tests {
         };
         let v = serde_json::to_value(to_json(&asked_again)).unwrap();
         assert_eq!(v["quiet_until"], serde_json::Value::Null);
+    }
+
+    /// A web page for the local network, refused to 192.168.1.20.
+    fn incoming(owner: proto::ListenerOwner, exe: &str, port: u32) -> proto::BlockedProgram {
+        proto::BlockedProgram {
+            direction: proto::Direction::Inbound as i32,
+            owner: owner as i32,
+            process: Some(proto::ProcessInfo {
+                uid: Some(1000),
+                exe: exe.into(),
+                ..Default::default()
+            }),
+            targets: vec![proto::PromptTarget {
+                ip: "192.168.1.20".into(),
+                port,
+                protocol: proto::Protocol::Tcp as i32,
+                peer_is_local: true,
+                ..Default::default()
+            }],
+            cannot_allow_program: false,
+            ..program("1f0a")
+        }
+    }
+
+    #[test]
+    fn an_incoming_entry_names_its_port_first_and_says_what_a_rule_would_be_about() {
+        use proto::ListenerOwner::{None as Nobody, OtherUser, Self_, System};
+        let mine = incoming(Self_, "/usr/bin/jellyfin", 8096);
+        assert_eq!(last_target(&mine), "tcp :8096 from 192.168.1.20");
+        assert_eq!(subject(&mine), "/usr/bin/jellyfin");
+
+        let mut service = incoming(System, "/usr/bin/smbd", 445);
+        service.cannot_allow_program = true;
+        service.process.as_mut().unwrap().service = "smb.service".into();
+        assert_eq!(subject(&service), "/usr/bin/smbd (smb.service) (by port)");
+
+        // An AppImage: the refusal can name it, for its user and for root.
+        for owner in [Self_, OtherUser] {
+            let mut image = incoming(owner, "/tmp/.mount_x/app", 9000);
+            image.cannot_allow_program = true;
+            assert!(is_by_port(&image, proto::Action::Allow));
+            assert!(!is_by_port(&image, proto::Action::Deny));
+        }
+        for owner in [Self_, OtherUser, Nobody] {
+            let mut unknown = incoming(owner, convert::UNKNOWN_EXE, 9000);
+            unknown.cannot_allow_program = true;
+            assert!(is_by_port(&unknown, proto::Action::Deny));
+            assert!(!subject(&unknown).contains('<'), "{}", subject(&unknown));
+        }
+
+        // The other end of a call that is over.
+        let mut leftover = incoming(Self_, "/usr/lib/firefox/firefox", 0);
+        leftover.reason = proto::BlockedReason::NeverAsked as i32;
+        leftover.targets[0].port = *temporary_ports().start();
+        assert!(!subject(&leftover).contains("leftover"), "tcp");
+        leftover.targets[0].protocol = proto::Protocol::Udp as i32;
+        assert!(subject(&leftover).contains("leftover"));
+
+        let v = serde_json::to_value(to_json(&service)).unwrap();
+        assert_eq!(v["direction"], "in");
+        assert_eq!(v["service"], "smb.service");
+        assert_eq!(v["targets"][0]["peer_is_local"], true);
+        assert_eq!(v["targets"][0]["peer_is_guest"], false);
+    }
+
+    // A program that an old habit would let anybody into.
+    #[test]
+    fn letting_another_machine_in_always_takes_the_word_of_the_user() {
+        use proto::Action::{Allow, Deny};
+        use proto::InboundFrom::{Anywhere, LocalNetwork, Unspecified};
+        let inbound = incoming(proto::ListenerOwner::Self_, "/usr/bin/jellyfin", 8096);
+        let outbound = program("1f0a");
+        let who = |p, action, from| who_may_connect(p, action, from).map_err(|e| e.exit_code());
+        assert_eq!(who(&inbound, Allow, None), Err(2));
+        assert_eq!(who(&inbound, Allow, Some(FromArg::Local)), Ok(LocalNetwork));
+        assert_eq!(who(&inbound, Allow, Some(FromArg::Anywhere)), Ok(Anywhere));
+        assert_eq!(who(&inbound, Deny, None), Ok(Anywhere));
+        assert_eq!(who(&outbound, Allow, None), Ok(Unspecified));
+        assert_eq!(who(&outbound, Allow, Some(FromArg::Local)), Err(2));
     }
 
     #[test]

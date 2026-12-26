@@ -16,13 +16,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tracing::info;
 
-use crate::editor::{saved_rule_line, RuleEditor};
+use crate::editor::{saved_rule_line, RuleEditor, Source};
 use crate::i18n::{t, t_fmt};
 use crate::icons::{self, Icons};
+use crate::incoming::Setup;
 use crate::preferences::{Config, Language};
 use crate::session_stats::SessionStats;
 use crate::status_log::{LogEntry, StatusLog};
 use crate::theme::{sz, ui_text, ui_text_bold};
+use crate::views::blocked::Section;
 use crate::views::live::VerdictFilter;
 use crate::views::prompts::PromptAction;
 use crate::views::rules::RuleSort;
@@ -68,6 +70,8 @@ pub struct Startup {
     /// Sealed, and the installed `/usr/bin/colony-firewall`: the copy the
     /// daemon takes changes from.
     pub official: bool,
+    /// The tab to open on.
+    pub tab: Tab,
 }
 
 pub struct App {
@@ -106,6 +110,9 @@ pub struct App {
     pub saves_sent: u64,
     /// Rule id whose Delete button is armed, plus when it was armed.
     pub pending_delete: Option<(String, i64)>,
+    /// A rule that lets other machines in once it is on, and since when the
+    /// second click counts.
+    pub pending_enable: Option<(String, i64)>,
     pub live_filter: String,
     pub live_verdict: VerdictFilter,
     /// Snapshot rendered while the feed is paused. The buffer behind it
@@ -116,11 +123,26 @@ pub struct App {
     /// The programs the daemon refused without a rule, in the order their
     /// rows are shown; `None` until the list of the open tab has arrived.
     pub blocked: Option<Vec<proto::BlockedProgram>>,
-    /// Wall clock before which that list's buttons stay disabled: its rows
-    /// just appeared or moved. See [`App::show_blocked`].
-    pub blocked_armed_at_ms: i64,
+    /// Wall clock before which the buttons of that list, and those that
+    /// switch the filtering of incoming connections, stay disabled: they just
+    /// appeared or moved. See [`App::show_blocked`].
+    pub buttons_armed_at_ms: i64,
     /// Entries whose Allow or Block is on its way to the daemon.
     pub blocked_deciding: HashSet<String>,
+    /// What listens for other machines, and when that was read: once when the
+    /// tab or the panel opens, never under the pointer.
+    pub inbound_list: Option<(proto::ListInboundResponse, i64)>,
+    /// Why the last reading failed.
+    pub inbound_list_error: Option<String>,
+    /// A reading is on its way. The daemon takes one at a time from each user.
+    pub inbound_reading: bool,
+    /// The panel before switching the filtering of incoming connections on.
+    pub inbound_setup: Option<Setup>,
+    /// "Switch off" waits for its confirmation: since when that can be given.
+    pub inbound_confirm_off: Option<i64>,
+    /// The switch is on its way, possibly waiting on the password dialog. The
+    /// panel and the buttons stay inert.
+    pub inbound_switching: bool,
     /// The icons of the programs on the cards and in that list.
     pub icons: Icons,
     /// Consecutive `StatusLoaded(Err)` since the last success.
@@ -211,6 +233,8 @@ pub struct VerdictDone {
     /// The verdict asked for a standing rule, so the rule list may have
     /// changed. A one-off answer never stores one.
     pub wanted_rule: bool,
+    /// It was an Allow.
+    pub allowed: bool,
     pub note: Option<String>,
 }
 
@@ -268,6 +292,9 @@ pub enum Tab {
     /// Programs refused without a rule. Only with a daemon that keeps the
     /// list (see [`App::groups_prompts`]).
     Blocked,
+    /// The switch for incoming connections, and what they can reach. Always
+    /// there: with an older daemon it says that nobody knows.
+    Incoming,
 }
 
 #[derive(Debug, Clone)]
@@ -310,6 +337,8 @@ pub enum Message {
         action: proto::Action,
         scope: Option<proto::RuleScope>,
         duration: proto::Duration,
+        /// See [`views::prompts::Verdict::inbound_from`].
+        inbound_from: proto::InboundFrom,
         keep_quiet: bool,
     },
     VerdictSubmitted(Result<VerdictDone, VerdictFailure>),
@@ -325,6 +354,7 @@ pub enum Message {
     /// Opens the rule editor pre-filled from an observed connection.
     MakeRuleFromEvent {
         exe: String,
+        uid: Option<u32>,
         src_ip: String,
         dst_ip: String,
         dst_port: u32,
@@ -347,6 +377,9 @@ pub enum Message {
     EditorExe(String),
     EditorDstHost(String),
     EditorDstNet(String),
+    EditorSource(Source),
+    /// An address or a network typed or picked, which is then who may connect.
+    EditorSrcNet(String),
     EditorDstPort(String),
     EditorProtocol(Option<proto::Protocol>),
     SaveRule,
@@ -360,9 +393,26 @@ pub enum Message {
     DecideBlocked {
         id: String,
         action: proto::Action,
+        /// Who may connect, for an entry about incoming connections.
+        inbound_from: proto::InboundFrom,
     },
     /// The entry's id, and the lines that say what was stored.
     BlockedDecided(String, Result<Vec<String>, String>),
+    /// Read what listens again.
+    ReadInbound,
+    InboundListed(Result<proto::ListInboundResponse, String>),
+    OpenInboundSetup,
+    CloseInboundSetup,
+    /// Who may reach the listener with this id once the filtering is on.
+    KeepInboundOpen(String, proto::InboundFrom),
+    /// Accepts the loss with this id, or no longer.
+    AcceptInboundLoss(String),
+    SwitchInboundOn,
+    /// Asks whether to switch off, or drops the question.
+    AskSwitchInboundOff(bool),
+    SwitchInboundOff,
+    /// What became of switching on (`true`) or off.
+    InboundSwitched(bool, Result<proto::SetInboundResponse, String>),
     /// The icon found for the program at this path, if any.
     IconLoaded(String, Option<iced::widget::image::Handle>),
     /// Sent by the app name in the sidebar and by the page's Close button.
@@ -414,7 +464,7 @@ impl App {
             prefs_category: 0,
             prefs_expanded: HashSet::new(),
             theme_toast: false,
-            tab: Tab::Prompts,
+            tab: startup.tab,
             daemon: DaemonState::Connecting,
             rules: Vec::new(),
             live: VecDeque::with_capacity(LIVE_CAP),
@@ -429,14 +479,21 @@ impl App {
             rules_sort: RuleSort::default(),
             saves_sent: 0,
             pending_delete: None,
+            pending_enable: None,
             live_filter: String::new(),
             live_verdict: VerdictFilter::All,
             live_frozen: None,
             live_new: 0,
             session: SessionStats::default(),
             blocked: None,
-            blocked_armed_at_ms: 0,
+            buttons_armed_at_ms: 0,
             blocked_deciding: HashSet::new(),
+            inbound_list: None,
+            inbound_list_error: None,
+            inbound_reading: false,
+            inbound_setup: None,
+            inbound_confirm_off: None,
+            inbound_switching: false,
             icons: Icons::default(),
             status_failures: 0,
             status_ticks: 0,
@@ -471,35 +528,69 @@ impl App {
         views::prompts::groups(self.status.as_ref())
     }
 
+    /// What the sidebar counts beside the blocked programs; `None` with a
+    /// daemon that keeps no such list.
+    fn blocked_badge(&self) -> Option<u64> {
+        let status = self.status.as_ref().filter(|s| s.groups_prompts)?;
+        Some(cfc_client::incoming::blocked_programs(status))
+    }
+
     fn set_status(&mut self, status: proto::StatusResponse) {
         self.status = Some(status);
         // The daemon may have been replaced by one that has no such list.
         if self.tab == Tab::Blocked && !self.groups_prompts() {
             self.tab = Tab::Rules;
         }
+        // Nor such a switch.
+        if self.inbound().is_none() && !self.inbound_switching {
+            self.inbound_setup = None;
+            self.inbound_confirm_off = None;
+        }
+    }
+
+    /// What the daemon says about incoming connections; `None` with one that
+    /// predates the question.
+    fn inbound(&self) -> Option<&proto::InboundStatus> {
+        self.status.as_ref()?.inbound.as_ref()
+    }
+
+    /// The tabs in the order of the sidebar, which the digits follow.
+    fn tabs(&self) -> Vec<Tab> {
+        let blocked = self.groups_prompts().then_some(Tab::Blocked);
+        [Tab::Prompts, Tab::Rules, Tab::Live, Tab::Stats]
+            .into_iter()
+            .chain(blocked)
+            .chain([Tab::Incoming])
+            .collect()
     }
 
     /// Shows the list the daemon sent. It comes sorted by last refusal, which
     /// changes all the time: a row that moved under the cursor would turn a
     /// click on Allow into an Allow for another program. So the rows on
-    /// screen keep their place and new ones go below them. When a row is
-    /// gone, the last one included (see [`App::retire_cards`]), the buttons
-    /// are disarmed as they are when the list first appears.
+    /// screen keep their place and new ones go below them, in their section.
+    /// When a row moves all the same, because one is gone, the last one
+    /// included (see [`App::retire_cards`]), or because something above it
+    /// came or takes another height, the buttons are disarmed as they are when
+    /// the list first appears.
     fn show_blocked(&mut self, mut programs: Vec<proto::BlockedProgram>) {
+        use views::blocked::{section, shape};
         let shown = self.blocked.take().unwrap_or_default();
         // A stable sort: the new ones stay in the daemon's order.
         programs.sort_by_key(|new| {
-            shown
-                .iter()
-                .position(|old| old.id == new.id)
-                .unwrap_or(usize::MAX)
+            let place = shown.iter().position(|old| old.id == new.id);
+            (section(new), place.unwrap_or(usize::MAX))
         });
-        let gone = |old: &proto::BlockedProgram| !programs.iter().any(|new| new.id == old.id);
-        if shown.is_empty() || shown.iter().any(gone) {
+        let stays = |(old, new): (&proto::BlockedProgram, &proto::BlockedProgram)| {
+            old.id == new.id && section(old) == section(new) && shape(old) == shape(new)
+        };
+        let moved = shown.len() > programs.len() || !shown.iter().zip(&programs).all(stays);
+        if shown.is_empty() || moved {
             self.disarm_buttons();
         }
         if let Some(status) = &mut self.status {
-            status.blocked_programs = programs.len() as u64;
+            // How many of the others need the user is for the daemon to say.
+            let outgoing = |p: &&proto::BlockedProgram| section(p) == Section::Outgoing;
+            status.blocked_programs = programs.iter().filter(outgoing).count() as u64;
         }
         self.blocked = Some(programs);
     }
@@ -561,15 +652,13 @@ impl App {
     fn housekeeping(&mut self) {
         self.log.prune(self.now_ms);
 
-        if let Some((_, armed_at)) = &self.pending_delete {
-            if self.now_ms.saturating_sub(*armed_at) > CONFIRM_MS {
-                self.pending_delete = None;
-            }
+        let now = self.now_ms;
+        for pending in [&mut self.pending_delete, &mut self.pending_enable] {
+            pending.take_if(|(_, armed_at)| now.saturating_sub(*armed_at) > CONFIRM_MS);
         }
 
-        let now = self.now_ms;
         let connected = self.connected();
-        let mut expired: Vec<String> = Vec::new();
+        let mut expired: Vec<proto::PromptEvent> = Vec::new();
         self.retire_cards(|p| {
             // A daemon that groups prompts says when one is over. Its timer
             // stops while the machine sleeps and this clock does not: after a
@@ -580,7 +669,7 @@ impl App {
             // reply says how it ended. A prompt that is over was logged then.
             if p.answerable() && !daemon_tells && format::is_expired(p.event.deadline_unix_ms, now)
             {
-                expired.push(prompt_label(&p.event));
+                expired.push(p.event.clone());
                 false
             } else {
                 true
@@ -588,24 +677,21 @@ impl App {
         });
         self.retire_resolved();
         self.detach_orphaned_editor();
-        for label in expired {
-            self.log_expired(&label);
+        for event in expired {
+            self.log_expired(&event);
         }
         self.sync_key_target();
     }
 
     /// Says that nobody answered a prompt in time and what the daemon did.
-    fn log_expired(&mut self, prompt: &str) {
-        let timeout_action = self
-            .status
-            .as_ref()
-            .map_or(proto::Action::Unspecified as i32, |s| s.timeout_action);
+    fn log_expired(&mut self, event: &proto::PromptEvent) {
+        let by_itself = views::prompts::on_timeout(event, self.status.as_ref());
         self.log.warn(
             t_fmt(
                 "log_prompt_expired",
                 &[
-                    ("prompt", prompt),
-                    ("verdict", format::fallback_past(timeout_action)),
+                    ("prompt", &prompt_label(event)),
+                    ("verdict", format::fallback_past(by_itself)),
                 ],
             ),
             self.now_ms,
@@ -628,11 +714,11 @@ impl App {
         card.resolved = true;
         // The reply to an answer on its way says how that one ended.
         if !card.submitting {
-            let label = prompt_label(&card.event);
-            if format::is_expired(card.event.deadline_unix_ms, self.now_ms) {
-                self.log_expired(&label);
+            let event = card.event.clone();
+            if format::is_expired(event.deadline_unix_ms, self.now_ms) {
+                self.log_expired(&event);
             } else {
-                let line = t_fmt("log_prompt_over", &[("prompt", &label)]);
+                let line = t_fmt("log_prompt_over", &[("prompt", &prompt_label(&event))]);
                 self.log.info(line, self.now_ms);
             }
         }
@@ -706,8 +792,9 @@ impl App {
         }
     }
 
-    /// Disables, for [`PROMPT_ARM_MS`], every button that answers a prompt or
-    /// decides a blocked program: they moved, or are about to.
+    /// Disables, for [`PROMPT_ARM_MS`], every button that answers a prompt,
+    /// decides a blocked program or switches the filtering of incoming
+    /// connections: they moved, or are about to.
     pub fn disarm_buttons(&mut self) {
         // From now, not from the last tick, which can be two seconds old.
         self.now_ms = now_ms();
@@ -715,18 +802,20 @@ impl App {
         for card in &mut self.prompts {
             card.armed_at_ms = card.armed_at_ms.max(armed_at);
         }
-        self.blocked_armed_at_ms = self.blocked_armed_at_ms.max(armed_at);
+        self.buttons_armed_at_ms = self.buttons_armed_at_ms.max(armed_at);
     }
 
     /// The text of the banners above the tab's content and of the status log
-    /// below it. A line more or less there moves the content.
-    fn surroundings(&self) -> (Vec<String>, Option<String>, Option<String>) {
+    /// below it. A line more or less there moves the content, and so does what
+    /// is said while incoming connections are not filtered.
+    fn surroundings(&self) -> (Vec<String>, Option<String>, Option<String>, Option<i32>) {
         let failure = match &self.daemon {
             DaemonState::Failed(detail) => Some(detail.clone()),
             _ => None,
         };
         let log = self.log.iter().map(LogEntry::display).collect();
-        (log, self.read_only.clone(), failure)
+        let state = self.inbound().map(|inbound| inbound.state);
+        (log, self.read_only.clone(), failure, state)
     }
 
     /// Settles the card a verdict was sent for: gone once the daemon has
@@ -765,14 +854,13 @@ impl App {
     pub fn view(&self) -> Element<'_, Message> {
         let paused = self.status.as_ref().map(|s| s.paused).unwrap_or(false);
 
+        let target = self.key_target_card();
         let sidebar = views::sidebar::view(
             self.tab,
             self.prompts.iter().filter(|card| !card.resolved).count(),
-            self.status
-                .as_ref()
-                .filter(|s| s.groups_prompts)
-                .map(|s| s.blocked_programs),
+            self.blocked_badge(),
             self.prefs_open,
+            target.is_some_and(|card| views::prompts::is_inbound(&card.event)),
         );
         if self.prefs_open {
             let page = views::preferences::view(views::preferences::Args {
@@ -821,6 +909,7 @@ impl App {
                 status: self.status.as_ref(),
                 sort: self.rules_sort,
                 pending_delete: self.pending_delete.as_ref(),
+                pending_enable: self.pending_enable.as_ref(),
                 now_ms: self.now_ms,
             }),
             Tab::Live => views::live::view(views::live::ListArgs {
@@ -834,8 +923,23 @@ impl App {
             Tab::Blocked => views::blocked::view(views::blocked::ListArgs {
                 programs: self.blocked.as_deref(),
                 deciding: &self.blocked_deciding,
-                armed: self.now_ms >= self.blocked_armed_at_ms,
+                armed: self.now_ms >= self.buttons_armed_at_ms,
                 icons: &self.icons,
+                inbound: self.inbound(),
+            }),
+            Tab::Incoming => views::incoming::view(&views::incoming::Args {
+                connected: self.connected(),
+                status: self.inbound(),
+                paused,
+                list: self.inbound_list.as_ref(),
+                list_error: self.inbound_list_error.as_deref(),
+                reading: self.inbound_reading,
+                setup: self.inbound_setup.as_ref().filter(|_| self.connected()),
+                confirm_off: self.inbound_confirm_off,
+                armed: self.now_ms >= self.buttons_armed_at_ms,
+                switching: self.inbound_switching,
+                rules: &self.rules,
+                now_ms: self.now_ms,
             }),
         };
 
@@ -1035,11 +1139,13 @@ impl App {
             Tab::Live => "title_live",
             Tab::Stats => "tab_stats",
             Tab::Blocked => "tab_blocked",
+            Tab::Incoming => "tab_incoming",
         });
 
         let inner = row![
-            ui_text(title_text).size(sz(18)),
-            Space::new().width(Length::Fill),
+            // It wraps before it takes the room of Pause, which a long title
+            // did in the largest text.
+            ui_text(title_text).size(sz(18)).width(Length::Fill),
             enforcing_badge,
             badge,
             pause_btn,
@@ -1093,8 +1199,11 @@ impl App {
             subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Message::StatusTick));
             // Countdown cadence, only while there is something to count down: a
             // prompt's deadline, or the second before the buttons of the
-            // blocked programs are armed.
-            if !self.prompts.is_empty() || self.tab == Tab::Blocked {
+            // blocked programs, of the switch, or of a rule are armed.
+            if !self.prompts.is_empty()
+                || self.pending_enable.is_some()
+                || matches!(self.tab, Tab::Blocked | Tab::Incoming)
+            {
                 subs.push(
                     iced::time::every(Duration::from_millis(DEADLINE_TICK_MS))
                         .map(|_| Message::DeadlineTick),
@@ -1110,7 +1219,8 @@ impl App {
     }
 }
 
-/// Short "curl -> example.com:443" used in text about a prompt.
+/// Short "curl -> example.com:443" used in text about a prompt, or
+/// "192.168.1.20 -> syncthing:22000" when the connection comes in.
 ///
 /// Nothing else there names the program, so a name with a space in it stays, in
 /// quotes that it cannot close.
@@ -1127,6 +1237,13 @@ pub fn prompt_label(ev: &proto::PromptEvent) -> String {
         }
         None => t("prompt_this_program").to_string(),
     };
+    if let Some(c) = ev
+        .connection
+        .as_ref()
+        .filter(|_| views::prompts::is_inbound(ev))
+    {
+        return format!("{} -> {proc}:{}", c.src_ip, c.dst_port);
+    }
     let dest = ev
         .connection
         .as_ref()
@@ -1230,21 +1347,74 @@ fn asks_for_admin(rule: &proto::RuleInfo, uid: u32) -> bool {
 async fn fetch_blocked(path: PathBuf) -> Result<Vec<proto::BlockedProgram>, String> {
     let mut client = Client::connect(&path).await.map_err(|e| e.to_string())?;
     client
-        .list_blocked_programs(false)
+        .list_blocked_programs(true)
         .await
         .map_err(|e| e.to_string())
 }
 
-/// Stores a lasting rule for one blocked program. `saved` is the line that
-/// says so; the daemon may add a note about the rule.
+/// The daemon's reason, without the gRPC status around it.
+fn reason(error: ClientError) -> String {
+    match error {
+        ClientError::Rpc(status) if !status.message().is_empty() => {
+            cfc_client::convert::display_safe(status.message())
+        }
+        error => error.to_string(),
+    }
+}
+
+/// [`reason`] for a call that a daemon before 0.12 does not have.
+fn inbound_reason(error: ClientError) -> String {
+    if error.is_unimplemented() {
+        t("in_old_daemon").to_string()
+    } else {
+        reason(error)
+    }
+}
+
+/// Reading what listens may take the daemon longer than an ordinary call
+/// waits: it asks systemd about the SSH units, and looks for each program.
+async fn list_inbound(path: PathBuf) -> Result<proto::ListInboundResponse, String> {
+    let mut client = Client::connect_interactive(&path)
+        .await
+        .map_err(|e| e.to_string())?;
+    client.list_inbound().await.map_err(inbound_reason)
+}
+
+/// Switches the filtering on or off. The daemon asks polkit first, so this may
+/// wait on a password dialog.
+async fn set_inbound(
+    path: PathBuf,
+    request: proto::SetInboundRequest,
+) -> Result<proto::SetInboundResponse, String> {
+    let mut client = Client::connect_interactive(&path)
+        .await
+        .map_err(|e| e.to_string())?;
+    client.set_inbound(request).await.map_err(inbound_reason)
+}
+
+/// What to say once the rule about a blocked program is stored.
+#[derive(Debug, Default)]
+struct OnceDecided {
+    saved: String,
+    /// Instead, when that rule turns out to be about a port: only the daemon
+    /// knows it before.
+    saved_by_port: Option<String>,
+    /// Below what the daemon has to say about the rule.
+    after: Vec<String>,
+}
+
+/// Stores a lasting rule for one blocked program and returns the lines that
+/// say so.
 async fn decide_blocked(
     path: PathBuf,
     id: String,
     action: proto::Action,
-    saved: String,
+    inbound_from: proto::InboundFrom,
+    said: OnceDecided,
 ) -> Result<Vec<String>, String> {
-    // Not for a password: reading the program's file and writing the rule may
-    // each take the daemon 10 s, longer than an ordinary call waits.
+    // Reading the program's file and writing the rule may each take the
+    // daemon 10 s, longer than an ordinary call waits, and a service that
+    // other machines may reach needs an administrator's password.
     let mut client = Client::connect_interactive(&path)
         .await
         .map_err(|e| e.to_string())?;
@@ -1254,18 +1424,18 @@ async fn decide_blocked(
             action: action as i32,
             duration: proto::Duration::Always as i32,
             duration_seconds: 0,
-            ..Default::default()
+            inbound_from: inbound_from as i32,
         })
         .await
-        .map_err(|e| match e {
-            // The daemon's reason, without the gRPC status around it.
-            ClientError::Rpc(status) if !status.message().is_empty() => {
-                cfc_client::convert::display_safe(status.message())
-            }
-            e => e.to_string(),
-        })?;
-    let mut lines = vec![saved];
+        .map_err(reason)?;
+    let mut lines = vec![said.saved];
+    if let Some(by_port) = said.saved_by_port {
+        if cfc_client::incoming::is_stored_by_port(&mut client, &done.rule_id).await {
+            lines = vec![by_port];
+        }
+    }
     lines.extend(Some(done.note).filter(|note| !note.is_empty()));
+    lines.extend(said.after);
     Ok(lines)
 }
 
@@ -1275,15 +1445,17 @@ async fn submit_verdict(
     require_confirmed_rule: bool,
 ) -> Result<VerdictDone, VerdictFailure> {
     let prompt_id = request.prompt_id.clone();
-    let wanted_rule = request.persist_scope.is_some();
+    let wanted_rule = request.persist_scope.is_some()
+        || request.inbound_from != proto::InboundFrom::Unspecified as i32;
+    let allowed = request.action == proto::Action::Allow as i32;
     let fail = |applied: bool, message: String| VerdictFailure {
         prompt_id: prompt_id.clone(),
         applied,
         message,
     };
     // The daemon stores the rule before it replies. That may take it 10 s,
-    // or an administrator password for a customized rule that allows every
-    // program.
+    // or an administrator password: for a customized rule that allows every
+    // program, or a port that another machine may reach.
     let connected = if wanted_rule {
         Client::connect_interactive(&path).await
     } else {
@@ -1293,7 +1465,7 @@ async fn submit_verdict(
     let outcome = client
         .answer_prompt(request)
         .await
-        .map_err(|e| fail(false, e.to_string()))?;
+        .map_err(|e| fail(false, reason(e)))?;
     // A verdict that applied but saved no rule is not a success to report
     // quietly: the user asked for a lasting answer, did not get one, and will
     // be prompted again by the next connection from the same program.
@@ -1312,6 +1484,7 @@ async fn submit_verdict(
         prompt_id,
         accepted: outcome.accepted,
         wanted_rule,
+        allowed,
         note: outcome.persist_note,
     })
 }

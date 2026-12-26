@@ -155,11 +155,17 @@ pub fn outcome<'a>(about: &str, text: &str, frame: Frame) -> Element<'a, Message
 }
 
 /// Calls `measure` with the tallest card there can be: it has every line, and
-/// its note as many as a note may have.
+/// its note as many as a note may have. About an incoming connection, because
+/// the lines of its box are a hair higher than the others.
 pub fn tallest<T>(measure: impl FnOnce(Element<'_, Message>) -> T) -> T {
     let event = proto::PromptEvent {
         process: Some(proto::ProcessInfo {
             exe: "/x".into(),
+            ..Default::default()
+        }),
+        connection: Some(proto::ConnectionInfo {
+            direction: proto::Direction::Inbound as i32,
+            src_ip: "::1".into(),
             ..Default::default()
         }),
         ..Default::default()
@@ -233,15 +239,10 @@ fn head<'a>(args: &Args<'a>) -> Element<'a, Message> {
     // Asked for every card, as in the app.
     let icon = cfc_client::app_icon::vouched_exe(ev).and_then(|exe| args.icons.get(exe));
     let name = known(ev).map_or_else(|| t("card_unknown").to_string(), convert::process_display);
-    let inbound = proto::Direction::Inbound as i32;
     let wants = if args.card.submitting {
         "card_answering"
-    } else if ev
-        .connection
-        .as_ref()
-        .is_some_and(|c| c.direction == inbound)
-    {
-        "prompt_incoming"
+    } else if prompts::is_inbound(ev) {
+        "card_receives"
     } else if ev.cannot_allow_program && known(ev).is_some() {
         "card_unidentified"
     } else {
@@ -291,6 +292,9 @@ fn place<'a>(icon: Option<&iced::widget::image::Handle>) -> Element<'a, Message>
 /// Where the connection goes, in a box of its own: the name, then the address,
 /// the port and how far to trust the name. The address gives way first.
 fn destination<'a>(ev: &proto::PromptEvent) -> Element<'a, Message> {
+    if prompts::is_inbound(ev) {
+        return caller(ev);
+    }
     let room = width() - px(2.0 * (EDGE + BOX_EDGE));
     let (name, facts) = match &ev.connection {
         Some(c) => {
@@ -317,12 +321,33 @@ fn destination<'a>(ev: &proto::PromptEvent) -> Element<'a, Message> {
         None => (t("card_unknown_target").to_string(), String::new()),
     };
     let ink = theme::hint_on(theme::destination_fill());
-    let text = column![
+    in_a_box(
         // Whoever owns the domain chooses everything before its end.
         foreign(&name, true, sz(15), room, Cut::Start, None),
         foreign(&facts, false, sz(11), room, Cut::Middle, Some(ink)),
-    ]
-    .spacing(px(2.0));
+    )
+}
+
+/// The same box for an incoming connection: who asks, for which port, and
+/// where that machine is. An address is as long as the daemon writes it, so a
+/// long one gets smaller letters: without its start it would be another one.
+fn caller<'a>(ev: &proto::PromptEvent) -> Element<'a, Message> {
+    let room = width() - px(2.0 * (EDGE + BOX_EDGE));
+    let c = ev.connection.clone().unwrap_or_default();
+    let port = t_fmt("card_to_port", &[("port", &c.dst_port.to_string())]);
+    let place = prompts::peer_note(c.peer_is_local, c.peer_is_guest);
+    let place = place.trim_matches(['(', ')']);
+    let ink = theme::hint_on(theme::destination_fill());
+    in_a_box(
+        whole(&c.src_ip, true, sz(15), room).into(),
+        whole(&format!("{port} · {place}"), false, sz(11), room)
+            .color(ink)
+            .into(),
+    )
+}
+
+fn in_a_box<'a>(name: Element<'a, Message>, facts: Element<'a, Message>) -> Element<'a, Message> {
+    let text = column![name, facts].spacing(px(2.0));
     container(
         container(text)
             .padding([px(9.0), px(BOX_EDGE)])
@@ -370,6 +395,9 @@ fn note<'a>(args: &Args<'_>) -> Element<'a, Message> {
 }
 
 fn what_answers_do(args: &Args<'_>) -> String {
+    if prompts::is_inbound(&args.card.event) {
+        return what_inbound_answers_do(&args.card.event);
+    }
     let choices = prompts::choices(&args.card.event, args.status);
     let allows = choices.contains(&PromptAction::AllowProgram);
     let blocks = choices.contains(&PromptAction::BlockProgram);
@@ -384,6 +412,29 @@ fn what_answers_do(args: &Args<'_>) -> String {
     }
 }
 
+/// What the rules cover: the program, or a port when no rule can name it. Then
+/// what "local network" is, or whether this address counts as on it.
+fn what_inbound_answers_do(ev: &proto::PromptEvent) -> String {
+    let port = [("port", prompts::shown_port(ev))];
+    let port = port.each_ref().map(|(name, port)| (*name, port.as_str()));
+    let by_port = |choice| prompts::is_by_port(choice, ev);
+    let covers = if by_port(PromptAction::BlockProgram) {
+        t_fmt("card_note_in_by_port", &port)
+    } else if by_port(PromptAction::AllowLocal) {
+        t_fmt("card_note_in_allow_by_port", &port)
+    } else {
+        t("card_note_in").to_string()
+    };
+    let network = prompts::about_the_peer(ev).unwrap_or_else(|| t("card_note_in_local"));
+    let pinned =
+        (ev.binds_to_hash && prompts::covers_the_program(ev)).then(|| t("card_note_in_pinned"));
+    let said: Vec<&str> = [covers.as_str(), network]
+        .into_iter()
+        .chain(pinned)
+        .collect();
+    said.join(" ")
+}
+
 /// How long "Not now" lasts; 0 when the daemon forgets it at once.
 fn quiet_secs(choices: &[PromptAction]) -> u32 {
     let mut seconds = choices.iter().filter_map(|choice| match choice {
@@ -394,8 +445,11 @@ fn quiet_secs(choices: &[PromptAction]) -> u32 {
 }
 
 /// The two large buttons. A program that no rule can name has no Block, and
-/// "Not now" takes its place.
+/// "Not now" takes its place. An incoming connection has a third.
 fn answers<'a>(args: &Args<'_>) -> Element<'a, Message> {
+    if prompts::is_inbound(&args.card.event) {
+        return inbound_answers(args);
+    }
     let choices = prompts::choices(&args.card.event, args.status);
     let blocks = choices.contains(&PromptAction::BlockProgram);
     let room = (width() - px(2.0 * EDGE + 10.0)) / 2.0 - px(12.0);
@@ -410,17 +464,69 @@ fn answers<'a>(args: &Args<'_>) -> Element<'a, Message> {
             _ => return None,
         };
         let label = whole(label, true, sz(14), room);
-        let answer = button(container(label).center(Length::Fill))
-            .width(Length::Fill)
-            .height(px(44.0))
-            .padding(0)
-            .clip(true)
-            .on_press_maybe(press(args, choice))
-            .style(move |_, status| theme::answer(fill, status));
-        Some(answer.into())
+        Some(large_button(label.into(), press(args, choice), fill).into())
     }))
     .spacing(px(10.0))
     .into()
+}
+
+/// Allow and Block each where every other card has its own, and the Allow that
+/// opens more above them, where the other cards have only text. The other
+/// machine chooses when its card comes up: a click meant for the card before
+/// must not find a wider answer in the same place.
+fn inbound_answers<'a>(args: &Args<'_>) -> Element<'a, Message> {
+    let room = (width() - px(2.0 * EDGE + 10.0)) / 2.0 - px(12.0);
+    let label = |key| whole(t(key), true, sz(14), room);
+    let local = column![
+        label("card_allow"),
+        whole(t("card_allow_local"), false, sz(11), room)
+    ]
+    .align_x(Alignment::Center);
+    let anywhere = whole(
+        t("prompt_action_allow_anywhere"),
+        true,
+        sz(13),
+        width() - px(2.0 * EDGE + 12.0),
+    );
+    let send = |choice| press(args, choice);
+    column![
+        // Amber: it opens more than the one below it.
+        large_button(
+            anywhere.into(),
+            send(PromptAction::AllowAnywhere),
+            Palette::WARNING()
+        )
+        .height(px(30.0)),
+        row![
+            large_button(
+                local.into(),
+                send(PromptAction::AllowLocal),
+                Palette::SUCCESS()
+            ),
+            large_button(
+                label("card_block").into(),
+                send(PromptAction::BlockProgram),
+                Palette::ERROR()
+            ),
+        ]
+        .spacing(px(10.0)),
+    ]
+    .spacing(px(8.0))
+    .into()
+}
+
+fn large_button<'a>(
+    label: Element<'a, Message>,
+    press: Option<Message>,
+    fill: Color,
+) -> button::Button<'a, Message> {
+    button(container(label).center(Length::Fill))
+        .width(Length::Fill)
+        .height(px(44.0))
+        .padding(0)
+        .clip(true)
+        .on_press_maybe(press)
+        .style(move |_, status| theme::answer(fill, status))
 }
 
 /// The quieter line: "Not now" with how long it lasts, and "Details".
@@ -434,8 +540,13 @@ fn below<'a>(args: &Args<'_>) -> Element<'a, Message> {
             .style(theme::quiet_answer)
     };
     let not_now = choices.contains(&PromptAction::BlockProgram).then(|| {
-        let time = (secs > 0).then(|| {
-            let time = line(format::span(secs), false, sz(11));
+        let lasts = if prompts::is_inbound(&args.card.event) {
+            Some(until_relaunch(secs))
+        } else {
+            (secs > 0).then(|| format::span(secs))
+        };
+        let time = lasts.map(|lasts| {
+            let time = line(lasts, false, sz(11));
             // As pale as the button while that waits.
             let ink = args
                 .card
@@ -461,6 +572,23 @@ fn below<'a>(args: &Args<'_>) -> Element<'a, Message> {
         .push(details)
         .padding(Padding::ZERO.top(px(7.0)))
         .into()
+}
+
+/// How long "Not now" about an incoming connection lasts, beside it. In a font
+/// as wide as OpenDyslexic there is no room for the least time, which the app
+/// gives in full.
+fn until_relaunch(quiet_secs: u32) -> String {
+    let least = prompts::not_now_at_least(quiet_secs);
+    let whole = t_fmt("card_until_relaunch", &[("time", &least)]);
+    // What the two labels and the space around them leave.
+    let labels = [t("card_not_now"), t("card_details")];
+    let labels = labels.map(|label| text_width(label, false, sz(12)));
+    let room = width() - px(2.0 * EDGE + 40.0) - labels[0] - labels[1];
+    if text_width(&whole, false, sz(11)) <= room {
+        whole
+    } else {
+        t("card_until_restart").to_string()
+    }
 }
 
 /// What the button of `choice` sends once the card may be answered.
@@ -685,6 +813,26 @@ pub(crate) mod tests {
         ev
     }
 
+    /// Another machine connects to a program here.
+    fn inbound(peer: &str, local: bool, guest: bool) -> proto::PromptEvent {
+        let mut ev = alone();
+        ev.process.as_mut().unwrap().exe = "/usr/bin/syncthing".into();
+        ev.connection = Some(proto::ConnectionInfo {
+            direction: proto::Direction::Inbound as i32,
+            src_ip: peer.into(),
+            src_port: 50_000,
+            dst_ip: "192.168.1.5".into(),
+            dst_port: 65_535,
+            protocol: proto::Protocol::Tcp as i32,
+            peer_is_local: local,
+            peer_is_guest: guest,
+            ..Default::default()
+        });
+        ev
+    }
+
+    const STRANGER: &str = "2001:db8:1111:2222:3333:4444:5555:6666";
+
     fn crowded(ev: &proto::PromptEvent) -> proto::PromptEvent {
         proto::PromptEvent {
             waiting_connections: 4_000_000_000,
@@ -803,6 +951,19 @@ pub(crate) mod tests {
                 undecided_rule_id: "x".repeat(prompts::NAME_MAX_CHARS),
                 ..alone()
             },
+            inbound("192.168.1.20", true, false),
+            inbound("172.17.0.2", true, true),
+            inbound(STRANGER, false, false),
+            proto::PromptEvent {
+                binds_to_hash: true,
+                ..inbound("192.168.1.20", true, false)
+            },
+            proto::PromptEvent {
+                binds_to_hash: true,
+                ..inbound(STRANGER, false, false)
+            },
+            cannot(inbound(STRANGER, false, false), true, false),
+            cannot(inbound(STRANGER, false, false), true, true),
         ] {
             // No line is cut by the edge of its place: `fit` cuts it before,
             // and says so. Only a note may have several. Words of our own get
@@ -814,6 +975,9 @@ pub(crate) mod tests {
                 "card_block",
                 "card_not_now",
                 "prompt_action_allow_once",
+                "card_receives",
+                "card_allow_local",
+                "prompt_action_allow_anywhere",
             ];
             let ours = ours.map(|key| t(key).to_string());
             let others = prompts::others_line(&ev);
@@ -821,7 +985,12 @@ pub(crate) mod tests {
                 let size = bounds.height / 1.3;
                 let note = size > sz(20) + 0.1 || text.contains(' ') && text.len() > 60;
                 assert!(!note || !text.ends_with("..."), "{case}: {text}");
-                if note || ours.contains(&text) || text == others {
+                // Nothing on an incoming card is of a length anybody chose.
+                let incoming = prompts::is_inbound(&ev);
+                assert!(!incoming || !text.contains("..."), "{case}: {text}");
+                let whole = ours.contains(&text) || text == others;
+                let caller = incoming && (text.contains(STRANGER) || text.contains("65535"));
+                if note || whole || caller {
                     continue;
                 }
                 let needed = [false, true].map(|bold| text_width(&text, bold, size));
@@ -873,6 +1042,11 @@ pub(crate) mod tests {
             }
             assert!((last(&before) - last(&failed)).abs() < 0.1, "{case}");
         }
+        // What `outcome` says about the other firewall is whole.
+        let other = t_fmt("incoming_other_firewall", &[("name", "firewalld")]);
+        let room = width() - px(2.0 * EDGE);
+        let said = fit(&other, false, sz(12), room, Cut::Lines);
+        assert_eq!(said, other, "{case}");
     }
 
     fn fits(text: &str, room: f32) -> bool {
@@ -933,6 +1107,32 @@ pub(crate) mod tests {
         }
         assert_eq!(under_home("/usr/bin/x", Some(Path::new("/"))), "/usr/bin/x");
         assert_eq!(under_home("/usr/bin/x", None), "/usr/bin/x");
+    }
+
+    /// The rule opens the port to the local network, after a password, and the
+    /// machine on the card stays outside.
+    #[test]
+    fn a_card_about_a_port_says_when_the_address_is_not_on_the_local_network() {
+        let said = |ev| {
+            let texts = texts(&ev).into_iter().map(|(_, text)| text);
+            texts.collect::<Vec<_>>().join("\n")
+        };
+        for block_too in [false, true] {
+            let outside = said(cannot(inbound(STRANGER, false, false), true, block_too));
+            assert!(outside.contains("port 65535, "), "{outside}");
+            assert!(
+                outside.contains("only \"from anywhere\" lets it in"),
+                "{outside}"
+            );
+            let home = said(cannot(
+                inbound("192.168.1.20", true, false),
+                true,
+                block_too,
+            ));
+            assert!(!home.contains("lets it in"), "{home}");
+            // A program that no rule can name is not tied to its file.
+            assert!(!home.contains("exact file"), "{home}");
+        }
     }
 
     /// The answers of a card, whether each stores a rule, and "Details".

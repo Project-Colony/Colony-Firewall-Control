@@ -5,7 +5,7 @@ use iced::{Element, Length, Padding};
 use std::cmp::Ordering;
 
 use crate::app::{prompt_label, Message, PromptCard, CONFIRM_MS};
-use crate::editor::{hidden_scope_is_set, hidden_scope_summary, RuleEditor};
+use crate::editor::{hidden_scope_is_set, hidden_scope_summary, RuleEditor, Source};
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::theme::{self, sz, ui_text};
@@ -94,6 +94,8 @@ pub struct ListArgs<'a> {
     pub sort: RuleSort,
     /// Rule id whose Delete button is armed, and when it was armed.
     pub pending_delete: Option<&'a (String, i64)>,
+    /// The same for a rule that lets other machines in once it is on.
+    pub pending_enable: Option<&'a (String, i64)>,
     pub now_ms: i64,
 }
 
@@ -154,6 +156,7 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
         filter,
         sort,
         pending_delete,
+        pending_enable,
         now_ms,
         ..
     } = args;
@@ -246,7 +249,7 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
 
     let mut rows: Vec<Element<'_, Message>> = filtered
         .iter()
-        .map(|r| rule_row(r, pending_delete, now_ms))
+        .map(|r| rule_row(r, pending_delete, pending_enable, now_ms))
         .collect();
     if matching > filtered.len() {
         rows.push(
@@ -288,19 +291,29 @@ fn sort_header<'a>(
 fn rule_row<'a>(
     r: &'a proto::RuleInfo,
     pending_delete: Option<&(String, i64)>,
+    pending_enable: Option<&(String, i64)>,
     now_ms: i64,
 ) -> Element<'a, Message> {
-    let toggle_label = t(if r.enabled { "rules_on" } else { "rules_off" });
-    let toggle_style = if r.enabled {
-        iced::widget::button::primary
-    } else {
-        iced::widget::button::secondary
+    let is_armed = |pending: Option<&(String, i64)>| {
+        pending.is_some_and(|(id, at)| *id == r.id && now_ms.saturating_sub(*at) <= CONFIRM_MS)
     };
+    let (toggle_label, toggle_style): (_, fn(&iced::Theme, button::Status) -> button::Style) =
+        if r.enabled {
+            ("rules_on", iced::widget::button::primary)
+        } else if is_armed(pending_enable) {
+            ("rules_confirm_on", iced::widget::button::warning)
+        } else {
+            ("rules_off", iced::widget::button::secondary)
+        };
+    let toggle_label = t(toggle_label);
+    // Pale for a moment before it takes the second click, which a double
+    // click is not.
+    let too_early = pending_enable.is_some_and(|(id, at)| *id == r.id && now_ms < *at);
+    let toggle = Message::ToggleRuleEnabled(r.id.clone());
 
     // Two-step delete: the first click arms this row, a second click
     // within CONFIRM_MS actually removes the rule.
-    let armed = pending_delete
-        .is_some_and(|(id, at)| *id == r.id && now_ms.saturating_sub(*at) <= CONFIRM_MS);
+    let armed = is_armed(pending_delete);
     let delete_label = t(if armed {
         "rules_confirm_delete"
     } else {
@@ -310,7 +323,7 @@ fn rule_row<'a>(
     row![
         button(ui_text(toggle_label).size(sz(11)))
             .padding([2, 6])
-            .on_press(Message::ToggleRuleEnabled(r.id.clone()))
+            .on_press_maybe((!too_early).then_some(toggle))
             .style(toggle_style)
             .width(theme::scaled(40.0)),
         ui_text(format::action_label(r.action))
@@ -385,6 +398,11 @@ fn editor_view<'a>(
     let over = prompt.is_some_and(|card| card.resolved && !card.submitting);
     let answers_prompt = ed.prompt_id.is_some() && !over;
     let once = answers_prompt && ed.duration == proto::Duration::Once;
+    // No key lets another machine in (see `App::handle_key`).
+    let submits = !ed.lets_a_machine_in();
+    let input = |label, value, on_change: fn(String) -> Message, placeholder| {
+        labeled_input(label, value, on_change, placeholder, submits)
+    };
     let waiting = prompt.filter(|_| answers_prompt);
 
     let title = row![
@@ -395,7 +413,12 @@ fn editor_view<'a>(
         }))
         .size(sz(18)),
         Space::new().width(Length::Fill),
-        ui_text(t("editor_keys")).size(sz(10)),
+        ui_text(t(if ed.lets_a_machine_in() {
+            "editor_keys_no_enter"
+        } else {
+            "editor_keys"
+        }))
+        .size(sz(10)),
     ]
     .spacing(8)
     .align_y(iced::Alignment::Center);
@@ -445,7 +468,7 @@ fn editor_view<'a>(
                 .size(sz(11))
                 .into()
         }
-        None => labeled_input(t("editor_name"), &ed.name, Message::EditorName, "ui-added"),
+        None => input(t("editor_name"), &ed.name, Message::EditorName, "ui-added"),
     };
 
     let action_pick = pick_list(ACTIONS, selected(&ACTIONS, ed.action), |c| {
@@ -481,7 +504,7 @@ fn editor_view<'a>(
     // Not for an unknown program: a rule on its address can be saved.
     let missing: Element<'_, Message> = match prompt
         .filter(|_| ed.grouped_prompt && ed.action == proto::Action::Allow)
-        .filter(|card| prompts::exe_scope(&card.event).is_some())
+        .filter(|card| ed.is_inbound() || prompts::exe_scope(&card.event).is_some())
         .and_then(|card| prompts::missing_answer(&card.event, true))
     {
         Some(why) => ui_text(why).size(sz(11)).color(Palette::ERROR()).into(),
@@ -498,7 +521,9 @@ fn editor_view<'a>(
             .size(sz(11))
             .into()
     } else if answers_prompt {
-        ui_text(t(if ed.grouped_prompt {
+        ui_text(t(if ed.is_inbound() {
+            "editor_answers_program_in"
+        } else if ed.grouped_prompt {
             "editor_answers_program"
         } else {
             "editor_answers_prompt"
@@ -509,13 +534,17 @@ fn editor_view<'a>(
         Space::new().into()
     };
     let scope_intro = ui_text(t("editor_scope_intro")).size(sz(11));
-    let exe_field = labeled_input(
+    let exe_field = input(
         t("editor_exe"),
         &ed.exe,
         Message::EditorExe,
         "/usr/bin/curl",
     );
-    let host_field: Element<'_, Message> = if ed.dst_host.is_empty() {
+    // Of an incoming connection the destination is this computer. In place of
+    // the two destination fields, who may connect.
+    let host_field: Element<'_, Message> = if ed.is_inbound() {
+        source_pick(ed)
+    } else if ed.dst_host.is_empty() {
         ui_text(t("editor_numeric_destinations"))
             .size(sz(11))
             .into()
@@ -532,29 +561,52 @@ fn editor_view<'a>(
         .spacing(6)
         .into()
     };
-    let net_field = labeled_input(
-        t("editor_dst_net"),
-        &ed.dst_net,
-        Message::EditorDstNet,
-        "10.0.0.0/8",
-    );
+    let inbound = ed.is_inbound();
+    let (net, change_net): (&str, fn(String) -> Message) = if inbound {
+        (&ed.src_net, Message::EditorSrcNet)
+    } else {
+        (&ed.dst_net, Message::EditorDstNet)
+    };
+    let types_net = !inbound || ed.shown_source() == Source::Net;
+    let net_field: Element<'_, Message> = if types_net {
+        let label = t(if inbound {
+            "editor_src_net"
+        } else {
+            "editor_dst_net"
+        });
+        input(label, net, change_net, "10.0.0.0/8")
+    } else {
+        Space::new().into()
+    };
     // Narrows the rule to the address on the card without retyping it.
     let shown_net = waiting
         .and_then(|card| card.event.connection.as_ref())
-        .map(|c| format::host_cidr(&c.dst_ip))
+        .map(|c| format::host_cidr(if inbound { &c.src_ip } else { &c.dst_ip }))
         .filter(|net| !net.is_empty());
-    let net_field = row![net_field]
-        .extend(shown_net.map(|net| {
-            button(ui_text(t("editor_use_shown_address")).size(sz(12)))
-                .padding([6, 10])
-                .on_press_maybe((ed.dst_net != net).then_some(Message::EditorDstNet(net)))
-                .style(iced::widget::button::secondary)
-                .into()
-        }))
-        .spacing(8)
-        .align_y(iced::Alignment::End);
-    let port_field = labeled_input(
-        t("editor_dst_port"),
+    let use_shown = shown_net.map(|shown| {
+        let there = types_net && net == shown;
+        button(ui_text(t("editor_use_shown_address")).size(sz(12)))
+            .padding([6, 10])
+            .on_press_maybe((!there).then(|| change_net(shown)))
+            .style(iced::widget::button::secondary)
+            .into()
+    });
+    let net_field: Element<'_, Message> = if inbound {
+        // Below: beside it, large text left no room for the label.
+        column![net_field].extend(use_shown).spacing(6).into()
+    } else {
+        row![net_field]
+            .extend(use_shown)
+            .spacing(8)
+            .align_y(iced::Alignment::End)
+            .into()
+    };
+    let port_field = input(
+        t(if inbound {
+            "editor_local_port"
+        } else {
+            "editor_dst_port"
+        }),
         &ed.dst_port,
         Message::EditorDstPort,
         "443",
@@ -583,11 +635,7 @@ fn editor_view<'a>(
     // This rule restricts more than the fields above can show. Saving keeps
     // those predicates, but the user should know they are there rather than
     // read the visible fields as the whole rule.
-    let kept = proto::RuleScope {
-        exe_sha256: ed.saved_digest(&ed.exe),
-        src_net: ed.saved_src_net(),
-        ..ed.carried_scope.clone()
-    };
+    let kept = ed.kept_scope();
     let carried: Element<'_, Message> = if hidden_scope_is_set(&kept) {
         container(
             ui_text(t_fmt(
@@ -631,13 +679,14 @@ fn labeled_input<'a>(
     value: &str,
     on_change: impl Fn(String) -> Message + 'a,
     placeholder: &'a str,
+    submits: bool,
 ) -> Element<'a, Message> {
     column![
         ui_text(label).size(sz(11)),
         text_input(placeholder, value)
             .font(colony_ui::ui_font())
             .on_input(on_change)
-            .on_submit(Message::SaveRule)
+            .on_submit_maybe(submits.then_some(Message::SaveRule))
             .padding(6)
             .size(sz(13)),
     ]
@@ -652,6 +701,18 @@ fn labeled<'a>(field: Element<'a, Message>, label: &'a str, width: f32) -> Eleme
             .width(theme::scaled(width)),
     )
     .into()
+}
+
+/// Who may connect. A refusal has no "local network": a peer that cannot be
+/// placed counts as not local, and a refusal would let it by.
+fn source_pick<'a>(ed: &RuleEditor) -> Element<'a, Message> {
+    let local = (ed.action == proto::Action::Allow).then_some(FROM_LOCAL);
+    let choices: Vec<_> = local.into_iter().chain([FROM_ANYWHERE, FROM_NET]).collect();
+    let now = selected(&choices, ed.shown_source());
+    let pick = pick_list(choices, now, |c| Message::EditorSource(c.0))
+        .font(colony_ui::ui_font())
+        .text_size(sz(13));
+    labeled(pick.into(), t("editor_from"), 300.0)
 }
 
 /// A pick-list entry: a proto value and the i18n key of its label. The
@@ -677,6 +738,9 @@ const PROTOCOLS: [Choice<Option<proto::Protocol>>; 4] = [
     Choice(Some(proto::Protocol::Udp), "protocol_udp"),
     Choice(Some(proto::Protocol::Icmp), "protocol_icmp"),
 ];
+const FROM_LOCAL: Choice<Source> = Choice(Source::Local, "option_from_local");
+const FROM_ANYWHERE: Choice<Source> = Choice(Source::Anywhere, "option_from_anywhere");
+const FROM_NET: Choice<Source> = Choice(Source::Net, "option_from_net");
 /// A duration, and its seconds when it is `Seconds`.
 type Lifetime = (proto::Duration, u32);
 const UNTIL_RESTART: Choice<Lifetime> =
@@ -695,8 +759,33 @@ fn selected<T: Copy + PartialEq>(choices: &[Choice<T>], value: T) -> Option<Choi
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::views::prompts::tests::inbound_event;
+
+    /// The button that asks "on?" stands where "off" was: the second click of
+    /// a double click let other machines in.
+    #[test]
+    fn a_rule_that_asks_for_a_second_click_is_pale_at_first() {
+        let rule = proto::RuleInfo {
+            id: "r".into(),
+            ..Default::default()
+        };
+        let pending = ("r".to_string(), 5_000);
+        let toggles = |now_ms| {
+            let row = rule_row(&rule, None, Some(&pending), now_ms);
+            assert!(
+                crate::views::texts(rule_row(&rule, None, Some(&pending), now_ms))
+                    .starts_with("on?")
+            );
+            crate::views::clicks(row, 760.0)
+                .iter()
+                .any(|m| matches!(m, Message::ToggleRuleEnabled(_)))
+        };
+        assert!(!toggles(4_999));
+        assert!(toggles(5_000));
+        assert!(toggles(5_000 + CONFIRM_MS));
+    }
 
     #[test]
     fn a_value_the_list_does_not_offer_is_not_shown_as_another() {
@@ -816,6 +905,88 @@ mod tests {
         let mut over = card.clone();
         over.resolved = true;
         assert_eq!(parts(&card), parts(&over));
+    }
+
+    /// The form open on an incoming prompt.
+    fn incoming(edit: fn(&mut RuleEditor)) -> (RuleEditor, PromptCard) {
+        let event = inbound_event();
+        let mut ed = RuleEditor {
+            grouped_prompt: true,
+            ..RuleEditor::from_prompt(&event)
+        };
+        edit(&mut ed);
+        (ed, PromptCard::new(event, 0))
+    }
+
+    #[test]
+    fn an_incoming_form_can_be_narrowed_to_the_caller() {
+        let offers = |edit| {
+            let (ed, card) = incoming(edit);
+            let sent = crate::views::clicks(editor_view(&ed, Some(&card), None, 0), 760.0);
+            assert!(!sent.iter().any(|m| matches!(m, Message::EditorDstNet(_))));
+            sent.into_iter().find_map(|m| match m {
+                Message::EditorSrcNet(net) => Some(net),
+                _ => None,
+            })
+        };
+        let caller = Some("192.168.1.20/32".to_string());
+        assert_eq!(offers(|_| {}), caller);
+        // The network typed before is not the one a save would take.
+        assert_eq!(offers(|ed| ed.src_net = "192.168.1.20/32".into()), caller);
+        let there = |ed: &mut RuleEditor| {
+            ed.source = Source::Net;
+            ed.src_net = "192.168.1.20/32".into();
+        };
+        assert_eq!(offers(there), None, "already there");
+    }
+
+    /// Enter in a field saved the Allow the form starts with.
+    #[test]
+    fn enter_in_a_field_does_not_let_another_machine_in() {
+        use iced::keyboard::{key, Event, Key, Location, Modifiers};
+        let enter = iced::Event::Keyboard(Event::KeyPressed {
+            key: Key::Named(key::Named::Enter),
+            modified_key: Key::Named(key::Named::Enter),
+            physical_key: key::Physical::Code(key::Code::Enter),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let saves = |edit| {
+            let (mut ed, card) = incoming(edit);
+            // So that the Save button is not what sends it.
+            ed.armed_at_ms = 1;
+            let form = editor_view(&ed, Some(&card), None, 0);
+            crate::views::clicks_and(form, 760.0, std::slice::from_ref(&enter))
+                .iter()
+                .any(|m| matches!(m, Message::SaveRule))
+        };
+        assert!(!saves(|_| {}));
+        assert!(saves(|ed| ed.action = proto::Action::Deny));
+        assert!(
+            saves(|ed| ed.carried_scope.has_direction = false),
+            "outgoing"
+        );
+    }
+
+    /// Every text of the form open on an incoming prompt is whole. Called for
+    /// every language, font and text size.
+    pub(crate) fn check_incoming_forms(case: &str) {
+        for edit in [
+            (|_| {}) as fn(&mut RuleEditor),
+            |ed| {
+                ed.source = Source::Net;
+                ed.validation = Some(t("error_scope_empty_in").into());
+            },
+            |ed| ed.duration = proto::Duration::Once,
+        ] {
+            let (ed, card) = incoming(edit);
+            for width in crate::views::rooms() {
+                let form = editor_view(&ed, Some(&card), None, 0);
+                crate::views::check_texts(form, width - 16.0, case);
+            }
+        }
     }
 
     /// 300 px is about what the largest text size leaves of the 1024 px window,

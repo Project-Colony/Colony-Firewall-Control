@@ -202,13 +202,20 @@ impl PromptWindow {
         let about = self.card(&id).map(|card| app::prompt_label(&card.event));
         self.app.log.clear();
         let task = self.app.update(message);
-        let said = self.app.log.iter().next().map(|line| line.text.clone());
+        // Newest first.
+        let mut said: Vec<String> = self.app.log.iter().map(|l| l.text.clone()).collect();
         self.app.log.clear();
         self.failure = None;
-        match (said, about) {
-            (Some(text), Some(_)) if self.card(&id).is_some() => self.failure = Some((id, text)),
-            (Some(text), Some(about)) => self.outcomes.push_back(Outcome { about, text }),
-            _ => {}
+        if self.card(&id).is_some() {
+            self.failure = (!said.is_empty()).then(|| (id, said.swap_remove(0)));
+        } else if let Some(about) = about {
+            // One after the other: together they may need more lines than the
+            // window has.
+            let outcomes = said.into_iter().rev().map(|text| Outcome {
+                about: about.clone(),
+                text,
+            });
+            self.outcomes.extend(outcomes);
         }
         task
     }
@@ -796,4 +803,4 @@ mod x11 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

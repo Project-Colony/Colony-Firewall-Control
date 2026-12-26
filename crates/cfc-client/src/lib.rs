@@ -16,6 +16,7 @@ use tower::service_fn;
 pub mod app_icon;
 pub mod asking;
 pub mod convert;
+pub mod incoming;
 
 pub use cfc_proto::v1 as proto;
 pub use cfc_proto::{PROMPT_NOT_DELIVERED_DENIAL, READ_ONLY_DENIAL};
@@ -98,6 +99,23 @@ impl From<tonic::Status> for ClientError {
 }
 
 impl ClientError {
+    /// True when the daemon does not know the call: it is older than this
+    /// client.
+    pub fn is_unimplemented(&self) -> bool {
+        matches!(self, ClientError::Rpc(status) if status.code() == tonic::Code::Unimplemented)
+    }
+
+    /// Why the daemon refused what was asked and changed nothing, when another
+    /// answer or another moment may do (FAILED_PRECONDITION). Display-safe.
+    pub fn refused_because(&self) -> Option<String> {
+        match self {
+            ClientError::Rpc(status) if status.code() == tonic::Code::FailedPrecondition => {
+                Some(convert::display_safe(status.message()))
+            }
+            _ => None,
+        }
+    }
+
     /// True when the daemon could not be reached at all, as opposed to the
     /// daemon answering with an error. Callers use this to distinguish
     /// "not running / no access" from "your request was bad".

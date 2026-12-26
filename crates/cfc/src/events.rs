@@ -1,4 +1,5 @@
-//! `cfc log`: the persisted verdict/audit log ("what did X contact?").
+//! `cfc log`: the persisted verdict/audit log ("what did X contact?", and who
+//! connected to it).
 
 use crate::error::CliResult;
 use crate::output::{self, opt, OutputFormat};
@@ -54,6 +55,8 @@ struct EventJson<'a> {
     time: Option<String>,
     action: &'a str,
     source: &'a str,
+    /// "in" or "out"; null in a row written before 0.12.
+    direction: Option<&'static str>,
     protocol: Option<&'a str>,
     exe: Option<&'a str>,
     pid: Option<u32>,
@@ -72,6 +75,10 @@ fn to_json(e: &proto::Event) -> EventJson<'_> {
         time: output::rfc3339(e.ts_unix_ms),
         action: convert::action_label(e.action),
         source: &e.source,
+        direction: match e.direction() {
+            proto::Direction::Unspecified => None,
+            _ => Some(convert::direction_label(e.direction)),
+        },
         protocol: opt(&e.proto),
         exe: opt(&e.exe),
         pid: (e.pid != 0).then_some(e.pid),
@@ -85,8 +92,19 @@ fn to_json(e: &proto::Event) -> EventJson<'_> {
     }
 }
 
-/// The destination column: hostname when the daemon resolved one.
-fn destination(e: &proto::Event) -> String {
+/// Width of the column that says who is at the other end.
+const REMOTE_WIDTH: usize = 30;
+
+/// The other end: hostname when the daemon resolved one, and for an incoming
+/// connection the peer and the port it asked for here.
+fn remote(e: &proto::Event) -> String {
+    if e.direction() == proto::Direction::Inbound && !e.src_ip.is_empty() {
+        // An address that is cut can be read in --json; a port cannot be
+        // guessed.
+        let port = format!(" -> :{}", e.dst_port);
+        let peer = output::truncate(&e.src_ip, REMOTE_WIDTH - port.len());
+        return format!("{peer}{port}");
+    }
     let host = if e.dst_host.is_empty() {
         e.dst_ip.as_str()
     } else {
@@ -127,12 +145,12 @@ pub async fn run(client: &mut Client, args: LogArgs, format: OutputFormat) -> Cl
     }
 
     println!(
-        "{:<19}  {:<7}  {:<18}  {:<7}  {:<30}  {:<5}  source",
-        "time", "action", "app", "pid", "destination", "proto"
+        "{:<19}  {:<7}  {:<18}  {:<7}  {:<REMOTE_WIDTH$}  {:<5}  source",
+        "time", "action", "app", "pid", "to / from", "proto"
     );
     for e in &events {
         println!(
-            "{:<19}  {:<7}  {:<18}  {:<7}  {:<30}  {:<5}  {}",
+            "{:<19}  {:<7}  {:<18}  {:<7}  {:<REMOTE_WIDTH$}  {:<5}  {}",
             output::local_datetime(e.ts_unix_ms),
             convert::action_label(e.action),
             output::truncate(&app(e), 18),
@@ -141,7 +159,7 @@ pub async fn run(client: &mut Client, args: LogArgs, format: OutputFormat) -> Cl
             } else {
                 e.pid.to_string()
             },
-            output::truncate(&destination(e), 30),
+            output::truncate(&remote(e), REMOTE_WIDTH),
             if e.proto.is_empty() { "?" } else { &e.proto },
             if e.source.is_empty() { "?" } else { &e.source },
         );
@@ -239,13 +257,13 @@ mod tests {
         assert_eq!(v["exe"], serde_json::Value::Null);
         assert_eq!(v["dst_host"], serde_json::Value::Null);
         assert_eq!(app(&e), "?");
-        assert_eq!(destination(&e), "93.184.216.34:443");
+        assert_eq!(remote(&e), "93.184.216.34:443");
     }
 
     #[test]
     fn destination_prefers_hostname_and_survives_empty_rows() {
         let e = sample_event();
-        assert_eq!(destination(&e), "example.com:443");
+        assert_eq!(remote(&e), "example.com:443");
         assert_eq!(app(&e), "curl");
 
         let blank = proto::Event {
@@ -264,12 +282,38 @@ mod tests {
             rule_id: String::new(),
             ..Default::default()
         };
-        assert_eq!(destination(&blank), "?");
+        assert_eq!(remote(&blank), "?");
         // Packets the kernel let in by itself have no address to show.
         let unrecorded = proto::Event {
             dst_host: "7 packets accepted without being recorded".into(),
             ..Default::default()
         };
-        assert_eq!(destination(&unrecorded), unrecorded.dst_host);
+        assert_eq!(remote(&unrecorded), unrecorded.dst_host);
+    }
+
+    // The destination of an incoming connection is this machine, which says
+    // nothing.
+    #[test]
+    fn an_incoming_row_shows_who_connected_and_to_which_port() {
+        let mut e = proto::Event {
+            direction: proto::Direction::Inbound as i32,
+            src_ip: "192.168.1.20".into(),
+            dst_ip: "192.168.1.2".into(),
+            dst_port: 22,
+            ..sample_event()
+        };
+        assert_eq!(remote(&e), "192.168.1.20 -> :22");
+        assert_eq!(
+            serde_json::to_value(to_json(&e)).unwrap()["direction"],
+            "in"
+        );
+        e.src_ip = "2001:db8:1111:2222:3333:4444:5555:6666".into();
+        e.dst_port = 65_535;
+        let cut = remote(&e);
+        assert!(cut.ends_with("~ -> :65535"), "{cut}");
+        assert_eq!(cut.chars().count(), REMOTE_WIDTH);
+        // A row from before 0.12 does not say.
+        let old = serde_json::to_value(to_json(&sample_event())).unwrap();
+        assert_eq!(old["direction"], serde_json::Value::Null);
     }
 }

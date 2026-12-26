@@ -1,0 +1,335 @@
+# Incoming connections
+
+Colony Firewall Control can refuse what other machines open towards this
+computer, and ask once about each program of yours that one of them reaches.
+Outgoing connections are filtered separately, and nothing on this page changes
+them.
+
+## Whether they are filtered
+
+The app has a tab for it, "Incoming connections". In a terminal, `cfc inbound`
+shows the same: the state, what listens for other machines and whom your rules
+let in, who is connected now, and what stays open without a rule.
+
+The state is read from the kernel, not from the saved setting. `cfc status` has
+a line about it:
+
+| `cfc status` | In the app | Meaning |
+|---|---|---|
+| filtered | Blocked unless a rule allows them | a connection that no rule allows is refused, or asked about |
+| NOT filtered | Not filtered | this firewall lets every incoming connection in |
+| all dropped, except ports a rule opens by number | the same | the rules are loaded, but the daemon does not read their queue: restart it with `sudo systemctl restart colony-firewalld` |
+| unknown | Unknown | the daemon could not read the kernel, or it is older than 0.12 and has to be restarted after the upgrade |
+
+All of them say when the state differs from what the next boot will do. The menu
+of the tray has a line only when something is wrong.
+
+## Switching it on and off
+
+In the app, press "Switch on..." in the tab. It shows what listens on this
+computer, and you choose for each program: blocked, local network or anywhere.
+An administrator password is asked once, for the switch and the rules it stores.
+
+In a terminal:
+
+```sh
+cfc inbound                    # what there is, no root needed
+sudo cfc inbound on            # shows what stays open, then asks
+sudo cfc inbound on --keep jellyfin --keep 8080=anywhere
+sudo cfc inbound off
+```
+
+Two things are proposed: SSH from anywhere, on the ports it listens on, and
+`.local` names (UDP port 5353) from the local network. Neither is proposed where
+a rule of yours already says who may connect, or refuses everybody. Everything
+else that listens is blocked until you allow it.
+
+`--keep` takes a port, the name or the path of a program, or a service, as
+`cfc inbound` lists them. `=local` and `=anywhere` say who may connect. Without
+one, `--keep` adds nobody where a rule says already who may connect; elsewhere it
+is what is proposed for that entry, or the local network. A program of a person
+gets one rule for all its ports. A service gets one for each port. Because of
+that, `--keep 445` is refused when the program behind it listens on 139 as well:
+name the program, or open the one port with `cfc rules add` first. It is also
+refused when a rule of yours that refuses the program or the port would win over
+the new one. `--no-default-keep` leaves the two proposals out.
+
+`cfc inbound on` asks on a terminal. With its input or its output somewhere else,
+it changes nothing unless `--yes` is given.
+
+Open connections stay open when you switch. The setting holds for the next
+boots. It is the systemd unit `colony-firewall-nft-inbound.service`: enabled
+means on at boot.
+
+When it would close a way in that somebody may need, it changes nothing and says
+which one: a port of SSH with a session open that no rule would let in again, or
+a VPN (see [below](#vpn)). The app shows each of these with a button to accept
+it. In a terminal, `--accept-loss ssh-22` does, with the name that was printed;
+`--yes` alone does not accept it.
+
+A computer that runs with another `[nfqueue] queue_num` than 0 needs a local
+copy of the inbound ruleset first; see [Changing the shipped
+ruleset](troubleshooting.md#changing-the-shipped-ruleset).
+
+## New installs and upgrades
+
+On a computer that never had Colony Firewall Control, incoming connections are
+filtered from the first start: one minute after the first boot has finished, or
+at once on a computer that has been running for longer. SSH stays open when it
+is in use, and so do `.local` names from the local network. Any other server on
+the computer stops answering until you allow it. To keep incoming connections
+open, delete `/var/lib/colony-firewall/new-install` before the first start.
+
+The first start leaves them unfiltered in these cases, and does not try again:
+
+- SSH is in use and its port was not found;
+- SSH is in use and the computer has a VPN, which may be the only way to SSH;
+- the computer had not finished starting after 5 minutes;
+- the switch failed.
+
+The app, the menu of the tray, `cfc inbound` and `cfc status` then say why. When
+`/var/lib/colony-firewall` already exists, after a reinstall for example, the
+switch stays as it is and the message of the installation says so.
+
+An upgrade switches nothing on or off. Restart the app and the tray after it:
+until then nobody is asked about incoming connections. If the filter was already
+on, what 0.11.1 let in still gets in, except above [the flood limits](#floods)
+on a port that no rule opens by protocol and number, and three things open that
+were closed before: DHCP answers, DNS and DHCP for virtual machines, and answers
+to questions this computer asks the network. They are listed
+[below](#what-is-open-without-a-rule).
+
+## The question
+
+The first time another machine connects to a program of yours that no rule is
+about, the program's name, the address and the port appear in the prompt window,
+in a notification or in the app, and the connection waits.
+
+| Answer | What it does |
+|---|---|
+| Allow local network | stores a rule: machines of the local network can reach the program |
+| Allow from anywhere | stores a rule: any address can, the internet included |
+| Block | stores a rule that refuses everybody, and switches off the older rules about this program. A rule you wrote for one of its ports stays, and the answer names it |
+| Not now | refuses without asking until the program restarts, and for 10 minutes at least (`[prompts] quiet_secs`, never less than a minute) |
+
+A rule stored this way is about the program on all its ports, for your user, and
+covers what the program runs: allowing `python3` allows every Python script you
+start. Customize, in the app, narrows it to a port, an address or a time, or
+allows this connection only.
+
+When no rule can name the program (a file over 64 MiB outside the system
+folders, an AppImage), the two Allow answers open the port instead, for any
+program that listens there, and ask for an administrator password.
+
+No key of the app lets another machine in, since the other machine chooses when
+the card appears: `D` is "Not now", and `Shift+D` pressed twice blocks. In
+`sudo cfc prompts` it takes two keys, `a` and then who may connect, and a terminal:
+answers that come from a pipe are for outgoing connections only. In a
+notification, a click on the bubble itself opens the app. A question nobody
+answers ends in a refusal, whatever `timeout_action` says. It can come back
+after a minute, then every 10 minutes.
+
+There is one question about incoming connections at a time for each user. While
+it is open, connections to your other programs are refused without a record;
+most programs try again by themselves. Nobody is asked during a pause, and a
+pause opens nothing. `cfc prompts --auto-allow` never answers these questions.
+
+### What "local network" means
+
+An address in a private network of the Wi-Fi or Ethernet card that the
+connection came through. In a café, that is the network of the café. A VPN never
+counts: not WireGuard, Tailscale, OpenVPN or ZeroTier. A virtual machine or a
+container on this computer does count, and the card says so.
+
+The address on a card is the one written in the packet, which the other machine
+can forge.
+
+After "Allow local network", a connection from elsewhere is refused without a
+new question. The program then shows up among the blocked programs, where you
+can open it to any address.
+
+## Services and other programs nobody is asked about
+
+A system service (a web server, Samba, a shared printer) belongs to the whole
+computer, so you are not asked about it. The app lists it under Blocked programs
+once another machine was refused, and so does `cfc blocked`:
+
+```sh
+cfc blocked
+sudo cfc blocked allow 1f0a --from local      # or --from anywhere
+```
+
+The rule opens the port, whatever program listens there. In the app it takes an
+administrator password.
+
+Nobody is asked either about a port that several programs of yours share. Allow
+and Block are about that port then, and the confirmation names it.
+
+The list stays when the filtering is switched off. The app and `cfc blocked` then
+say that nothing in it is refused at that moment. A Block stored meanwhile counts
+once the filtering is on again.
+
+UDP ports that the kernel hands out by itself (32768 to 60999 unless you changed
+it) are not asked about either: they belong to calls and web pages. A server
+that uses one on purpose, WireGuard on 51820 for instance, needs a rule:
+
+```sh
+sudo cfc rules add --name wireguard --direction in --protocol udp \
+    --dst-port 51820 --src-net any
+```
+
+Sharing this computer's connection over Wi-Fi takes two rules, both about
+`dnsmasq`: UDP port 67 gives the phone its address, and port 53 answers its name
+lookups. The second shows up among the blocked programs after the first is
+allowed.
+
+## SSH
+
+A lasting rule that names the protocol and the port, and nothing else but a
+source, keeps SSH reachable even while the daemon is down. That is the kind that
+is proposed, and the kind this command writes:
+
+```sh
+sudo cfc rules add --name ssh --direction in --protocol tcp --dst-port 22 --src-net any
+```
+
+It is written once. SSH that you enable later, or move to another port, has no
+rule and nobody is asked about it. The tab, `cfc status` and the tray say
+`sshd listens on port 2222 and no rule lets it in`.
+
+Before you change the port of SSH on a computer you reach over the network:
+
+1. Add the rule for the new port.
+2. Change the port and restart `sshd`.
+3. Open a second connection, on the new port, before you close the first one.
+
+Do the same after `sudo cfc inbound on`. The connection you are in survives the
+switch, so if the second one does not work, `sudo cfc inbound off` still does.
+The [dead-man's
+switch](troubleshooting.md#testing-over-ssh-without-locking-yourself-out) covers
+the case where you lose both.
+
+The unit checks SSH again each time it starts, at boot too. It refuses to start
+only when somebody is connected over SSH and no rule would let them in again, or
+no rule opens the port of the VPN they came through.
+
+Limiting SSH to the local network works, with two consequences: it does not
+cover a VPN, and a return to version 0.11.1 closes SSH.
+
+## VPN
+
+A VPN that carries your SSH connections has a port of its own. If nothing opens
+that port, the VPN comes down some time after the switch and SSH goes with it,
+although a rule opens port 22. `cfc inbound on` therefore stops when SSH is in
+use and the computer has a VPN interface, whether or not somebody is connected.
+
+On a WireGuard or IPsec server, open its port first (the WireGuard command
+above), and the warning goes away. The rule has to let any address in. With
+several WireGuard interfaces, all of their ports have to be open. The port of
+another VPN, such as Tailscale or OpenVPN on a `tun` interface, cannot be found
+out, and the warning stays whatever your rules open. Accept the loss there, and
+on a computer where the VPN is not how you reach SSH: with its button in the
+app, or `--accept-loss tunnel-tailscale0`. If you do reach SSH through such a
+VPN, open its port all the same before you switch.
+
+An open session survives the switch. It is lost when the VPN is silent for two
+minutes, or when the other machine changes address or port.
+
+A GRE tunnel without a fixed remote address is not recognised as a VPN, nor is
+one that is a member of a bridge, unless it is OpenVPN on port 1194.
+
+## Virtual machines and containers
+
+The guests of libvirt, LXC, LXD, Incus and Waydroid get DNS and DHCP from this
+computer without a rule, and those of Podman get DNS. Anything else they open
+towards this computer is an incoming connection from the local network.
+
+Ports published by Docker, or by Podman run as root, are not filtered: they do
+not pass through the chain this firewall uses. Publish them on `127.0.0.1` when
+other machines should not reach them. Containers run without root are filtered.
+They appear as `rootlessport` or `pasta`, and one rule covers the ports of all
+of them.
+
+## Ping
+
+Ping is refused while incoming connections are filtered, and nothing asks or
+lists it: it has neither a port nor a program. A rule allows it:
+
+```sh
+sudo cfc rules add --name ping --direction in --protocol icmp --src-net local
+```
+
+## Another firewall on the same computer
+
+firewalld, ufw or an nftables file of your own can refuse a connection that
+Colony Firewall Control has let in: each of them decides for itself, and the
+connection has to pass all. The tab, `cfc inbound` and the confirmation of an
+Allow name the other firewall when they find one. Open the same port there, for
+instance with `sudo firewall-cmd --permanent --add-port=8096/tcp` and
+`sudo firewall-cmd --reload`, or switch it off.
+
+An iptables-legacy ruleset and one that refuses before routing are not found.
+With firewalld's default zone set to `trusted`, the notice appears although
+firewalld refuses nothing.
+
+## What is open without a rule
+
+No rule closes these, not even a Block:
+
+- the answers to what this computer asks the network by multicast, such as
+  finding a printer or a screen: 6 seconds, from private addresses, on the port
+  that asked. A device that has answered can go on for 30 seconds;
+- DHCP answers, which give this computer its address;
+- DNS and DHCP for the guests listed above;
+- IPv6 neighbour discovery and multicast membership, which the network itself
+  needs.
+
+## While the daemon is down
+
+A port stays open when a lasting rule names its protocol and its number, and
+nothing else but a source: the kernel lets the connection in, and nothing records
+it. This holds after a boot too, when the
+daemon does not start, because the unit loads the ports the daemon has saved in
+`/var/lib/colony-firewall/inbound-open.nft`. Everything else is refused, the
+programs you have allowed by name included. To close such a port, switch the
+rule off; stopping the daemon does not.
+
+These rules do not keep their port open while the daemon is down:
+
+- one without a protocol (`--protocol tcp`);
+- one that names a program, a user or a source port;
+- one with a time limit, or until the next restart;
+- one for a UDP port that is limited to the local network;
+- one for a port that a refusal could be about too. A Block on a program of
+  yours does this to the ports from 1024 up that no program of root holds, and a
+  rule that refuses a program of root does it to every port. The tab and
+  `cfc status` say so when the port is that of SSH.
+
+A daemon that hangs closes these ports too, until systemd restarts it after 90
+seconds at most.
+
+## Floods
+
+The kernel drops connections to ports where nothing listens and does not pass
+them on: they raise no question and have no line in the log, only a count. For
+the others it passes on 1,000 new connections a second from one address (one /64
+network in IPv6), 5,000 to one port and 20,000 in all. Above that, a port that a
+rule opens by its protocol and number still gets its connections, without a
+record of who connected. Any other port is closed to everybody while the flood
+lasts. `cfc status` shows how many packets were dropped, and how many were let
+in without a record.
+
+## Going back to 0.11.1
+
+0.11.1 ignores a rule about incoming connections that names a program or a user,
+and one with `local` in place of a network. What they allowed is closed, SSH
+limited to the local network included. What they blocked is no longer blocked: a
+program you had blocked is reachable again where another rule opens its port, so
+switch that rule off before you go back. The rules stay in the database and
+count again after the next upgrade.
+
+If the filter is on, reload it once after the older version is installed:
+`sudo systemctl reload colony-firewall-nft-inbound`.
+
+What this filter does not protect against is in
+[hardening](hardening.md#incoming-connections).

@@ -50,6 +50,10 @@ impl AskWith {
 /// and nothing else. The tray starts it so.
 pub const PROMPTS_FLAG: &str = "--prompts";
 
+/// The argument that makes the app open on its tab "Incoming connections", for
+/// what the tray has to say about them.
+pub const INCOMING_FLAG: &str = "--incoming";
+
 /// What the prompt window exits with when this desktop cannot show it. The
 /// tray does not try again.
 pub const EXIT_CANNOT_SHOW: i32 = 3;

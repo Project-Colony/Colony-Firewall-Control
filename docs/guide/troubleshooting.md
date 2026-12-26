@@ -1,8 +1,8 @@
 # Troubleshooting
 
-The failure modes of an outbound firewall are unusually punishing: when it
-breaks, *the network* breaks, and the tool you'd use to debug it may be on
-the other side of the connection it just dropped. Read
+The failure modes of a firewall that decides every new connection are unusually
+punishing: when it breaks, *the network* breaks, and the tool you'd use to debug
+it may be on the other side of the connection it just dropped. Read
 [Testing over SSH](#testing-over-ssh-without-locking-yourself-out) before
 enabling enforcement on any machine you reach over SSH.
 
@@ -66,21 +66,25 @@ systemd-networkd requirements. This covers those managers' startup after
 enforcement is enabled, not initramfs networking or already configured
 interfaces. Later external ruleset flushes also need operator coordination.
 
-The inbound lockout guard reads persisted rules directly and never needs live
-IPC. With an established remote session, unreadable saved rules prevent
-activation. It uses Python's SQLite and TOML standard libraries; Python older
-than 3.11 needs `CFC_RULES_DB` set to the actual configured database path for
-this check. `CFC_INBOUND_FORCE=1` remains the explicit console override.
+Each start of the inbound unit runs a guard first,
+`colony-firewalld --check-inbound`, which reads the open SSH sessions and the
+saved rules and needs no running daemon. It refuses the start in one case:
+somebody is connected over SSH, and no rule would let them in again, or none
+opens the port of the VPN they came through. When it cannot tell (the sessions or
+the database cannot be read, there is an error in `daemon.toml`), it prints a
+warning and lets the table load, because a refusal at boot leaves the computer
+without a network. The variable `CFC_RULES_DB` of older versions has no effect
+any more. `sudo systemctl set-environment CFC_INBOUND_FORCE=1` overrides the
+guard, for whoever has the console.
 
 A refusal by the guard stops only the current start. It does not undo
 `systemctl enable`: after a refused `enable --now` the unit stays enabled, the
 next boot has no remote session for the guard to see, and the inbound table
 loads. Restarting NetworkManager or systemd-networkd runs the guard again and
-fails with it, since both require the unit. The same holds when the guard
-cannot read the saved rules (no `rules.db` yet, a corrupt database, a TOML
-error in `daemon.toml`). Both refusal messages say so. Run
-`sudo systemctl disable colony-firewall-nft-inbound` until a lasting inbound
-Allow rule exists.
+fails with it, since both require the unit. Run
+`sudo systemctl disable colony-firewall-nft-inbound` until a lasting rule opens
+the port, or use `sudo cfc inbound on`, which stores the rule for SSH, enables
+the unit only once the table is loaded, and undoes everything when it fails.
 
 ## Testing over SSH without locking yourself out
 
@@ -91,22 +95,24 @@ client is a reply on a connection the client opened, so it is
 `ct state established` and never queued. That holds while the daemon is
 down too. Two things can still cut you off:
 
-- **The inbound table** (`colony-firewall-nft-inbound`, opt-in). It queues
-  every new inbound connection, SSH included, and only an inbound Allow rule
-  admits one. The session you enabled it from survives; the next one does
-  not. Its lockout guard (see above) refuses that start when no inbound Allow
-  rule could admit an established session, but the unit stays enabled and loads
-  at the next boot, and the guard does not check the rule's source network. A
-  rule that names a program or a user does not count for the guard, whatever
-  its port.
+- **The inbound table** (`colony-firewall-nft-inbound`). Once it is loaded, a new
+  SSH session needs a rule. `sshd` belongs to root, so nobody is asked about it.
+  The session you switched it on from survives; the next one does not get in
+  without the rule. A new install and `sudo cfc inbound on` store one for the
+  ports SSH listens on, and the switch stops when it would close a way in that
+  is in use. See [SSH](incoming.md#ssh) and [VPN](incoming.md#vpn). SSH enabled
+  later or moved to another port has no rule until you add one.
 
   While the daemon is down, new inbound connections drop, except on the ports
-  that a lasting rule opens by number. The daemon writes those into the loaded
+  that a lasting rule opens by protocol and number (see [While the daemon is
+  down](incoming.md#while-the-daemon-is-down)). The daemon writes those into the loaded
   table, and the kernel then accepts them by itself, without a record of who
   connected. So `systemctl stop colony-firewalld` does not close a port that
-  `allow tcp/8080` opens: disable the rule first. The shipped file has no such
-  ports. Until a daemon has run over it, after a boot in which the daemon does
-  not start for example, every new inbound connection drops, SSH included.
+  `allow tcp/8080` opens: disable the rule first. The daemon also saves these
+  ports in `/var/lib/colony-firewall/inbound-open.nft`, and the unit loads that
+  file after the shipped one, so they answer after a boot in which the daemon
+  does not start. If the file is missing or damaged, every new inbound
+  connection drops then, SSH included.
 - **Outbound lookups your login makes.** `sshd` and its PAM and NSS stack
   can open new outbound flows while you log in: reverse DNS with
   `UseDNS yes`, an LDAP, Kerberos, SSSD or RADIUS server. They are root
@@ -137,7 +143,8 @@ the pattern from matching the `sudo` running it), or, after it fired,
 `colony-firewall-nft-inbound` if it is enabled) to load the tables again.
 If you locked yourself out, wait out the five minutes and both tables
 delete themselves. Deleting the inbound table fails harmlessly when it was
-never loaded.
+never loaded. When only incoming connections are the problem and you still have a
+session, `sudo cfc inbound off` lifts that half.
 
 **2. Know the console recovery.** From a local console, serial console, or
 your VPS provider's emergency shell:
@@ -155,6 +162,8 @@ rule denies outright stay refused by the eBPF layer's pinned denials until
 `rm -rf /sys/fs/bpf/colony-firewall` (with the daemon stopped) or a reboot;
 see [Daemon restarts and rule upgrades](#daemon-restarts-and-rule-upgrades).
 Inbound SSH is not affected by them: they refuse `connect()` only.
+Deleting a table lasts until the unit is loaded again, at the next boot for one.
+`sudo cfc inbound off` switches the inbound half off for good.
 
 ## No network after enabling
 
@@ -188,7 +197,9 @@ back at boot.
 **Do the queue numbers match?** The snippet says `queue num 0`; the daemon
 binds the queue from `[nfqueue] queue_num` in `daemon.toml` (default 0).
 If they differ, packets queue to a number nobody consumes - same lockout
-as a dead daemon.
+as a dead daemon. The inbound file says `queue num 0` too. The daemon reads
+incoming connections from a second queue, `queue_num` + 3324, and writes that
+number into the loaded table itself.
 
 **The fail-open alternative.** If you would rather lose filtering than
 lose the network when the daemon is down, add the `bypass` keyword to the
@@ -381,9 +392,11 @@ journalctl -u colony-firewalld -g 'refusing a firewall change'
 
 Pause and resume change the whole firewall at once, and an Allow rule that
 names no program lets every program through, so the app and tray need an
-administrator password for them, every time (polkit). Neither imports rules;
-use `sudo cfc rules import`. Root (`sudo cfc`) is never asked. Rules that
-name a program, and Deny rules, never ask. What the refusals mean:
+administrator password for them, every time (polkit). So do the switch for
+incoming connections and an Allow that lets other machines reach more than a
+program of your own: a port, a system service, another person's program. Neither
+imports rules; use `sudo cfc rules import`. Root (`sudo cfc`) is never asked. An
+Allow for a program of yours, and Deny rules, never ask. What the refusals mean:
 
 - **"authorization dialog dismissed"**: you cancelled it.
 - **"no polkit authentication agent answered in your session"**: nothing in
@@ -393,10 +406,11 @@ name a program, and Deny rules, never ask. What the refusals mean:
 - **"polkit is not installed or not running"** or **"the system D-Bus is
   unreachable"**: install polkit, or use `sudo cfc`.
 - **"not authorized by polkit policy"**: a local polkit rule denies
-  `org.projectcolony.firewall.pause`, `org.projectcolony.firewall.import-rules`
-  or `org.projectcolony.firewall.allow-every-program` for you. `pkaction --verbose --action-id org.projectcolony.firewall.pause`
-  shows the defaults; a missing action means the policy file is not
-  installed in `/usr/share/polkit-1/actions/`.
+  `org.projectcolony.firewall.pause`, `org.projectcolony.firewall.import-rules`,
+  `org.projectcolony.firewall.allow-every-program` or
+  `org.projectcolony.firewall.inbound` for you. `pkaction --verbose --action-id
+  org.projectcolony.firewall.pause` shows the defaults; a missing action means
+  the policy file is not installed in `/usr/share/polkit-1/actions/`.
 - **"authorization timed out after 120 s"**: the dialog was left open; the
   daemon closed it.
 
@@ -410,6 +424,51 @@ and the daemon cannot tell afterwards. Setting
 `kernel.yama.ptrace_scope = 2` closes that route; the commands are in
 [hardening](hardening.md#the-control-socket-and-who-can-talk-to-it).
 Debugging your own programs then needs root.
+
+## Another machine cannot reach a program here
+
+Work down this list:
+
+1. `cfc inbound`. When it says `NOT filtered`, this firewall refuses nothing and
+   the cause is elsewhere. When it names another firewall, `firewalld` for one,
+   that firewall refuses the connection after this one has let it in: open the
+   port there too.
+2. The table of the same command shows whether the program listens for other
+   machines at all. One that listens on `127.0.0.1` only is not in it.
+3. `cfc blocked` lists what was refused without a rule, with the address and the
+   port. `outside its rule` means that a rule lets some machines in and this one
+   was not among them: a phone on a VPN is not on the local network, for example.
+   `never asked` is a system service or a port whose program was not found.
+   Allow it with `sudo cfc blocked allow <id> --from local`.
+4. Nothing listed and nothing asked: an app or tray from before the upgrade does
+   not receive these questions, so start both again. "Not now" lasts until the
+   program restarts. Nobody is asked during a pause, or while another question
+   about an incoming connection is open for the same user.
+5. A name in `.local` that does not resolve, or a printer that is not found:
+   allow UDP port 5353 from the local network. New installs have that rule:
+
+   ```sh
+   sudo cfc rules add --name mdns --direction in --protocol udp --dst-port 5353 --src-net local
+   ```
+
+6. `cfc inbound` says that the daemon asks about no incoming connection, with the
+   reason, for instance that another program has taken the second queue (see
+   [the queue numbers](#no-network-after-enabling)). Only rules about a port let
+   anybody in then.
+
+Ping has no program and no port, so it is listed nowhere: see
+[Ping](incoming.md#ping).
+
+## Incoming connections are not filtered
+
+`cfc status` says why when the first start of a new install left them that way,
+or when they are switched on and the kernel has no rules loaded. `sudo cfc
+inbound on` tries again and prints the reason when it fails. After a failure it
+restores what was there before: a filter that was on stays on.
+
+`this daemon is older than cfc and has no switch for incoming connections` means
+that the daemon was not restarted after the upgrade:
+`sudo systemctl restart colony-firewalld`.
 
 ## Loopback and the local resolver
 
@@ -483,7 +542,7 @@ tables: firewalld's `ftp`, `sip` and `tftp` services, an administrator's
 or a prompt answer: outbound, a prompt or a rule that covers the program and
 the data port; inbound, with the inbound table on, an inbound rule. While
 the daemon is down they drop, except outbound loopback ones and inbound ones
-to a port that a lasting rule opens by number.
+to a port that a lasting rule opens by protocol and number.
 
 ## Changing the shipped ruleset
 
@@ -519,9 +578,13 @@ the rules in one transaction. A copy from 0.11 or earlier starts with
 `add table` and `delete table` instead. It still loads, but each reload then
 drops the packets that wait for an answer. Upgrades do not touch the copy, so
 compare it with the shipped file after each one. The inbound unit takes the
-same drop-in with `nftables-inbound.conf`. An inbound copy needs the chain
-`judge`, which the daemon rewrites; without it, everything stays on the first
-queue.
+same drop-in with `nftables-inbound.conf`, and one more line, because the empty
+`ExecReload=` also clears the command that loads the ports kept open without the
+daemon: `ExecReload=-/usr/bin/nft -f /var/lib/colony-firewall/inbound-open.nft`.
+An inbound copy needs the chain `judge`, which the daemon rewrites; without
+it, everything stays on the first queue. With another `[nfqueue] queue_num` than
+0, put that number in the chain `judge` of the copy: `cfc inbound on` refuses a
+file that queues to another one.
 
 A copy made from 0.9.3 or earlier lacks the output chain's first rule,
 `meta mark 0xcfc00002 oifname != "lo" drop`, the three
@@ -561,10 +624,19 @@ resume time, and the pause ends then even if the machine was suspended in
 between; if the wall clock was set back, it ends after the granted awake
 time. Pause does not widen a tree started with `cfc applications run`.
 
-The two "silent" rows are the ones that bite: everything looks healthy
-(`cfc status` answers, the GUI connects) but no packet is being judged.
-`sudo nft list table inet colony_firewall` is the ground truth for whether
-the nftables side is on; `cfc status` reports the in-kernel layer
+A new incoming connection, once the inbound table is loaded:
+
+| State | What happens |
+|---|---|
+| Daemon up | rules, then a question about a program of a person, then `inbound_action` |
+| Daemon down or killed | dropped, except on a port that a lasting rule opens by protocol and number, which the kernel accepts without a record |
+| Daemon up but stuck | dropped on every port until systemd restarts it, 90 seconds at most |
+| Daemon paused | rules still apply, nobody is asked, and the rest gets `inbound_action` |
+
+The two "silent" rows of the first table are the ones that bite: everything
+looks healthy (`cfc status` answers, the GUI connects) but no packet is being
+judged. `sudo nft list table inet colony_firewall` is the ground truth for
+whether the nftables side is on; `cfc status` reports the in-kernel layer
 separately.
 
 ## Prompt timeouts per profile
@@ -578,8 +650,11 @@ answers:
 - `timeout_action` - the verdict when a prompt was shown but **expired
   unanswered** after `prompt_timeout_secs`.
 
+Both are about outgoing connections. One that comes in and gets no answer is
+refused, whatever they say.
+
 The named profiles are presets for these three values (and for
-`inbound_action`, which only the opt-in inbound table uses):
+`inbound_action`, which is for [incoming connections](incoming.md)):
 
 | Profile  | `no_ui_action` | `timeout_action` | `prompt_timeout_secs` |
 |----------|----------------|------------------|-----------------------|
@@ -588,8 +663,8 @@ The named profiles are presets for these three values (and for
 | strict   | Deny           | Deny             | 15                    |
 
 No profile permits anything on its own: the presets differ only in how
-long a prompt waits and, for the opt-in inbound table, whether an
-unmatched flow is rejected or dropped. Only a stored rule, or a person
+long a prompt waits and in whether an incoming connection that no rule allows is
+rejected or dropped. Only a stored rule, or a person
 answering, allows a connection. You can still override either field
 explicitly under `[default_policy]`; the point is that nothing does it
 for you.
@@ -672,11 +747,14 @@ being asked.
 
 The reason column of `cfc blocked` reads `blocked for now`, `not answered`, or
 `nobody to ask` when no app, tray or `sudo cfc prompts` could show the prompt.
-The last one starts no quiet period: the program is asked about at its next
+Entries with `in` in the second column are about other machines; their two other
+reasons are explained [above](#another-machine-cannot-reach-a-program-here).
+`nobody to ask` starts no quiet period: the program is asked about at its next
 connection once something is there to show it. The `refused` column counts
 refusals, so a connection that the program retries counts each time.
 
-The list is empty after a daemon restart and holds 256 programs, 64 per user.
+The list is empty after a daemon restart and holds 256 programs, 64 per user,
+and 64 entries more about other machines that were refused.
 A user with 64 loses the one refused longest ago when another is added. When
 all 256 places are taken, the user who lists the most loses theirs. The list
 leaves out processes the daemon could not identify and programs started with
@@ -732,7 +810,7 @@ cfc status
 ```
 
 Inbound SSH is unaffected: the outbound ruleset never queues a session's
-replies, and the opt-in inbound table judges by your inbound rules and
+replies, and the inbound table judges by your inbound rules and
 `inbound_action`, not `no_ui_action`. A login that needs the network (LDAP,
 Kerberos, reverse DNS) is the exception; see
 [Testing over SSH](#testing-over-ssh-without-locking-yourself-out).
@@ -749,11 +827,16 @@ sudo cfc prompts
 ```
 
 Keys are `a` allow, `d` deny, `r` reject, `b` block for now, `s` skip (let it
-time out), `q` quit. After `a`, `d` or `r` comes a duration and, for
-persistent answers, a scope. It works over SSH, and falls back to
-line-at-a-time input when stdin is a pipe. On a terminal, keys are ignored
-during the first second of a prompt that follows a `b`, or a prompt that ended
-before you answered it, because they may have been meant for the one before.
+time out), `q` quit. After `a`, `d` or `r` comes a duration and, for persistent
+answers, a scope. When another machine connects to a program here, `a` is
+followed by who may connect (`1` this connection only, `2` the local network,
+`3` anywhere) and `d` or `r` by `1` once or `3` always. It works over SSH, and
+falls back to line-at-a-time input when stdin is a pipe. A session with a pipe or
+a file for its input or its output is not asked about incoming connections. On a
+terminal, keys are
+ignored during the first second of a prompt that follows a `b`, or a prompt that
+ended before you answered it, because they may have been meant for the one
+before.
 
 Each prompt is about one program. Connections it opens while the prompt waits
 join it, and a line such as `waiting  +12 other connections, 3 processes`
@@ -761,13 +844,14 @@ follows each change. An answer that stores a rule settles all the connections
 the rule covers. `once` covers the connection shown, and the others come back
 as the next prompt.
 
-Run it for a while, answer the traffic you expect, and you have a rule
-set. For a bounded unattended window - during a package install, say -
-`--auto-allow` or `--auto-deny` answer everything without asking, and
-`--count N` exits after N prompts. They answer connection by connection and
-store no rule. A prompt that was already open when the command started is left
-to whoever is looking at it, until the program opens another connection; from
-then on the command answers that prompt too.
+Run it for a while, answer the traffic you expect, and you have a rule set. For
+a bounded unattended window - during a package install, say - `--auto-allow` or
+`--auto-deny` answer everything without asking, and `--count N` exits after N
+prompts. They answer connection by connection and store no rule. They are never
+asked about incoming connections, which are refused when nobody else is there to
+ask. A prompt that was already open when the command started is left to whoever
+is looking at it, until the program opens another connection; from then on the
+command answers that prompt too.
 
 When another UI answers a prompt first, `cfc prompts` closes it with
 `closed: answered elsewhere or expired`. A prompt that reaches its deadline
@@ -784,7 +868,8 @@ stderr as `answer not delivered: ...` and the session goes on. With `--json`,
 prompt does not count toward `--count`. An authorization refusal or any other
 error the daemon returns ends an `--auto-*` run with exit 1.
 
-`--json` without `--auto-*` only watches. It prints one line per prompt, plus
+`--json` without `--auto-*` only watches, and is not sent the questions about
+incoming connections, which would wait for it. It prints one line per prompt, plus
 lines that carry an `event` field: `"event":"updated"` repeats a prompt that
 more connections joined, at most once a second, and
 `{"event":"resolved","prompt_id":...}` says that it is over.
@@ -929,21 +1014,27 @@ The ids are named in the journal:
 journalctl -u colony-firewalld -g 'failed to deserialize'
 ```
 
+0.11.1 and older versions also set aside the rules about incoming connections
+that name a program or a user, refusals included: a program you had blocked is
+reachable again where another rule opens its port. See [Going back to
+0.11.1](incoming.md#going-back-to-0111).
+
 If you need the rule back now and cannot upgrade, delete the offending
 row with `sudo cfc rules remove <id>`, giving the full id from the journal,
 and re-create it with `sudo cfc rules add`.
 
-The same warning counts **quarantined** rows: rules an older version
-accepted that the daemon now refuses. They are not applied, not listed, and
-preserved on disk. Whatever their action, these are quarantined: rules that
-constrain nothing; rules with a parent executable that name no program;
-placeholder, relative or over-long executable paths; inbound rules scoped to
-a program, a uid, a digest or a destination network; and `exe_sha256` values
-of the wrong length or with non-hex characters. Two more are quarantined only
-when they are Allow rules: the legacy `other` protocol, and fields this
-version does not know (written by a newer version, after a downgrade), since
-without them the rule could admit more than it says. The journal names each
-one and why:
+The same warning counts **quarantined** rows: rules an older version accepted
+that the daemon now refuses. They are not applied, not listed, and preserved on
+disk. Whatever their action, these are quarantined: rules that constrain
+nothing; rules with a parent executable that name no program; placeholder,
+relative or over-long executable paths; inbound rules scoped to a destination
+network, inbound rules that name a program or a digest without a uid, and
+inbound Allow rules that name a program without saying who may connect; and
+`exe_sha256` values of the wrong length or with non-hex characters. Two more are
+quarantined only when they are Allow rules: the legacy `other` protocol, and
+fields this version does not know (written by a newer version, after a
+downgrade), since without them the rule could admit more than it says. The
+journal names each one and why:
 
 ```sh
 journalctl -u colony-firewalld -g 'fails the API boundary'
@@ -981,12 +1072,12 @@ involved; the hit counters show which one answers.
 
 ## A rule is refused, or its lifetime changes
 
-A new enabled Allow whose only scope is a `/0` network (for example
-`--direction in --src-net 0.0.0.0/0`) is refused: it would admit a whole
-address family to or from every program and port. Add a port, a protocol or
-a narrower network; an outbound rule may also name a uid or a program, an
-inbound rule cannot name either. Deny, Reject and disabled rules are
-still accepted, and stored rules keep loading.
+A new enabled Allow whose only scope is a `/0` network (for example `--direction
+in --src-net 0.0.0.0/0`) is refused: it would admit a whole address family to or
+from every program and port. Add a port, a protocol or a narrower network, or
+name a uid or a program. An inbound rule that names a program needs `--uid` too,
+and to allow, `--src-net`. Deny, Reject and disabled rules are still accepted,
+and stored rules keep loading.
 
 A timed rule (one that lasts a number of seconds) leaves the kernel's table
 and the store at its deadline, within one maintenance pass; after a suspend,
@@ -1080,9 +1171,10 @@ and start it again, or reboot.
 | Control socket (gRPC)   | `/run/colony-firewall/cfc.sock`             |
 | Daemon config           | `/etc/colony-firewall/daemon.toml`          |
 | Rules database (SQLite) | `/var/lib/colony-firewall/rules.db`         |
+| Ports kept open without the daemon | `/var/lib/colony-firewall/inbound-open.nft` |
 | systemd units           | `/usr/lib/systemd/system/colony-firewalld.service`, `colony-firewall-nft.service`, `colony-firewall-nft-inbound.service` |
 | nftables rulesets       | `/usr/share/colony-firewall/nftables-snippet.conf`, `nftables-inbound.conf` |
-| nftables tables         | `table inet colony_firewall` (chain `output`), `table inet colony_firewall_inbound` (opt-in) |
+| nftables tables         | `table inet colony_firewall` (chain `output`), `table inet colony_firewall_inbound` (chains `input` and `judge`, loaded while incoming connections are filtered) |
 | polkit actions          | `/usr/share/polkit-1/actions/org.projectcolony.firewall.policy` |
 | eBPF object (optional)  | `/usr/lib/colony-firewall/cfc-ebpf.o` (`[ebpf] object_path`) |
 
