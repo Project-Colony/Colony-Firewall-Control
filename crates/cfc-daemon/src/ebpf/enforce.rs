@@ -974,7 +974,7 @@ fn attach_one(
         .ok_or_else(|| anyhow!("no program named `{name}` in the object"))?
         .try_into()
         .with_context(|| format!("`{name}` is not a cgroup_sock_addr program"))?;
-    prog.load().context("verifier rejected the program")?;
+    prog.load().context(super::loader::LOADING)?;
     let insns = super::loader::verifier_cost(name, prog.info());
     // `Single` claims nothing on a link-based attach: the kernel stacks cgroup
     // links regardless (see the module docs). Leftovers are removed by name

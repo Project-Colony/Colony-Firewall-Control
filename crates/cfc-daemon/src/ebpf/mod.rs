@@ -477,10 +477,8 @@ impl Report {
             EbpfMode::On => Level::ERROR,
             EbpfMode::Auto => match self.degrade {
                 Some(Rejected) => Level::WARN,
-                Some(_) => Level::INFO,
-                // No classified reason, but not everything came up.
-                None if self.ring0() == Ring0::Partial => Level::WARN,
-                None => Level::INFO,
+                _ if self.ring0() == Ring0::Partial => Level::WARN,
+                _ => Level::INFO,
             },
         }
     }
@@ -979,6 +977,12 @@ mod tests {
         };
         assert_eq!(partial.ring0(), Ring0::Partial);
         assert_eq!(partial.note_level(), tracing::Level::WARN);
+        // SELinux kept both tracepoints off, and the rest came up.
+        let refused = Report {
+            degrade: Some(Degrade::NotPermitted),
+            ..partial
+        };
+        assert_eq!(refused.note_level(), tracing::Level::WARN);
     }
 
     /// The path is written down in five places and they must agree.

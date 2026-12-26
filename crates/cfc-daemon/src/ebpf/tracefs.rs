@@ -113,6 +113,18 @@ pub fn find_tracefs() -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// The error of a tracefs that is mounted and may not be read, when no other
+/// one can be. SELinux refuses root too.
+pub fn refused() -> Option<std::io::Error> {
+    if find_tracefs().is_some() {
+        return None;
+    }
+    TRACEFS_CANDIDATES
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).err())
+        .find(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 /// Reads and parses `sched_process_exec`'s format file from the live system.
 pub fn exec_filename_offset() -> Result<Resolution, TracefsError> {
     let tracefs = find_tracefs().ok_or(TracefsError::NotMounted)?;
