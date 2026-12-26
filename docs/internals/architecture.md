@@ -785,7 +785,10 @@ network of the card, or a route into it that leaves by the VPN. The answers to s
 an address do leave by the VPN, so its peers would get in.
 
 One task (`writer.rs`) runs every `nft` that writes the table, four times a
-second at most, always with a whole text. Every minute, and 5 and 15 seconds
+second at most, always with a whole text. Before the long one, a transaction of its
+own empties the chain `seen`: packets pass the old chain until a text is in force, and
+a UDP caller added meanwhile would stay in for 30 seconds after its rule is gone.
+Every minute, and 5 and 15 seconds
 after a start, it compares the table with what it would write, and repairs it.
 It also keeps `/var/lib/colony-firewall/inbound-open.nft`, the short text for
 the first queue, meant for a boot in which the daemon does not start. The daemon

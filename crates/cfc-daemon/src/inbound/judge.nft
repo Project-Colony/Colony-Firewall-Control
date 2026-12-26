@@ -1,5 +1,6 @@
 # What a new inbound connection meets while the daemon has a queue for them.
-# Written by the daemon in one transaction, over whatever it wrote before.
+# Written by the daemon in one transaction, over whatever it wrote before, once
+# another one has emptied the chain `seen` (see `write_table`).
 #
 # This first statement fails, and with it the whole text, when inbound
 # filtering is off or the table is a local copy without this chain.

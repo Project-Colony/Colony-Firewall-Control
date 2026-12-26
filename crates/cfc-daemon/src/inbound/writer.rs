@@ -787,6 +787,15 @@ impl Kernel {
         };
         let mut why = String::new();
         if self.has_inbound_queue() {
+            // Until the text is in force, packets pass the old chain, and the
+            // UDP caller it adds then stays in the set that the text empties: a
+            // stream went on for 30 seconds after its rule was gone. There is
+            // nothing to empty before the first text.
+            let emptied = self.nft(&["flush", "chain", "inet", TABLE, "seen"], "");
+            if let Err(hung @ Failed::Run(_)) = emptied {
+                self.kernel_filter = false;
+                return KernelWrite::Refused(first_line(hung));
+            }
             let unmatched = self.engine.inbound_default();
             match self.load(&text::full(queue, sets, unmatched, host.ephemeral)) {
                 Ok(()) => {
@@ -818,10 +827,15 @@ impl Kernel {
         }
     }
 
-    /// Gives one text to nft. A child that died of a signal has done nothing:
-    /// `systemctl kill` signals the children of the daemon too.
+    /// Gives one text to nft.
     fn load(&self, text: &str) -> Result<(), Failed> {
-        let run = || (self.tools.nft)(&["-f", "-"], text).map(drop);
+        self.nft(&["-f", "-"], text)
+    }
+
+    /// Has nft change something. A child that died of a signal has done
+    /// nothing: `systemctl kill` signals the children of the daemon too.
+    fn nft(&self, args: &[&str], text: &str) -> Result<(), Failed> {
+        let run = || (self.tools.nft)(args, text).map(drop);
         match run() {
             Err(Failed::Nft { status, .. }) if status.signal().is_some() => run(),
             done => done,

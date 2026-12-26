@@ -61,6 +61,10 @@ pub(crate) struct Fake {
     /// Listed in place of `loaded`, until the next write.
     listed: Option<String>,
     writes: Vec<Seen>,
+    /// Nothing adds UDP callers at the moment.
+    seen_is_empty: bool,
+    /// How many texts came while something did.
+    streams_left: usize,
 }
 
 fn refused(line: &str) -> Failed {
@@ -114,7 +118,16 @@ impl Fake {
             self.loaded = Loaded::Missing;
         }
         let missing = matches!(self.loaded, Loaded::Missing);
+        if args == ["flush", "chain", "inet", TABLE, "seen"] {
+            self.seen_is_empty = matches!(self.loaded, Loaded::Long(..));
+            return match self.seen_is_empty {
+                true => Ok(String::new()),
+                false => Err(refused("No such file or directory")),
+            };
+        }
         if is_write {
+            let adds = matches!(self.loaded, Loaded::Long(..)) && !self.seen_is_empty;
+            self.streams_left += usize::from(adds);
             let long = input.contains("chain excess {");
             if missing || self.loaded == Loaded::Copy {
                 return Err(refused("Could not process rule: No such file or directory"));
@@ -124,6 +137,7 @@ impl Fake {
                 return Err(refused("Could not process rule: No such file or directory"));
             }
             self.listed = None;
+            self.seen_is_empty = false;
             let last = input.rsplit_once("queue num ").unwrap().1;
             let queue = last.split_whitespace().next().unwrap().parse().unwrap();
             self.loaded = if long {
@@ -226,6 +240,8 @@ impl Bench {
             vanishes: false,
             listed: None,
             writes: Vec::new(),
+            seen_is_empty: false,
+            streams_left: 0,
         }));
         let host = Arc::new(Mutex::new(Host {
             networks: vec!["192.168.1.0/24".parse().unwrap()],
@@ -606,9 +622,15 @@ async fn a_write_that_died_of_a_signal_is_run_once_more() {
     bench.fake.lock().signals = 1;
     let before = bench.writes().len();
     assert_eq!(bench.write().await.kernel, KernelWrite::Full);
+    assert_eq!(bench.writes().len(), before + 1);
+    assert_eq!(bench.fake.lock().streams_left, 0, "emptied the second time");
+    // The command that empties `seen` twice, and the first text once.
+    bench.fake.lock().signals = 3;
+    let before = bench.writes().len();
+    assert_eq!(bench.write().await.kernel, KernelWrite::Full);
     assert_eq!(bench.writes().len(), before + 2);
-    // Four deaths: twice for each text.
-    bench.fake.lock().signals = 4;
+    // Six deaths: twice for that command and for each text.
+    bench.fake.lock().signals = 6;
     let before = bench.writes().len();
     assert!(matches!(
         bench.write().await.kernel,
@@ -628,6 +650,8 @@ async fn a_change_that_closes_a_port_reaches_the_kernel_before_the_store() {
     assert_eq!(bench.engine.rule_count(), 1);
     let writes = bench.quiet().await.split_off(before);
     assert_eq!(writes.len(), 2, "{writes:#?}");
+    // The daemon still accepts by the old rules between the two.
+    assert_eq!(bench.fake.lock().streams_left, 0, "each ends the streams");
     for write in &writes {
         assert!(opens(&write.text, 22) && !opens(&write.text, 8080));
         assert!(!opens(write.file.as_ref().unwrap(), 8080), "the file first");
