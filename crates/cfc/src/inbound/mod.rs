@@ -299,9 +299,7 @@ fn loss_text(loss: &InboundLoss) -> String {
         )
     } else {
         let what = if is_late(loss) {
-            "it was not in the list above, and no rule lets anybody in. Run the same command again \
-             and read the new list: it has the port, among what stays open or what is blocked"
-                .to_string()
+            "it was not in the list above, and no rule lets anybody in".to_string()
         } else {
             format!(
                 "whoever no rule lets in cannot connect again. Connected now: {}. An open session \
@@ -309,14 +307,21 @@ fn loss_text(loss: &InboundLoss) -> String {
                 loss.sessions
             )
         };
-        // Not --keep: sshd can listen on several ports, and keeping one of
-        // them that way is refused.
         format!(
-            "SSH on port {}: {what}. This keeps it open to every address: sudo cfc rules add \
-             --name ssh-{0} --direction in --protocol tcp --dst-port {0} --src-net any",
-            loss.port
+            "SSH on port {}: {what}. This keeps it open to every address: {}",
+            loss.port,
+            rule_for_ssh(loss.port)
         )
     }
+}
+
+/// The command that keeps `port` open. Not --keep: sshd can listen on several
+/// ports, and keeping one of them that way is refused.
+fn rule_for_ssh(port: u32) -> String {
+    format!(
+        "sudo cfc rules add --name ssh-{port} --direction in --protocol tcp --dst-port {port} \
+         --src-net any"
+    )
 }
 
 fn print_losses(losses: &[InboundLoss]) {

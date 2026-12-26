@@ -5,8 +5,8 @@
 
 use super::state::{other_firewalls, state_cell, state_json, warnings};
 use super::{
-    explain, is_refusal, losses_json, ports, print_losses, program, raw_program, session_line, uid,
-    whom, PUBLISHED, SAYS_NOTHING,
+    explain, is_refusal, losses_json, ports, print_losses, program, raw_program, rule_for_ssh,
+    session_line, uid, whom, PUBLISHED, SAYS_NOTHING,
 };
 use crate::error::{CliError, CliResult};
 use crate::output::{self, OutputFormat};
@@ -498,9 +498,23 @@ pub(super) async fn on(client: &mut Client, args: OnArgs, format: OutputFormat) 
             let ids: String = ids
                 .map(|loss| format!(" --accept-loss {}", loss.id))
                 .collect();
-            let again = match answer.losses.iter().any(is_late) {
-                true => " Run the same command again to have the port in the list.",
-                false => "",
+            let mut late = answer.losses.iter().filter(|loss| is_late(loss));
+            let again: String = if args.yes {
+                // Not "again": the next list has the port, nobody is asked about
+                // it, and what is not proposed there closes.
+                let rule = |loss: &proto::InboundLoss| {
+                    format!(
+                        " SSH on port {} was not in the list. To keep it open, add its rule first \
+                         ({}).",
+                        loss.port,
+                        rule_for_ssh(loss.port)
+                    )
+                };
+                late.map(rule).collect()
+            } else if late.next().is_some() {
+                " Run the same command again to have the port in the list.".into()
+            } else {
+                String::new()
             };
             return Err(CliError::runtime(format!(
                 "nothing was changed.{again} To switch on anyway, add{ids}"

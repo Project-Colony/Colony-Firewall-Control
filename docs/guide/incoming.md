@@ -93,7 +93,8 @@ which one:
   that needs the daemon does not count, since the port closes with it;
 - a port of SSH that no rule lets anybody in on and that was not in the list you
   chose from, because `sshd` was started in between. The next list has it. When it
-  is not proposed there, keep it yourself, as described above;
+  is not proposed there, keep it yourself, as described above. With `--yes` nobody
+  reads that list, so `cfc` prints the rule to add first;
 - SSH on a port that was not found, because its service is enabled and nothing
   listens. Start the service first, and its port is proposed as above;
 - a VPN (see [below](#vpn)), or a relay on this computer through which somebody is

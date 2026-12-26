@@ -2251,6 +2251,16 @@ fn ssh_loss() -> pb::InboundLoss {
     }
 }
 
+/// sshd was started on another port after the list was read.
+fn late_loss() -> pb::InboundLoss {
+    pb::InboundLoss {
+        id: "ssh-2222".into(),
+        port: 2222,
+        sessions: 0,
+        ..ssh_loss()
+    }
+}
+
 /// A daemon that can filter incoming connections, and does not yet.
 fn with_inbound() -> FakeDaemon {
     FakeDaemon {
@@ -2795,19 +2805,26 @@ async fn a_way_in_that_would_close_is_accepted_by_name_only() {
     // sshd was started after the list was read, and the daemon can tell.
     let shown = [22, 139, 445, 8000, 8001, 8096, 22_000];
     assert_eq!(asked[0].shown_tcp_ports, shown);
-    let mut late = fake();
-    (late.losses[0].id, late.losses[0].port) = ("ssh-2222".into(), 2222);
-    late.losses[0].sessions = 0;
-    let (_, out) = switch_on("in-loss-late", late, &["--yes"]).await;
-    let (stdout, stderr) = texts(&out);
-    // A server that nobody vouches for is among the blocked ones there.
-    let list = "read the new list: it has the port, among what stays open or what is blocked";
-    assert!(stdout.contains(list), "{stdout}");
-    let keep = "This keeps it open to every address: sudo cfc rules add --name ssh-2222 ";
-    assert!(stdout.contains(keep), "{stdout}");
-    let again = "Run the same command again to have the port in the list. To switch on anyway, \
-                 add --accept-loss ssh-2222";
-    assert!(stderr.contains(again), "{stderr}");
+    const RULE: &str = "sudo cfc rules add --name ssh-2222 --direction in --protocol tcp \
+                        --dst-port 2222 --src-net any";
+    // The same command again would have closed a port that is not proposed:
+    // with --yes nobody reads the new list.
+    let first = format!(
+        "cfc: nothing was changed. SSH on port 2222 was not in the list. To keep it open, add its \
+         rule first ({RULE}). To switch on anyway, add --accept-loss ssh-2222"
+    );
+    for args in [&["--yes"][..], &["--yes", "--json"]] {
+        let late = FakeDaemon {
+            losses: vec![late_loss()],
+            ..with_inbound()
+        };
+        let (_, out) = switch_on("in-loss-late", late, args).await;
+        let (stdout, stderr) = texts(&out);
+        assert_eq!(stderr.trim(), first);
+        assert!(!stdout.contains("same command"), "{stdout}");
+        let keep = format!("This keeps it open to every address: {RULE}");
+        assert_eq!(stdout.contains(&keep), args.len() == 1, "{stdout}");
+    }
 
     // sshd is enabled and does not run: nobody knows its port.
     let mut unknown = fake();
@@ -3040,8 +3057,15 @@ async fn on_a_terminal_only_a_yes_switches_on() {
         typed: &'static [(&'static str, &'static str)],
         ssh: bool,
     ) -> (Vec<pb::SetInboundRequest>, std::process::Output) {
+        answered_about(ssh_loss(), typed, ssh).await
+    }
+    async fn answered_about(
+        loss: pb::InboundLoss,
+        typed: &'static [(&'static str, &'static str)],
+        ssh: bool,
+    ) -> (Vec<pb::SetInboundRequest>, std::process::Output) {
         let fake = FakeDaemon {
-            losses: vec![ssh_loss()],
+            losses: vec![loss],
             ..with_inbound()
         };
         let switches = fake.switches.clone();
@@ -3070,9 +3094,16 @@ async fn on_a_terminal_only_a_yes_switches_on() {
         assert!(stdout.contains("/usr/bin/syncthing, uid 1000"), "{stdout}");
     }
     // Yes to the list, no to the loss.
-    let (asked, out) = answered(&[(LIST, "y\n"), (LOSS, "n\n")], false).await;
+    const NOT_THAT: &[(&str, &str)] = &[(LIST, "y\n"), (LOSS, "n\n")];
+    let (asked, out) = answered(NOT_THAT, false).await;
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(asked.len(), 1);
+    assert!(!texts(&out).1.contains("again"), "{:?}", texts(&out));
+    // Of a port that the list did not have: whoever is asked reads the next one.
+    let (_, out) = answered_about(late_loss(), NOT_THAT, false).await;
+    let again = "Run the same command again to have the port in the list. To switch on anyway, \
+                 add --accept-loss ssh-2222";
+    assert!(texts(&out).1.contains(again), "{:?}", texts(&out));
     // Yes to both.
     let (asked, out) = answered(&[(LIST, "y\n"), (LOSS, "yes\n")], true).await;
     let (stdout, stderr) = texts(&out);
