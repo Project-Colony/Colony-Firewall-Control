@@ -16,7 +16,9 @@
 #      release.yml's assemble step;
 #   2. every binary in colony.json "binaries" is staged;
 #   3. every repo-relative source installed by packaging/arch/PKGBUILD and
-#      packaging/arch/PKGBUILD-git exists in the repo.
+#      packaging/arch/PKGBUILD-git exists in the repo;
+#   4. the packages and docs/internals/packaging.md carry the documents that
+#      the tarball does.
 #
 # Wired into CI (check.yml). Run it by hand with: ./scripts/check-release-assets.sh
 
@@ -189,6 +191,20 @@ for pkgbuild in packaging/arch/PKGBUILD packaging/arch/PKGBUILD-git; do
         | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | sort -u)
 done
 
+# --- 4: the same documents in every package ----------------------------------
+tarball_docs="$(awk '/^      - name: Assemble tarball/ { on = 1; next } /^      - / { on = 0 } on' \
+    "${WORKFLOW}" | grep -oE 'docs/[a-z]+/[a-z-]+\.md' | sort -u)"
+[[ -n "${tarball_docs}" ]] || problems+=("release.yml stages no document at all")
+for list in packaging/arch/PKGBUILD packaging/arch/PKGBUILD-git \
+    packaging/rpm/colony-firewall-control.spec docs/internals/packaging.md; do
+    # Not the comments, which name documents that the recipe does not ship.
+    listed="$(grep -vE '^[[:space:]]*#' "${ROOT}/${list}")"
+    for doc in ${tarball_docs}; do
+        grep -qF -- "${doc}" <<<"${listed}" \
+            || problems+=("${list} does not ship '${doc}', which release.yml puts into the tarball")
+    done
+done
+
 if [[ ${#problems[@]} -ne 0 ]]; then
     echo "release assets out of sync with the packaging recipes:" >&2
     for p in "${problems[@]}"; do
@@ -196,7 +212,8 @@ if [[ ${#problems[@]} -ne 0 ]]; then
     done
     echo >&2
     echo "Fix: stage the missing files in the 'Assemble tarball' step of" >&2
-    echo ".github/workflows/release.yml (the tarball layout is flat)." >&2
+    echo ".github/workflows/release.yml (the tarball layout is flat), or add the" >&2
+    echo "document to the list that lacks it." >&2
     exit 1
 fi
 

@@ -378,6 +378,7 @@ jobs:
             docs/guide/hardening.md \
             docs/guide/troubleshooting.md \
             docs/guide/first-run.md \
+            docs/guide/incoming.md \
             "${STAGE}/"
 
           # The tarball's installer and uninstaller, from the same manifest.

@@ -326,6 +326,7 @@ jobs:
           etc/colony-firewall/daemon.toml
           usr/share/doc/colony-firewall-control-git/troubleshooting.md
           usr/share/doc/colony-firewall-control-git/first-run.md
+          usr/share/doc/colony-firewall-control-git/incoming.md
           EOF
           exit "${missing}"
 

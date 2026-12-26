@@ -145,6 +145,8 @@ package() {
         "$pkgdir/usr/share/doc/$pkgname/hardening.md"
     install -Dm644 docs/guide/first-run.md \
         "$pkgdir/usr/share/doc/$pkgname/first-run.md"
+    install -Dm644 docs/guide/incoming.md \
+        "$pkgdir/usr/share/doc/$pkgname/incoming.md"
     # `cfc status` names this file when it warns that nothing is being
     # enforced, so it has to actually be on disk.
     install -Dm644 docs/guide/troubleshooting.md \

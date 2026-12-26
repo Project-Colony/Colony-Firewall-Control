@@ -283,7 +283,7 @@ fi
 
 %files
 %license LICENSE
-%doc README.md docs/internals/architecture.md docs/guide/hardening.md docs/guide/troubleshooting.md docs/guide/first-run.md
+%doc README.md docs/internals/architecture.md docs/guide/hardening.md docs/guide/troubleshooting.md docs/guide/first-run.md docs/guide/incoming.md
 %{_bindir}/colony-firewalld
 %{_bindir}/colony-firewall
 %{_bindir}/colony-firewall-tray
