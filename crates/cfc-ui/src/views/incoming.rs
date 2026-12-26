@@ -16,6 +16,15 @@ use crate::theme::{self, sz, ui_text, ui_text_bold};
 use crate::views::blocked::receiver_name;
 use crate::views::prompts::{detail_row, plain};
 
+/// Around the page.
+const PAGE_PADDING: f32 = 16.0;
+
+/// Above and below the rows of the panel. The software renderer, which iced
+/// takes where no GPU can be used, does not cut the text of a dropdown at the
+/// edge of a scrolled list: half of the dropdown and half of its text stand
+/// outside at most, and must not reach the buttons.
+const LIST_MARGIN: f32 = 22.0;
+
 /// Connections listed. A server on the internet has hundreds, and iced lays
 /// all of them out after every message.
 const SESSIONS_SHOWN: usize = 30;
@@ -56,7 +65,7 @@ pub fn view<'a>(args: &Args<'a>) -> Element<'a, Message> {
         None => page(args),
     };
     container(body)
-        .padding(16)
+        .padding(PAGE_PADDING)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -385,7 +394,12 @@ fn panel<'a>(args: &Args<'a>, setup: &Setup) -> Element<'a, Message> {
             parts.push(sessions(list, Some((setup, args.rules))));
         }
     }
-    column![top, in_a_list(parts)].spacing(10).into()
+    let margin = LIST_MARGIN * colony_ui::font_scale();
+    // The page has some room of its own below.
+    let below = Padding::ZERO.bottom((margin - PAGE_PADDING).max(0.0));
+    column![top, container(in_a_list(parts)).padding(below)]
+        .spacing(margin)
+        .into()
 }
 
 /// What the daemon would not switch on for, each to be accepted by itself.
@@ -649,6 +663,26 @@ pub(crate) mod tests {
         };
         assert_eq!(said(&[rule(22)]), ["in_refused_wins"]);
         assert_eq!(said(&[rule(0)]), ["in_refused"], "a choice wins over it");
+    }
+
+    #[test]
+    fn a_dropdown_at_the_edge_of_the_list_stays_off_the_buttons() {
+        let list = (list(), 0);
+        let on = on();
+        let mut setup = Setup::default();
+        setup.follow(&[], &list.0.listeners, &[]);
+        let ssh = &list.0.listeners[6];
+        let dropdown = crate::views::lay_out(choice(&setup, ssh, false), 300.0);
+        let text = 1.3 * sz(12);
+        let outside = (dropdown.size().height + text) / 2.0;
+        assert!(outside < LIST_MARGIN * colony_ui::font_scale(), "{outside}");
+        let mut args = args(Some(&on), &list);
+        args.setup = Some(&setup);
+        let page = crate::views::lay_out(view(&args), 760.0);
+        let page = iced::advanced::Layout::new(&page);
+        let (buttons, rows) = (page.child(0).child(0), page.child(0).child(1));
+        let gap = rows.bounds().y - buttons.bounds().y - buttons.bounds().height;
+        assert!(gap > outside, "{gap}");
     }
 
     /// Every text of the tab is whole, in each of its states. Called for every
