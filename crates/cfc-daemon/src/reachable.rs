@@ -799,12 +799,22 @@ fn lets_somebody_in(
 /// network or to the local network only has a rule: somebody chose that. Not
 /// where there is no local network, and nobody gets in by that choice.
 pub fn ssh_ports_without_rule(rules: &RuleSet, ssh: &SshPorts) -> Vec<u16> {
+    without_rule(rules, ssh, |_| true)
+}
+
+/// The same, where one that ends, or that needs the daemon, is no rule.
+pub fn ssh_ports_without_lasting_rule(rules: &RuleSet, ssh: &SshPorts) -> Vec<u16> {
+    without_rule(rules, ssh, is_lasting)
+}
+
+fn without_rule(rules: &RuleSet, ssh: &SshPorts, counts: impl Fn(&Rule) -> bool) -> Vec<u16> {
     let is_for_somebody = |rule: &Rule| {
         rule.action != Action::Allow
             || !(ssh.nobody_near && rule.scope.src_net == Some(SrcNet::Local))
     };
+    let considered = |rule: &Rule| counts(rule) && is_for_somebody(rule);
     ssh.all()
-        .filter(|port| !lets_somebody_in(rules, ssh, *port, is_for_somebody))
+        .filter(|port| !lets_somebody_in(rules, ssh, *port, considered))
         .collect()
 }
 

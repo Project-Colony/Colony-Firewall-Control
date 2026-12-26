@@ -6,7 +6,9 @@
 //! READY=1: sshd waits for the network, and the network for the daemon. It
 //! waits for the end of the boot, stores the rules for SSH and for `.local`
 //! names, and turns the switch. Where that could lock somebody out, filtering
-//! stays off, and a second file says why, for the app and `cfc status`.
+//! stays off, and a second file says why, for the app and `cfc status`. Where
+//! the unit was enabled before, by an image for example, it only stores the
+//! rules.
 //!
 //! Every end deletes the marker. Otherwise a server that was not running this
 //! time would have filtering switched on at some boot months later. Only a
@@ -16,9 +18,11 @@
 use super::*;
 use crate::inbound::writer::{delete_file, replace_file};
 use crate::reachable::{
-    port_rule_name, ssh_left_out, ssh_ports_without_rule, suggested_rules, LossKind,
+    port_rule_name, ssh_left_out, ssh_ports_without_lasting_rule, ssh_ports_without_rule,
+    suggested_rules, LossKind,
 };
 use crate::ssh_ports::SshPorts;
+use cfc_core::Protocol;
 use parking_lot::Mutex;
 use std::io;
 use std::time::Duration;
@@ -352,6 +356,13 @@ impl Switch {
             if let Err(error) = self.sync().await {
                 warn!("{error}");
             }
+            if let Err(why) = self.add_first_rules().await {
+                error!(
+                    "incoming connections are filtered, and the rules for SSH and .local names \
+                     could not all be added; the next start of the daemon tries again: {why}"
+                );
+                return;
+            }
         } else if let Err(why) = self.first_switch(boot).await {
             if self.0.tools.installation.stops.load(Ordering::SeqCst) || self.computer_stops().await
             {
@@ -391,9 +402,14 @@ impl Switch {
         let (this, found) = (self.clone(), ssh_is_unknown.clone());
         let keep = move |seen: &Reachable| {
             found.store(seen.ssh.unknown, Ordering::SeqCst);
-            match seen.ssh.unknown {
-                true => Err("the port of SSH was not found".into()),
-                false => this.first_rules(&seen.ssh),
+            if seen.ssh.unknown {
+                return Err("the port of SSH was not found".into());
+            }
+            let (new, all) = this.first_rules(&seen.ssh);
+            // Nobody has to be connected at this moment to need it.
+            match ssh_ports_without_rule(&all, &seen.ssh).first() {
+                Some(port) => Err(ssh_left_out(*port)),
+                None => Ok(new),
             }
         };
         let why = match self.switch_on(0, keep, Vec::new()).await {
@@ -421,27 +437,64 @@ impl Switch {
         }
     }
 
-    /// The rules to store. A port that somebody has written a rule about keeps
-    /// that one, and so does one a crashed first start has come to.
-    fn first_rules(&self, ssh: &SshPorts) -> Result<Vec<Rule>, String> {
-        let mut rules = self.0.engine.snapshot().rules;
+    /// Stores the rules for a table that filters without them. It stays, for
+    /// somebody has enabled it, and what it closes all the same goes to the
+    /// journal.
+    async fn add_first_rules(&self) -> Result<(), String> {
+        let this = self.clone();
+        let add = move || {
+            let seen = this.0.machine.reachable(0);
+            let (new, all) = this.first_rules(&seen.ssh);
+            let lost = match this.store(new.clone(), &[], &seen) {
+                Err(NotOn::Losses(lost)) => {
+                    let known: Vec<String> = lost.iter().map(Loss::id).collect();
+                    this.store(new, &known, &seen).map(|_| known)
+                }
+                stored => stored.map(|_| Vec::new()),
+            };
+            let lost = lost.map_err(|why| match why {
+                NotOn::Refused(why) | NotOn::Failed(why) => why,
+                NotOn::Losses(_) => "a way in closed meanwhile".into(),
+            })?;
+            for port in ssh_ports_without_rule(&all, &seen.ssh) {
+                warn!("{}", ssh_left_out(port));
+            }
+            if !lost.is_empty() {
+                warn!(
+                    ways_in = lost.join(", "),
+                    "incoming connections were filtered before the first start, and no lasting \
+                     rule keeps these ways in to SSH open; `cfc inbound on` says more"
+                );
+            }
+            match seen.problems.is_empty() {
+                true => Ok(()),
+                false => Err(seen.problems.join("; ")),
+            }
+        };
+        blocking(add).await?
+    }
+
+    /// The rules to store, and all there are with them. A port that somebody
+    /// has written a rule about keeps that one, and so does one a crashed first
+    /// start has come to.
+    fn first_rules(&self, ssh: &SshPorts) -> (Vec<Rule>, RuleSet) {
+        let mut rules = self.0.engine.snapshot();
         let mut new = suggested_rules(ssh);
+        // "From the office" must not become "from anywhere".
+        let closed = ssh_ports_without_lasting_rule(&rules, ssh);
         let is_there = |new: &Rule| {
             let port = new.scope.protocol.zip(new.scope.dst_port);
             let names = [Some(new.name.clone()), port.map(port_rule_name)];
-            rules
-                .iter()
-                .any(|old| names.contains(&Some(old.name.clone())))
+            let mut old = rules.rules.iter();
+            let is_open = |(protocol, port)| {
+                protocol == Protocol::Tcp && ssh.ports.contains(&port) && !closed.contains(&port)
+            };
+            old.any(|old| names.contains(&Some(old.name.clone()))) || port.is_some_and(is_open)
         };
         new.retain(|new| !is_there(new));
-        rules.extend(new.iter().cloned());
-        let mut rules = RuleSet { rules };
+        rules.rules.extend(new.iter().cloned());
         rules.sort_deterministic();
-        // Nobody has to be connected at this moment to need it.
-        match ssh_ports_without_rule(&rules, ssh).first() {
-            Some(port) => Err(ssh_left_out(*port)),
-            None => Ok(new),
-        }
+        (new, rules)
     }
 
     /// Whether the kernel filters now and will at the next boot.

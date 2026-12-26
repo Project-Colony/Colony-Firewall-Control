@@ -219,6 +219,81 @@ async fn every_port_of_ssh_gets_a_rule_and_no_ssh_none() {
     }
 }
 
+/// An image with the package and the unit enabled in it. Nobody is connected,
+/// so the table loads, and SSH was closed at this boot and at every later one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_enabled_before_the_first_start_gets_the_rules_too() {
+    let image = || Left {
+        loaded: Loaded::Shipped(Q),
+        enabled: true,
+        enabled_on_disk: true,
+        ..Left::new()
+    };
+    let nobody = |change: fn(&mut Reachable)| {
+        let mut seen = computer();
+        seen.sessions.clear();
+        change(&mut seen);
+        seen
+    };
+    let own = || Rule {
+        name: "ours".into(),
+        ..allow_port(Tcp, 22, Some("203.0.113.0/24"))
+    };
+    let with_vpn = |seen: &mut Reachable| seen.tunnels = with_tunnels(&["wg0"]).tunnels;
+    let hidden = |seen: &mut Reachable| {
+        seen.ssh.ports.clear();
+        seen.ssh.unknown = true;
+    };
+    let named = |seen: &mut Reachable| seen.ssh.ports = [22, 2222].into();
+    let until_restart = Rule {
+        duration: cfc_core::Duration::UntilRestart,
+        name: "for now".into(),
+        ..ssh()
+    };
+    let cases: [(Vec<Rule>, Reachable, &[&str]); 6] = [
+        (vec![], nobody(|_| {}), &KEPT),
+        (vec![], nobody(with_vpn), &KEPT),
+        (vec![], nobody(hidden), &KEPT[..1]),
+        (
+            vec![until_restart],
+            nobody(|_| {}),
+            &["for now", KEPT[0], KEPT[1]],
+        ),
+        // The one that is there stays all there is.
+        (vec![own()], nobody(|_| {}), &[KEPT[0], "ours"]),
+        // Written off by hand, which says nothing about the other port.
+        (
+            vec![Rule {
+                enabled: false,
+                ..ssh()
+            }],
+            nobody(named),
+            &[KEPT[0], KEPT[1], "inbound-ssh-2222"],
+        ),
+    ];
+    for (rules, seen, expected) in cases {
+        // To everyone, by the rule of this name.
+        let is_off = rules.iter().any(|rule| !rule.enabled);
+        let opens = expected.contains(&KEPT[1]) && !is_off;
+        let left = Left { rules, ..image() };
+        let life = Life::new(&left, seen, Fate::default()).await;
+        life.run().await;
+        assert_eq!(life.world.rules(), expected);
+        life.world.bench.quiet().await;
+        assert!(life.world.is_on() && life.reason().is_none());
+        assert!(life.did_nothing(), "the unit is as it was");
+        assert_eq!(life.world.bench.kernel_opens(22), opens, "{expected:?}");
+        assert_eq!(life.world.bench.next_boot_opens(22), opens);
+        assert!(!life.after_a_power_cut().has(MARKER));
+    }
+    // What was read is stored, and the next start does the rest.
+    let unread = nobody(|seen| seen.problems = vec!["no list of interfaces".into()]);
+    let life = Life::new(&image(), unread, Fate::default()).await;
+    life.run().await;
+    assert_eq!(life.world.rules(), KEPT);
+    assert!(life.world.is_on() && life.after_a_crash().has(MARKER));
+}
+
 /// Everything that leaves filtering off, with the reason the user reads. The
 /// computer is as it was, and the next start does not try again.
 #[tokio::test(flavor = "multi_thread")]
@@ -475,25 +550,6 @@ async fn a_first_start_that_cannot_go_back_leaves_ssh_open() {
     };
     assert!(why.contains("the rules it had added stay"), "{why}");
     assert!(!life.after_a_crash().has(MARKER));
-}
-
-/// By an administrator who enabled the unit before the daemon had ever run.
-#[tokio::test(flavor = "multi_thread")]
-async fn nothing_is_done_where_filtering_is_on_already() {
-    let left = Left {
-        loaded: Loaded::Shipped(Q),
-        enabled: true,
-        enabled_on_disk: true,
-        ..Left::new()
-    };
-    // It would not be switched on in the second case.
-    for seen in [computer(), with_tunnels(&["wg0"])] {
-        let life = Life::new(&left, seen, Fate::default()).await;
-        life.run().await;
-        assert!(life.world.is_on() && life.did_nothing());
-        assert!(life.world.rules().is_empty() && life.reason().is_none());
-        assert!(life.after_a_power_cut().files.is_empty());
-    }
 }
 
 /// Loaded and not enabled is what a crash leaves. When the next start finds a
