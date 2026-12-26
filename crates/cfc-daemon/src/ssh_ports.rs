@@ -344,8 +344,7 @@ fn names_server(command: &str) -> bool {
     !command.contains("path=")
         || command
             .split(ends_word)
-            .filter_map(|word| Path::new(word).file_name()?.to_str())
-            .any(is_server_name)
+            .any(|word| is_server(Path::new(word)))
 }
 
 /// `pid` as an SSH server, if its file is named like one.
@@ -365,7 +364,13 @@ fn server(pid: u32) -> Option<Server> {
 /// The file `pid` runs, if it is named like an SSH server.
 fn server_file(pid: u32) -> Option<PathBuf> {
     let path = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    is_server_name(path.file_name()?.to_str()?).then_some(path)
+    is_server(&path).then_some(path)
+}
+
+/// Whether the file is named like an SSH server.
+pub(crate) fn is_server(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_some_and(is_server_name)
 }
 
 /// The name of the file `pid` runs.

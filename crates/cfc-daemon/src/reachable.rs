@@ -13,7 +13,7 @@ use crate::process_resolve::policy_exe_path;
 use crate::question::is_person;
 use crate::receivers::{Receiver, Scan, Who};
 use crate::sock_diag::{self, LocalSocket};
-use crate::ssh_ports::{self, SshPorts};
+use crate::ssh_ports::{self, is_server, SshPorts};
 use cfc_core::rule::Match;
 use cfc_core::{Action, Connection, Direction, Duration, Process, Protocol, Rule, RuleScope};
 use cfc_core::{RuleSet, SrcNet};
@@ -937,11 +937,14 @@ fn let_in_to_ssh<'a>(
 fn named_by(from: Option<SrcNet>) -> Vec<(IpAddr, bool)> {
     match from {
         None | Some(SrcNet::Any) => STRANGERS.map(|ip| (ip, false)).into(),
-        Some(SrcNet::Local) => vec![(Ipv4Addr::new(169, 254, 0, 1).into(), true)],
+        Some(SrcNet::Local) => STRANGERS.map(|ip| (ip, true)).into(),
+        // Both ends: a refusal of one part of it has one of them.
+        Some(SrcNet::Net(net)) if is_small(&net) => {
+            vec![(net.network(), false), (net.broadcast(), false)]
+        }
+        // Lists of bogus networks have 0.0.0.0, the first of 0.0.0.0/0.
         Some(SrcNet::Net(net)) => {
-            // Lists of bogus networks have 0.0.0.0, the first of 0.0.0.0/0.
-            let mut strangers = STRANGERS.into_iter().filter(|_| !is_small(&net));
-            let stranger = strangers.find(|ip| net.contains(ip));
+            let stranger = STRANGERS.into_iter().find(|ip| net.contains(ip));
             vec![(stranger.unwrap_or(net.addr()), false)]
         }
     }
@@ -1085,9 +1088,35 @@ pub fn suggested_rules(ssh: &SshPorts) -> Vec<Rule> {
     ssh.chain([names]).collect()
 }
 
+/// Whether `rule` is an Allow about SSH on `port`, whomever it lets in. Not
+/// whether a refusal wins over it: the user has said who may connect, and that
+/// nobody gets in is no reason to let in others.
+fn allows_ssh(rule: &Rule, ssh: &SshPorts, port: u16) -> bool {
+    let now = chrono::Utc::now().timestamp_millis();
+    if rule.action != Action::Allow || !rule.enabled || rule.is_expired(now) {
+        return false;
+    }
+    let for_everybody = RuleScope {
+        src_net: None,
+        ..rule.scope.clone()
+    };
+    // systemd holds the port of ssh.socket until somebody logs in.
+    let server = rule.scope.exe_path.clone().filter(|exe| is_server(exe));
+    let server = server.map(|exe| Process {
+        exe,
+        sha256: rule.scope.exe_sha256.clone(),
+        ..some_root_program()
+    });
+    let listening = ssh.programs.get(&port).cloned();
+    let mut programs = listening.unwrap_or_else(|| vec![some_root_program()]);
+    programs.extend(server);
+    let call = next_call((Protocol::Tcp, port), STRANGERS[0], false);
+    programs.iter().any(|p| for_everybody.matches(&call, p))
+}
+
 /// [`suggested_rules`] for a computer that has `rules` already and nobody to
-/// ask. A port of SSH that a lasting rule opens to somebody gets none, and one
-/// that another rule opens gets it for the same addresses: "from the office"
+/// ask. A port of SSH that a lasting Allow is about gets none, and one that
+/// another Allow is about gets it for the same addresses: "from the office"
 /// must not become "from anywhere".
 pub fn suggested_beside(rules: &RuleSet, ssh: &SshPorts) -> Vec<Rule> {
     let beside = |new: Rule| {
@@ -1095,27 +1124,22 @@ pub fn suggested_beside(rules: &RuleSet, ssh: &SshPorts) -> Vec<Rule> {
         let Some(port) = port.filter(|_| new.scope.protocol == Some(Protocol::Tcp)) else {
             return vec![new];
         };
-        if let_in_to_ssh(rules, ssh, port, named_by, is_lasting)
-            .next()
-            .is_some()
-        {
+        let mut allows: Vec<&Rule> = rules.rules.iter().collect();
+        allows.retain(|rule| allows_ssh(rule, ssh, port));
+        if allows.iter().any(|rule| is_lasting(rule)) {
             return Vec::new();
         }
-        // A rule that names sshd, before one that ends.
-        let stays = |rule: &Rule| rule.action != Action::Allow || rule.duration == Duration::Always;
-        let mut from: Vec<_> = let_in_to_ssh(rules, ssh, port, named_by, stays).collect();
-        if from.is_empty() {
-            from.extend(let_in_to_ssh(rules, ssh, port, named_by, |_| true));
+        // One that names sshd, before one that ends.
+        let stays = |rule: &&Rule| rule.duration == Duration::Always;
+        if allows.iter().any(stays) {
+            allows.retain(stays);
         }
-        if from.is_empty()
-            || from
-                .iter()
-                .any(|from| matches!(from, None | Some(SrcNet::Any)))
-        {
+        let everybody = |rule: &&Rule| matches!(rule.scope.src_net, None | Some(SrcNet::Any));
+        if allows.is_empty() || allows.iter().any(everybody) {
             return vec![new];
         }
         let mut rules: Vec<Rule> = Vec::new();
-        for from in from {
+        for from in allows.iter().map(|rule| rule.scope.src_net) {
             if !rules.iter().any(|rule| rule.scope.src_net == from) {
                 rules.push(port_rule(new.name.clone(), (Protocol::Tcp, port), from));
             }
@@ -2130,10 +2154,20 @@ pub(crate) mod tests {
         }
         let (without, _) = closes(&["0.0.0.0/0", "2000::/3"]);
         assert_eq!(without, [22]);
-        // Open to all of IPv4, which 0.0.0.0 stands for as little.
-        let open = port_rule("ssh".into(), (Tcp, 22), from("0.0.0.0/0"));
-        let rules = set(vec![open, refuse("0.0.0.0/8"), refuse("192.0.2.0/24")]);
-        assert!(ssh_ports_without_rule(&rules, &here.ssh).is_empty());
+        // Open to all of IPv4, which 0.0.0.0 stands for as little. Nor does the
+        // first address of a network stand for all of it.
+        for (open, refused) in [
+            ("0.0.0.0/0", ["0.0.0.0/8", "192.0.2.0/24"]),
+            ("10.0.0.0/16", ["10.0.0.0/24", "10.0.7.0/24"]),
+            ("local", ["169.254.0.0/16", "192.0.2.0/24"]),
+        ] {
+            let open = port_rule("ssh".into(), (Tcp, 22), from(open));
+            let before = set(vec![open.clone()]);
+            let after = set([vec![open], refused.map(refuse).into()].concat());
+            assert!(ssh_ports_without_rule(&after, &here.ssh).is_empty());
+            let said = closed_by_change(&before, &after, &here, false);
+            assert!(said.is_empty(), "{said:?}");
+        }
     }
 
     /// This process in the place of sshd and of sslh.

@@ -926,7 +926,9 @@ sshd waits for the network and the network for the daemon:
 3. Turn the switch as `SetInbound` does, with the rules `inbound-ssh-<port>` for
    each port of SSH and `inbound-mdns` for `.local` names from the local network.
    A rule is not stored when one with its name is there, or one that a button
-   stored for the port, nor for a port of SSH that a lasting rule opens to somebody.
+   stored for the port, nor for a port of SSH that a lasting Allow is about. Another
+   Allow about that port gives the new rule its source. Whether a refusal wins over
+   them is not asked: that nobody gets in is no reason to let in others.
 4. Delete the file and call `syncfs`.
 
 When the unit is enabled and its table loaded already, the switch is left out: the

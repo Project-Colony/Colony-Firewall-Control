@@ -327,7 +327,9 @@ async fn a_first_start_that_has_stored_its_rules_does_not_come_back() {
 }
 
 /// A script has stored "SSH from the office" before the first start: by the
-/// name of sshd, or for an hour. The rule beside it was for everybody, for good.
+/// name of sshd, for an hour, or with a refusal of the first addresses of that
+/// network. The rule beside it was for everybody, for good. The same where
+/// systemd holds the port until somebody logs in.
 #[tokio::test(flavor = "multi_thread")]
 async fn ssh_is_opened_to_nobody_whom_the_rules_leave_out() {
     use crate::reachable::tests::{program, rule};
@@ -345,9 +347,23 @@ async fn ssh_is_opened_to_nobody_whom_the_rules_leave_out() {
         duration: cfc_core::Duration::Seconds(3600),
         ..allow_port(Tcp, 22, from)
     };
+    let refuse = |net: &str| Rule {
+        name: format!("not {net}"),
+        action: Action::Deny,
+        ..allow_port(Tcp, 22, Some(net))
+    };
+    let of_campus = || allow_port(Tcp, 22, Some("10.0.0.0/16"));
+    let is_off = Rule {
+        enabled: false,
+        ..of_campus()
+    };
+    let is_over = Rule {
+        created_at: chrono::Utc::now() - chrono::TimeDelta::hours(2),
+        ..for_an_hour(Some(OFFICE))
+    };
     // The rules, whether nobody is on the local network, and whom the new ones
     // let in to SSH.
-    let cases: [(Vec<Rule>, bool, &[&str]); 9] = [
+    let cases: [(Vec<Rule>, bool, &[&str]); 13] = [
         (vec![of_sshd(OFFICE)], false, &[OFFICE]),
         (vec![for_an_hour(Some(OFFICE))], false, &[OFFICE]),
         (vec![of_sshd(OFFICE), for_an_hour(None)], false, &[OFFICE]),
@@ -370,10 +386,28 @@ async fn ssh_is_opened_to_nobody_whom_the_rules_leave_out() {
         ),
         // Written as the guide has it: that one is enough.
         (vec![allow_port(Tcp, 22, Some("any"))], false, &[]),
+        (vec![of_campus(), refuse("10.0.0.0/24")], false, &[]),
+        (
+            vec![allow_port(Tcp, 22, Some("local")), refuse("169.254.0.0/16")],
+            false,
+            &[],
+        ),
+        // Rules that are off, or over, say nothing.
+        (vec![is_off, is_over], false, &["any"]),
         // Nobody gets in, and that is for the user to change.
         (vec![allow_port(Tcp, 22, Some("local"))], true, &[]),
+        // The same in the eyes of the daemon, which asks about both ends.
+        (
+            vec![of_campus(), refuse("10.0.0.0/24"), refuse("10.0.255.0/24")],
+            true,
+            &[],
+        ),
     ];
-    for (rules, nobody_near, expected) in cases {
+    let holders = ["/usr/bin/sshd", "/usr/lib/systemd/systemd"];
+    for ((rules, nobody_near, expected), held_by) in cases
+        .iter()
+        .flat_map(|case| holders.map(|holder| (case.clone(), holder)))
+    {
         for enabled in [false, true] {
             let left = Left {
                 rules: rules.clone(),
@@ -389,11 +423,11 @@ async fn ssh_is_opened_to_nobody_whom_the_rules_leave_out() {
             let mut seen = computer();
             seen.sessions.clear();
             seen.ssh.nobody_near = nobody_near;
-            let sshd = cfc_core::Process {
+            let holder = cfc_core::Process {
                 uid: Some(0),
-                ..program("/usr/bin/sshd")
+                ..program(held_by)
             };
-            seen.ssh.programs = [(22, vec![sshd])].into();
+            seen.ssh.programs = [(22, vec![holder])].into();
             let life = Life::new(&left, seen, Fate::default()).await;
             life.run().await;
             let stored = life.world.engine().snapshot().rules;
@@ -405,7 +439,7 @@ async fn ssh_is_opened_to_nobody_whom_the_rules_leave_out() {
             });
             let mut from: Vec<String> = from.collect();
             from.sort_by_key(|from| expected.iter().position(|expected| expected == from));
-            assert_eq!(from, expected, "{rules:?}");
+            assert_eq!(from, expected, "{held_by}: {rules:?}");
             assert_eq!(life.world.is_on(), enabled || !nobody_near);
             if life.world.is_off() {
                 let why = "sshd listens on port 22 and no rule lets it in";
