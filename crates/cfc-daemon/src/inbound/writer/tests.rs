@@ -46,6 +46,8 @@ struct Fake {
     refuse_long: bool,
     refuse_all: bool,
     hang: bool,
+    /// How long each command takes.
+    takes: Duration,
     /// How many of the next commands die of a signal.
     signals: u32,
     open_excess: u64,
@@ -200,6 +202,7 @@ impl Bench {
             refuse_long: false,
             refuse_all: false,
             hang: false,
+            takes: Duration::ZERO,
             signals: 0,
             open_excess: 0,
             deaf: false,
@@ -226,6 +229,8 @@ impl Bench {
                     file: std::fs::read_to_string(&file).ok(),
                     stored,
                 };
+                let takes = fake.lock().takes;
+                std::thread::sleep(takes);
                 fake.lock().run(args, input, seen)
             }
         };
@@ -732,6 +737,62 @@ async fn a_removal_the_kernel_refuses_is_refused() {
         .await
         .unwrap();
     assert_eq!(bench.stored().len(), 3);
+}
+
+/// Another program keeps nf_tables busy, and every nft command runs into its
+/// five seconds. The rules are locked for as long as one of them at most:
+/// somebody may be answering a question about an outgoing connection, and that
+/// gives up after ten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_nft_holds_up_the_other_changes_for_five_seconds_only() {
+    // The second time inbound filtering is off, and to find that out takes an
+    // nft command as well.
+    let runs = [Loaded::Shipped(Q), Loaded::Missing].map(|loaded| async move {
+        let web = web();
+        let bench = Bench::new(&[ssh(), web.clone()], loaded.clone(), NEVER);
+        bench.writer().queue_bound();
+        bench.write().await;
+        {
+            let mut fake = bench.fake.lock();
+            (fake.hang, fake.takes) = (true, Duration::from_secs(5));
+        }
+        let start = std::time::Instant::now();
+        let mut outbound = deny();
+        outbound.scope.direction = None;
+        let (look, removal, answer) = tokio::join!(
+            bench.writer().look(),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                bench.change(Change::Delete(web.id)).await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let done = bench.change(Change::Upsert(vec![outbound])).await;
+                (done, start.elapsed())
+            },
+        );
+        assert!(matches!(look.unwrap().state, State::Unknown(_)));
+        let error = format!("{:#}", removal.unwrap_err());
+        assert!(error.contains("within 5 seconds"), "{error}");
+        answer.0.unwrap();
+        assert!(answer.1 < Duration::from_secs(7), "{:?}", answer.1);
+        assert_eq!(bench.engine.rule_count(), 3, "8080 is still open");
+
+        // Nothing of the change that was given up stays behind.
+        {
+            let mut fake = bench.fake.lock();
+            (fake.hang, fake.takes) = (false, Duration::ZERO);
+        }
+        let shipped = loaded != Loaded::Missing;
+        bench
+            .wait_for("the rules that stand", |b| {
+                opens(&b.file_text(), 8080) && b.kernel_opens(8080) == shipped
+            })
+            .await;
+        bench.quiet().await;
+        assert!(opens(&bench.file_text(), 8080));
+    });
+    futures::future::join_all(runs).await;
 }
 
 /// The store refuses a hostname rule. The kernel has closed the port by then

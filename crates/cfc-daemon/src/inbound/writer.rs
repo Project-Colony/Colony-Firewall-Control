@@ -22,6 +22,7 @@ use crate::nft::Failed;
 use cfc_core::{Direction, Rule};
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, VecDeque};
+use std::future::Future;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
@@ -52,6 +53,12 @@ const WRITES_PER_SECOND: usize = 4;
 /// The pause after a write that a packet on the first queue asked for. A
 /// table that cannot be written keeps sending them there.
 const ARRIVAL_PAUSE: Duration = Duration::from_secs(5);
+
+/// How long a change of the rules waits until what it closes is closed. It
+/// holds up every other change, and an answer to a question about an outgoing
+/// connection gives up after ten seconds. A healthy write takes milliseconds,
+/// and up to a second when there were [`WRITES_PER_SECOND`] just before.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What became of [`OPEN_FILE`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,13 +253,23 @@ impl Writer {
     }
 
     /// Closes in the file and in the kernel what `rules` closes, before they
-    /// are stored. `Ok(None)` when they close nothing. Blocks, so it is for a
-    /// thread that may. The error says why the change must not be made.
+    /// are stored. `Ok(None)` when they close nothing. Blocks for
+    /// [`CLOSE_TIMEOUT`] at most, so it is for a thread that may. The error
+    /// says why the change must not be made.
     pub(crate) fn close(&self, rules: Vec<Rule>) -> Result<Option<Closing<'_>>, String> {
         let gone = || "the task that writes the kernel rules is gone".to_string();
         let (reply, answer) = oneshot::channel();
         self.send(Request::Close(rules, reply));
-        let Some(written) = answer.blocking_recv().map_err(|_| gone())? else {
+        let Some(answer) = wait(answer, CLOSE_TIMEOUT) else {
+            // The task gets to it later, and then goes by the engine's rules.
+            self.send(Request::Settled);
+            return Err(format!(
+                "the kernel did not take the inbound rules within {} seconds; another program \
+                 may be holding the nftables lock",
+                CLOSE_TIMEOUT.as_secs()
+            ));
+        };
+        let Some(written) = answer.map_err(|_| gone())? else {
             return Ok(None);
         };
         // From here on, leaving in any way tells the task to go by the
@@ -285,6 +302,12 @@ impl Writer {
     fn send(&self, request: Request) {
         let _ = self.requests.send(request);
     }
+}
+
+/// Waits for the task on a blocking thread of the runtime, and not for ever.
+pub(crate) fn wait<T>(answer: impl Future<Output = T>, limit: Duration) -> Option<T> {
+    let waiting = async { tokio::time::timeout(limit, answer).await };
+    tokio::runtime::Handle::current().block_on(waiting).ok()
 }
 
 /// A change that the kernel applies already and the rules do not yet.
@@ -679,6 +702,11 @@ impl Kernel {
                     self.loaded = Some(sets.clone());
                     return KernelWrite::Full;
                 }
+                // Whatever kept nft from ending keeps it from ending again.
+                Err(hung @ Failed::Run(_)) => {
+                    self.kernel_filter = false;
+                    return KernelWrite::Refused(first_line(hung));
+                }
                 Err(refusal) => {
                     if self.has_no_chain(&refusal) {
                         return KernelWrite::NoChain;
@@ -725,12 +753,13 @@ impl Kernel {
     }
 
     fn read_table(&self) -> Found {
-        let table = (self.tools.nft)(&["-j", "-t", "list", "table", "inet", TABLE], "")
-            .map_err(first_line)
-            .and_then(|json| Table::parse(&json).map_err(|e| format!("{e:#}")));
-        let error = match table {
-            Ok(table) => return Found::Table(table),
-            Err(error) => error,
+        let error = match (self.tools.nft)(&["-j", "-t", "list", "table", "inet", TABLE], "") {
+            Ok(json) => match Table::parse(&json) {
+                Ok(table) => return Found::Table(table),
+                Err(error) => format!("{error:#}"),
+            },
+            Err(hung @ Failed::Run(_)) => return Found::Unknown(first_line(hung)),
+            Err(refusal) => first_line(refusal),
         };
         // nft exits with 1 whatever went wrong. The list of tables is what
         // tells a table that is not there.

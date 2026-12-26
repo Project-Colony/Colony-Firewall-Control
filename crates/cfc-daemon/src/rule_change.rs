@@ -9,7 +9,7 @@
 //! change is stored first, and the writer follows the engine by itself.
 
 use crate::decision::Engine;
-use crate::inbound::writer::changes_inbound;
+use crate::inbound::writer::{changes_inbound, wait};
 use crate::storage::RuleStore;
 use anyhow::Context as _;
 use cfc_core::{Action, Direction, Rule};
@@ -47,9 +47,9 @@ pub struct Changed {
 /// Applies `change` to the store and to the engine. Every rule in it must have
 /// passed [`Engine::preserve_server_owned`].
 ///
-/// The caller holds [`Engine::lock_mutations`] and may block: a change that
-/// closes a port waits for nft, five seconds at most for each of two texts. An
-/// error means that no rule changed.
+/// The caller holds [`Engine::lock_mutations`] and is on a blocking thread of
+/// the runtime: a change that closes a port waits for nft, five seconds at
+/// most. An error means that no rule changed.
 pub fn apply(engine: &Engine, store: &RuleStore, change: Change) -> anyhow::Result<Changed> {
     let before = engine.snapshot().rules;
     let with = |stored: &[Rule], deleted: &[Uuid]| -> Vec<Rule> {
@@ -118,11 +118,15 @@ fn refuses_a_program_of_root(rule: &Rule) -> bool {
 
 /// Whether the kernel sends new inbound connections to the first queue, where
 /// nobody searches for the program behind a port and such a refusal is left
-/// out: it would close the port of sshd. Asks nft.
+/// out: it would close the port of sshd. Asks nft, and goes by the last look
+/// when that does not answer: the other changes of the rules wait behind this.
 fn arrives_on_the_first_queue(engine: &Engine) -> bool {
-    let report = engine
-        .inbound_writer()
-        .and_then(|writer| futures::executor::block_on(writer.look()));
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+    let Some(writer) = engine.inbound_writer() else {
+        return false;
+    };
+    let report = wait(writer.look(), PATIENCE).flatten();
+    let report = report.or_else(|| writer.last_report());
     report.is_some_and(|report| report.on_first_queue)
 }
 
