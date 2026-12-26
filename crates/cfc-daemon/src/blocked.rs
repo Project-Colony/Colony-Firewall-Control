@@ -158,13 +158,53 @@ pub struct Entry {
     reason: pb::BlockedReason,
     quiet_until_unix_ms: i64,
     quiet_processes: Vec<(u32, u64)>,
+    /// Somebody is answering it. See [`BlockedPrograms::settle`].
+    settling: bool,
+}
+
+/// Why an entry cannot be settled now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    /// There is no such entry, a rule has decided it since it was listed, or
+    /// the viewer may not see it. The three are not told apart.
+    Unknown,
+    /// Somebody else is answering it.
+    Settling,
+}
+
+/// An entry that one person is settling. Dropped without [`Self::done`], it
+/// can be settled by the next one.
+#[derive(Debug)]
+pub struct Settling<'a> {
+    list: &'a BlockedPrograms,
+    entry: Entry,
+}
+
+impl std::ops::Deref for Settling<'_> {
+    type Target = Entry;
+    fn deref(&self) -> &Entry {
+        &self.entry
+    }
+}
+
+impl Settling<'_> {
+    /// It is settled: the entry goes.
+    pub fn done(self) {
+        let id = self.entry.id;
+        self.list.entries.lock().retain(|_, e| e.id != id);
+    }
+}
+
+impl Drop for Settling<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.list.entries.lock();
+        if let Some(entry) = entries.values_mut().find(|e| e.id == self.entry.id) {
+            entry.settling = false;
+        }
+    }
 }
 
 impl Entry {
-    fn key(&self) -> Key {
-        filed_under(&self.program, &self.connection)
-    }
-
     /// Whether no Allow can name this program. An incoming connection can
     /// still be let in by a rule about the port.
     pub fn cannot_allow(&self) -> bool {
@@ -361,6 +401,7 @@ impl BlockedPrograms {
                 reason: refused.reason,
                 quiet_until_unix_ms: refused.quiet_until_unix_ms,
                 quiet_processes: refused.quiet_processes,
+                settling: false,
             },
         );
     }
@@ -421,38 +462,29 @@ impl BlockedPrograms {
         seen.filter(|e| counts(e)).count()
     }
 
-    /// Takes the entry `id` out, to settle it. `None` when there is no such
-    /// entry, a rule has decided it since it was listed, or `viewer` may not
-    /// see it; the three are not told apart.
-    pub fn take(&self, id: Uuid, viewer: Viewer, engine: &Engine) -> Option<Entry> {
+    /// Reserves the entry `id` for one answer, so that two clicks store one
+    /// rule. It stays listed meanwhile, under the same id, and new refusals
+    /// are added to it: a password dialog can be open for two minutes, and
+    /// everybody shares the entries about services.
+    pub fn settle(
+        &self,
+        id: Uuid,
+        viewer: Viewer,
+        engine: &Engine,
+    ) -> Result<Settling<'_>, Unavailable> {
         let mut entries = self.entries.lock();
         drop_decided(&mut entries, engine);
-        let key = entries
-            .values()
+        let entry = entries
+            .values_mut()
             .find(|e| e.id == id && viewer.may_see(&e.program))
-            .map(Entry::key)?;
-        entries.remove(&key)
-    }
-
-    /// Puts back an entry that could not be settled, under the id the client
-    /// knows. What was refused meanwhile is added to it.
-    pub fn put_back(&self, mut entry: Entry) {
-        let mut entries = self.entries.lock();
-        let key = entry.key();
-        if let Some(newer) = entries.remove(&key) {
-            entry.refused = entry.refused.saturating_add(newer.refused);
-            entry.program = newer.program;
-            entry.process = newer.process;
-            entry.connection = newer.connection;
-            entry.targets = newer.targets;
-            entry.last_unix_ms = newer.last_unix_ms;
-            entry.reason = newer.reason;
-            entry.quiet_until_unix_ms = newer.quiet_until_unix_ms;
-            entry.quiet_processes = newer.quiet_processes;
-        } else {
-            make_room(&mut entries, &entry.program);
+            .ok_or(Unavailable::Unknown)?;
+        if std::mem::replace(&mut entry.settling, true) {
+            return Err(Unavailable::Settling);
         }
-        entries.insert(key, entry);
+        Ok(Settling {
+            list: self,
+            entry: entry.clone(),
+        })
     }
 
     /// Somebody answered a question about `program` after it timed out, so it
@@ -471,6 +503,7 @@ impl BlockedPrograms {
 /// of the uid that lists the most. Entries do not expire, so without the
 /// second part a few uids could fill the list and hide everyone else's
 /// programs for good. A program pushed out comes back at its next refusal.
+/// One that somebody is answering stays.
 ///
 /// Each direction has its own room.
 fn make_room(entries: &mut HashMap<Key, Entry>, program: &ProgramKey) {
@@ -492,6 +525,7 @@ fn make_room(entries: &mut HashMap<Key, Entry>, program: &ProgramKey) {
     let oldest = entries
         .iter()
         .filter(same_way)
+        .filter(|(_, e)| !e.settling)
         .filter(|((key, _), _)| {
             if at_share {
                 key.uid == uid
@@ -620,23 +654,53 @@ pub(crate) mod tests {
             .id
             .parse()
             .unwrap();
-        assert!(list.take(theirs, Viewer::Uid(1000), &none).is_none());
-        assert!(list.take(Uuid::new_v4(), Viewer::All, &none).is_none());
-        let entry = list
-            .take(theirs, Viewer::Uid(1001), &none)
-            .expect("its own");
-        assert!(
-            list.take(theirs, Viewer::All, &none).is_none(),
-            "taken once"
-        );
+        let unavailable = |id, viewer| list.settle(id, viewer, &none).unwrap_err();
+        let unknown = Unavailable::Unknown;
+        assert_eq!(unavailable(theirs, Viewer::Uid(1000)), unknown);
+        assert_eq!(unavailable(Uuid::new_v4(), Viewer::All), unknown);
+        let entry = list.settle(theirs, Viewer::Uid(1001), &none);
+        let entry = entry.expect("its own");
+        assert_eq!(unavailable(theirs, Viewer::All), Unavailable::Settling);
+        assert_eq!(unavailable(theirs, Viewer::Uid(1000)), unknown);
 
-        // Refused again while it was being settled, then put back.
+        // Refused again while the password dialog is open, which is then
+        // dismissed. Everybody still has the right id.
         list.file(refused(tool(1001, 1), connection(2, 9)));
-        list.put_back(entry);
-        let seen = list.list(Viewer::Uid(1001), &none, true);
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].id, theirs.to_string());
-        assert_eq!((seen[0].refused, seen[0].last_unix_ms), (2, 9));
+        let mut entry = Some(entry);
+        for _ in 0..2 {
+            let seen = list.list(Viewer::Uid(1001), &none, true);
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].id, theirs.to_string());
+            assert_eq!((seen[0].refused, seen[0].last_unix_ms), (2, 9));
+            entry.take();
+        }
+        list.settle(theirs, Viewer::All, &none).unwrap().done();
+        assert_eq!(unavailable(theirs, Viewer::All), unknown);
+        assert!(list.list(Viewer::Uid(1001), &none, true).is_empty());
+    }
+
+    /// A scan of other ports must not push out the entry whose password
+    /// dialog is open.
+    #[test]
+    fn an_entry_that_is_being_answered_is_not_pushed_out() {
+        let list = BlockedPrograms::default();
+        let none = engine(vec![]);
+        let knock = |port| {
+            let mut conn = call(STRANGER, Protocol::Tcp, port, Some(0));
+            conn.timestamp = chrono::DateTime::from_timestamp_millis(port.into()).unwrap();
+            list.file(unasked(service("x"), conn, false));
+        };
+        knock(1);
+        let first = list.list(Viewer::All, &none, true)[0].id.clone();
+        let entry = list.settle(first.parse().unwrap(), Viewer::All, &none);
+        (2..=300).for_each(knock);
+        let seen = list.list(Viewer::All, &none, true);
+        assert_eq!(seen.len(), MAX_INBOUND);
+        assert!(seen.iter().any(|e| e.id == first));
+        drop(entry);
+        knock(301);
+        let seen = list.list(Viewer::All, &none, true);
+        assert!(!seen.iter().any(|e| e.id == first));
     }
 
     #[test]
@@ -654,7 +718,8 @@ pub(crate) mod tests {
             .find(|e| e.process.as_ref().unwrap().exe == "/home/u/bin/1")
             .unwrap();
         let id = decided.id.parse().unwrap();
-        assert!(list.take(id, Viewer::All, &engine).is_none(), "a stale row");
+        let stale = list.settle(id, Viewer::All, &engine);
+        assert_eq!(stale.unwrap_err(), Unavailable::Unknown);
         assert_eq!(list.count(Viewer::All, &engine), 1);
         assert_eq!(
             list.list(Viewer::All, &engine, true)[0]
@@ -903,8 +968,8 @@ pub(crate) mod tests {
         // Another person's entry cannot be settled either.
         let theirs = root.iter().find(|e| e.targets[0].port == 8003).unwrap();
         let id = theirs.id.parse().unwrap();
-        assert!(list.take(id, Viewer::Uid(1000), &none).is_none());
-        assert!(list.take(id, Viewer::Uid(1001), &none).is_some());
+        assert!(list.settle(id, Viewer::Uid(1000), &none).is_err());
+        assert!(list.settle(id, Viewer::Uid(1001), &none).is_ok());
     }
 
     /// Over 64 MiB where its user can change it: only a rule about the port
@@ -930,12 +995,11 @@ pub(crate) mod tests {
         for entry in &seen {
             assert!(entry.cannot_allow_program);
             assert_eq!(entry.targets.len(), 1);
-            let taken = list.take(entry.id.parse().unwrap(), Viewer::All, &none);
+            let taken = list.settle(entry.id.parse().unwrap(), Viewer::All, &none);
             let taken = taken.unwrap();
             assert_eq!(u32::from(taken.port().1), entry.targets[0].port);
             let refused = if taken.port().1 == 7777 { 2 } else { 1 };
             assert_eq!(entry.refused, refused);
-            list.put_back(taken);
         }
         assert_eq!(list.list(Viewer::Uid(1000), &none, true).len(), 2);
     }

@@ -2444,6 +2444,12 @@ fn block(svc: &FirewallService, process: cfc_core::Process, sealed_then: bool) -
         .id
 }
 
+/// Whether nobody is answering the entry `id` at this moment.
+fn is_free(svc: &FirewallService, id: uuid::Uuid) -> bool {
+    let entry = svc.router.blocked().settle(id, Viewer::All, &svc.engine);
+    !matches!(entry, Err(Unavailable::Settling))
+}
+
 async fn decide(
     svc: &FirewallService,
     who: PeerId,
@@ -2567,10 +2573,11 @@ async fn a_program_a_rule_has_decided_is_no_longer_there_to_decide() {
     let id = block(&svc, crate::blocked::tests::tool(1000, 1), false);
     let stalled = stall_rule_writes(&svc);
     let call = tokio::spawn({
-        let svc = svc.clone();
+        let (svc, id) = (svc.clone(), id.clone());
         async move { decide(&svc, OFFICIAL, &id, Allow).await }
     });
-    while svc.router.blocked().count(Viewer::All, &svc.engine) > 0 {
+    let entry = id.parse().unwrap();
+    while is_free(&svc, entry) {
         tokio::task::yield_now().await;
     }
     svc.engine.upsert_rule(deny());

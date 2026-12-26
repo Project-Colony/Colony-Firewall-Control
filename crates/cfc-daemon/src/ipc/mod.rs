@@ -71,7 +71,7 @@
 //! every prompt, so every subscriber was in every audience. Step 1 is what
 //! makes the recorded audience mean "the sessions this prompt was for".
 
-use crate::blocked::{Entry, Viewer};
+use crate::blocked::{Entry, Unavailable, Viewer};
 use crate::config::IpcConfig;
 use crate::convert;
 use crate::decision::{Engine, SharedPolicy};

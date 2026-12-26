@@ -94,8 +94,9 @@ service Firewall {
   // open prompt about the program. NOT_FOUND for an id that is unknown,
   // already decided, or another user's.
   // FAILED_PRECONDITION, with the reason, when no rule can be stored: the
-  // program has no usable identity for an Allow, or its file has changed
-  // since it was refused.
+  // program has no usable identity for an Allow, its file has changed since
+  // it was refused, or VerdictRequest.inbound_from says no to the answer. The
+  // same while somebody else is answering this entry, which stays listed.
   rpc DecideBlockedProgram(DecideBlockedProgramRequest) returns (DecideBlockedProgramResponse);
 
   // What other machines can reach on this one: the programs that listen, and
@@ -231,7 +232,13 @@ message VerdictRequest {
   //
   // The rule replaces the earlier one stored this way for the same program or
   // port. A refusal also switches off the enabled inbound Allows for the
-  // program; VerdictResponse.persist_note names them.
+  // program; VerdictResponse.persist_note names them. A rule that lasts longer
+  // than the new one is left alone.
+  //
+  // FAILED_PRECONDITION, with the reason, and the prompt stays open: a refusal
+  // with a time limit that would have to switch off a rule that lasts longer,
+  // and a refusal of a port that a rule opens to some machines, where everybody
+  // else is refused already.
   InboundFrom inbound_from = 7;
 }
 

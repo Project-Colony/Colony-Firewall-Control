@@ -1035,6 +1035,47 @@ async fn a_blocked_port_says_which_rule_still_opens_it() {
     assert!(gets_in(&svc, "10.1.2.3", &office, 445), "and it does");
 }
 
+/// Entries about services are on everybody's list. One person's password
+/// dialog leaves them there, under the id the others have on screen.
+#[tokio::test(start_paused = true)]
+async fn an_open_password_dialog_hides_no_entry_from_the_others() {
+    use pb::Action::{Allow, Deny};
+    fn refused_after_a_minute(
+        _: PeerId,
+        _: &'static str,
+    ) -> futures::future::BoxFuture<'static, Result<(), String>> {
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Err("the dialog was dismissed".into())
+        })
+    }
+    let svc = service_with(true, refused_after_a_minute);
+    let samba = || system_service("smbd");
+    let id = entry(&svc, samba(), (Tcp, 445), false);
+    let first = tokio::spawn({
+        let (svc, id) = (svc.clone(), id.clone());
+        async move { decide_from(&svc, OFFICIAL, &id, Allow, Anywhere).await }
+    });
+    let entry_id = id.parse().unwrap();
+    while is_free(&svc, entry_id) {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(entry(&svc, samba(), (Tcp, 445), false), id, "refused again");
+    let other = PeerId {
+        uid: 1001,
+        ..OFFICIAL
+    };
+    let status = decide_from(&svc, other, &id, Deny, Anywhere).await;
+    let status = status.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert!(status.message().contains("somebody is answering this"));
+
+    let status = first.await.unwrap().unwrap_err();
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    decide_from(&svc, other, &id, Deny, Anywhere).await.unwrap();
+    assert!(!still_listed(&svc, &id));
+}
+
 /// Whoever knocks from outside is refused already, and everybody sees the
 /// entry. To "block" them would shut out the machines somebody let in, over
 /// SSH for example, and a refusal asks for no password.
@@ -1136,7 +1177,7 @@ async fn an_answer_that_ends_takes_nothing_lasting_with_it() {
             assert_eq!(status.code(), tonic::Code::FailedPrecondition);
             assert!(status.message().contains("the rule \"in\""), "{status:?}");
             assert!(worker.try_recv().is_err());
-            assert_eq!(rules(&svc), [lasting.clone()]);
+            assert_eq!(rules(&svc), std::slice::from_ref(lasting));
             submit(&svc, button(Deny, Anywhere)).await;
             assert!(!gets_in(&svc, LAN, &tool(1000, 1), 9000));
         }

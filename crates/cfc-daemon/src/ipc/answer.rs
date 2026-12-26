@@ -485,18 +485,21 @@ impl FirewallService {
     ) -> Result<DecideBlockedProgramResponse, Status> {
         let action = convert::action_from_pb(req.action).map_err(Status::invalid_argument)?;
         check_lifetime(req.duration, req.duration_seconds)?;
-        // Taken out while it is settled, so two clicks store one rule.
-        let entry = uuid::Uuid::parse_str(&req.id)
-            .ok()
-            .and_then(|id| {
-                let blocked = self.router.blocked();
-                blocked.take(id, self.viewer(peer), &self.engine)
-            })
-            .ok_or_else(no_such_entry)?;
+        let id = uuid::Uuid::parse_str(&req.id).map_err(|_| no_such_entry())?;
         // On its own task for the same reason as a prompt's answer: a client
-        // that hangs up must not lose the entry halfway.
+        // that hangs up must not leave it half done.
         let service = self.clone();
         tokio::spawn(async move {
+            let blocked = service.router.blocked();
+            let entry = blocked
+                .settle(id, service.viewer(peer), &service.engine)
+                .map_err(|why| match why {
+                    Unavailable::Unknown => no_such_entry(),
+                    Unavailable::Settling => Status::failed_precondition(
+                        "somebody is answering this at the moment; look at the list again in a \
+                         minute or two",
+                    ),
+                })?;
             let settled = match entry.program.direction {
                 Direction::Outbound => {
                     let outgoing = service.settle_blocked(peer, &req, action, &entry).await;
@@ -507,19 +510,14 @@ impl FirewallService {
                     incoming.await
                 }
             };
-            match settled {
-                Ok((mut reply, blocked)) => {
-                    service.router.rule_stored(entry.program);
-                    if let Some(subject) = blocked {
-                        service.add_what_stays_open(&subject, &mut reply.note).await;
-                    }
-                    Ok(reply)
-                }
-                Err(status) => {
-                    service.router.blocked().put_back(entry);
-                    Err(status)
-                }
+            let (mut reply, blocked) = settled?;
+            let program = entry.program.clone();
+            entry.done();
+            service.router.rule_stored(program);
+            if let Some(subject) = blocked {
+                service.add_what_stays_open(&subject, &mut reply.note).await;
             }
+            Ok(reply)
         })
         .await
         .map_err(|error| Status::internal(format!("the decision was not completed: {error}")))?
