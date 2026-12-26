@@ -503,20 +503,23 @@ struct Feed {
 }
 
 impl Feed {
+    /// With updates, the tray follows each prompt to its end. An older daemon
+    /// ignores the option and sends each prompt once.
+    ///
+    /// Incoming connections too: the prompt window subscribes to them itself,
+    /// but the daemon asks nobody about them while only this tray is there and
+    /// has not said that it can.
+    const OPTIONS: proto::SubscribeRequest = proto::SubscribeRequest {
+        updates: true,
+        unattended: false,
+        inbound: true,
+    };
+
     fn subscribe(socket: &Path) -> Self {
-        // With updates, the tray follows each prompt to its end. An older
-        // daemon ignores the option and sends each prompt once. The same
-        // subscription covers incoming connections: the prompt window has one
-        // of its own, but nobody would be asked while it is not up.
-        let options = proto::SubscribeRequest {
-            updates: true,
-            inbound: true,
-            ..Default::default()
-        };
         Self {
             prompts: Box::pin(cfc_client::stream_resilient_with(
                 socket.to_path_buf(),
-                options,
+                Self::OPTIONS,
             )),
             _asks: asking::say_tray_asks(),
         }
@@ -536,6 +539,12 @@ async fn next_prompt(feed: &mut Option<Feed>) -> Option<StreamItem<proto::Prompt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The daemon refuses the two together, and a person clicks here.
+    #[test]
+    fn the_tray_asks_for_incoming_connections_as_a_person() {
+        const { assert!(Feed::OPTIONS.inbound && !Feed::OPTIONS.unattended) }
+    }
 
     /// The daemon may take 10 s to store a rule. The tray gave up after 5 s,
     /// only logged it, and the rule was there without a word.

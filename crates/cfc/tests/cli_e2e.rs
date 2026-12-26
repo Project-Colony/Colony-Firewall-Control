@@ -107,6 +107,9 @@ struct FakeDaemon {
     switches: Arc<Mutex<Vec<pb::SetInboundRequest>>>,
     /// What `SetInbound` refuses for until all of it is accepted.
     losses: Vec<pb::InboundLoss>,
+    /// What the kernel does after a `SetInbound`, when that is not what was
+    /// asked for.
+    after_switch: Option<pb::InboundState>,
     /// Fail `SetInbound` with this code and message.
     switch_error: Option<(tonic::Code, &'static str)>,
 }
@@ -483,6 +486,9 @@ impl Firewall for FakeDaemon {
                 pb::InboundState::Off as i32
             };
             rule_ids = req.keep.iter().map(|k| k.listener_id.clone()).collect();
+            if let Some(state) = self.after_switch {
+                inbound.state = state as i32;
+            }
         }
         Ok(Response::new(pb::SetInboundResponse {
             inbound: Some(inbound),
@@ -2570,6 +2576,27 @@ async fn a_switch_that_failed_is_not_announced() {
     let (_, stderr) = texts(&out);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr.contains("what is in force now"), "{stderr}");
+
+    // No error, and the kernel says something else.
+    for (args, state, says) in [
+        (
+            &["inbound", "on", "--yes"][..],
+            pb::InboundState::Off,
+            "NOT filtered",
+        ),
+        (&["inbound", "off"], pb::InboundState::On, "now: filtered"),
+    ] {
+        let fake = FakeDaemon {
+            after_switch: Some(state),
+            ..with_inbound()
+        };
+        let (out, _) = run_against("in-other", fake, args).await;
+        let (stdout, stderr) = texts(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(stderr.contains(says), "{stderr}");
+        assert!(!stdout.contains("now blocked"), "{stdout}");
+        assert!(!stdout.contains("no longer filtered"), "{stdout}");
+    }
 
     // The list was not complete: who would be cut off is not known.
     let mut unread = with_inbound();
