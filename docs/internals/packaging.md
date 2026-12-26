@@ -45,6 +45,18 @@ Key design points:
   fail at boot belongs in it without a leading `-`, and its guard script has a
   time limit where the unit has none. The guard needs `sh`, coreutils and
   `colony-firewalld`. `scripts/check-startup-protection.py` checks all of this.
+- **`/var/lib/colony-firewall/new-install`** is an empty file that no package
+  lists. The first-install path of each one creates it (`post_install`, `%post`
+  with `$1` = 1, the first line of the tarball's `postInstall`), and only when
+  `/var/lib/colony-firewall` does not exist. The daemon then filters incoming
+  connections from its first start on, see
+  [architecture](architecture.md#the-first-start-after-an-installation). An
+  upgrade never creates it. When the folder is there already, the computer had
+  CFC before, and the package says that incoming connections are not filtered and
+  how to change that. Each package prints what the file will do and that deleting
+  it leaves everything open. `scripts/check-first-install.py` runs the scripts of
+  the three packages in a scratch root, for a first installation, an upgrade and
+  a removal.
 - Only the RPM restarts the daemon after an upgrade. The pacman scriptlet and
   the tarball's `install.sh` end by saying to do it. Until then the old daemon
   runs with the new nftables files, which is why the shipped inbound file queues
@@ -121,9 +133,11 @@ leaves behind.
 The install scriptlet (`colony-firewall-control.install`) prints first-run
 steps on install (enable units, `sudo cfc rules bootstrap-defaults`, join
 the `colony-firewall` group) and, critically, its `pre_remove` stops
-`colony-firewall-nft` + `colony-firewalld` and deletes
-`table inet colony_firewall`, so removing the package can never leave the
-fail-closed queue rule behind and blackhole outbound traffic.
+the three units and deletes both nft tables, so removing the package can
+never leave the fail-closed queue rule behind and blackhole outbound traffic.
+Replacing `colony-firewall-control` by the `-git` package or the other way
+round is a removal and an installation for pacman. It switches the filtering
+of incoming connections off, and the text of the second package says so.
 
 Shell completions and the man pages are not shipped as source: `package()`
 generates them by running the `cfc` it just built (`cfc completions
@@ -174,8 +188,10 @@ tables or the sysusers group anyway.
 - `preRemove` mirrors the pacman `pre_remove`: disable and stop the units,
   delete both Colony nft tables and `/sys/fs/bpf/colony-firewall`, then
   remove the files `postInstall` placed (user config in
-  `/etc/colony-firewall/` is kept). `uninstall.sh` runs it and then removes
-  the binaries.
+  `/etc/colony-firewall/` and the rules in `/var/lib/colony-firewall/` are
+  kept). `uninstall.sh` runs it and then removes the binaries.
+- `install.sh` is also the upgrade. It takes the computer for a new one only
+  when neither the daemon's unit nor `/var/lib/colony-firewall` is there.
 
 The tarball is built by the `build` job in
 `.github/workflows/release.yml`, which is the source of truth for its
@@ -306,6 +322,14 @@ install section, then First run: enable enforcement, then seed the starter rules
 non-root `cfc` is read-only, whatever its groups, and until the rules exist,
 unmatched DHCP, DNS and NTP flows are denied.
 
+For incoming connections to be filtered from the first start on, as the packages
+have it, a computer that never had CFC needs the file before that start:
+
+```sh
+sudo install -d -m 0750 /var/lib/colony-firewall
+sudo install -m 0600 /dev/null /var/lib/colony-firewall/new-install
+```
+
 ## Uninstall behavior (all channels)
 
 Order matters because the nftables snippet is fail-closed:
@@ -316,7 +340,11 @@ Order matters because the nftables snippet is fail-closed:
    if still present, in case either was loaded manually.
 3. Remove `/sys/fs/bpf/colony-firewall` so pinned kernel denials cannot outlive
    uninstall.
-4. Remove files. `/etc/colony-firewall/daemon.toml` is user config and is
+4. Remove `new-install` and `inbound-off-reason` from
+   `/var/lib/colony-firewall`, and the folder when nothing else is in it. A file
+   that no daemon has used would otherwise wait for the next installation. The
+   rules stay.
+5. Remove files. `/etc/colony-firewall/daemon.toml` is user config and is
    left behind (pacman saves it as `.pacsave`).
 
 The AUR package does this automatically via `pre_remove`, the RPM via

@@ -342,6 +342,9 @@ jobs:
         run: |
           set -eux
           getent group colony-firewall
+          # For the first start of the daemon, which never comes in here.
+          test "$(stat -c '%a %U' /var/lib/colony-firewall)" = "750 root"
+          test "$(stat -c '%a %U' /var/lib/colony-firewall/new-install)" = "600 root"
 
       - name: rpm -V is clean
         # Mode, digest, size and mtime of everything packaged. A scriptlet
@@ -365,3 +368,9 @@ jobs:
             /home/builder/rpmbuild/RPMS/**/*.rpm
             /home/builder/rpmbuild/SRPMS/*.rpm
           if-no-files-found: error
+
+      - name: A removal leaves nothing for a later first start
+        run: |
+          set -eux
+          dnf -y remove colony-firewall-control
+          test ! -e /var/lib/colony-firewall

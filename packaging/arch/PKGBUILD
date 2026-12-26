@@ -95,9 +95,10 @@ package() {
         "$pkgdir/usr/lib/systemd/system/colony-firewalld.service"
     install -Dm644 packaging/systemd/colony-firewall-nft.service \
         "$pkgdir/usr/lib/systemd/system/colony-firewall-nft.service"
-    # Inbound is a separate unit, which `cfc inbound on` or the app enables:
-    # switching it on can strand a machine reached over the network, so it must
-    # never be something an upgrade does to them.
+    # Inbound is a separate unit, which `cfc inbound on` or the app enables,
+    # and the daemon at the first start after a first installation. Switching it
+    # on can strand a machine reached over the network, so it must never be
+    # something an upgrade does to them.
     install -Dm644 packaging/systemd/colony-firewall-nft-inbound.service \
         "$pkgdir/usr/lib/systemd/system/colony-firewall-nft-inbound.service"
 

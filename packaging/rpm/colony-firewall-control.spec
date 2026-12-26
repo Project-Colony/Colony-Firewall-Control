@@ -185,6 +185,23 @@ cargo test --workspace --locked --no-fail-fast
 %post
 %systemd_post colony-firewalld.service colony-firewall-nft.service
 %sysusers_create_compat %{_sysusersdir}/colony-firewall.conf
+if [ $1 -eq 1 ]; then
+    # The daemon switches the filtering of incoming connections on at its first
+    # start when it finds this file. Not where the package has been before: its
+    # rules may still be there, and nobody expects a server to close.
+    if [ ! -e /var/lib/colony-firewall ] &&
+        install -d -m 0750 /var/lib/colony-firewall &&
+        install -m 0600 /dev/null /var/lib/colony-firewall/new-install; then
+        # systemd labels this folder when it makes it, and this one is not
+        # systemd's. With another label the daemon cannot open its database.
+        [ ! -x /usr/sbin/restorecon ] || /usr/sbin/restorecon -R /var/lib/colony-firewall || :
+        echo "Incoming connections: from the first start of the daemon on, only SSH and .local names get in."
+        echo "A server on this machine stops answering until you allow it, in the app or with 'cfc inbound'."
+        echo "To leave incoming connections open, delete /var/lib/colony-firewall/new-install before the first start."
+    else
+        echo "Incoming connections are not filtered. To filter them: sudo cfc inbound on"
+    fi
+fi
 if [ $1 -gt 1 ]; then
     # Reload active nft units atomically before the daemon restart in postun.
     # Reenable only enabled nft units: the daemon's Also= would enable an nft
@@ -226,6 +243,11 @@ if [ $1 -eq 0 ]; then
     nft delete table inet colony_firewall 2>/dev/null || :
     nft delete table inet colony_firewall_inbound 2>/dev/null || :
     rm -rf /sys/fs/bpf/colony-firewall 2>/dev/null || :
+    # What the installation has left to do and to say. The rules stay, and a
+    # folder that holds nothing else goes: a later installation is a first one
+    # again.
+    rm -f /var/lib/colony-firewall/new-install /var/lib/colony-firewall/inbound-off-reason
+    rmdir --ignore-fail-on-non-empty /var/lib/colony-firewall 2>/dev/null || :
 fi
 
 %pre selinux

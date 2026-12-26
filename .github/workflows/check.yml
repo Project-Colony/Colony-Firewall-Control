@@ -43,6 +43,8 @@ jobs:
         run: ./scripts/check-release-assets.sh
       - name: Check startup protection without touching host services
         run: python3 scripts/check-startup-protection.py
+      - name: Run the scripts of the packages in a scratch root
+        run: python3 scripts/check-first-install.py
 
   clippy:
     runs-on: ubuntu-latest
@@ -326,3 +328,13 @@ jobs:
           usr/share/doc/colony-firewall-control-git/first-run.md
           EOF
           exit "${missing}"
+
+      - name: Install it and remove it
+        # Nothing is started. The file is for the first start of the daemon,
+        # and must not wait for a later installation.
+        run: |
+          pkg=$(find /build -maxdepth 1 -name '*.pkg.tar.*' ! -name '*-debug-*' | head -n1)
+          pacman -U --noconfirm "${pkg}"
+          test -f /var/lib/colony-firewall/new-install
+          pacman -R --noconfirm colony-firewall-control-git
+          test ! -e /var/lib/colony-firewall

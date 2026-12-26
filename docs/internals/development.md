@@ -71,6 +71,13 @@ otherwise need one:
   report a success that is none. `crates/cfc-daemon/tests/lockout_guard.rs` runs
   the guard script of the inbound unit with a stand-in for the daemon. Nothing
   in CI switches a real unit.
+- The first start after an installation (`inbound/switch/first_start/tests.rs`)
+  runs once for each of its steps with a crash there, with a power cut there and
+  with an error there, and a second daemon goes on from what is left. The wait
+  for the end of the boot runs on a stopped clock.
+- `scripts/check-first-install.py` runs the install, upgrade and removal scripts
+  of the Arch package, the RPM and the tarball in a scratch root, with stand-ins
+  for `systemctl` and `nft`. Run it as an ordinary user.
 - The unprivileged tests in `crates/cfc/src/confinement` cover the runtime
   tree walk, the peer checks, the gate's systemd service-property
   attestation, the denial controls, the strike count of the running-tree

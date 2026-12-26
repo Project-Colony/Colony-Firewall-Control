@@ -81,6 +81,9 @@ start_daemon() {
     # names the daemon itself (pkill -x cannot: comm is cut to 15 characters).
     # Its state goes to ${W}: the mount is seen in this `ip netns exec` alone,
     # and the file for the next boot of the host is not the daemon's to write.
+    # The mount also hides the file of a first installation. With it this daemon
+    # would tell the systemd of the host to filter incoming connections, and cut
+    # the runner off. It only does that when systemd has started it, besides.
     # shellcheck disable=SC2016 # $$, $0 and $@ belong to the inner sh
     in_fw sh -c 'mount --bind "$1" "$2" && shift 2 && echo $$ >"$0" && exec "$@"' \
         "${W}/daemon.pid" "${W}/state" "${STATE}" \

@@ -31,6 +31,25 @@ post_install() {
     to ~/.config/autostart/ and set Hidden=true.
 ==> Config: /etc/colony-firewall/daemon.toml (kept on upgrades).
 EOF
+    # The daemon switches the filtering of incoming connections on at its first
+    # start when it finds this file. Not where the package has been before: its
+    # rules may still be there, and nobody expects a server to close.
+    if [ ! -e /var/lib/colony-firewall ] &&
+        install -d -m 0750 /var/lib/colony-firewall &&
+        install -m 0600 /dev/null /var/lib/colony-firewall/new-install; then
+        cat <<'EOF'
+==> Incoming connections: from the first start of the daemon on, only SSH and
+    .local names get in. A server on this machine stops answering until you
+    allow it, in the app or with 'cfc inbound'. To leave incoming connections
+    open, delete this file before the first start:
+           /var/lib/colony-firewall/new-install
+EOF
+    else
+        cat <<'EOF'
+==> Incoming connections are not filtered. To filter them:
+           sudo cfc inbound on
+EOF
+    fi
 }
 
 post_upgrade() {
@@ -96,4 +115,10 @@ pre_remove() {
     # A distribution that ships one separately (Arch Colony does) leaves pins
     # behind that this would otherwise orphan.
     rm -rf /sys/fs/bpf/colony-firewall
+
+    # What the installation has left to do and to say. The rules stay, and a
+    # folder that holds nothing else goes: a later installation is a first one
+    # again.
+    rm -f /var/lib/colony-firewall/new-install /var/lib/colony-firewall/inbound-off-reason
+    rmdir --ignore-fail-on-non-empty /var/lib/colony-firewall 2>/dev/null || true
 }
