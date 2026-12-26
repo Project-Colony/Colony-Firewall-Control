@@ -7,6 +7,7 @@
 //! [`networks`]. What switching inbound filtering on would lose is worked out
 //! from [`tunnels`] and, for each open session, [`tunnel_of`].
 
+use crate::question::is_person;
 use crate::sock_diag::{
     attribute, dump_messages, first_message, listeners, malformed, DiagSocket, LocalSocket,
 };
@@ -30,9 +31,6 @@ use tracing::warn;
 /// that is the port of a bridge.
 const VPN_PORTS: [(u16, &str); 3] = [(500, IPSEC), (4500, IPSEC), (1194, "OpenVPN")];
 const IPSEC: &str = "IPsec";
-
-/// The first uid of a person. Below it a service, which may be a VPN.
-pub(crate) const FIRST_PERSON: u32 = 1000;
 
 /// How long the list of interfaces is kept. Read on the packet path.
 const CACHE_TTL: Duration = Duration::from_secs(1);
@@ -281,7 +279,7 @@ fn vpn_services(sockets: &[LocalSocket]) -> Vec<String> {
         let listens = sockets.iter().any(|s| {
             s.protocol == Protocol::Udp
                 && s.is_open()
-                && s.info.uid < FIRST_PERSON
+                && !is_person(s.info.uid)
                 && s.local.1 == port
                 && !s.local.0.to_canonical().is_loopback()
         });
@@ -1061,8 +1059,11 @@ mod tests {
             socket(0, "[::]:4500", OPEN),
         ];
         assert_eq!(vpn_services(&ike), ["IPsec"]);
-        let openvpn = socket(976, "192.0.2.1:1194", OPEN);
-        assert_eq!(vpn_services(&[openvpn, ike[1]]), ["IPsec", "OpenVPN"]);
+        // The second is of a unit with DynamicUser=true.
+        for uid in [976, 61184] {
+            let openvpn = socket(uid, "192.0.2.1:1194", OPEN);
+            assert_eq!(vpn_services(&[openvpn, ike[1]]), ["IPsec", "OpenVPN"]);
+        }
         let mut tcp = ike[0];
         tcp.protocol = Protocol::Tcp;
         let others = [

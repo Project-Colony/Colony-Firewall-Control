@@ -6,7 +6,6 @@
 //! question and holds the packets; the router shows it and hears the answer.
 
 use crate::confinement::DYNAMIC_UIDS;
-use crate::local_net::FIRST_PERSON;
 use cfc_core::{Action, Connection, Direction, Process, Protocol, Verdict, VerdictSource};
 use cfc_proto::v1 as pb;
 use chrono::{DateTime, Utc};
@@ -82,6 +81,7 @@ impl ProgramKey {
 /// made up for a service, nor nobody. Only a person is asked about incoming
 /// connections.
 pub fn is_person(uid: u32) -> bool {
+    const FIRST_PERSON: u32 = 1000;
     const NOBODY: u32 = 65534;
     uid >= FIRST_PERSON && !DYNAMIC_UIDS.contains(&uid) && uid != NOBODY
 }

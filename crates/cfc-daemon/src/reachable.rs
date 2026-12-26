@@ -10,6 +10,7 @@
 use crate::inbound::sets::port_opened_for_good;
 use crate::local_net::{self, Peer};
 use crate::process_resolve::policy_exe_path;
+use crate::question::is_person;
 use crate::receivers::{Receiver, Scan, Who};
 use crate::sock_diag::{self, LocalSocket};
 use crate::ssh_ports::{self, SshPorts};
@@ -403,7 +404,7 @@ fn open_sockets(scan: &Scan) -> Vec<Open> {
 fn vpn_servers(sockets: &[Open]) -> Vec<Tunnel> {
     let mut found: Vec<Tunnel> = Vec::new();
     for Open { port, receiver, .. } in sockets {
-        if receiver.uid >= local_net::FIRST_PERSON {
+        if is_person(receiver.uid) {
             continue;
         }
         let programs = receiver.programs();
@@ -468,7 +469,7 @@ fn relays(
         for Open { port, receiver, .. } in sockets {
             // A jump over this computer: sshd calls itself.
             let is_ssh = port.0 == Protocol::Tcp && ssh.has(port.1);
-            let is_service = receiver.uid < local_net::FIRST_PERSON;
+            let is_service = !is_person(receiver.uid);
             let is_its = || receiver.programs().into_iter().any(|p| file(p.exe) == exe);
             if is_service && !is_ssh && !ports.contains(port) && is_its() {
                 ports.push(*port);
@@ -1697,6 +1698,13 @@ pub(crate) mod tests {
         };
         assert_eq!(here.tunnels, [sslh]);
         assert!(here.has_logins());
+        // Of a unit with DynamicUser=true, as Debian's for sslh, and of nobody.
+        for uid in [61184, 65519, 65534] {
+            let sockets = [open(any, (Tcp, 443), uid, one("/usr/bin/sslh"))];
+            let callers = [PathBuf::from("/usr/bin/sslh")];
+            let found = relays(callers, &sockets, &[443].into(), &here.ssh);
+            assert_eq!(found.len(), 1, "{uid}");
+        }
         let lost = |rules: Vec<Rule>| -> Vec<_> {
             let lost = losses(&set(rules), &here);
             lost.iter().map(|l| (l.id(), l.sessions)).collect()
@@ -1776,7 +1784,7 @@ pub(crate) mod tests {
             open(any, (Tcp, 443), 0, one("/usr/bin/ocserv")),
             open("::", (Tcp, 443), 0, one("/usr/bin/ocserv")),
             open(any, (Udp, 443), 0, one("/usr/bin/ocserv")),
-            open(any, (Tcp, 1723), 0, one("/usr/bin/pptpd")),
+            open(any, (Tcp, 1723), 61184, one("/usr/bin/pptpd")),
             of_unit("xl2tpd.service", true, open(any, (Udp, 1701), 0, hidden())),
             of_unit(
                 "accel-ppp.socket",
