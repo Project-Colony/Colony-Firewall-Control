@@ -166,6 +166,23 @@ mod tests {
         assert!(added(&short(0, &Sets::default())).is_empty());
     }
 
+    /// Line for line. Neither the stand-in for nft nor anything else in these
+    /// tests reads the rules, and an order that looks harmless opens a port:
+    /// a `bypass` before the shut networks, a set that is not flushed. The
+    /// copies are here to be changed on purpose, after a try in a VM.
+    #[test]
+    fn the_texts_are_the_ones_that_were_tried() {
+        let nothing = Sets::default();
+        let full = full(3324, &nothing, Action::Deny, (32768, 60999));
+        let expected = include_str!("text/judge.expected");
+        assert_eq!(rules(&full), expected.lines().collect::<Vec<_>>());
+        let expected = include_str!("text/judge-short.expected");
+        assert_eq!(
+            rules(&short(5, &nothing)),
+            expected.lines().collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn every_new_connection_goes_to_the_one_queue() {
         for (text, queue) in [
