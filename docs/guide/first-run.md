@@ -52,8 +52,9 @@ sudo install -Dm644 packaging/linux/colony-firewall-tray-autostart.desktop \
      /etc/xdg/autostart/colony-firewall-tray.desktop
 
 # polkit actions the daemon asks about when the app or tray pauses,
-# resumes, imports rules, saves an Allow rule that names no program or lets
-# other machines in beyond your own programs.
+# resumes, imports rules, saves an Allow rule that names no program, lets
+# other machines in beyond your own programs or switches the filtering of
+# incoming connections.
 # Without it those requests are refused (see Who can change what in
 # quick-start.md).
 sudo install -Dm644 packaging/linux/org.projectcolony.firewall.policy \

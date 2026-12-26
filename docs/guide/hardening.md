@@ -981,7 +981,7 @@ Three places record what the firewall did:
 logged with the calling uid and pid, the target, and the outcome:
 
 ```sh
-journalctl -u colony-firewalld -g 'rule upserted|rules applied|rule delete|verdict submitted|prompt rule|paused'
+journalctl -u colony-firewalld -g 'rule upserted|rules applied|rule delete|verdict submitted|prompt rule|paused|SetInbound|incoming connections are'
 ```
 
 so "who deleted the rule blocking that telemetry endpoint" is answerable after
@@ -991,8 +991,10 @@ rule was asked for). A standing rule from that answer then writes
 `prompt rule stored` with the rule id, or `prompt rule not stored` with the
 reason. A rule stored from the blocked programs writes `prompt rule stored`
 too, with `rpc="DecideBlockedProgram"` and the entry's id. `DeleteRule` writes
-`rule delete` together with the store write. These lines are written even when
-the client hangs up during a polkit dialog or a write.
+`rule delete` together with the store write. The switch for incoming connections
+writes `authorized` with `rpc="SetInbound"` and the caller, then what became of
+it. These lines are written even when the client hangs up during a polkit dialog
+or a write.
 
 **2. journald, for parsed NFQUEUE refusals.** Deny and Reject verdicts
 log the action, its source, the executable, pid, uid and destination, or for an

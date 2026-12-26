@@ -810,7 +810,7 @@ through `systemctl`, one switch at a time, in this order:
    or when a way into the machine would close that the caller has not accepted
    (`losses` in `reachable.rs`). A port held by something of root that is only
    called like an SSH server counts too, and so does an SSH unit that is enabled
-   while nothing listens (the id `ssh-unknown`, port 0). The rules are asked about
+   while nothing listens (the id `ssh-unknown`, no port). The rules are asked about
    the program that listens, so a refusal of another program of root is no loss.
 2. Store the rules that keep things open, in one transaction with that check.
 3. Write `/run/colony-firewall/inbound-checked` for the unit's guard and delete
@@ -1042,7 +1042,9 @@ drop these lines. See [hardening](../guide/hardening.md).
   awaits. When either ends, the daemon does.
 - **receiver search** (`receivers.rs`, thread `cfc-receivers`) - reads the
   descriptors of every process to find who holds a listening socket. The inbound
-  worker keeps the packet meanwhile and looks at the answer on its beat.
+  worker keeps the packet meanwhile, for 6 seconds at most, and looks at the
+  answer on its beat. After an Allow it waits for a search that began after the
+  click.
 - **inbound writer** (`inbound/writer.rs`) - the one task that writes the inbound
   table and `inbound-open.nft`. nft runs on a thread of its own, not on the
   blocking pool, where rule changes wait for this task. When the task ends, the

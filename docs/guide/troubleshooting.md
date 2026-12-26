@@ -84,7 +84,8 @@ loads. Restarting NetworkManager or systemd-networkd runs the guard again and
 fails with it, since both require the unit. Run
 `sudo systemctl disable colony-firewall-nft-inbound` until a lasting rule opens
 the port, or use `sudo cfc inbound on`, which stores the rule for SSH, enables
-the unit only once the table is loaded, and undoes everything when it fails.
+the unit only once the table is loaded, and puts back what was there when it
+fails.
 
 ## Testing over SSH without locking yourself out
 
@@ -464,7 +465,15 @@ Ping has no program and no port, so it is listed nowhere: see
 `cfc status` says why when the first start of a new install left them that way,
 or when they are switched on and the kernel has no rules loaded. `sudo cfc
 inbound on` tries again and prints the reason when it fails. After a failure it
-restores what was there before: a filter that was on stays on.
+restores what was there before: a filter that was on stays on, and one that was
+set for the next boot stays set (see [Switching it on and
+off](incoming.md#switching-it-on-and-off)).
+
+`SSH is in use and its port was not found` means that the service of SSH is
+enabled and nothing listens for other machines, or that a server runs which the
+daemon cannot tell from any program called `sshd`. Start the service, then use
+`sudo cfc inbound on`. In the second case, name the port:
+`sudo cfc inbound on --keep 2222=anywhere`.
 
 `this daemon is older than cfc and has no switch for incoming connections` means
 that the daemon was not restarted after the upgrade:

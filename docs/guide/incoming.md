@@ -42,7 +42,9 @@ sudo cfc inbound off
 Two things are proposed: SSH from anywhere, on the ports it listens on, and
 `.local` names (UDP port 5353) from the local network. Neither is proposed where
 a rule of yours already says who may connect, or refuses everybody. Everything
-else that listens is blocked until you allow it.
+else that listens is blocked until you allow it. That includes an SSH server
+which is not the one of your system, in a container or a folder of its own for
+example: keep its port yourself, with `--keep 2222=anywhere`.
 
 `--keep` takes a port, the name or the path of a program, or a service, as
 `cfc inbound` lists them. `=local` and `=anywhere` say who may connect. Without
@@ -62,10 +64,22 @@ boots. It is the systemd unit `colony-firewall-nft-inbound.service`: enabled
 means on at boot.
 
 When it would close a way in that somebody may need, it changes nothing and says
-which one: a port of SSH with a session open that no rule would let in again, or
-a VPN (see [below](#vpn)). The app shows each of these with a button to accept
-it. In a terminal, `--accept-loss ssh-22` does, with the name that was printed;
-`--yes` alone does not accept it.
+which one:
+
+- a port of SSH with a session open that no rule would let in again;
+- SSH on a port that was not found, because its service is enabled and nothing
+  listens. Start the service first, and its port is proposed as above;
+- a VPN (see [below](#vpn)).
+
+The app shows each of these with a button to accept it. In a terminal,
+`--accept-loss ssh-22` does, with the name that was printed; `--yes` alone does
+not accept it.
+
+A switch that fails says why and puts back what was there. The rules it had added
+go too, unless the kernel or the next boot may filter after all: they can be the
+only way in then, and the message says that they stay. When systemd cannot save
+"off", on a read-only `/etc` for example, everything gets in from that moment on,
+and the message says that the next boot may filter again.
 
 A computer that runs with another `[nfqueue] queue_num` than 0 needs a local
 copy of the inbound ruleset first; see [Changing the shipped
@@ -82,12 +96,15 @@ open, delete `/var/lib/colony-firewall/new-install` before the first start.
 
 The first start leaves them unfiltered in these cases, and does not try again:
 
-- SSH is in use and its port was not found;
+- SSH is in use and its port was not found, for example because its service is
+  enabled and does not run;
 - SSH is in use and the computer has a VPN, which may be the only way to SSH;
 - the computer had not finished starting after 5 minutes;
 - the switch failed.
 
-The app, the menu of the tray, `cfc inbound` and `cfc status` then say why. When
+The app, `cfc inbound` and `cfc status` then say why, and the menu of the tray has
+a line that opens the app there. A reboot, a crash or a power cut before the end
+is not one of these cases: the next start begins again. When
 `/var/lib/colony-firewall` already exists, after a reinstall for example, the
 switch stays as it is and the message of the installation says so.
 
@@ -163,7 +180,12 @@ The rule opens the port, whatever program listens there. In the app it takes an
 administrator password.
 
 Nobody is asked either about a port that several programs of yours share. Allow
-and Block are about that port then, and the confirmation names it.
+and Block are about that port then, whatever program listens there, and the list
+says so.
+
+A Block that is about a port is refused when a rule lets some machines reach that
+port. All others are refused already, and the Block would shut those machines out
+as well. Switch the rule off if that is what you want.
 
 The list stays when the filtering is switched off. The app and `cfc blocked` then
 say that nothing in it is refused at that moment. A Block stored meanwhile counts
@@ -195,7 +217,8 @@ sudo cfc rules add --name ssh --direction in --protocol tcp --dst-port 22 --src-
 
 It is written once. SSH that you enable later, or move to another port, has no
 rule and nobody is asked about it. The tab, `cfc status` and the tray say
-`sshd listens on port 2222 and no rule lets it in`.
+`sshd listens on port 2222 and no rule lets it in`, and so does the answer when you
+remove or change the last rule that did.
 
 Before you change the port of SSH on a computer you reach over the network:
 
@@ -222,21 +245,26 @@ A VPN that carries your SSH connections has a port of its own. If nothing opens
 that port, the VPN comes down some time after the switch and SSH goes with it,
 although a rule opens port 22. `cfc inbound on` therefore stops when SSH is in
 use and the computer has a VPN interface, whether or not somebody is connected.
+It also stops for ocserv, accel-ppp, pptpd, xl2tpd and the SoftEther server,
+which have no interface until a client connects.
 
-On a WireGuard or IPsec server, open its port first (the WireGuard command
-above), and the warning goes away. The rule has to let any address in. With
-several WireGuard interfaces, all of their ports have to be open. The port of
-another VPN, such as Tailscale or OpenVPN on a `tun` interface, cannot be found
-out, and the warning stays whatever your rules open. Accept the loss there, and
-on a computer where the VPN is not how you reach SSH: with its button in the
-app, or `--accept-loss tunnel-tailscale0`. If you do reach SSH through such a
-VPN, open its port all the same before you switch.
+On a WireGuard or IPsec server, open its ports first (the WireGuard command
+above; IPsec uses UDP 500 and 4500), and the warning goes away. The rules have to
+let any address in. With several WireGuard interfaces, all of their ports have to
+be open. The servers just named need a rule for each port they listen on, which
+`cfc inbound` lists. The port of another VPN, such as Tailscale or OpenVPN on a
+`tun` interface, cannot be found out, and the clients of a PPTP server send GRE,
+which has no port: there the warning stays whatever your rules open. Accept the
+loss in that case, and on a computer where the VPN is not how you reach SSH: with
+its button in the app, or `--accept-loss tunnel-tailscale0`. If you do reach SSH
+through such a VPN, open its port all the same before you switch.
 
 An open session survives the switch. It is lost when the VPN is silent for two
 minutes, or when the other machine changes address or port.
 
-A GRE tunnel without a fixed remote address is not recognised as a VPN, nor is
-one that is a member of a bridge, unless it is OpenVPN on port 1194.
+Three kinds of VPN are not recognised: a GRE tunnel without a fixed remote
+address, an interface that is a member of a bridge (except that of OpenVPN on port
+1194), and a server that makes an interface for each client and is not named above.
 
 ## Virtual machines and containers
 

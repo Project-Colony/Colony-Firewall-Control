@@ -105,8 +105,9 @@ rule open the app window instead of answering, and "Not now" still answers.
 The tray's menu shows how many programs are blocked without a rule, and that
 line opens the app too. It has another line when something is wrong with
 [incoming connections](incoming.md): they are not filtered although the filter is
-on, the installation left them unfiltered, all of them are dropped, or no rule
-lets in a port that `sshd` listens on. That line opens the app on their tab.
+on, the installation left them unfiltered, SSH was in use then and its port was
+not found, all of them are dropped, or no rule lets in a port that `sshd` listens
+on. That line opens the app on their tab.
 Bubbles still on screen when the connection to the
 daemon drops are closed, and the prompts still pending are shown again once it
 is back. In a bubble's headline, `<`, `>` and `&` in a program name are shown

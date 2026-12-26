@@ -54,7 +54,10 @@ and asserts that an allowed flow gets HTTP 200, while a denied or unmatched
 one is silently dropped (curl exit 28). It also checks that new flows drop
 before the daemon starts and after it stops on SIGTERM or is killed with
 SIGKILL, that rules survive a restart, that the event log names the deciding
-rule and that new loopback flows still pass with no daemon. The separate
+rule and that new loopback flows still pass with no daemon. For incoming
+connections it loads the shipped file and lets the daemon write its own text and
+the file for the next boot with a real `nft`, then runs the guard script with the
+daemon of the checkout and an open SSH session. The separate
 `smoke` workflow drives a `--dry-run` daemon to cover the gRPC and CLI
 surface.
 
