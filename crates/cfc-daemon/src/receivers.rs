@@ -2239,7 +2239,8 @@ mod tests {
             let took = start.elapsed();
             println!("answered in {took:?}, 200 looks took {looks:?} at most");
             assert_eq!(names(&answer.unwrap()).len(), 1);
-            assert!(took < Duration::from_secs(3));
+            // Within what a held packet waits.
+            assert!(took < TWO_PASSES);
         }
     }
 

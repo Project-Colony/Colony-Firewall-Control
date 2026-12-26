@@ -1583,6 +1583,24 @@ mod tests {
         assert_eq!(e.raw_os_error(), Some(libc::ENOENT));
     }
 
+    /// bash that waits for a line, then runs `script`. The program that the
+    /// kernel runs at an exec has ended by then. It takes away the verdict of the
+    /// pid, and with it one that was written as soon as `spawn` returned.
+    fn waiting_shell(script: &str) -> (std::process::Child, impl std::io::BufRead) {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/bin/bash")
+            .args(["-c", &format!("echo; read -r _; {script}")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn bash");
+        let mut said = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        said.read_line(&mut String::new()).expect("bash runs");
+        (child, said)
+    }
+
     /// The claim this whole module exists to make, checked end to end with no
     /// daemon in the picture.
     ///
@@ -1603,8 +1621,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs root and a BPF-capable kernel"]
     async fn enforces_a_pinned_deny_with_no_daemon_alive() {
-        use std::io::{BufRead as _, BufReader, Write as _};
-        use std::process::{Command, Stdio};
+        use std::io::Write as _;
 
         if !nix::unistd::Uid::effective().is_root() {
             eprintln!("skipping: not root");
@@ -1652,51 +1669,38 @@ mod tests {
         let mut verdicts = BpfHashMap::<_, u32, u32>::try_from(aya::maps::Map::HashMap(data))
             .expect("VERDICTS is a hash map");
 
-        // `read` blocks until the test says go, so the pid is known and the
-        // verdict is in place before the connect happens. `exec 3<>` connects in
-        // this same process rather than a fork, so the pid is the right one.
+        // It waits until the test says go, so the pid is known and the verdict
+        // is in place before the connect happens. `exec 3<>` connects in this
+        // same process rather than a fork, so the pid is the right one.
         let spawn = || {
-            Command::new("/bin/bash")
-                .arg("-c")
-                .arg(format!(
-                    "read -r _; \
-                     if exec 3<>/dev/tcp/127.0.0.1/{port}; then echo CONNECTED; \
-                     else echo REFUSED; fi"
-                ))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn bash")
+            waiting_shell(&format!(
+                "if exec 3<>/dev/tcp/127.0.0.1/{port}; then echo CONNECTED; \
+                 else echo REFUSED; fi"
+            ))
         };
-        let go = |child: &mut std::process::Child| -> String {
+        let go = |child: &mut std::process::Child, said| -> String {
             child
                 .stdin
                 .as_mut()
                 .expect("stdin")
                 .write_all(b"\n")
                 .expect("write");
-            let out = child.stdout.take().expect("stdout");
-            let line = BufReader::new(out)
-                .lines()
-                .next()
-                .and_then(Result::ok)
-                .unwrap_or_default();
+            let line = std::io::BufRead::lines(said).next();
             let _ = child.wait();
-            line
+            line.and_then(Result::ok).unwrap_or_default()
         };
 
         // 4. Denied.
-        let mut denied = spawn();
+        let (mut denied, said) = spawn();
         verdicts
             .insert(&denied.id(), &cfc_ebpf_proto::verdict::DENY, 0)
             .expect("insert the deny");
-        let refused = go(&mut denied);
+        let refused = go(&mut denied, said);
         verdicts.remove(&denied.id()).ok();
 
         // 5. Not denied: same binary, same destination, no entry.
-        let mut allowed = spawn();
-        let connected = go(&mut allowed);
+        let (mut allowed, said) = spawn();
+        let connected = go(&mut allowed, said);
 
         assert_eq!(
             refused, "REFUSED",
@@ -1734,16 +1738,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs root and a BPF-capable kernel"]
     async fn the_kernel_evicts_a_verdict_on_exit_with_no_daemon_alive() {
-        use std::process::{Command, Stdio};
-
         if !nix::unistd::Uid::effective().is_root() {
             eprintln!("skipping: not root");
             return;
         }
         let object = std::env::var("CFC_EBPF_OBJECT")
             .unwrap_or_else(|_| super::super::DEFAULT_OBJECT_PATH.to_string());
-        if !Path::new(&object).exists() || !Path::new("/bin/sleep").exists() {
-            eprintln!("skipping: no object at {object}, or no /bin/sleep");
+        if !Path::new(&object).exists() || !Path::new("/bin/bash").exists() {
+            eprintln!("skipping: no object at {object}, or no /bin/bash");
             return;
         }
         let _ = std::fs::remove_dir_all(Path::new(PIN_NAMESPACE));
@@ -1769,12 +1771,7 @@ mod tests {
 
         // A process that will sit still until told otherwise, so its pid is
         // stable while the verdict is written.
-        let mut child = Command::new("/bin/sleep")
-            .arg("30")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sleep");
+        let (mut child, _said) = waiting_shell(":");
         let pid = child.id();
 
         {
