@@ -28,8 +28,9 @@ of the screen in use. It shows one prompt at a time, the oldest first, with
 "Details" opens the app, where Customize is.
 
 When another machine connects to a program of yours, the card names the program,
-the address and the port, and has three buttons: Allow for the local network,
-Allow from anywhere, and Block. "Not now" then lasts until the program restarts.
+the address and the port. Allow is for the local network then, and a third
+button above it and Block is "Allow from anywhere". "Not now" lasts until the
+program restarts.
 [Incoming connections](incoming.md#the-question) says what each one stores.
 
 Two programs get other buttons when they ask for an outgoing connection:

@@ -28,8 +28,11 @@ terminal asks you about the rest.
 
 > [!NOTE]
 > The daemon, the app, the tray and the `cfc` CLI filter outgoing and incoming
-> connections. A new install filters incoming ones from its first start; an
-> upgrade keeps the setting it finds. CI tests real packet verdicts on a live
+> connections. A new install filters incoming ones from its first start, except
+> where SSH may depend on a VPN or its port is not found: `cfc status` then says
+> `NOT filtered` and why (see [New installs and
+> upgrades](docs/guide/incoming.md#new-installs-and-upgrades)). An upgrade keeps
+> the setting it finds. CI tests real packet verdicts on a live
 > NFQUEUE in a network namespace, loads the eBPF layer on several kernels and
 > installs the RPM end to end on Fedora; the app and the tray are covered by
 > unit tests only. Nothing is published on the AUR yet: use the release
@@ -51,8 +54,8 @@ terminal asks you about the rest.
   over SSH, and every command takes `--json`.
 - It fails closed and says so. With the daemon down, new non-loopback
   connections drop instead of passing, except incoming ones to a port that a
-  rule opens by its number, such as SSH. `cfc status` and the app say when
-  nothing is being enforced.
+  rule opens by its protocol and number, such as SSH. `cfc status` and the app
+  say when nothing is being enforced.
 
 ## How it works
 
@@ -197,6 +200,12 @@ cd colony-firewall-control-<V>-linux-x86_64
 sudo ./install.sh      # then First run
 ```
 
+On a computer that never had Colony Firewall, only SSH and `.local` names get in
+from the first start on. A web server, Samba and any other server stop answering
+other machines until you allow them with `cfc inbound`. To keep incoming
+connections open, run `sudo rm /var/lib/colony-firewall/new-install` between
+`install.sh` and the first start.
+
 `sudo ./uninstall.sh` from the same directory removes it again. What the
 tarball contains and how its scripts are generated:
 [docs/internals/packaging.md](docs/internals/packaging.md#release-tarball).
@@ -269,7 +278,7 @@ stays on this machine:
 |---|---|---|
 | Rules | stored | `/var/lib/colony-firewall/rules.db`, readable by root only: what you allowed or blocked, with program paths, and a hash for rules pinned to a binary |
 | Connection log | stored | the same database. For every decided flow: the time, direction, protocol, source and destination address and port, confirmed destination host name, program path, pid, uid, verdict and deciding rule. `cfc log` reads it. Capped at `[events] max_rows` rows (100000 by default), oldest first, a quarter of them at most about incoming connections; set it to 0 in `/etc/colony-firewall/daemon.toml` and restart the daemon to keep none |
-| Incoming connections | stored | `/var/lib/colony-firewall/inbound-open.nft`, readable by root only: the ports your rules open by number and the networks they are open to, for a boot in which the daemon does not start. When the first start left incoming connections unfiltered, `inbound-off-reason` beside it says why |
+| Incoming connections | stored | `/var/lib/colony-firewall/inbound-open.nft`, readable by root only: the ports your rules open by protocol and number and the networks they are open to, for a boot in which the daemon does not start. When the first start left incoming connections unfiltered, `inbound-off-reason` beside it says why |
 | System journal | stored | blocked connections (program, pid, uid, destination, or the address that connected) and every accepted or refused change (who asked, which program, the polkit answer), through systemd-journald like any service log |
 | Blocked programs | stored in memory | programs refused without a rule: path, pid, uid, command line, working directory, digest, package and the last 5 destinations. At most 256 programs, 64 per user. Beside them, at most 64 entries about other machines that were refused, with their last 5 addresses. Gone when the daemon stops |
 | Host names | stored in memory; sent only if you opt in | with the eBPF layer on, DNS answers this machine receives are read in the kernel to label flows; they stay in the daemon's memory, and the event log keeps only confirmed names. With `[dns] reverse_lookups = true` (off by default) the daemon also names a newly allowed destination by a reverse (PTR) lookup, confirmed by a forward lookup, through the system resolver, so your DNS server sees those lookups |

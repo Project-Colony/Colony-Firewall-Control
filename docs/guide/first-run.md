@@ -106,8 +106,21 @@ A fresh install has **zero rules**: once enforcement is on, every program
 that opens a remote outbound connection raises a prompt (or falls back to the
 profile default). Do these three things, in order:
 
-**1. Enable enforcement persistently.** A companion unit loads the
-nftables ruleset at boot and removes it on stop:
+**1. Enable enforcement persistently.** On a computer that never had Colony
+Firewall, this start also filters incoming connections: only SSH and `.local`
+names get in, and a web server, Samba or any other server here stops answering
+other machines until you allow it with `cfc inbound`. To keep incoming
+connections open, run this first:
+
+```sh
+sudo rm -f /var/lib/colony-firewall/new-install
+```
+
+[New installs and upgrades](incoming.md#new-installs-and-upgrades) has the cases
+in which the first start leaves them open by itself.
+
+A companion unit loads the nftables ruleset for outgoing connections at boot and
+removes it on stop:
 
 ```sh
 sudo systemctl enable --now colony-firewalld.service colony-firewall-nft.service
@@ -202,9 +215,9 @@ applying.
 
 The outbound ruleset does not refuse inbound SSH: it hooks `output` and queues
 only new connections (and those a conntrack helper expects), so an inbound
-SSH session's replies are `ct state established` and are never queued. On a new
-install incoming connections are filtered as well, and SSH keeps a rule of its
-own when it is in use; see [SSH](incoming.md#ssh).
+SSH session's replies are `ct state established` and are never queued. When the
+first start of a new install has switched the filtering of incoming connections
+on, SSH has a rule of its own if it is in use; see [SSH](incoming.md#ssh).
 Outbound lookups the login itself makes (reverse DNS, LDAP or Kerberos from
 `sshd`'s PAM stack) are new flows and are judged like any other; see
 [troubleshooting](troubleshooting.md#testing-over-ssh-without-locking-yourself-out).
@@ -285,14 +298,20 @@ Then confirm it is really filtering:
 cfc status     # "enforcing yes", and it warns on stderr when it is not
 ```
 
+That line is about outgoing connections. The line `inbound` is about incoming
+ones: `filtered`, or `NOT filtered` with the reason when the first start left
+them open. After the first boot of a new install it changes only a minute after
+the boot has finished, so look again then.
+
 > **WARNING - remote / SSH machines:** the shipped nftables snippet is
 > fail-closed for everything except new loopback flows, which are allowed
 > while no daemon listens. If the daemon is down while the rule is loaded,
 > **all new non-loopback outbound connections drop**. Inbound SSH still
 > connects, but a login that needs the network (LDAP, Kerberos, reverse DNS)
-> can fail. While incoming connections are filtered, a new SSH session gets in
-> with the daemon down only when a lasting rule opens the port by its number,
-> which is the kind of rule that is stored for SSH. Read
+> can fail. On a new install every other server stops answering at the first
+> start (see step 1). While incoming connections are filtered, a new SSH session
+> gets in with the daemon down only when a lasting rule opens the port by its
+> protocol and number, which is the kind of rule that is stored for SSH. Read
 > [troubleshooting](troubleshooting.md#testing-over-ssh-without-locking-yourself-out) -
 > specifically the dead-man's switch - *before* enabling enforcement
 > remotely.

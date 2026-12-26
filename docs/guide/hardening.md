@@ -259,9 +259,11 @@ compare. While the daemon runs, the packet path still applies the Deny to
 every flow the Allow does not cover.
 
 **A rule about incoming connections names a program or a port.** One that names a
-program (`--direction in --exe X --uid U --src-net local`) covers all its ports
-and stops counting when the program is replaced. The daemon applies it, so it
-lets nobody in while the daemon is down. One that names a protocol and a port,
+program (`--direction in --exe X --uid U --src-net local`) covers all its ports,
+and no other program that takes one of them over. It follows the path: a new file
+there inherits it, unless `--pin-hash` ties the rule to the content of the file.
+The Allow buttons do that for a file that its user can change. The daemon applies
+such a rule, so it lets nobody in while the daemon is down. One that names a protocol and a port,
 and no program, opens the port to whatever listens there, and the kernel keeps it
 open while the daemon is down. Use the second kind for SSH and for services, the
 first for programs of your own. Neither `local` nor `any` counts as a predicate
@@ -525,7 +527,7 @@ Each limit above in more detail, and the ones the table does not list:
   that covers the program and the data port; inbound, while incoming connections
   are filtered, an inbound rule or an answer. While the daemon is down they
   drop, except outbound loopback ones and inbound ones to a port that a lasting
-  rule opens by number.
+  rule opens by protocol and number.
 - **Mount namespaces and same-user code**: a process reports its executable
   path as its own mount namespace sees it. When that path names a different
   file in the daemon's view (a container's or `unshare -rm` user's
@@ -617,13 +619,13 @@ What the filter described in [Incoming connections](incoming.md) does not do:
   announces itself to another port opens its own port that way.
 - **A flood closes what only a program rule opens.** Above
   [the limits](incoming.md#floods), such a port is closed to everybody. On a port
-  that a rule opens by number, what exceeds them gets in without a record. A
-  flood that fills the kernel's connection table (`nf_conntrack_max`) stops new
+  that a rule opens by protocol and number, what exceeds them gets in without a
+  record. A flood that fills the kernel's connection table (`nf_conntrack_max`) stops new
   connections of every kind.
 - **A Block reaches the kernel's own list with a delay.** When a program you have
-  blocked starts to listen on a port that another rule opens by number, up to a
-  minute passes before that port stops being kept open without the daemon. If the
-  daemon is already down, a blocked program that takes the port of a stopped
+  blocked starts to listen on a port that another rule opens by protocol and
+  number, up to a minute passes before that port stops being kept open without
+  the daemon. If the daemon is already down, a blocked program that takes the port of a stopped
   service of root is reachable there.
 - **Nothing counts what gets in while the daemon is down.**
 
@@ -1146,9 +1148,9 @@ except new loopback flows, which are allowed while no daemon listens. That
 is the safer default, and also the one that cuts a box off from everything
 it reaches out to, including any network lookup an SSH login needs. The
 inbound table drops new connections as well while the daemon is down, except on
-the ports that a lasting rule opens by number. The daemon writes those into the
-loaded table, and without the daemon the kernel accepts them and nothing records
-who connected. The full matrix - daemon up or down, table loaded or not, with and
+the ports that a lasting rule opens by protocol and number. The daemon writes
+those into the loaded table, and without the daemon the kernel accepts them and
+nothing records who connected. The full matrix - daemon up or down, table loaded or not, with and
 without `bypass` - is in
 [troubleshooting](troubleshooting.md#fail-open-vs-fail-closed-matrix).
 Read it before enabling enforcement on a machine you only reach over SSH.
@@ -1157,7 +1159,7 @@ Read it before enabling enforcement on a machine you only reach over SSH.
 must drop traffic instead of bypassing policy and refusal auditing.
 The nftables `bypass` keyword governs missing listeners; the shipped snippet
 uses it only on the two loopback queue rules (`oifname "lo"`), and the daemon on
-the incoming ports that a rule opens by number.
+the incoming ports that a rule opens by protocol and number.
 
 ## When something stops working
 

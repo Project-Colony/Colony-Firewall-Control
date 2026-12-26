@@ -104,7 +104,8 @@ down too. Two things can still cut you off:
   later or moved to another port has no rule until you add one.
 
   While the daemon is down, new inbound connections drop, except on the ports
-  that a lasting rule opens by number. The daemon writes those into the loaded
+  that a lasting rule opens by protocol and number (see [While the daemon is
+  down](incoming.md#while-the-daemon-is-down)). The daemon writes those into the loaded
   table, and the kernel then accepts them by itself, without a record of who
   connected. So `systemctl stop colony-firewalld` does not close a port that
   `allow tcp/8080` opens: disable the rule first. The daemon also saves these
@@ -541,7 +542,7 @@ tables: firewalld's `ftp`, `sip` and `tftp` services, an administrator's
 or a prompt answer: outbound, a prompt or a rule that covers the program and
 the data port; inbound, with the inbound table on, an inbound rule. While
 the daemon is down they drop, except outbound loopback ones and inbound ones
-to a port that a lasting rule opens by number.
+to a port that a lasting rule opens by protocol and number.
 
 ## Changing the shipped ruleset
 
@@ -628,7 +629,7 @@ A new incoming connection, once the inbound table is loaded:
 | State | What happens |
 |---|---|
 | Daemon up | rules, then a question about a program of a person, then `inbound_action` |
-| Daemon down or killed | dropped, except on a port that a lasting rule opens by number, which the kernel accepts without a record |
+| Daemon down or killed | dropped, except on a port that a lasting rule opens by protocol and number, which the kernel accepts without a record |
 | Daemon up but stuck | dropped on every port until systemd restarts it, 90 seconds at most |
 | Daemon paused | rules still apply, nobody is asked, and the rest gets `inbound_action` |
 
@@ -830,7 +831,9 @@ time out), `q` quit. After `a`, `d` or `r` comes a duration and, for persistent
 answers, a scope. When another machine connects to a program here, `a` is
 followed by who may connect (`1` this connection only, `2` the local network,
 `3` anywhere) and `d` or `r` by `1` once or `3` always. It works over SSH, and
-falls back to line-at-a-time input when stdin is a pipe. On a terminal, keys are
+falls back to line-at-a-time input when stdin is a pipe. A session with a pipe or
+a file for its input or its output is not asked about incoming connections. On a
+terminal, keys are
 ignored during the first second of a prompt that follows a `b`, or a prompt that
 ended before you answered it, because they may have been meant for the one
 before.
@@ -865,7 +868,8 @@ stderr as `answer not delivered: ...` and the session goes on. With `--json`,
 prompt does not count toward `--count`. An authorization refusal or any other
 error the daemon returns ends an `--auto-*` run with exit 1.
 
-`--json` without `--auto-*` only watches. It prints one line per prompt, plus
+`--json` without `--auto-*` only watches, and is not sent the questions about
+incoming connections, which would wait for it. It prints one line per prompt, plus
 lines that carry an `event` field: `"event":"updated"` repeats a prompt that
 more connections joined, at most once a second, and
 `{"event":"resolved","prompt_id":...}` says that it is over.

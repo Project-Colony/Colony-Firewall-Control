@@ -18,9 +18,9 @@ buttons on the card:
 
 A prompt can also be about another machine that connects to a program of yours,
 once [incoming connections](incoming.md) are filtered. Its buttons are "Allow
-from the local network", "Allow from anywhere", "Block this program", "Not now"
-and Customize, and the daemon writes the rule for the program, for your user and
-all its ports.
+from the local network", "Block this program", "Not now", Customize and, last,
+"Allow from anywhere". The daemon writes the rule for the program, for your user
+and all its ports.
 
 With the tray running you do not need the app open to answer: each prompt
 appears in a small window in the corner of the screen, with Allow, Block and
@@ -65,7 +65,8 @@ repeat an answer, and the verdict keys stay disarmed for a second after the
 window takes focus and after any other key press, so text typed for another
 window does not answer a prompt. On a card about an incoming connection no key
 allows anything: `d` is "Not now", and `Shift+D` pressed twice blocks. The
-buttons of a card that has just appeared wait a second as well. So do all the
+buttons of a card that has just appeared wait a second as well, and the two that
+let another machine in wait two. So do all the
 buttons of the cards and of the Blocked programs tab when they may have moved: a
 card or a listed program went away, or a line of the status log or a banner came
 or went. The form that Customize opens ignores Save and Enter for its first
