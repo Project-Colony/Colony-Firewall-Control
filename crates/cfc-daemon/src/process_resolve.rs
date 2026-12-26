@@ -51,8 +51,7 @@ use parking_lot::Mutex;
 use procfs::process::{FDTarget, Process as ProcFsProcess};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -61,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tracing::{debug, trace};
+use tracing::{debug, info, trace};
 
 /// How long one search may work, in time of its thread. By the clock it would
 /// be over as soon as the thread is not scheduled for that long: the search
@@ -1558,6 +1557,32 @@ pub(crate) fn policy_exe_path(path: PathBuf, unlinked: bool) -> PathBuf {
     stripped.unwrap_or(path)
 }
 
+/// The programs [`report_unreadable`] has named.
+static UNREADABLE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+/// Says once for each program why it stays unknown, when its file may not be
+/// read: the label SELinux knows it by, or a FUSE mount, which is its owner's
+/// alone. Without a line in the journal, nothing tells such a program from one
+/// that had ended. `link` is `/proc/<pid>/exe`.
+fn report_unreadable(link: &Path, error: &std::io::Error) {
+    // Anybody can run any number of such files.
+    const MOST: usize = 100;
+    if error.kind() != std::io::ErrorKind::PermissionDenied {
+        return;
+    }
+    let Ok(path) = fs::read_link(link) else {
+        return;
+    };
+    let mut named = UNREADABLE.lock();
+    if named.len() < MOST && named.insert(path.clone()) {
+        info!(
+            "{path:?} may not be read ({error}), so it counts as an unknown program and no rule \
+             about it applies. SELinux decides by the label of the file, and a FUSE mount \
+             such as an AppImage admits its owner only"
+        );
+    }
+}
+
 /// One opened mapped image. Its link and metadata must still describe this
 /// file after hashing; otherwise no executable identity is published.
 struct MappedImage {
@@ -1568,7 +1593,9 @@ struct MappedImage {
 
 impl MappedImage {
     fn open(link: &Path) -> Option<Self> {
-        let file = fs::File::open(link).ok()?;
+        let file = fs::File::open(link)
+            .inspect_err(|e| report_unreadable(link, e))
+            .ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() {
             return None;
@@ -2664,6 +2691,25 @@ mod tests {
         let is_remote = |id| is_remote_mount(process.path(), id);
         assert_eq!([92, 94, 33].map(is_remote), [true, true, false].map(Some));
         assert_eq!(is_remote(u64::MAX), None, "detached");
+    }
+
+    #[test]
+    fn a_program_that_may_not_be_read_is_named_once_in_the_journal() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        if nix::unistd::getuid().is_root() {
+            eprintln!("skipped: root may read everything");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (program, link) = (dir.path().join("net-srv"), dir.path().join("exe"));
+        let named = |path: &Path| UNREADABLE.lock().contains(path);
+        symlink(&program, &link).unwrap();
+        assert!(MappedImage::open(&link).is_none(), "it has ended");
+        assert!(!named(&program));
+        fs::write(&program, "").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(MappedImage::open(&link).is_none());
+        assert!(named(&program));
     }
 
     /// pasta serves the ports of a rootless container and leaves the mount
