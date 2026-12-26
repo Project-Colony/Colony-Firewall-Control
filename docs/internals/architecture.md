@@ -870,7 +870,10 @@ sshd waits for the network and the network for the daemon:
    has been over for a minute. A VPN can create its interface some seconds after
    the end of the boot. On a computer that has been up for longer there is
    nothing to wait for.
-2. Look for the ports of SSH and for VPN interfaces.
+2. Look for the ports of SSH and for VPNs: their interfaces, and the servers that
+   make one for each client and have none before (`VPN_SERVERS` in `reachable.rs`:
+   ocserv, accel-ppp, pptpd, xl2tpd, SoftEther). A server with another name that
+   does the same is not noticed.
 3. Turn the switch as `SetInbound` does, with the rules `inbound-ssh-<port>` for
    each port of SSH and `inbound-mdns` for `.local` names from the local network.
    A rule is not stored when one with its name is there, or one that a button

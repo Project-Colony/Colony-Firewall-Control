@@ -201,7 +201,7 @@ async fn a_loss_nobody_accepted_is_listed_and_changes_nothing() {
     let mut machine = computer();
     machine.tunnels = vec![Tunnel {
         name: "wg0".into(),
-        ports: vec![51820],
+        ports: vec![(Udp, 51820)],
     }];
     let (svc, _world) = with(polkit_allows, machine, false).await;
     let reply = set(&svc, ROOT, on(vec![], &["tunnel-wg0"])).await.unwrap();

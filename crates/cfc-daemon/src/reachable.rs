@@ -31,6 +31,21 @@ const MDNS: Port = (Protocol::Udp, 5353);
 /// program that is left without a name is listed by its ports.
 const NAMING_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// VPN servers that make an interface for each client, and have none while
+/// nobody is connected: the names of their programs and of their units.
+const VPN_SERVERS: [&str; 6] = [
+    "accel-ppp",
+    "accel-pppd",
+    "ocserv",
+    "pptpd",
+    "vpnserver",
+    "xl2tpd",
+];
+
+/// Of a PPTP server, whose clients then send GRE. No rule about a port lets
+/// that in.
+const PPTP: Port = (Protocol::Tcp, 1723);
+
 /// How well what listens is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -104,13 +119,13 @@ pub struct Session {
     pub tunnel: Option<String>,
 }
 
-/// See [`local_net::tunnels`].
+/// See [`local_net::tunnels`] and [`vpn_servers`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tunnel {
     pub name: String,
-    /// The UDP ports that carry it, all of them needed. Empty when that is
-    /// not known.
-    pub ports: Vec<u16>,
+    /// The ports that carry it, all of them needed. Empty when that is not
+    /// known.
+    pub ports: Vec<Port>,
 }
 
 /// Everything read at one moment.
@@ -267,12 +282,12 @@ fn read(uid: u32) -> Reachable {
         Vec::new()
     });
     let mut sessions = sessions(&connections, &sockets, &holders, local_net::is_own);
-    let kernel_ports: Vec<u16> = listeners
+    let kernel_ports: Vec<Port> = listeners
         .iter()
         .filter(|l| l.kind == Kind::Kernel)
         .flat_map(|l| &l.ports)
         .filter(|(protocol, _)| *protocol == Protocol::Udp)
-        .map(|(_, port)| *port)
+        .copied()
         .collect();
     let tunnels: Vec<Tunnel> = local_net::tunnels()
         .unwrap_or_else(|e| {
@@ -285,10 +300,13 @@ fn read(uid: u32) -> Reachable {
             // shown, so all of them have to be open.
             ports: match local_net::is_wireguard(&name) {
                 true => kernel_ports.clone(),
-                false => local_net::vpn_ports(&name).collect(),
+                false => local_net::vpn_ports(&name)
+                    .map(|port| (Protocol::Udp, port))
+                    .collect(),
             },
             name,
         })
+        .chain(vpn_servers(&sockets))
         .collect();
     if !tunnels.is_empty() {
         for (session, local) in &mut sessions {
@@ -336,6 +354,40 @@ fn open_sockets(scan: &Scan) -> Vec<Open> {
             })
         })
         .collect()
+}
+
+/// The [`VPN_SERVERS`] behind `sockets`, each once with all its ports. SSH may
+/// only be reached through one, and no interface says so before a client is
+/// connected. Only a service counts: any user can call a program `ocserv`.
+fn vpn_servers(sockets: &[Open]) -> Vec<Tunnel> {
+    let mut found: Vec<Tunnel> = Vec::new();
+    for Open { port, receiver, .. } in sockets {
+        if receiver.uid >= local_net::FIRST_PERSON {
+            continue;
+        }
+        let programs = receiver.programs();
+        let files = programs.iter().filter_map(|p| p.exe.file_name()?.to_str());
+        // The service manager can hold the socket.
+        let unit = receiver.unit.iter().filter(|unit| unit.system);
+        let units = unit.filter_map(|unit| unit.name.split(['.', '@']).next());
+        let Some(name) = files.chain(units).find(|name| VPN_SERVERS.contains(name)) else {
+            continue;
+        };
+        match found.iter_mut().find(|tunnel| tunnel.name == name) {
+            Some(known) if known.ports.contains(port) => {}
+            Some(known) => known.ports.push(*port),
+            None => found.push(Tunnel {
+                name: name.into(),
+                ports: vec![*port],
+            }),
+        }
+    }
+    for tunnel in &mut found {
+        if tunnel.ports.contains(&PPTP) {
+            tunnel.ports.clear();
+        }
+    }
+    found
 }
 
 /// The listeners behind `sockets`, and which of them each socket belongs to.
@@ -603,7 +655,7 @@ pub fn losses(rules: &RuleSet, seen: &Reachable) -> Vec<Loss> {
         if !ports.is_empty()
             && ports
                 .iter()
-                .all(|port| opens_to_everyone(rules, seen, (Protocol::Udp, *port)))
+                .all(|port| opens_to_everyone(rules, seen, *port))
         {
             continue;
         }
@@ -1102,7 +1154,7 @@ pub(crate) mod tests {
         here.tunnels = [("wg0", 51820), ("IPsec", 500), ("tun0", 1195)]
             .map(|(name, port)| Tunnel {
                 name: name.into(),
-                ports: vec![port],
+                ports: vec![(Udp, port)],
             })
             .into();
         let udp = |port| port_rule("x".into(), (Udp, port), None);
@@ -1132,7 +1184,7 @@ pub(crate) mod tests {
     fn a_tunnel_is_a_way_in_until_a_rule_opens_the_port_that_carries_it() {
         let tunnel = |name: &str, ports: &[u16]| Tunnel {
             name: name.into(),
-            ports: ports.to_vec(),
+            ports: ports.iter().map(|port| (Udp, *port)).collect(),
         };
         let mut here = seen(vec![]);
         here.tunnels = vec![
@@ -1175,6 +1227,64 @@ pub(crate) mod tests {
         assert_eq!(ids(vec![], &here).len(), 4);
         here.ssh.unknown = false;
         assert!(ids(vec![], &here).is_empty());
+    }
+
+    /// ocserv and the PPP servers make an interface when a client logs in. The
+    /// port is all there is to see of the only way to SSH.
+    #[test]
+    fn a_vpn_server_without_an_interface_is_a_way_in() {
+        let any = "0.0.0.0";
+        let of_unit = |unit: &str, system, open: Open| {
+            let mut open = open;
+            open.receiver.unit = Some(crate::receivers::Unit {
+                name: unit.into(),
+                system,
+            });
+            open
+        };
+        let manager = || Who::Manager(program("/usr/lib/systemd/systemd"));
+        let hidden = || Who::Unidentified(Why::Hidden);
+        let sockets = [
+            open(any, (Tcp, 443), 0, one("/usr/bin/ocserv")),
+            open("::", (Tcp, 443), 0, one("/usr/bin/ocserv")),
+            open(any, (Udp, 443), 0, one("/usr/bin/ocserv")),
+            open(any, (Tcp, 1723), 0, one("/usr/bin/pptpd")),
+            of_unit("xl2tpd.service", true, open(any, (Udp, 1701), 0, hidden())),
+            of_unit(
+                "accel-ppp.socket",
+                true,
+                open(any, (Tcp, 444), 0, manager()),
+            ),
+            // Not a service, not of this system, and no VPN.
+            open(any, (Tcp, 4443), 1000, one("/home/u/ocserv")),
+            of_unit("ocserv.service", false, open(any, (Tcp, 4444), 0, hidden())),
+            open(any, (Tcp, 80), 0, one("/usr/bin/httpd")),
+        ];
+        let found = vpn_servers(&sockets);
+        let named: Vec<_> = found
+            .iter()
+            .map(|t| (t.name.as_str(), t.ports.as_slice()))
+            .collect();
+        let expected: [(&str, &[Port]); 4] = [
+            ("ocserv", &[(Tcp, 443), (Udp, 443)]),
+            ("pptpd", &[]),
+            ("xl2tpd", &[(Udp, 1701)]),
+            ("accel-ppp", &[(Tcp, 444)]),
+        ];
+        assert_eq!(named, expected);
+
+        // Lost, with nobody connected, until both ports are open.
+        let mut here = seen(vec![]);
+        here.tunnels = vec![found[0].clone(), found[1].clone()];
+        let open = |port: Port| port_rule("x".into(), port, None);
+        let lost = |rules: Vec<Rule>| -> Vec<String> {
+            let lost = losses(&set(rules), &here);
+            lost.iter().map(Loss::id).collect()
+        };
+        assert_eq!(lost(vec![]), ["tunnel-ocserv", "tunnel-pptpd"]);
+        assert_eq!(lost(vec![open((Tcp, 443))]).len(), 2);
+        let all = [(Tcp, 443), (Udp, 443), (Tcp, 1723)].map(open);
+        assert_eq!(lost(all.into()), ["tunnel-pptpd"], "GRE has no port");
     }
 
     #[test]

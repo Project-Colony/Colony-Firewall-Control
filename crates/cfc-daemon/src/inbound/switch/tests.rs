@@ -580,7 +580,7 @@ async fn a_switch_that_is_refused_has_changed_nothing() {
         let mut seen = computer();
         seen.tunnels = vec![crate::reachable::Tunnel {
             name: "wg0".into(),
-            ports: vec![51820],
+            ports: vec![(Protocol::Udp, 51820)],
         }];
         let world = World::on_computer(&[web()], filters, seen).await;
         let losses = |refused| match refused {

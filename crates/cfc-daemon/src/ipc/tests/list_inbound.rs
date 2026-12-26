@@ -137,7 +137,7 @@ fn desktop() -> Reachable {
     ];
     seen.tunnels = vec![Tunnel {
         name: "wg0".into(),
-        ports: vec![51820],
+        ports: vec![(Udp, 51820)],
     }];
     seen
 }

@@ -301,7 +301,7 @@ mod tests {
         let mut seen = in_use();
         seen.tunnels = vec![Tunnel {
             name: "wg0".into(),
-            ports: vec![51820],
+            ports: vec![(Protocol::Udp, 51820)],
         }];
         let disk = Disk::with(&[ssh(None)]);
         assert_eq!(disk.check(seen.clone()), Ok(vec![]));
