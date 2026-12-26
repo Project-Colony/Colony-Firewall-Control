@@ -1,4 +1,4 @@
-policy_module(colony_firewall, 0.4.0)
+policy_module(colony_firewall, 0.5.0)
 
 ########################################
 #
@@ -47,6 +47,12 @@ policy_module(colony_firewall, 0.4.0)
 type colony_firewalld_t;
 type colony_firewalld_exec_t;
 init_daemon_domain(colony_firewalld_t, colony_firewalld_exec_t)
+# The unit has NoNewPrivileges=, and the kernel then changes the domain only
+# with this right. Denied, the daemon stays in init_t, may not open its
+# database, and restarts for ever behind an outbound table that drops
+# everything. A permissive colony_firewalld_t does not help: the denial is
+# about init_t.
+init_nnp_daemon_domain(colony_firewalld_t)
 
 # /etc/colony-firewall/daemon.toml
 type colony_firewall_conf_t;
@@ -96,6 +102,14 @@ systemd_unit_file(colony_firewall_unit_file_t)
 
 allow colony_firewalld_t self:capability { chown dac_read_search net_admin net_raw sys_ptrace };
 allow colony_firewalld_t self:capability2 { bpf perfmon };
+
+# The same look at /proc/<pid>/fd and /proc/<pid>/exe, for a process in a user
+# namespace of its own: Flatpak, bwrap, the sandbox of a browser, a rootless
+# container. The kernel asks for CAP_SYS_PTRACE in that namespace, and SELinux
+# has a class of its own for that. Denied, those programs are <unknown>, and
+# one of them is enough to close every listening program of the same person to
+# other machines, since any of that person's processes could hold the socket.
+allow colony_firewalld_t self:cap_userns sys_ptrace;
 
 allow colony_firewalld_t self:process { getsched setsched signal_perms };
 allow colony_firewalld_t self:fifo_file rw_fifo_file_perms;
@@ -163,7 +177,9 @@ optional_policy(`
 	# has to be told, and this is the pair of rules whose absence costs
 	# process tracking while leaving DNS capture working, which is a
 	# confusing way to be broken.
-	allow colony_firewalld_t debugfs_t:dir search_dir_perms;
+	# list, not search: the daemon and the loader take a folder without
+	# entries for a tracefs that is not mounted, so they read it.
+	allow colony_firewalld_t debugfs_t:dir list_dir_perms;
 	allow colony_firewalld_t debugfs_t:file read_file_perms;
 ')
 
@@ -174,7 +190,7 @@ optional_policy(`
 	# Newer policies give tracefs its own type instead of folding it into
 	# debugfs_t. Which of the two applies is a property of the release, not
 	# of this daemon, so both are granted and whichever exists takes effect.
-	allow colony_firewalld_t tracefs_t:dir search_dir_perms;
+	allow colony_firewalld_t tracefs_t:dir list_dir_perms;
 	allow colony_firewalld_t tracefs_t:file read_file_perms;
 ')
 
@@ -264,8 +280,8 @@ optional_policy(`
 # answer the socket counts as SSH on an unknown port, and a new installation
 # never filters. So it may look at every unit, and at nothing more.
 #
-# Not tried on an enforcing host, see docs/internals/selinux.md. The classes
-# are required by name: they belong to systemd and not to the kernel.
+# The classes are required by name: they belong to systemd and not to the
+# kernel.
 #
 ########################################
 
@@ -329,13 +345,24 @@ kernel_read_net_sysctls(colony_firewalld_t)
 # exec_type covers bin_t and every daemon's entry type; /opt is usr_t. Home
 # and /tmp images are granted by type: userdom_read_user_home_content_files
 # would also open ssh_home_t and every other home content type.
-# shortcut: only the home types below; config_home_t (~/.config: browser
-# profiles, tokens), fusefs_t (AppImage mounts), container storage and
-# /var/lib/flatpak stay denied and resolve to <unknown>; widen after the
-# enforcing-VM run shows which ones carry real programs.
+# /var/lib is where the Flatpaks of the system are, and servers that came
+# without a package. A disk is mounted on mnt_t, and one that is shared with
+# Windows (NTFS, exFAT, FAT) is dosfs_t as a whole.
 corecmd_read_all_executables(colony_firewalld_t)
 files_read_usr_files(colony_firewalld_t)
 files_read_generic_tmp_files(colony_firewalld_t)
+files_read_var_lib_files(colony_firewalld_t)
+files_read_mnt_files(colony_firewalld_t)
+fs_read_dos_files(colony_firewalld_t)
+
+# A disk that was formatted on a system without SELinux, for games for example.
+# The folders too, or no rule can be written for a program on it: the daemon
+# resolves the path of a new rule.
+gen_require(`
+	type unlabeled_t;
+')
+allow colony_firewalld_t unlabeled_t:dir search_dir_perms;
+allow colony_firewalld_t unlabeled_t:file read_file_perms;
 
 optional_policy(`
 	gen_require(`
@@ -344,8 +371,8 @@ optional_policy(`
 	allow colony_firewalld_t { user_home_t home_bin_t user_tmp_t }:file read_file_perms;
 ')
 
-# The gnome module labels ~/.local/share data_home_t (Steam, user Flatpak and
-# JetBrains Toolbox installs), ~/.cache cache_home_t (Playwright browsers) and
+# The gnome module labels ~/.local/share data_home_t (Steam and JetBrains
+# Toolbox installs), ~/.cache cache_home_t (Playwright browsers) and
 # the rest of ~/.local gconf_home_t. A separate block, so a policy without that
 # module keeps the grants above.
 optional_policy(`
@@ -353,6 +380,42 @@ optional_policy(`
 		type data_home_t, cache_home_t, gconf_home_t;
 	')
 	allow colony_firewalld_t { data_home_t cache_home_t gconf_home_t }:file read_file_perms;
+')
+
+# ~/.local/share/flatpak, the Flatpaks one user has installed. The type comes
+# with the package flatpak-selinux.
+optional_policy(`
+	gen_require(`
+		type flatpak_home_t;
+	')
+	allow colony_firewalld_t flatpak_home_t:file read_file_perms;
+')
+
+# What stays denied, although a program can be there: ~/.config, which holds
+# the tokens and the profiles of browsers, a FUSE mount, the storage of
+# containers, and the files whose place says nothing about them (/srv is var_t,
+# a new folder below / is default_t). Such a program is <unknown>. The daemon
+# says so in the journal, once for each path, and dontaudit keeps a listening
+# one from writing four denials a second into the audit log.
+# docs/internals/selinux.md has the way out, another label.
+files_dontaudit_read_default_files(colony_firewalld_t)
+gen_require(`
+	type var_t, fusefs_t;
+')
+dontaudit colony_firewalld_t { var_t fusefs_t }:file read_file_perms;
+
+optional_policy(`
+	gen_require(`
+		type config_home_t;
+	')
+	dontaudit colony_firewalld_t config_home_t:file read_file_perms;
+')
+
+optional_policy(`
+	gen_require(`
+		type container_file_t, container_ro_file_t;
+	')
+	dontaudit colony_firewalld_t { container_file_t container_ro_file_t }:file read_file_perms;
 ')
 
 ########################################
@@ -364,9 +427,8 @@ optional_policy(`
 # it is a read-only query whose output is parsed here, and a transition would
 # hand the child a domain that can install packages.
 #
-# A denial costs the provenance answer and nothing else - the query fails, the
-# index stays empty, every binary reports as Unpackaged, and the daemon logs
-# one warning. That is the same behaviour as a host with no package database.
+# A denial costs the provenance answer and nothing else: the query fails, a
+# prompt names no package, and the daemon logs a warning.
 #
 ########################################
 
@@ -377,7 +439,15 @@ optional_policy(`
 	')
 	can_exec(colony_firewalld_t, rpm_exec_t)
 	allow colony_firewalld_t rpm_var_lib_t:dir list_dir_perms;
-	allow colony_firewalld_t rpm_var_lib_t:file read_file_perms;
+	# map: while another program has the database open, dnf in the middle of
+	# an upgrade of this package for example, SQLite reads it through a
+	# shared mapping of rpmdb.sqlite-shm.
+	allow colony_firewalld_t rpm_var_lib_t:file { read_file_perms map };
+	# Fedora has moved the database, and /var/lib/rpm is a link.
+	allow colony_firewalld_t rpm_var_lib_t:lnk_file read_lnk_file_perms;
+	# rpm opens the database and its lock for writing first, and reads when
+	# that is refused. ProtectSystem= in the unit refuses it too.
+	dontaudit colony_firewalld_t rpm_var_lib_t:file write;
 ')
 
 ########################################
