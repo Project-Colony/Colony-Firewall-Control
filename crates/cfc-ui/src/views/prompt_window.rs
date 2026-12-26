@@ -413,14 +413,14 @@ fn what_answers_do(args: &Args<'_>) -> String {
 }
 
 /// Which port the answers are about, when no rule can name the program.
-/// Otherwise what a rule covers, then what "local network" is, or that this
-/// address is not on it.
+/// Otherwise what a rule covers, then what "local network" is, or whether this
+/// address counts as on it.
 fn what_inbound_answers_do(ev: &proto::PromptEvent) -> String {
     if let Some(by_port) = prompts::missing_answer(ev, true) {
         return by_port;
     }
     let covers = t("card_note_in");
-    let network = prompts::only_anywhere(ev).unwrap_or_else(|| t("card_note_in_local"));
+    let network = prompts::about_the_peer(ev).unwrap_or_else(|| t("card_note_in_local"));
     let pinned = ev.binds_to_hash.then(|| t("card_note_in_pinned"));
     let said: Vec<&str> = [covers, network].into_iter().chain(pinned).collect();
     said.join(" ")

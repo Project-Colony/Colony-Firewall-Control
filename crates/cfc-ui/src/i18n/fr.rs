@@ -452,6 +452,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "card_note_in_outside",
         "Cette adresse est hors du réseau local : seul « partout » l'autorise.",
     ),
+    ("card_note_in_guest", "Une VM ou un conteneur compte comme réseau local."),
     ("card_note_in_pinned", "Autoriser est lié à ce fichier."),
     (
         "incoming_other_firewall",

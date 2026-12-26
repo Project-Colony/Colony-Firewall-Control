@@ -735,10 +735,15 @@ pub fn covers_the_program(ev: &proto::PromptEvent) -> bool {
     is_inbound(ev) && missing_answer(ev, true).is_none()
 }
 
-/// Said on a card whose peer the first Allow button does not let in.
-pub fn only_anywhere(ev: &proto::PromptEvent) -> Option<&'static str> {
+/// Whether the first Allow button lets this peer in, where that is not what
+/// "Wi-Fi or cable" says already.
+pub fn about_the_peer(ev: &proto::PromptEvent) -> Option<&'static str> {
     let connection = ev.connection.as_ref().filter(|_| is_inbound(ev))?;
-    (!connection.peer_is_local).then(|| t("card_note_in_outside"))
+    match (connection.peer_is_local, connection.peer_is_guest) {
+        (false, _) => Some(t("card_note_in_outside")),
+        (true, true) => Some(t("card_note_in_guest")),
+        (true, false) => None,
+    }
 }
 
 /// What the daemon does by itself when nobody answers. No setting lets an
@@ -919,7 +924,7 @@ fn prompt_card<'a>(
     let undecided = undecided_warning(ev, rules)
         .map(|warning| ui_text(warning).size(sz(11)).color(Palette::ERROR()).into());
     let covers = covers_the_program(ev).then(|| t("prompt_in_covers"));
-    let about_the_rule = [covers, only_anywhere(ev)]
+    let about_the_rule = [covers, about_the_peer(ev)]
         .into_iter()
         .flatten()
         .map(|line| ui_text(line).size(sz(11)).into());
@@ -2163,8 +2168,12 @@ pub(crate) mod tests {
             )
         );
         assert_eq!(missing_answer(&ev, true), None);
-        assert!(covers_the_program(&ev) && only_anywhere(&ev).is_none());
-        assert!(only_anywhere(&from_outside()).is_some());
+        assert!(covers_the_program(&ev) && about_the_peer(&ev).is_none());
+        let outside = about_the_peer(&from_outside()).unwrap();
+        assert!(outside.contains("only \"from anywhere\" lets it in"));
+        let mut guest = ev.clone();
+        guest.connection.as_mut().unwrap().peer_is_guest = true;
+        assert!(about_the_peer(&guest).unwrap().contains("counts as local"));
 
         // The file is not known well enough for an Allow: a port opens, for
         // whatever listens there. A refusal still names the program.

@@ -415,7 +415,8 @@ fn decisions<'a>(p: &proto::BlockedProgram, armed: bool) -> Element<'a, Message>
         decide("blocked_block", block, anywhere, true, red),
     ];
     // Three long labels: in large text the last one goes below.
-    container(answers.spacing(8).wrap().vertical_spacing(6))
+    let end = iced::alignment::Horizontal::Right;
+    container(answers.spacing(8).wrap().vertical_spacing(6).align_x(end))
         .align_right(Length::Fill)
         .into()
 }
