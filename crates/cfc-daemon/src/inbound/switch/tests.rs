@@ -1,6 +1,7 @@
 //! The switch against a stand-in for the unit, over the stand-in for nft of
 //! the writer's tests. Each step can be made to fail, hang or do nothing.
 
+use super::first_start::Folder;
 use super::*;
 use crate::inbound::testing::allow_port;
 use crate::inbound::writer::tests::{daemon, fill_the_disk, Bench, Loaded, N, NEVER, Q};
@@ -11,8 +12,9 @@ use crate::reachable::{Listener, LossKind};
 use crate::ssh_ports::SshPorts;
 use cfc_core::{Direction, Protocol, SrcNet};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -39,6 +41,10 @@ struct AtLoad {
 
 pub(crate) struct Unit {
     pub(crate) enabled: bool,
+    /// The same after a power cut.
+    pub(super) enabled_on_disk: bool,
+    /// When the boot was over, as systemctl says it.
+    pub(super) finished: &'static str,
     /// The queue in the file it loads; `None` for a local copy that lacks the
     /// chain `judge`.
     pub(crate) sends_to: Option<u16>,
@@ -57,7 +63,7 @@ pub(crate) struct Unit {
 
 impl Unit {
     /// Every command so far.
-    fn did(&self) -> Vec<&str> {
+    pub(super) fn did(&self) -> Vec<&str> {
         let verb = |command: &String| command.split(' ').next().unwrap().to_string();
         assert!(
             self.commands.iter().all(|c| verb(c) != "stop"),
@@ -67,8 +73,132 @@ impl Unit {
     }
 }
 
+/// What becomes of the daemon: it can die at one of its steps, or that step
+/// can fail. Each thing it does to the computer is two of them, before and
+/// after.
+#[derive(Clone, Default)]
+pub(crate) struct Fate(Arc<FateState>);
+
+#[derive(Default)]
+struct FateState {
+    steps: Mutex<Vec<String>>,
+    dies_at: Option<usize>,
+    fails_at: Option<usize>,
+    dead: AtomicBool,
+    buried: AtomicBool,
+}
+
+impl Fate {
+    pub(super) fn dies_at(step: usize) -> Self {
+        Self(Arc::new(FateState {
+            dies_at: Some(step),
+            ..Default::default()
+        }))
+    }
+
+    pub(super) fn fails_at(step: usize) -> Self {
+        Self(Arc::new(FateState {
+            fails_at: Some(step),
+            ..Default::default()
+        }))
+    }
+
+    /// The daemon comes to `what`. Does not return once it is dead.
+    pub(super) fn step(&self, what: &str) -> std::io::Result<()> {
+        let state = &self.0;
+        let at = {
+            let mut steps = state.steps.lock();
+            steps.push(what.into());
+            steps.len() - 1
+        };
+        if state.dies_at == Some(at) {
+            state.dead.store(true, Ordering::SeqCst);
+        }
+        while state.dead.load(Ordering::SeqCst) && !state.buried.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        match state.fails_at {
+            Some(step) if step == at => Err(std::io::Error::other(format!("{what}: no luck"))),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn steps(&self) -> Vec<String> {
+        self.0.steps.lock().clone()
+    }
+
+    pub(super) async fn death(&self) {
+        while !self.0.dead.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Lets the threads of a dead daemon end, for the end of the test.
+    pub(super) fn bury(&self) {
+        self.0.buried.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The state folder, and what a power cut leaves of it.
+#[derive(Clone, Default)]
+pub(super) struct Files {
+    pub(super) now: Arc<Mutex<BTreeMap<String, String>>>,
+    pub(super) on_disk: Arc<Mutex<BTreeMap<String, String>>>,
+    pub(super) fate: Fate,
+}
+
+impl Files {
+    pub(super) fn with(files: BTreeMap<String, String>, fate: &Fate) -> Self {
+        Self {
+            now: Arc::new(Mutex::new(files.clone())),
+            on_disk: Arc::new(Mutex::new(files)),
+            fate: fate.clone(),
+        }
+    }
+}
+
+impl Folder for Files {
+    fn read(&self, name: &str) -> std::io::Result<Option<String>> {
+        Ok(self.now.lock().get(name).cloned())
+    }
+    fn write(&self, name: &str, text: &str) -> std::io::Result<()> {
+        self.fate.step(&format!("write {name}"))?;
+        for files in [&self.now, &self.on_disk] {
+            files.lock().insert(name.into(), text.into());
+        }
+        self.fate.step(&format!("wrote {name}"))
+    }
+    fn delete(&self, name: &str) -> std::io::Result<()> {
+        self.fate.step(&format!("delete {name}"))?;
+        self.now.lock().remove(name);
+        self.fate.step(&format!("deleted {name}"))
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.fate.step("sync the state folder")?;
+        *self.on_disk.lock() = self.now.lock().clone();
+        self.fate.step("synced the state folder")
+    }
+}
+
+/// The rest of the computer: [`Files`], and a clock that stands still.
+pub(super) struct Outside {
+    pub(super) installation: Installation,
+    pub(super) monotonic: Duration,
+    pub(super) fate: Fate,
+}
+
+impl Outside {
+    pub(super) fn new(files: &Files, monotonic: Duration) -> Self {
+        Self {
+            installation: Installation::new(Box::new(files.clone()), true),
+            monotonic,
+            fate: files.fate.clone(),
+        }
+    }
+}
+
 /// What other machines can reach, as the tests want it.
-struct Computer(Mutex<Reachable>);
+pub(super) struct Computer(pub(super) Mutex<Reachable>);
 
 impl Machine for Computer {
     fn reachable(&self, _: u32) -> Reachable {
@@ -113,22 +243,31 @@ impl World {
         let bench = Bench::over(engine, store, loaded, NEVER);
         bench.writer().queue_bound();
         bench.writer().write().await.unwrap();
-        Self::around(bench, engine, store, router, machine, filters)
+        let outside = Outside::new(&Files::default(), Duration::ZERO);
+        Self::around(bench, engine, store, router, machine, filters, outside)
     }
 
     /// The same with this writer and its nft.
-    fn around(
+    pub(super) fn around(
         bench: Bench,
         engine: &Engine,
         store: &RuleStore,
         router: PromptRouter,
         machine: Arc<dyn Machine>,
         filters: bool,
+        outside: Outside,
     ) -> Self {
+        let Outside {
+            installation,
+            monotonic,
+            fate,
+        } = outside;
         let folder = tempfile::tempdir().unwrap();
         let checked = folder.path().join("inbound-checked");
         let unit = Arc::new(Mutex::new(Unit {
             enabled: filters,
+            enabled_on_disk: filters,
+            finished: "3000000",
             sends_to: Some(Q),
             faults: HashMap::new(),
             commands: Vec::new(),
@@ -141,9 +280,14 @@ impl World {
         let kernel = bench.fake.clone();
         let systemctl = {
             let (unit, kernel, checked) = (unit.clone(), kernel.clone(), checked.clone());
-            let (file, store) = (bench.file(), store.clone());
+            let (file, store, fate) = (bench.file(), store.clone(), fate.clone());
             move |args: &[&str]| {
                 let verb = args[0];
+                // Reading changes nothing, and what follows has a step.
+                let changes = !["is-enabled", "show"].contains(&verb);
+                if changes {
+                    fate.step(&format!("systemctl {verb}"))?;
+                }
                 let loads = verb == "reload-or-restart";
                 let mut state = unit.lock();
                 state.commands.push(args.join(" "));
@@ -187,6 +331,11 @@ impl World {
                         _ => {}
                     }
                 }
+                if changes {
+                    drop(state);
+                    fate.step(&format!("systemctl {verb} has ended"))?;
+                    state = unit.lock();
+                }
                 let answer = |code, out: &str, err: &str| Ok((Some(code), out.into(), err.into()));
                 match fault {
                     Some(Fault::Refuses) => answer(1, "", "Job failed.\nSee the journal.\n"),
@@ -196,6 +345,10 @@ impl World {
                     Some(Fault::Lies) => answer(0, "", ""),
                     None if verb == "is-enabled" && state.enabled => answer(0, "enabled\n", ""),
                     None if verb == "is-enabled" => answer(1, "disabled\n", ""),
+                    None if verb == "show" => {
+                        assert_eq!(args, first_start::FINISHED);
+                        answer(0, state.finished, "")
+                    }
                     None => answer(0, "", ""),
                 }
             }
@@ -222,11 +375,25 @@ impl World {
                 }
             }
         };
+        let sync_links = {
+            let (unit, folder) = (unit.clone(), folder.path().to_path_buf());
+            move || {
+                fate.step("sync the links")?;
+                sync_file_system(&folder)?;
+                {
+                    let mut unit = unit.lock();
+                    unit.enabled_on_disk = unit.enabled;
+                }
+                fate.step("synced the links")
+            }
+        };
         let tools = Tools {
             systemctl: Box::new(systemctl),
             nft: Box::new(nft),
             checked,
-            links: folder.path().into(),
+            sync_links: Box::new(sync_links),
+            monotonic: Box::new(move || monotonic),
+            installation,
         };
         let switch = Switch::with(engine.clone(), store.clone(), router, Q, machine, tools);
         Self {
@@ -249,12 +416,12 @@ impl World {
         Self::over(&engine, &store, router, machine, filters).await
     }
 
-    fn engine(&self) -> &Engine {
+    pub(super) fn engine(&self) -> &Engine {
         &self.switch.0.engine
     }
 
     /// The names of the rules, which the store and the engine agree on.
-    fn rules(&self) -> Vec<String> {
+    pub(super) fn rules(&self) -> Vec<String> {
         let names = |rules: Vec<Rule>| {
             let mut names: Vec<_> = rules.into_iter().map(|r| r.name).collect();
             names.sort();
@@ -265,11 +432,11 @@ impl World {
         stored
     }
 
-    fn loaded(&self) -> Loaded {
+    pub(super) fn loaded(&self) -> Loaded {
         self.bench.fake.lock().loaded.clone()
     }
 
-    fn fault(&self, verb: &'static str, fault: Fault) {
+    pub(super) fn fault(&self, verb: &'static str, fault: Fault) {
         self.unit.lock().faults.insert(verb, fault);
     }
 
@@ -306,18 +473,18 @@ impl World {
     }
 
     /// Filters now, by this daemon's own queue, and at the next boot.
-    fn is_on(&self) -> bool {
+    pub(super) fn is_on(&self) -> bool {
         matches!(self.loaded(), Loaded::Long(N, _)) && self.unit.lock().enabled
     }
 
-    fn is_off(&self) -> bool {
+    pub(super) fn is_off(&self) -> bool {
         self.loaded() == Loaded::Missing && !self.unit.lock().enabled
     }
 }
 
 /// sshd on 22, and somebody connected to it from the local network and from
 /// far away.
-fn computer() -> Reachable {
+pub(super) fn computer() -> Reachable {
     Reachable {
         sessions: vec![
             session("192.168.1.20", 22, 0),
@@ -327,7 +494,7 @@ fn computer() -> Reachable {
     }
 }
 
-fn ssh() -> Rule {
+pub(super) fn ssh() -> Rule {
     Rule {
         name: "inbound-ssh-22".into(),
         ..allow_port(Tcp, 22, None)
@@ -341,14 +508,14 @@ fn names() -> Rule {
     }
 }
 
-fn web() -> Rule {
+pub(super) fn web() -> Rule {
     Rule {
         name: "web".into(),
         ..allow_port(Tcp, 8080, None)
     }
 }
 
-const KEPT: [&str; 2] = ["inbound-mdns", "inbound-ssh-22"];
+pub(super) const KEPT: [&str; 2] = ["inbound-mdns", "inbound-ssh-22"];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn on_stores_the_rules_then_loads_then_enables() {
@@ -460,14 +627,14 @@ async fn a_switch_that_is_refused_has_changed_nothing() {
 }
 
 /// One way for a step after the store to fail.
-struct Break {
-    what: &'static str,
-    breaks: fn(&World),
+pub(super) struct Break {
+    pub(super) what: &'static str,
+    pub(super) breaks: fn(&World),
     /// In the reason the user reads.
-    says: &'static str,
+    pub(super) says: &'static str,
 }
 
-fn all_breaks() -> Vec<Break> {
+pub(super) fn all_breaks() -> Vec<Break> {
     fn unit(world: &World, verb: &'static str, fault: Fault) {
         world.fault(verb, fault);
     }
@@ -699,7 +866,8 @@ async fn a_daemon_that_is_still_starting_does_not_switch() {
     let router = PromptRouter::new(policy, crate::stats::Stats::new(), mpsc::channel().0);
     let machine = Arc::new(Computer(Mutex::new(computer())));
     let bench = Bench::over(&engine, &store, Loaded::Missing, NEVER);
-    let world = World::around(bench, &engine, &store, router, machine, false);
+    let outside = Outside::new(&Files::default(), Duration::ZERO);
+    let world = World::around(bench, &engine, &store, router, machine, false, outside);
     let why = world.fails(&[ssh()]).await;
     assert!(why.contains("still starting"), "{why}");
     assert!(world.is_off() && world.rules() == ["web"]);
@@ -722,7 +890,9 @@ async fn a_daemon_that_filters_nothing_has_no_switch() {
             systemctl: Box::new(|_| panic!("asked systemctl")),
             nft: Box::new(|_, _| panic!("asked nft")),
             checked: PathBuf::new(),
-            links: PathBuf::new(),
+            sync_links: Box::new(|| panic!("wrote to disk")),
+            monotonic: Box::new(|| panic!("looked at the clock")),
+            installation: Installation::new(Box::new(Files::default()), true),
         },
     );
     let refused = switch.on(0, |_| Ok(vec![ssh()]), Vec::new()).await;

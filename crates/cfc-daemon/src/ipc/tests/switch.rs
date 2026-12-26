@@ -3,6 +3,7 @@
 
 use super::list_inbound::{has, Stub};
 use super::*;
+use crate::inbound::switch::first_start::OffReason;
 use crate::inbound::switch::tests::{Fault, World};
 use crate::inbound::writer::tests::Loaded;
 use crate::reachable::tests::{listener, rule, seen, session};
@@ -403,6 +404,30 @@ async fn a_daemon_that_filters_nothing_has_no_switch() {
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     let status = svc.get_status(request(StatusRequest {}, OFFICIAL)).await;
     assert_eq!(status.unwrap().into_inner().inbound, None);
+}
+
+/// The app shows it beside "off", and never beside "on": the unit can be
+/// loaded without the daemon.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_says_why_the_installation_left_it_off() {
+    use pb::InboundOffReason::{BootNotFinished, Failed, SshPortUnknown, Tunnel};
+    let (svc, world) = with(polkit_allows, computer(), false).await;
+    let expected = [
+        (OffReason::SshPortUnknown, SshPortUnknown, ""),
+        (OffReason::Tunnel("wg0".into()), Tunnel, "wg0"),
+        (OffReason::BootNotFinished, BootNotFinished, ""),
+        (OffReason::Failed("no luck".into()), Failed, "no luck"),
+    ];
+    for (reason, shown, detail) in expected {
+        world.switch.settle(Some(reason)).await;
+        let status = status(&svc).await;
+        assert_eq!((status.off_reason(), &*status.off_detail), (shown, detail));
+    }
+    world.bench.load_the_shipped_file();
+    has(&svc, &ssh_rule(22));
+    let found = status(&svc).await;
+    assert_eq!(found.state(), pb::InboundState::On);
+    assert_eq!((found.off_reason, &*found.off_detail), (0, ""));
 }
 
 /// Opens the port to everyone.

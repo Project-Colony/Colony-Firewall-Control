@@ -43,6 +43,12 @@ assert daemon["Service"].get("ExecReload") == "/usr/bin/kill -HUP $MAINPID", \
 main = (ROOT / "crates/cfc-daemon/src/main.rs").read_text()
 assert main.index("signal(SignalKind::hangup())") < main.index('"READY=1"'), \
     "The SIGHUP handler must be there before READY=1"
+# The first start looks for sshd, which waits for the network, which waits for
+# READY=1. And one that fails because the writer has gone has not failed.
+assert main.index('"READY=1"') < main.index(".finish_installation()"), \
+    "The first start must not hold up the network"
+assert main.index(".daemon_stops()") < main.index("writer.stop()"), \
+    "A first start must hear of the stop before it can fail of it"
 
 # A missing path without "-" fails the daemon at 226/NAMESPACE, with the
 # fail-closed table already loaded and nothing listening on its queue.

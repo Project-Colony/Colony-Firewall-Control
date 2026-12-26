@@ -92,6 +92,15 @@ impl InboundSide {
         }
     }
 
+    /// A bound queue, and a helper that nobody asks anything.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            queue: Ok(inbound_queue(0)),
+            receivers: Some(Arc::new(Receivers::spawn().unwrap())),
+        }
+    }
+
     /// The number of the bound queue, `None` when the kernel's rules must
     /// send everything to the first one.
     pub fn queue(&self) -> Option<u16> {

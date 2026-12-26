@@ -966,7 +966,7 @@ pub(super) fn first_line(failed: Failed) -> String {
 
 /// Puts `text` in `path` so that a power cut leaves the old file or the new
 /// one, whole.
-fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+pub(super) fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
     let temporary = PathBuf::from(temporary);
@@ -988,7 +988,7 @@ fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
     })
 }
 
-fn delete_file(path: &Path) -> std::io::Result<()> {
+pub(super) fn delete_file(path: &Path) -> std::io::Result<()> {
     // Without the folder there is no file either.
     for step in [std::fs::remove_file(path), sync_folder(path)] {
         match step {

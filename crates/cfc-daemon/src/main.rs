@@ -11,6 +11,7 @@ use tracing::{info, warn};
 // The daemon's internals live in the library target (`src/lib.rs`) so the
 // integration tests can assemble the same graph this binary does. This file
 // stays the only place that wires them together for real.
+use cfc_daemon::inbound::switch::first_start;
 use cfc_daemon::{
     config, decision, dns, ebpf, inbound, ipc, maintenance, nfqueue, prompts, sd_notify, stats,
     storage,
@@ -273,6 +274,17 @@ async fn run(args: Args) -> anyhow::Result<()> {
     }
     info!(socket = %socket_path.display(), "ready");
 
+    // After READY=1: it looks at sshd, which waits for the network, which waits
+    // for this daemon.
+    if let Some(switch) = &switch {
+        tokio::spawn(switch.clone().finish_installation());
+    } else if first_start::is_to_come() {
+        info!(
+            "--dry-run set: leaving the first start, which filters incoming connections, to the \
+             daemon that colony-firewalld.service starts"
+        );
+    }
+
     // eBPF enrichment. **After READY=1, deliberately.**
     //
     // Filtering is already live at this point - nfqueue::spawn has bound the
@@ -367,6 +379,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
     };
 
     let _ = sd_notify::notify(&["STOPPING=1"]);
+    // Before the writer stops, on which a first start in progress would fail
+    // for good.
+    if let Some(switch) = &switch {
+        switch.daemon_stops();
+    }
     // First, before any of the slower cleanup: the NFQUEUE workers leave their
     // loops, so their blocking threads are already on the way out by the time
     // `main` shuts the runtime down.

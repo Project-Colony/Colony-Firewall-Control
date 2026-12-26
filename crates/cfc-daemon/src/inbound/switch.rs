@@ -10,6 +10,10 @@
 //! unit last, so a switch that fails leaves nothing for the next boot. A
 //! switch that has begun goes on when its caller goes away, and there is one
 //! at a time.
+//!
+//! [`first_start`] turns it once by itself, after an installation.
+
+pub mod first_start;
 
 use super::table::State;
 use super::writer::{first_line, FileWrite, KernelWrite, Report, OPEN_FILE};
@@ -23,11 +27,13 @@ use crate::rule_change::{apply, is_replaced_by, Change};
 use crate::storage::RuleStore;
 use crate::systemctl;
 use cfc_core::{Action, Rule, RuleSet};
+use first_start::Installation;
 use std::future::Future;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -95,7 +101,11 @@ struct Tools {
     systemctl: Box<Systemctl>,
     nft: Box<Nft>,
     checked: PathBuf,
-    links: PathBuf,
+    /// Makes what systemctl did to the links last through a power cut, which
+    /// it does not do itself.
+    sync_links: Box<dyn Fn() -> std::io::Result<()> + Send + Sync>,
+    monotonic: Box<dyn Fn() -> Duration + Send + Sync>,
+    installation: Installation,
 }
 
 /// The rules a switch has stored.
@@ -113,7 +123,9 @@ impl Switch {
             systemctl: Box::new(systemctl::run),
             nft: Box::new(nft::run),
             checked: CHECKED.into(),
-            links: LINKS.into(),
+            sync_links: Box::new(|| sync_file_system(Path::new(LINKS))),
+            monotonic: Box::new(first_start::monotonic),
+            installation: Installation::of_this_computer(),
         };
         let machine = Arc::new(crate::reachable::System);
         Self::with(engine, store, router, first_queue, machine, tools)
@@ -176,6 +188,7 @@ impl Switch {
                 Ok(added) => {
                     let rules: Vec<_> = added.iter().map(|r| &r.name).collect();
                     info!(?rules, "incoming connections are filtered from now on");
+                    this.settle(None).await;
                 }
                 Err(why) => warn!(
                     ?why,
@@ -194,6 +207,9 @@ impl Switch {
     pub async fn off(&self) -> Result<(), String> {
         let this = self.clone();
         let done = self.in_turn(async move {
+            // First: whatever fails below, a first start that is still to come
+            // must not switch it on again.
+            this.settle(None).await;
             let done = this.take_down().await;
             match &done {
                 Ok(left) => {
@@ -233,12 +249,8 @@ impl Switch {
         };
         let this = self.clone();
         let others = move || {
-            let tools = &this.0.tools;
-            // The exit code is 1 for `disabled`, and 0 for more than `enabled`.
-            let at_boot = (tools.systemctl)(&["is-enabled", UNIT])
-                .inspect_err(|e| debug!("cannot tell what the next boot does: {e:#}"))
-                .is_ok_and(|(_, state, _)| state.trim() == "enabled");
-            let others = (tools.nft)(&["-j", "-t", "list", "ruleset"], "")
+            let at_boot = this.0.is_enabled().unwrap_or(false);
+            let others = (this.0.tools.nft)(&["-j", "-t", "list", "ruleset"], "")
                 .map_err(|failed| failed.into_error("nft list ruleset"))
                 .and_then(|json| other_firewalls::names(&json))
                 .inspect_err(|e| debug!("cannot look for other firewalls: {e:#}"));
@@ -510,20 +522,34 @@ impl Switch {
         }
     }
 
-    /// Makes what systemctl did to the links last through a power cut, which
-    /// it does not do itself.
     async fn sync(&self) -> Result<(), String> {
-        let links = self.0.tools.links.clone();
-        let sync = move || {
-            let folder = std::fs::File::open(&links)?;
-            // SAFETY: the descriptor is open for the length of the call.
-            match unsafe { libc::syncfs(folder.as_raw_fd()) } {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            }
-        };
+        let this = self.clone();
         let failed = |e| format!("{LINKS} could not be written to disk: {e}");
-        blocking(sync).await?.map_err(failed)
+        blocking(move || (this.0.tools.sync_links)())
+            .await?
+            .map_err(failed)
+    }
+}
+
+impl Inner {
+    /// Whether the unit filters at the next boot. `None` when systemctl does
+    /// not answer. Blocks.
+    fn is_enabled(&self) -> Option<bool> {
+        // The exit code is 1 for `disabled`, and 0 for more than `enabled`.
+        (self.tools.systemctl)(&["is-enabled", UNIT])
+            .inspect_err(|e| debug!("cannot tell what the next boot does: {e:#}"))
+            .ok()
+            .map(|(_, state, _)| state.trim() == "enabled")
+    }
+}
+
+/// Writes the file system that holds `folder` to disk.
+fn sync_file_system(folder: &Path) -> std::io::Result<()> {
+    let folder = std::fs::File::open(folder)?;
+    // SAFETY: the descriptor is open for the length of the call.
+    match unsafe { libc::syncfs(folder.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
     }
 }
 

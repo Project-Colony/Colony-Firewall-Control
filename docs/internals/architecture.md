@@ -850,6 +850,43 @@ unit, so a refusal for any other reason would cost the machine its network at
 boot. At that point nobody is connected, and neither the configuration nor the
 database is opened.
 
+### The first start after an installation
+
+A first installation leaves an empty file, `/var/lib/colony-firewall/new-install`
+(see [packaging](packaging.md)). The daemon uses it once
+(`inbound/switch/first_start.rs`), in the background after `READY=1`, because
+sshd waits for the network and the network for the daemon:
+
+1. Ask systemd every two seconds for `FinishTimestampMonotonic`, until the boot
+   has been over for a minute. A VPN can create its interface some seconds after
+   the end of the boot. On a computer that has been up for longer there is
+   nothing to wait for.
+2. Look for the ports of SSH and for VPN interfaces.
+3. Turn the switch as `SetInbound` does, with the rules `inbound-ssh-<port>` for
+   each port of SSH and `inbound-mdns` for `.local` names from the local network.
+   A rule is not stored when one with its name is there, or one that a button
+   stored for the port.
+4. Delete the file and call `syncfs`.
+
+Filtering stays off when SSH is in use on a port that was not found, when a VPN
+could be the way to SSH and no rule opens its port, when a port of SSH would have
+no rule, when nobody could be asked about incoming connections, when the boot is
+not over after five minutes, and when the switch fails. The reason goes to
+`/var/lib/colony-firewall/inbound-off-reason` before the first file is deleted,
+and from there to `GetStatus`. It is deleted when the kernel filters, whoever
+loaded the table, and by `SetInbound(off)`. It does not say whether filtering is
+on; only the kernel does.
+
+The daemon does not try twice. A server that was stopped at the first start would
+otherwise be closed at some boot months later. Only a crash, a power cut or a stop
+of the daemon leaves the file, and the next start then does the whole sequence
+again. It finds the rules by name, and completes or takes out a table that was
+loaded but not enabled. Turning the switch during the wait, on or off, or deleting
+the file ends the first start without a change.
+
+A daemon that systemd did not start (`STATE_DIRECTORY` is missing) and one under
+`--dry-run` leave the file to the next one: their rules can be in another database.
+
 ## Event log
 
 Every verdict is persisted off the packet path. The worker verdicts a parsed

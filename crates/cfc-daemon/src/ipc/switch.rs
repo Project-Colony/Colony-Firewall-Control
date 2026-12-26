@@ -7,6 +7,7 @@
 use super::incoming::{programs_named, push_note, Subject};
 use super::list_inbound::{loss_to_pb, Lists};
 use super::*;
+use crate::inbound::switch::first_start::OffReason;
 use crate::inbound::switch::{Facts, NotOn, Switch};
 use crate::inbound::table::State;
 use crate::inbound::writer::changes_inbound;
@@ -102,8 +103,14 @@ impl<T: Clone + Send + 'static> Fresh<T> {
 
 /// Why filtering was left off at the installation, and the interface or the
 /// error that goes with it.
-fn off_reason() -> (pb::InboundOffReason, String) {
-    (pb::InboundOffReason::None, String::new())
+fn off_reason(reason: Option<OffReason>) -> (pb::InboundOffReason, String) {
+    match reason {
+        None => (pb::InboundOffReason::None, String::new()),
+        Some(OffReason::SshPortUnknown) => (pb::InboundOffReason::SshPortUnknown, String::new()),
+        Some(OffReason::Tunnel(names)) => (pb::InboundOffReason::Tunnel, names),
+        Some(OffReason::Failed(error)) => (pb::InboundOffReason::Failed, error),
+        Some(OffReason::BootNotFinished) => (pb::InboundOffReason::BootNotFinished, String::new()),
+    }
 }
 
 /// The rules that keep `kept`, ids of the list with whom to let in, reachable
@@ -249,12 +256,9 @@ impl FirewallService {
 
         let blocked = self.router.blocked();
         let temporary = crate::local_net::temporary_ports();
-        let (off_reason, off_detail) = off_reason();
         let mut status = pb::InboundStatus {
             unmatched_action: convert::action_to_pb(self.engine.inbound_default()) as i32,
             blocked: blocked.count_inbound(self.viewer(peer), &self.engine, &temporary) as u64,
-            off_reason: off_reason as i32,
-            off_detail,
             ssh_ports_without_rule: without_rule.iter().map(|port| (*port).into()).collect(),
             ..Default::default()
         };
@@ -281,6 +285,12 @@ impl FirewallService {
                 let unprotected = ssh.ports.iter().filter(closes);
                 status.ssh_ports_unprotected = unprotected.map(|port| (*port).into()).collect();
             }
+        }
+        // Loaded without the daemon, whose reason goes within a minute.
+        if status.state() != pb::InboundState::On {
+            let (reason, detail) = off_reason(switch.off_reason());
+            status.set_off_reason(reason);
+            status.off_detail = detail;
         }
         status.cannot_ask_reason = switch.cannot_ask(on_first_queue).unwrap_or_default();
         status.can_ask = status.cannot_ask_reason.is_empty();
