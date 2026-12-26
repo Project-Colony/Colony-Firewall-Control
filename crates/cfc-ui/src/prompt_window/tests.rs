@@ -993,9 +993,16 @@ pub(crate) mod daemon {
 
         async fn list_blocked_programs(
             &self,
-            _: Request<proto::ListBlockedProgramsRequest>,
+            request: Request<proto::ListBlockedProgramsRequest>,
         ) -> Result<Response<proto::ListBlockedProgramsResponse>, Status> {
-            unreachable!()
+            let programs = if request.into_inner().inbound {
+                vec![proto::BlockedProgram::default()]
+            } else {
+                Vec::new()
+            };
+            Ok(Response::new(proto::ListBlockedProgramsResponse {
+                programs,
+            }))
         }
 
         async fn decide_blocked_program(

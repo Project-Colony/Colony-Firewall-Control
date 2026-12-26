@@ -1667,6 +1667,8 @@ fn deciding_an_incoming_entry_says_who_may_connect() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let lines = runtime.block_on(async {
         daemon.serve(&socket);
+        let listed = fetch_blocked(socket.clone()).await.unwrap();
+        assert_eq!(listed.len(), 1, "the incoming entries were asked for");
         decide_blocked(socket, "i".into(), Allow, LocalNetwork, "saved".into()).await
     });
     assert_eq!(lines.unwrap(), ["saved", "a note"]);
@@ -1818,6 +1820,8 @@ fn the_panel_takes_nothing_until_its_rows_have_stood_for_a_second() {
         Message::AskSwitchInboundOff(true),
         Message::KeepInboundOpen("ssh".into(), proto::InboundFrom::Unspecified),
     ] {
+        // Not because something moved: that second is over.
+        app.now_ms = i64::MAX / 2;
         let sent = app.update(message.clone()).units();
         assert_eq!(sent, usize::from(matches!(message, Message::ReadInbound)));
     }
