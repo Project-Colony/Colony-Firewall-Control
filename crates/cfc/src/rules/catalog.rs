@@ -143,10 +143,9 @@ pub(super) struct Bundle {
 
 /// Every bundle this build knows about.
 ///
-/// `system` is byte-for-byte the set `bootstrap-defaults` has always
-/// installed - same twelve rule names, same ports - so that command keeps
-/// working and existing installs see no change. What it gains is alternative
-/// paths for distributions that put these binaries elsewhere.
+/// `system` holds the twelve rules `bootstrap-defaults` has always installed,
+/// with the same names and ports, so that command keeps working and adds none
+/// of them a second time. dnf and avahi came later.
 pub(super) fn bundles() -> Vec<Bundle> {
     use proto::Protocol::{Tcp, Udp};
     vec![
@@ -183,6 +182,21 @@ pub(super) fn bundles() -> Vec<Bundle> {
                 // Package managers - HTTPS mirrors.
                 BundleRule::program("default-pacman-https", &["/usr/bin/pacman"], 443, Some(Tcp)),
                 BundleRule::program("default-paru-https", &["/usr/bin/paru"], 443, Some(Tcp)),
+                BundleRule::program(
+                    "default-dnf-https",
+                    &["/usr/bin/dnf", "/usr/bin/dnf5"],
+                    443,
+                    Some(Tcp),
+                ),
+                // What it answers a question for a .local name with goes out to
+                // a group address, which is a connection of its own. The rule
+                // `inbound-mdns` only lets the question in.
+                BundleRule::program(
+                    "default-avahi-mdns",
+                    &["/usr/bin/avahi-daemon", "/usr/sbin/avahi-daemon"],
+                    5353,
+                    Some(Udp),
+                ),
                 // SSH client.
                 BundleRule::program("default-ssh-client", &["/usr/bin/ssh"], 22, Some(Tcp)),
                 // DHCP clients. The units are ordered Before=network-pre.target,
