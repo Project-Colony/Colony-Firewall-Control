@@ -403,6 +403,20 @@ fn a_caller_refused_once_is_not_asked_about_again() {
     assert_eq!(gate.accepted(), [5]);
 }
 
+/// Allow was pressed, and the password dialog closed by mistake.
+#[test]
+fn an_allow_without_its_password_can_be_tried_again() {
+    let mut gate = Gate::with_server(vec![], dp_deny());
+    gate.receive(1, call(LAN, 40_000, PORT));
+    let prompt_id = gate.only_prompt().prompt_id;
+    let verdict = Verdict::from_policy(Action::Deny);
+    let quiet = false;
+    gate.end(prompt_id, PromptOutcome::RefuseAll { verdict, quiet });
+    gate.receive(2, call(LAN, 40_000, PORT));
+    assert_eq!(gate.dropped(), [1]);
+    gate.only_prompt();
+}
+
 #[test]
 fn a_port_rule_lets_ssh_in_without_a_search_or_a_question() {
     let ssh = || port_rule(Action::Allow, 22);

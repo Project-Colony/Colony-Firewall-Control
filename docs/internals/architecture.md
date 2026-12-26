@@ -299,10 +299,12 @@ Flows with no known uid share one bucket.
 - A connection that finds no room behind its open prompt is dropped without a
   record too, and counted on the prompt. The worker remembers the last 1024 of
   these for 120 s, so a retransmit is not counted twice.
-- A copy of a connection the user has refused without a rule (`d` then `1`) gets
-  the same answer, without a prompt or a record. The worker remembers the last
-  1024 of these for 75 s, by program, addresses and ports: a connect sends its
-  last copy 67 s after the first on Linux. A rule is read first.
+- A copy of a connection the user has refused without a rule (`d` then `1`, or
+  "Block for now" with `quiet_secs = 0`) gets the same answer, without a prompt or
+  a record. The worker remembers the last 1024 of these for 75 s, by process,
+  addresses and ports: a connect sends its last copy 67 s after the first on
+  Linux. A rule is read first. What only the policy has refused, such as while a
+  password dialog stays open, asks again, and so does a ping, which has no port.
 - A packet that cannot open a prompt (512 prompts, its uid's share, a packet
   cap, or a full router channel) is refused with Deny, recorded with source
   `default`.

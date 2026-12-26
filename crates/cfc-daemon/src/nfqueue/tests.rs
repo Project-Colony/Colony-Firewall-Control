@@ -3009,6 +3009,86 @@ fn a_connection_refused_once_is_not_asked_about_again() {
     }
 }
 
+/// The router refuses by the policy when a password dialog stays open or is
+/// closed. The user has refused nothing, and could not try again.
+#[test]
+fn a_connection_that_only_the_policy_refused_is_asked_about_again() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    h.park(1, conn_host(1, 1111), firefox());
+    h.park(2, conn_host(2, 2222), firefox());
+    let id = h.only_prompt().prompt_id;
+    h.end(id, PromptOutcome::AnswerShown(user(Action::Allow)));
+    let verdict = Verdict::from_policy(Action::Deny);
+    h.end(
+        id,
+        PromptOutcome::RefuseAll {
+            verdict,
+            quiet: false,
+        },
+    );
+    assert_eq!(
+        h.verdicts(),
+        [(1, NfqVerdict::Accept), (2, NfqVerdict::Drop)]
+    );
+    h.park(3, conn_host(2, 2222), firefox());
+    h.only_prompt();
+}
+
+/// `ping` was started again to allow it, and nothing asked: no port tells one
+/// from the other. Nor was a program asked about that came back on its port.
+#[test]
+fn what_is_no_copy_of_a_refused_connection_is_asked_about() {
+    let refused_then = |conn: Connection, first: Process, next: Process| {
+        let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+        h.park(1, conn.clone(), first);
+        let id = h.only_prompt().prompt_id;
+        h.end(id, PromptOutcome::ReleaseShown(user(Action::Deny)));
+        h.park(2, conn, next);
+        h.only_prompt();
+    };
+    for protocol in [Protocol::Icmp, Protocol::Other(47)] {
+        let mut conn = conn_host(1, 0);
+        (conn.protocol, conn.dst_port) = (protocol, 0);
+        // Nobody can tell which program sends one.
+        let unknown = || Process {
+            uid: Some(1000),
+            ..Process::unknown(0)
+        };
+        refused_then(conn, unknown(), unknown());
+    }
+    let mut ntp = conn_host(1, 123);
+    (ntp.protocol, ntp.dst_port) = (Protocol::Udp, 123);
+    let ntpd = |pid| test_process(pid, "/usr/bin/ntpd");
+    refused_then(ntp, ntpd(7), ntpd(8));
+}
+
+/// `[prompts] quiet_secs = 0`: no period starts, and each copy asked again.
+#[test]
+fn blocked_for_now_without_a_quiet_period_is_not_asked_about_again() {
+    let policy = DefaultPolicy {
+        quiet_secs: 0,
+        ..dp_deny()
+    };
+    let mut h = LoopHarness::new(vec![], vec![], policy);
+    h.park(1, conn_host(1, 1111), firefox());
+    h.park(2, conn_host(2, 2222), firefox());
+    let id = h.only_prompt().prompt_id;
+    let verdict = user(Action::Deny);
+    h.end(
+        id,
+        PromptOutcome::RefuseAll {
+            verdict,
+            quiet: true,
+        },
+    );
+    h.park(3, conn_host(1, 1111), firefox());
+    h.park(4, conn_host(2, 2222), firefox());
+    assert_eq!(h.verdicts(), [1, 2, 3, 4].map(|id| (id, NfqVerdict::Drop)));
+    h.assert_nothing_waits();
+    h.park(5, conn_host(1, 3333), firefox());
+    h.only_prompt();
+}
+
 /// "Block for now" and a question nobody answered have a period of their own,
 /// which counts the attempts for the blocked list.
 #[test]

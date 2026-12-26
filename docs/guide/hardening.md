@@ -1030,7 +1030,9 @@ prompt counts the second kind among its connections. The same two are dropped
 without a record while a program whose file has just changed waits to be
 identified, for 2 seconds at most. A connection you refuse without a rule has one
 line, for the first packet: the copies the system sends in the next 75 seconds
-are refused without another line or another prompt.
+are refused without another line or another prompt. So is whatever else the same
+process sends in that time over UDP from the same port to the same address, since
+nothing tells it from a copy. A ping has no port: its next packet asks again.
 
 **3. The events table.** Every verdict is written by an asynchronous writer
 that commits in batches; no packet waits for it. Query with `cfc log`:

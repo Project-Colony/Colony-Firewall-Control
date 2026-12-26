@@ -880,9 +880,9 @@ struct ParkedPacket<M> {
 }
 
 impl<M> ParkedPacket<M> {
-    /// Another program that has the port next is not the one that was refused.
-    fn connection_of_program(&self) -> (ProgramKey, SocketTuple) {
-        (self.flow.program.clone(), socket_tuple(&self.connection))
+    /// Another process that has the port next is not the one that was refused.
+    fn connection_of_process(&self) -> (FlowKey, SocketTuple) {
+        (self.flow.clone(), socket_tuple(&self.connection))
     }
 }
 
@@ -963,7 +963,7 @@ struct Worker<Q: PacketQueue> {
     counted: process_resolve::TtlCache<(u64, SocketTuple), ()>,
     /// Connections the user has refused and that no rule or quiet period
     /// covers, with the answer. Each asked again a second later.
-    refused: process_resolve::TtlCache<(ProgramKey, SocketTuple), Action>,
+    refused: process_resolve::TtlCache<(FlowKey, SocketTuple), Action>,
     /// Programs refused without a question for a while.
     quiet: QuietTable,
     /// Who is listening for prompts, shared with the router.
@@ -1266,7 +1266,8 @@ impl<Q: PacketQueue> Worker<Q> {
                             }
                         }
                     }
-                    if by_answer && report.is_none() {
+                    // A quiet period has the copies too, and counts them.
+                    if report.is_none_or(|(_, until)| until == 0) {
                         self.remember_refused(&packet, verdict);
                     }
                     self.release(packet, verdict, undecided)?;
@@ -1302,24 +1303,24 @@ impl<Q: PacketQueue> Worker<Q> {
         self.answered(&program);
         for packet in answered {
             if let Judged::Verdict {
-                verdict,
-                undecided,
-                by_answer,
+                verdict, undecided, ..
             } = self.judge(&packet, Some(answer), true)
             {
-                if by_answer {
-                    self.remember_refused(&packet, verdict);
-                }
+                self.remember_refused(&packet, verdict);
                 self.release(packet, verdict, undecided)?;
             }
         }
         Ok(())
     }
 
-    /// See [`REFUSED_TTL`].
+    /// See [`REFUSED_TTL`]. Not what a rule or the policy has refused, nor a
+    /// ping or another packet without ports: its copy looks like a new one.
     fn remember_refused(&mut self, packet: &ParkedPacket<Q::Msg>, verdict: Verdict) {
-        if verdict.action != Action::Allow {
-            let connection = packet.connection_of_program();
+        let by_the_user =
+            verdict.action != Action::Allow && verdict.source == VerdictSource::UserPrompt;
+        let has_ports = matches!(packet.connection.protocol, Protocol::Tcp | Protocol::Udp);
+        if by_the_user && has_ports {
+            let connection = packet.connection_of_process();
             self.refused
                 .insert(connection, verdict.action, Instant::now());
         }
@@ -1661,7 +1662,7 @@ impl<Q: PacketQueue> Worker<Q> {
         fallback: Verdict,
         undecided: Option<uuid::Uuid>,
     ) -> anyhow::Result<()> {
-        let connection = packet.connection_of_program();
+        let connection = packet.connection_of_process();
         if let Some(action) = self.refused.get(&connection, Instant::now()) {
             return self.apply_action(packet.message, &packet.connection, action);
         }
