@@ -772,7 +772,10 @@ for one user's program is ignored on the ports of root that no program of this
 user holds. A UDP rule with the source `local` stays out of the sets, so its
 port closes with the daemon: the sets do not know which card a packet came
 through, and one datagram with a forged source would be enough. For TCP, `local`
-stands for the private networks the computer is on.
+stands for the private networks the computer is on, without those that a VPN has a
+part of (`shared_networks` in `local_net.rs`): an address of the VPN inside the
+network of the card, or a route into it that leaves by the VPN. The answers to such
+an address do leave by the VPN, so its peers would get in.
 
 One task (`writer.rs`) runs every `nft` that writes the table, four times a
 second at most, always with a whole text. Every minute, and 5 and 15 seconds
@@ -781,8 +784,9 @@ It also keeps `/var/lib/colony-firewall/inbound-open.nft`, the short text for
 the first queue, meant for a boot in which the daemon does not start. The daemon
 starts before the network and stops after it and after sshd, so this file goes
 by what was there last (`remembered.rs`): a network stays in it until the
-computer is on another one, a port stays root's until somebody else holds it, and
-a user who held it beside root counts until the port has been free.
+computer is on another one, and so does the fact that a VPN has a part of it. A
+port stays root's until somebody else holds it, and a user who held it beside root
+counts until the port has been free.
 
 Rule changes go through `rule_change::apply`. A change that closes one of these
 ports is written to the file and to the kernel first, then to the database, then
@@ -793,10 +797,13 @@ When the disk is too full for a new file and the rules have closed something,
 the old file is deleted, since it would open the port at the next boot, and the
 reply says so in `note`.
 
-`UpsertRule`, `ApplyRules`, `DeleteRule` and the refusals of a prompt or of the
-blocked list compare the rules before and after with the SSH ports. When a port
-had a rule and has none now, `note` says "sshd listens on port 22 and no rule lets
-it in".
+`UpsertRule`, `ApplyRules`, `DeleteRule` and the answers to a prompt or in the
+blocked list compare the ways in to SSH under the rules before and after, on one
+reading of the computer (`closed_by_change` in `reachable.rs`). `note` names what
+the change closes: "sshd listens on port 22 and no rule lets it in", open sessions
+that could not connect again, a VPN or a relay, an address family. A change that
+can only let more in is not looked at, and while nothing is filtered only the first
+of these is said.
 
 ### Switching it on and off
 
@@ -811,8 +818,18 @@ through `systemctl`, one switch at a time, in this order:
    (`losses` in `reachable.rs`). A port held by something of root that is only
    called like an SSH server counts too, and so does an SSH unit that is enabled
    while nothing listens (the id `ssh-unknown`, no port). The rules are asked about
-   the program that listens, so a refusal of another program of root is no loss.
-2. Store the rules that keep things open, in one transaction with that check.
+   the program that listens, so a refusal of another program of root is no loss. An
+   Allow that names the program does not count, because the kernel cannot keep a
+   port open for one program when the daemon is gone.
+   The open connections say more (`ssh_ports.rs`). One that a process of root named
+   like an SSH server holds, on a port where something else listens, makes that port
+   one of SSH (`xinetd`). When nothing listens there any more, the session has to
+   come back on a port that sshd has now. One from this computer to its own sshd,
+   held by a program that other machines can reach, makes that program a way in like
+   a VPN (sslh). IPsec stays a loss whatever the rules open, since ESP has no port.
+2. Store the rules that keep things open, in one transaction with that check. The
+   caller sends the ports it has shown, and a UDP port of the temporary range gets a
+   rule only when it is among them.
 3. Write `/run/colony-firewall/inbound-checked` for the unit's guard and delete
    `inbound-open.nft`, which would hide what the shipped file says.
 4. `systemctl reload-or-restart`, then read the table back. It has to send new
@@ -852,7 +869,8 @@ a minute. It waits 2 s for them. After that the state is unknown.
 `colony-firewalld --check-inbound` (`inbound/guard.rs`) runs before the unit
 loads its table, through `scripts/inbound-lockout-guard.sh`. It uses the same
 `losses` with the rules of the database, opened read-only, and exits with 3 when
-somebody who is connected over SSH could not come back. When nobody would be cut
+somebody who is connected over SSH could not come back, also when nobody reads its
+standard error. When nobody would be cut
 off, but SSH is in use on a port that nobody can vouch for, it exits with 1 and
 says so in the journal. The script refuses the load on 3 and on nothing else.
 NetworkManager and systemd-networkd require the unit, so a refusal for any other
@@ -877,8 +895,11 @@ sshd waits for the network and the network for the daemon:
 3. Turn the switch as `SetInbound` does, with the rules `inbound-ssh-<port>` for
    each port of SSH and `inbound-mdns` for `.local` names from the local network.
    A rule is not stored when one with its name is there, or one that a button
-   stored for the port.
+   stored for the port, nor for a port of SSH that a lasting rule opens to somebody.
 4. Delete the file and call `syncfs`.
+
+When the unit is enabled and its table loaded already, the switch is left out: the
+rules of step 3 are stored, and the journal names what is closed all the same.
 
 Filtering stays off when SSH is in use on a port that was not found, when a VPN
 could be the way to SSH and no rule opens its port, when a port of SSH would have

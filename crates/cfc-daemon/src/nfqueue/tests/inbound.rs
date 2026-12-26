@@ -408,6 +408,41 @@ fn a_port_rule_lets_ssh_in_without_a_search_or_a_question() {
     }
 }
 
+/// The guide gives this rule for ESP (IPsec without NAT), OSPF and VRRP. A rule
+/// about a port is not about them, and nothing lists what was refused.
+#[test]
+fn a_protocol_without_ports_gets_in_by_a_rule_about_its_network() {
+    let without_ports = |protocol: u8, to: &str| {
+        let mut pkt = packet(STRANGER, 0, to, 0, None);
+        pkt[9] = protocol;
+        pkt
+    };
+    let send = |gate: &mut Gate| {
+        for (id, (protocol, to)) in [(50, HERE), (89, "224.0.0.5"), (112, "224.0.0.18")]
+            .into_iter()
+            .enumerate()
+        {
+            gate.receive(id as u32, without_ports(protocol, to));
+        }
+    };
+    let network = rule(Action::Allow, |scope| {
+        scope.src_net = Some(format!("{STRANGER}/32").parse().unwrap());
+    });
+    let mut gate = Gate::new(vec![network], dp_deny());
+    send(&mut gate);
+    assert_eq!(gate.accepted(), [0, 1, 2]);
+    let ports = [500, 4500].map(|port| {
+        rule(Action::Allow, |scope| {
+            scope.protocol = Some(Protocol::Udp);
+            scope.dst_port = Some(port);
+        })
+    });
+    let mut gate = Gate::new(ports.into(), dp_deny());
+    send(&mut gate);
+    assert_eq!(gate.dropped(), [0, 1, 2]);
+    assert!(gate.reported().is_empty());
+}
+
 /// Every way an incoming packet could end on a setting meant for outgoing
 /// ones, with those settings at Allow.
 #[test]

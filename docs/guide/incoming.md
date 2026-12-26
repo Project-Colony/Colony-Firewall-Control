@@ -19,7 +19,7 @@ a line about it:
 | filtered | Blocked unless a rule allows them | a connection that no rule allows is refused, or asked about |
 | NOT filtered | Not filtered | this firewall lets every incoming connection in |
 | all dropped, except ports a rule opens by number | the same | the rules are loaded, but the daemon does not read their queue: restart it with `sudo systemctl restart colony-firewalld` |
-| unknown | Unknown | the daemon could not read the kernel, or it is older than 0.12 and has to be restarted after the upgrade |
+| unknown | Unknown | the daemon could not read the kernel, it is older than 0.12 and has to be restarted after the upgrade, or it runs with `--dry-run` and filters nothing |
 
 All of them say when the state differs from what the next boot will do. The menu
 of the tray has a line only when something is wrong.
@@ -28,7 +28,8 @@ of the tray has a line only when something is wrong.
 
 In the app, press "Switch on..." in the tab. It shows what listens on this
 computer, and you choose for each program: blocked, local network or anywhere.
-An administrator password is asked once, for the switch and the rules it stores.
+An administrator password is asked each time you press the button there, for the
+switch and the rules it stores: once, or again after a way in that would close.
 
 In a terminal:
 
@@ -41,10 +42,17 @@ sudo cfc inbound off
 
 Two things are proposed: SSH from anywhere, on the ports it listens on, and
 `.local` names (UDP port 5353) from the local network. Neither is proposed where
-a rule of yours already says who may connect, or refuses everybody. Everything
-else that listens is blocked until you allow it. That includes an SSH server
-which is not the one of your system, in a container or a folder of its own for
-example: keep its port yourself, with `--keep 2222=anywhere`.
+a rule of yours already says who may connect, or refuses everybody. When all that
+lets SSH in is a rule that ends, or one that names `sshd` and so needs the daemon,
+a lasting rule for the port and the same addresses is stored beside it. Everything
+else that listens is blocked until you allow it.
+
+An SSH server that is not the one of your system is only noticed while somebody is
+connected to it: one in a container or a folder of its own, one that `xinetd`
+starts, or one with another name than `sshd`, `dropbear` or `tinysshd`. Keep its
+port yourself, with `--keep 2222=anywhere`. Do the same for a relay such as sslh,
+haproxy or stunnel that takes SSH on a port of its own, 443 for example, and passes
+it on to `sshd`.
 
 `--keep` takes a port, the name or the path of a program, or a service, as
 `cfc inbound` lists them. `=local` and `=anywhere` say who may connect. Without
@@ -66,14 +74,20 @@ means on at boot.
 When it would close a way in that somebody may need, it changes nothing and says
 which one:
 
-- a port of SSH with a session open that no rule would let in again;
+- a port of SSH with a session open that no lasting rule would let in again. A rule
+  that names a program does not count, since the port closes with the daemon;
 - SSH on a port that was not found, because its service is enabled and nothing
   listens. Start the service first, and its port is proposed as above;
-- a VPN (see [below](#vpn)).
+- a VPN (see [below](#vpn)), or a relay on this computer through which somebody is
+  connected to SSH.
 
 The app shows each of these with a button to accept it. In a terminal,
 `--accept-loss ssh-22` does, with the name that was printed; `--yes` alone does
 not accept it.
+
+A service can open and close UDP ports between the list and the password. Only the
+ports that were listed get a rule. When one of its other ports has changed, the
+switch is refused and asks you to look at the list again.
 
 A switch that fails says why and puts back what was there. The rules it had added
 go too, unless the kernel or the next boot may filter after all: they can be the
@@ -97,8 +111,10 @@ open, delete `/var/lib/colony-firewall/new-install` before the first start.
 The first start leaves them unfiltered in these cases, and does not try again:
 
 - SSH is in use and its port was not found, for example because its service is
-  enabled and does not run;
-- SSH is in use and the computer has a VPN, which may be the only way to SSH;
+  enabled and does not run, or because somebody is connected to a server of the
+  kinds [listed above](#switching-it-on-and-off);
+- SSH is in use and the computer has a VPN, which may be the only way to SSH, or
+  somebody is connected through a relay such as sslh;
 - the computer had not finished starting after 5 minutes;
 - the switch failed.
 
@@ -107,6 +123,16 @@ a line that opens the app there. A reboot, a crash or a power cut before the end
 is not one of these cases: the next start begins again. When
 `/var/lib/colony-firewall` already exists, after a reinstall for example, the
 switch stays as it is and the message of the installation says so.
+
+The first start does not notice an SSH server of those kinds, or a relay, while
+nobody is connected to it. It filters then, and that way in is closed. On such a
+computer, delete the file named above before the first start, and switch the filter
+on yourself with `--keep`.
+
+In an image, or with a script that enables `colony-firewall-nft-inbound` before the
+daemon has ever run, the first start finds the filter on. It then stores the rules
+for SSH and `.local` names and leaves the rest as it is. What stays closed all the
+same, a VPN for example, is in the journal of `colony-firewalld`.
 
 An upgrade switches nothing on or off. Restart the app and the tray after it:
 until then nobody is asked about incoming connections. If the filter was already
@@ -156,7 +182,12 @@ pause opens nothing. `cfc prompts --auto-allow` never answers these questions.
 An address in a private network of the Wi-Fi or Ethernet card that the
 connection came through. In a café, that is the network of the café. A VPN never
 counts: not WireGuard, Tailscale, OpenVPN or ZeroTier. A virtual machine or a
-container on this computer does count, and the card says so.
+container on this computer does count: "Allow local network" lets all of them in
+too, and the card says so when one of them asks.
+
+A rented server has a public address and usually no local network at all. A rule
+for the local network lets nobody in there. The tab, `cfc status` and the tray
+count SSH that is limited to it as SSH without a rule.
 
 The address on a card is the one written in the packet, which the other machine
 can forge.
@@ -224,6 +255,11 @@ rule and nobody is asked about it. The tab, `cfc status` and the tray say
 `sshd listens on port 2222 and no rule lets it in`, and so does the answer when you
 remove or change the last rule that did.
 
+While the filter is on, the answer to a change of the rules also names what it
+closes: open SSH sessions that could not connect again, a VPN or a relay that SSH
+is reached through, and all of IPv4 or IPv6 when a refusal such as
+`--src-net 0.0.0.0/0` shuts it out. Nothing holds the change back.
+
 Before you change the port of SSH on a computer you reach over the network:
 
 1. Add the rule for the new port.
@@ -237,11 +273,16 @@ switch](troubleshooting.md#testing-over-ssh-without-locking-yourself-out) covers
 the case where you lose both.
 
 The unit checks SSH again each time it starts, at boot too. It refuses to start
-only when somebody is connected over SSH and no rule would let them in again, or
-no rule opens the port of the VPN they came through.
+only when somebody is connected over SSH and no lasting rule would let them in
+again, or the rules do not open the VPN or the relay they came through. A session
+on a port that `sshd` has left since counts as well: some port that it listens on
+now has to let that address in.
 
-Limiting SSH to the local network works, with two consequences: it does not
-cover a VPN, and a return to version 0.11.1 closes SSH.
+Limiting SSH to the local network works, with three consequences. It does not
+cover a VPN. A return to version 0.11.1 closes SSH. And where a VPN has some of the
+addresses of that network (10.0.0.0/8 on the card and 10.8.0.0/24 behind WireGuard),
+SSH closes for the network while the daemon is down, because the kernel cannot tell
+the two apart. The tab and `cfc status` say so.
 
 ## VPN
 
@@ -252,16 +293,29 @@ use and the computer has a VPN interface, whether or not somebody is connected.
 It also stops for ocserv, accel-ppp, pptpd, xl2tpd and the SoftEther server,
 which have no interface until a client connects.
 
-On a WireGuard or IPsec server, open its ports first (the WireGuard command
-above; IPsec uses UDP 500 and 4500), and the warning goes away. The rules have to
-let any address in. With several WireGuard interfaces, all of their ports have to
-be open. The servers just named need a rule for each port they listen on, which
-`cfc inbound` lists. The port of another VPN, such as Tailscale or OpenVPN on a
-`tun` interface, cannot be found out, and the clients of a PPTP server send GRE,
-which has no port: there the warning stays whatever your rules open. Accept the
-loss in that case, and on a computer where the VPN is not how you reach SSH: with
-its button in the app, or `--accept-loss tunnel-tailscale0`. If you do reach SSH
-through such a VPN, open its port all the same before you switch.
+On a WireGuard server, open its port first with the command above, and the warning
+goes away. Its rule has to let any address in, and SSH has to be open to more than
+the local network, since nobody behind a VPN is on it. In the app, port 51820
+stands at the end of the list, among the UDP ports that may be temporary. With
+several WireGuard interfaces, all of their ports have to be open. The servers just
+named need a rule for each port they listen on, which `cfc inbound` lists.
+
+The port of another VPN, such as Tailscale or OpenVPN on a `tun` interface, cannot
+be found out, and the clients of a PPTP server send GRE, which has no port: there
+the warning stays whatever your rules open. Accept the loss in that case, and on a
+computer where the VPN is not how you reach SSH: with its button in the app, or
+`--accept-loss tunnel-tailscale0`. If you do reach SSH through such a VPN, open its
+port all the same before you switch.
+
+The warning stays for IPsec too. Its keys travel over UDP 500 and 4500. With NAT
+between the two ends the traffic goes over 4500 as well, and rules for both ports
+are enough. Without NAT it is ESP, which has no port. Rules for the two ports then
+let the tunnel come up and carry nothing. A rule for the address of the other end
+and nothing else lets ESP in, and with it everything that computer sends:
+
+```sh
+sudo cfc rules add --name office --direction in --src-net 203.0.113.9/32
+```
 
 An open session survives the switch. It is lost when the VPN is silent for two
 minutes, or when the other machine changes address or port.
@@ -277,8 +331,9 @@ computer without a rule, and those of Podman get DNS. Anything else they open
 towards this computer is an incoming connection from the local network.
 
 Ports published by Docker, or by Podman run as root, are not filtered: they do
-not pass through the chain this firewall uses. Publish them on `127.0.0.1` when
-other machines should not reach them. Containers run without root are filtered.
+not pass through the chain this firewall uses. The list shows a port of Docker as
+"not filtered", under `docker-proxy`, and offers no choice for it. Publish such
+ports on `127.0.0.1` when other machines should not reach them. Containers run without root are filtered.
 They appear as `rootlessport` or `pasta`, and one rule covers the ports of all
 of them.
 
@@ -289,6 +344,17 @@ lists it: it has neither a port nor a program. A rule allows it:
 
 ```sh
 sudo cfc rules add --name ping --direction in --protocol icmp --src-net local
+```
+
+Every other protocol without ports is refused the same way, among them OSPF, VRRP,
+GRE and ESP. Nothing warns you before the switch, nor at the first start of a new
+install. A server that learns its default route by OSPF loses its neighbour once the
+dead interval is over, 40 seconds by default, then the route and every connection
+that uses it. `--protocol` does not know these protocols. A rule about the network
+alone lets them in, and opens every port to that network as well:
+
+```sh
+sudo cfc rules add --name routers --direction in --src-net 192.0.2.0/24
 ```
 
 ## Another firewall on the same computer
@@ -332,6 +398,8 @@ These rules do not keep their port open while the daemon is down:
 - one that names a program, a user or a source port;
 - one with a time limit, or until the next restart;
 - one for a UDP port that is limited to the local network;
+- one that is limited to the local network, for the part of it that a VPN has
+  addresses of;
 - one for a port that a refusal could be about too. A Block on a program of
   yours does this to the ports from 1024 up that no program of root holds, and a
   rule that refuses a program of root does it to every port. The tab and
