@@ -84,8 +84,12 @@ pub fn in_order(list: &proto::ListInboundResponse) -> Vec<&InboundListener> {
 /// proposes, and nothing else is ever proposed. Not even that where a rule says
 /// already who may connect: "SSH from my office" would become "from anywhere",
 /// and a refusal of everybody would lose to the new rule, or win over it while
-/// the user reads that SSH stays open.
+/// the user reads that SSH stays open. Nor for a port that Docker publishes: a
+/// rule closes and opens nothing there, and stays when the container is gone.
 pub fn proposed(listener: &InboundListener, rules: &[proto::RuleInfo]) -> InboundFrom {
+    if is_published(listener) {
+        return InboundFrom::Unspecified;
+    }
     let decided = listener.allowed_from() != InboundFrom::Unspecified
         || is_open_in_part(listener, rules)
         || matches!(
@@ -111,6 +115,7 @@ pub fn is_to_last(listener: &InboundListener, rules: &[proto::RuleInfo]) -> bool
     // SSH, and not `.local` names: nobody is locked out without those.
     listener.allowed_for_now
         && listener.suggested() == InboundFrom::Anywhere
+        && !is_published(listener)
         && !rules.iter().any(stays)
 }
 
@@ -436,7 +441,15 @@ mod tests {
             let mut listener = sshd();
             let process = listener.process.as_mut().unwrap();
             (process.exe, process.uid) = (exe.into(), uid);
-            is_published(&listener)
+            // No rule is stored for one, also where a container answers local
+            // names or SSH.
+            let proposal = proposed(&listener, &[]);
+            listener.allowed_from = InboundFrom::Anywhere as i32;
+            listener.allowed_for_now = true;
+            let is_offered = proposal != InboundFrom::Unspecified;
+            assert_eq!(is_to_last(&listener, &[]), is_offered);
+            assert_eq!(is_published(&listener), !is_offered);
+            !is_offered
         };
         assert!(held_by("/usr/bin/docker-proxy", Some(0)));
         assert!(held_by("/usr/libexec/docker/docker-proxy", Some(0)));

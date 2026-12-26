@@ -459,8 +459,9 @@ fn for_good<'a>(
     listener: &InboundListener,
     held: bool,
 ) -> Option<Element<'a, Message>> {
-    // A wider choice has a rule of its own.
+    // A wider choice has a rule of its own, and a port of Docker needs none.
     let as_wide = setup.choice(listener) == listener.allowed_from();
+    let is_offered = listener.allowed_for_now && as_wide && !incoming::is_published(listener);
     let (label, style): (_, ButtonStyle) = if setup.is_for_good(listener) {
         ("in_kept_for_good", button::primary)
     } else {
@@ -471,7 +472,7 @@ fn for_good<'a>(
         .padding([4, 10])
         .on_press_maybe((!held).then_some(press))
         .style(style);
-    (listener.allowed_for_now && as_wide).then(|| stays.into())
+    is_offered.then(|| stays.into())
 }
 
 /// The three answers for one listener, or the one a rule has given already.
@@ -730,6 +731,9 @@ pub(crate) mod tests {
     fn a_port_that_docker_publishes_is_not_called_blocked() {
         let mut list = list();
         list.listeners = vec![docker()];
+        // By a rule that ends.
+        list.listeners[0].allowed_from = InboundFrom::Anywhere as i32;
+        list.listeners[0].allowed_for_now = true;
         list.sessions.clear();
         let list = (list, 0);
         let on = on();
