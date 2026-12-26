@@ -147,8 +147,9 @@ impl Reachable {
     }
 
     /// A UDP port the kernel handed out: probably a client's, and gone soon.
-    pub fn is_temporary(&self, (protocol, port): Port) -> bool {
-        protocol == Protocol::Udp && self.temporary.contains(&port)
+    /// Not that of `.local` names, whatever the range: programs ask for it.
+    pub fn is_temporary(&self, port: Port) -> bool {
+        port.0 == Protocol::Udp && port != MDNS && self.temporary.contains(&port.1)
     }
 
     /// Whom to propose for `listener` before filtering is switched on: SSH for

@@ -390,6 +390,32 @@ async fn a_user_with_many_ports_has_few_entries() {
     assert_eq!(listed.sessions[0].port, 22, "SSH first");
 }
 
+/// Something is proposed for the port of `.local` names, and for that of SSH.
+/// A crowd of ports of the same user must not be opened with it.
+#[tokio::test]
+async fn what_is_proposed_for_one_port_is_not_said_of_a_crowd() {
+    for (uid, port, from) in [(1001, (Udp, 5353), LocalNetwork), (0, (Tcp, 22), Anywhere)] {
+        let mut machine = seen(vec![listener(Kind::Unknown, uid, "", &[port])]);
+        for other in 2000..2070 {
+            let crowd = listener(Kind::Unknown, uid, "", &[(port.0, other)]);
+            machine.listeners.push(crowd);
+        }
+        // A range that begins below 5353, as on many servers.
+        for temporary in [32768..=60999, 5000..=60999] {
+            machine.temporary = temporary;
+            let mut svc = service(true);
+            on_machine(&mut svc, machine.clone());
+            let listed = list(&svc, READER).await;
+            let proposed = on(&listed, port.1.into());
+            assert_eq!((proposed.ports.len(), proposed.suggested()), (1, from));
+            assert!(!proposed.ports[0].maybe_temporary);
+            let crowd = on(&listed, 2000);
+            assert_eq!((crowd.ports.len(), crowd.suggested()), (70, Unspecified));
+            assert_ne!(crowd.id, proposed.id);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_machine_that_was_not_read_in_full_says_so() {
     let mut svc = service(true);

@@ -123,21 +123,25 @@ impl Lists {
             let (temporary, fixed): (Vec<_>, Vec<_>) = ports
                 .into_iter()
                 .partition(|(_, port)| seen.is_temporary(*port));
-            let mut groups: Vec<Vec<(usize, Port)>> = Vec::new();
-            if fixed.len() > MAX_SEPARATE {
-                groups.push(fixed);
+            // What is proposed for one port must not be said of others.
+            let (mut separate, others): (Vec<_>, Vec<_>) = fixed
+                .into_iter()
+                .partition(|(at, _)| seen.suggested(&seen.listeners[*at]).is_some());
+            let together = if others.len() > MAX_SEPARATE {
+                others
             } else {
-                // Two sockets on one port are one entry.
-                for (at, port) in fixed {
-                    match groups.iter_mut().find(|group| group[0].1 == port) {
-                        Some(group) => group.push((at, port)),
-                        None => groups.push(vec![(at, port)]),
-                    }
+                separate.extend(others);
+                Vec::new()
+            };
+            // Two sockets on one port are one entry.
+            let mut groups: Vec<Vec<(usize, Port)>> = Vec::new();
+            for (at, port) in separate {
+                match groups.iter_mut().find(|group| group[0].1 == port) {
+                    Some(group) => group.push((at, port)),
+                    None => groups.push(vec![(at, port)]),
                 }
             }
-            if !temporary.is_empty() {
-                groups.push(temporary);
-            }
+            groups.extend([together, temporary].into_iter().filter(|g| !g.is_empty()));
             for group in groups {
                 rows.push(self.row(rules, seen, owner, process.clone(), group));
             }
