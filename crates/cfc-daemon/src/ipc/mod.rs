@@ -21,8 +21,8 @@
 //!    about incoming connections also name the services of the system
 //!    ([`Viewer::show`]).
 //!    Changing the firewall (answering a prompt, settling a blocked program,
-//!    writing or deleting rules, pause and resume, importing rules) is open
-//!    to:
+//!    writing or deleting rules, pause and resume, importing rules, switching
+//!    the filtering of incoming connections) is open to:
 //!    - **root**, and the daemon's own uid (root in production; a process
 //!      with the daemon's uid could ptrace it anyway);
 //!    - **the official app and tray**: a proved member of the group (the
@@ -34,12 +34,12 @@
 //!      file from outside sealed directories. `require_group = false` waives the group proof for
 //!      official clients only.
 //!
-//!    Pause, resume and `ApplyRules` change the whole firewall at once, an
-//!    Allow rule that names no program opens it for every program, and an
-//!    inbound one can open a program that is not the user's, so an official
-//!    client also needs a polkit authorization for them ([`crate::polkit`]);
-//!    root does not. Answering a prompt and editing any other rule never ask
-//!    for a password.
+//!    Pause, resume, `ApplyRules` and `SetInbound` change the whole firewall
+//!    at once, an Allow rule that names no program opens it for every program,
+//!    and an inbound one can open a program that is not the user's, so an
+//!    official client also needs a polkit authorization for them
+//!    ([`crate::polkit`]); root does not. Answering a prompt and editing any
+//!    other rule never ask for a password.
 //!
 //!    Every other peer is read-only: its change RPCs get PERMISSION_DENIED
 //!    with the reason, its prompt subscription does not count as a UI (so

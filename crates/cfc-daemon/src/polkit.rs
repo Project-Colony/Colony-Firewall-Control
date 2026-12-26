@@ -1,9 +1,10 @@
 //! Administrator authorization through polkit.
 //!
-//! Pause, resume and rule import change the whole firewall at once, an Allow
-//! rule that names no program opens it for every program, and an inbound one
-//! can open a program that is not the user's, so even the official app and
-//! tray must have them confirmed by an administrator:
+//! Pause, resume, rule import and the switch for incoming connections change
+//! the whole firewall at once, an Allow rule that names no program opens it
+//! for every program, and an inbound one can open a program that is not the
+//! user's, so even the official app and tray must have them confirmed by an
+//! administrator:
 //! the daemon asks polkit's `CheckAuthorization` for the calling process,
 //! with user interaction allowed, and the user's polkit agent shows its
 //! password dialog. The shipped policy
@@ -36,7 +37,8 @@ pub const IMPORT_RULES: &str = "org.projectcolony.firewall.import-rules";
 /// an inbound rule, [`INBOUND`] is asked instead.
 pub const GENERIC_ALLOW: &str = "org.projectcolony.firewall.allow-every-program";
 /// Let other machines reach more than a program of the user's own: an enabled
-/// inbound Allow that names no program, or not the user's uid.
+/// inbound Allow that names no program, or not the user's uid, and the switch
+/// (`SetInbound`, both directions).
 pub const INBOUND: &str = "org.projectcolony.firewall.inbound";
 /// How long the daemon waits for the user to answer the dialog. Clients wait
 /// longer (`cfc_client::INTERACTIVE_TIMEOUT`), so this answer reaches them.

@@ -66,6 +66,11 @@ otherwise need one:
   as related traffic skipping the queue only as an ICMP error or, outbound,
   a bare TCP reset, and the inbound table admitting only the DHCPv6 client
   port.
+- The switch for incoming connections (`inbound/switch/tests.rs`) runs against
+  stand-ins for `systemctl` and `nft`, in which each step can fail, hang or
+  report a success that is none. `crates/cfc-daemon/tests/lockout_guard.rs` runs
+  the guard script of the inbound unit with a stand-in for the daemon. Nothing
+  in CI switches a real unit.
 - The unprivileged tests in `crates/cfc/src/confinement` cover the runtime
   tree walk, the peer checks, the gate's systemd service-property
   attestation, the denial controls, the strike count of the running-tree

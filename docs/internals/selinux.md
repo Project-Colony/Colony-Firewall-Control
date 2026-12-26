@@ -45,6 +45,8 @@ tells you which kind of trouble you are in.
 | program images: every exec type (`bin_t`, `chronyd_exec_t`, `NetworkManager_exec_t`...), `usr_t` (`/opt`), `tmp_t`, `user_tmp_t`, `user_home_t`, `home_bin_t`, and with the gnome module `data_home_t`, `cache_home_t`, `gconf_home_t` | attribution opens `/proc/<pid>/exe` and hashes the file, and SELinux checks that open against the image's own label. Denied, the flow resolves to `exe=<unknown>`, no exe rule matches it, and a root daemon falls to `no_ui_action`. `user_home_t` is the default label of most files in a home directory, so this is read access to home content, not only to binaries. Images under `~/.config` (`config_home_t`), AppImage mounts (`fusefs_t`), container storage and `/var/lib/flatpak` stay denied |
 | `var_run_t` files (confined-tree manifests under `/run/colony-firewall-apps`) | every flow of a `cfc applications run` tree is refused, approved peers included |
 | `rpm_exec_t`, `rpm_var_lib_t` | provenance. Every binary reports `Unpackaged` |
+| `systemctl`, the socket of systemd, `service` permissions on `colony_firewall_unit_file_t`, `reload` on `init_t` | the switch for incoming connections (`cfc inbound on` and `off`). It puts back what it has changed and gives the reason. The list of what other machines can reach is incomplete as well, since it asks systemd for the units of SSH. Filtering that is on stays on |
+| `iptables_t` reading `colony_firewall_var_lib_t` | the unit cannot load `inbound-open.nft`. After a boot in which the daemon does not start, SSH is closed even though a rule opens it |
 
 Only the first two are fatal. Everything else is a narrower feature set and one
 log line, which is the same contract the daemon keeps everywhere else.
@@ -84,8 +86,9 @@ and interface it names exists on those releases. The same job installs
 `colony_firewalld_t` may open and read files labelled `bin_t`,
 `chronyd_exec_t`, `NetworkManager_exec_t`, `usr_t`, `user_home_t`,
 `home_bin_t`, `user_tmp_t`, `tmp_t`, `data_home_t`, `cache_home_t`,
-`gconf_home_t` and `var_run_t`. Loading the module and its behaviour under
-AVCs are still untested.
+`gconf_home_t` and `var_run_t`, and that it has the permissions for the inbound
+switch. Which permissions systemd checks was read, not observed. Loading the
+module and its behaviour under AVCs are still untested.
 
 It has **not** been exercised against a running enforcing system with the daemon
 under load. Expect a round of `audit2allow -w` on first deployment, and please
@@ -209,6 +212,7 @@ chance to be needed.
 | control socket, unconfined client | `cfc status` and `cfc rules list` as a normal logged-in user in the `colony-firewall` group (not root, not sudo) | connection refused/denied; AVC with the client's domain (`unconfined_t`) and `colony_firewall_runtime_t` |
 | official clients | run the installed `colony-firewall` GUI as a group member, then delete a rule from it; then run `cfc rules remove <id>` without sudo, which must be refused with "read-only access" | the GUI's change is refused with a reason naming a stat or "unix_diag"; AVCs with `getattr` on `bin_t`/`lib_t`/`usr_t` or on `netlink_tcpdiag_socket` |
 | polkit over D-Bus | press Pause in the GUI: your polkit agent must show "Authentication is required to pause or resume the firewall"; cancel it, then press Pause again and authenticate | "system D-Bus is unreachable" or "polkit check failed" instead of the dialog; AVCs on `system_dbusd_t` (`unix_stream_socket connectto`, `dbus send_msg`) or `policykit_t` |
+| the inbound switch | from the console: `sudo cfc inbound on`, `sudo cfc inbound on` again, `sudo cfc inbound off`, `sudo cfc inbound on`, then `sudo systemctl mask colony-firewalld` and reboot. A connection to a port that a rule opens by number must still get in, and `systemctl --failed` must be empty | the command fails with a line from `systemctl`, or after the reboot the port is closed; `USER_AVC` on `init_t` or `colony_firewall_unit_file_t`, AVC on `systemd_systemctl_exec_t`, `init_var_run_t` or, from `iptables_t`, on `colony_firewall_var_lib_t` |
 | sqlite WAL in /var/lib | answer any prompt with a persistent choice (**a**, then `3`=always), then `ls /var/lib/colony-firewall/` - `rules.db-wal` and `rules.db-shm` must exist while the daemon runs | the `map` denial is the quiet one: no error anywhere, just journal-mode SQLite and a 2.5x write regression. An AVC with class `file` permission `map` on `colony_firewall_var_lib_t` is the tell |
 
 Program images under `~/.config` (`config_home_t`), AppImage FUSE mounts

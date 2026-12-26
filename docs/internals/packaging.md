@@ -28,7 +28,7 @@ Key design points:
   (`nft -f` the snippet on start, delete `table inet colony_firewall` on
   explicit nft-unit stop). The table survives daemon restarts and stops,
   so new non-loopback flows fail closed while its queue listener is absent. Upgrades reload
-  active nft units atomically and leave inactive inbound filtering opt-in.
+  active nft units atomically and switch inbound filtering neither on nor off.
   The daemon requires this unit before initialization. Enabling either nft
   unit creates native `Requires` links from NetworkManager and
   systemd-networkd, ordered after nft loading; load failure blocks those
@@ -38,15 +38,26 @@ Key design points:
   distribution `nftables.service` in the same boot transaction. This contract
   excludes initramfs networking, already configured interfaces, other network
   managers and later external ruleset flushes.
+- **`colony-firewall-nft-inbound.service`** is switched by the daemon, for
+  `cfc inbound on` and `off` and for the app. No other unit may name it in
+  `Also=`: the upgrade scripts reenable the enabled units, and that would switch
+  inbound filtering on. The network managers require it, so nothing that can
+  fail at boot belongs in it without a leading `-`, and its guard script has a
+  time limit where the unit has none. The guard needs `sh`, coreutils and
+  `colony-firewalld`. `scripts/check-startup-protection.py` checks all of this.
+- Only the RPM restarts the daemon after an upgrade. The pacman scriptlet and
+  the tarball's `install.sh` end by saying to do it. Until then the old daemon
+  runs with the new nftables files, which is why the shipped inbound file queues
+  to the first queue and says nothing of the second.
 - **`colony-firewall.sysusers`** creates the `colony-firewall` group used
   to gate access to the daemon's gRPC UNIX socket. Users join with
   `usermod -aG colony-firewall <user>`. Membership gives read access and
   lets the installed app and tray connect; changes come from those two
   programs or from `sudo cfc`.
 - **`org.projectcolony.firewall.policy`** declares the polkit actions the
-  daemon asks about when the app or tray pauses, resumes, imports rules or
-  stores an Allow rule that names no program (`auth_admin` for pause,
-  resume and every-program Allows, `auth_admin_keep` for rule import).
+  daemon asks about when the app or tray pauses, resumes, imports rules,
+  stores an Allow rule that names no program or lets other machines in
+  (`auth_admin_keep` for rule import, `auth_admin` for the others).
   Installed to
   `/usr/share/polkit-1/actions/`; polkit is an optional dependency, and
   without it only `sudo cfc` can do those.

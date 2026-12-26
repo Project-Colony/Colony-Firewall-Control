@@ -793,6 +793,58 @@ When the disk is too full for a new file and the rules have closed something,
 the old file is deleted, since it would open the port at the next boot, and the
 reply says so in `note`.
 
+### Switching it on and off
+
+`colony-firewall-nft-inbound.service` is the only owner of the table: enabled
+means that the next boot filters, a loaded table that this one does. The daemon
+keeps no setting of its own. `SetInbound` (`inbound/switch.rs`) drives the unit
+through `systemctl`, one switch at a time, in this order:
+
+1. Read what listens, the open connections and the VPN interfaces. Stop when
+   something cannot be read, when a program the caller wants to keep is gone,
+   or when a way into the machine would close that the caller has not accepted
+   (`losses` in `reachable.rs`).
+2. Store the rules that keep things open, in one transaction with that check.
+3. Write `/run/colony-firewall/inbound-checked` for the unit's guard and delete
+   `inbound-open.nft`, which would hide what the shipped file says.
+4. `systemctl reload-or-restart`, then read the table back. It has to send new
+   connections to the first queue. With another `queue_num` the unit needs a
+   local copy of the shipped file, as the outbound one does.
+5. Write the daemon's own text and `inbound-open.nft`.
+6. `systemctl enable`, and `syncfs` on `/etc/systemd/system`. Without the last
+   one a power cut undoes the switch.
+
+No kernel text is written between 3 and 5. A change of a rule that would close a
+port is refused during that time, because the lock on the rules must not wait
+for `systemctl`.
+
+A step that fails puts everything back. From off, the unit is disabled, a table
+that is left is deleted, and only then the new rules are removed: with the table
+still there they may be the only way in. From on, the unit stays as it is and
+the texts are written again without the new rules. The caller gets the reason,
+which for a mistake in the file is the line `nft -c` names, and whatever could
+not be put back. A client that hangs up does not stop a switch that has begun.
+
+Off is `systemctl disable --now`, never a plain stop, which would take the
+network managers down with the unit. The open questions about incoming
+connections end with it, and the rules stay.
+
+`GetStatus` reads the table, the unit, the other firewalls
+(`other_firewalls.rs`) and the SSH ports when a client asks: the first three when
+the last answer is over 10 s old or the rules have changed since, the ports once
+a minute. It waits 2 s for them. After that the state is unknown.
+
+### The guard of the unit
+
+`colony-firewalld --check-inbound` (`inbound/guard.rs`) runs before the unit
+loads its table, through `scripts/inbound-lockout-guard.sh`. It uses the same
+`losses` with the rules of the database, opened read-only, and exits with 3 when
+somebody who is connected over SSH could not come back. The script refuses the
+load on 3 and on nothing else. NetworkManager and systemd-networkd require the
+unit, so a refusal for any other reason would cost the machine its network at
+boot. At that point nobody is connected, and neither the configuration nor the
+database is opened.
+
 ## Event log
 
 Every verdict is persisted off the packet path. The worker verdicts a parsed
@@ -812,6 +864,10 @@ lines a second at info level, then debug lines and one info summary a second
 with the count, so a refusal flood cannot push the control-plane audit lines
 past journald's per-unit rate limit.
 
+Incoming connections have budgets of their own, for the journal, the event log
+and the live feed together: 20 refused and 200 allowed ones a second, the rest
+only counted. Somebody who scans the machine can therefore not hide who got in.
+
 Nothing on the worker thread waits for the database. An fsync per refusal
 there let a flood of refused packets stall every new flow on the machine, and
 a failed or slow commit used to end the worker, which dropped all new
@@ -823,7 +879,9 @@ writer's batch, at most about a second of them, are lost on a crash, a power
 cut or a stop. This does not audit malformed packets, nftables drops or
 kernel-ring refusals. It is not a lossless audit or protection against root
 rewriting the database.
-The table is pruned to `[events] max_rows` every 60 seconds. `ListEvents`
+The table is pruned to `[events] max_rows` every 60 seconds. Incoming
+connections get at most a quarter of it, refused ones at most an eighth.
+`ListEvents`
 queries it with executable-substring, action and since filters; `cfc log` is
 the front end. The action and start-time filters use the index
 `idx_events_action_ts` on `events(action, ts_unix_ms)`, created when the
@@ -848,9 +906,10 @@ the entire attack surface. Two layers:
    exist the daemon does not refuse to start: it warns with the exact fix and
    leaves the socket 0600, root-only.
 2. **Who the peer process is.** Read-only RPCs (`ListRules`, `GetStatus`,
-   `ListEvents`, `ListBlockedPrograms`, `StreamConnections`,
+   `ListEvents`, `ListBlockedPrograms`, `ListInbound`, `StreamConnections`,
    `StreamPrompts`) are open to any peer that got past layer 1. Change RPCs
-   (`SubmitVerdict`, `DecideBlockedProgram`, `UpsertRule`, `DeleteRule`, `ApplyRules`, `SetPaused`) are accepted from root (or the
+   (`SubmitVerdict`, `DecideBlockedProgram`, `UpsertRule`, `DeleteRule`,
+   `ApplyRules`, `SetPaused`, `SetInbound`) are accepted from root (or the
    daemon's own uid) and from the installed app and tray only. From
    `SO_PEERCRED`'s pid, `official.rs` checks, between two start-time reads,
    that the process runs in the host namespaces, is not traced, runs under
@@ -863,16 +922,18 @@ the entire attack surface. Two layers:
    sealed directories on such a mount. `nosuid` is judged from
    `/proc/1/mountinfo`, not the unit's own mount namespace; on an overlayfs
    root the device is not compared. The check runs on the blocking pool.
-3. **polkit.** `SetPaused` (pause and resume), `ApplyRules`, and an
-   `UpsertRule` (or a customized prompt answer) storing an enabled Allow that
-   names no program, from the app or tray, also need `CheckAuthorization`
+3. **polkit.** `SetPaused` (pause and resume), `ApplyRules`, `SetInbound`,
+   and an `UpsertRule` (or an answer) storing an enabled Allow that names no
+   program, or an inbound one that is not limited to the caller's own uid,
+   from the app or tray, also need `CheckAuthorization`
    for `org.projectcolony.firewall.pause`,
-   `org.projectcolony.firewall.import-rules` or
-   `org.projectcolony.firewall.allow-every-program`
+   `org.projectcolony.firewall.import-rules`,
+   `org.projectcolony.firewall.allow-every-program` or, for the switch and
+   the inbound rules among these, `org.projectcolony.firewall.inbound`
    (`polkit.rs`, one system-bus connection per call, 120 s timeout, the
    dialog cancelled on expiry). The policy keeps an authorization for a few
-   minutes only for rule import; pause and every-program Allows ask every
-   time. Root is never asked.
+   minutes only for rule import; the others ask every time. Root is never
+   asked. `SetInbound` asks once, for the switch and the rules it stores.
 
 Every other peer is read-only. Its prompt subscription is not counted in the
 router's census, so `no_ui_action` still applies when only such peers
@@ -897,8 +958,8 @@ own rows. `ListBlockedPrograms` returns the caller's own programs only, and
 
 Resource limits apply to non-root peers only (root and the daemon's own uid
 take no share): 32 connections, 16 `StreamPrompts`/`StreamConnections`
-subscriptions and 2 `ListEvents` calls in flight per uid, and 256, 256 and 32
-for all non-root uids together. Past a limit a call gets
+subscriptions, 2 `ListEvents` calls and 1 `ListInbound` call in flight per uid,
+and 256, 256, 32 and 32 for all non-root uids together. Past a limit a call gets
 `RESOURCE_EXHAUSTED` and an extra connection is closed at accept. One
 connection carries at most 32 concurrent HTTP/2 streams, a connection that
 sends no HTTP/2 preface within 10 s is closed, and running out of
