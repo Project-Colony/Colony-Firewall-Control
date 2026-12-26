@@ -4,6 +4,8 @@
 A first installation leaves the file that has the daemon filter incoming
 connections at its first start. An upgrade, or a package that comes back to a
 computer that had it before, must not: a server there would stop answering.
+The same holds for what a newer version has left behind when somebody went back
+to an older one and upgrades again.
 """
 
 import json
@@ -16,7 +18,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 STATE = "var/lib/colony-firewall"
 MARKER, REASON = f"{STATE}/new-install", f"{STATE}/inbound-off-reason"
+OPEN = f"{STATE}/inbound-open.nft"
 UNIT = "usr/lib/systemd/system/colony-firewalld.service"
+NFT_UNIT = "usr/lib/systemd/system/colony-firewall-nft-inbound.service"
+SHIPPED_NFT_UNIT = (ROOT / "packaging/systemd/colony-firewall-nft-inbound.service").read_text()
 WILL_FILTER = "only SSH and .local names get in"
 NOT_FILTERED = "Incoming connections are not filtered."
 
@@ -31,7 +36,12 @@ class Computer:
         for path in ("usr/bin", "usr/sbin", "usr/lib/systemd/system", "etc", "var/lib", "shims"):
             (self.root / path).mkdir(parents=True)
         self.log = self.root / "commands"
-        self.command("shims/systemctl", '[ "$1" != is-enabled ]')
+        # Also says what a reload of the inbound unit would find.
+        self.command("shims/systemctl", f"""
+case "$1" in
+is-enabled) exit 1 ;;
+try-reload-or-restart) [ ! -e "{self.root}/{OPEN}" ] || echo "opens ports" >>"{self.log}" ;;
+esac""")
         for name in ("nft", "systemd-sysusers"):
             self.command(f"shims/{name}", "true")
         self.command("shims/vercmp", "echo 0")
@@ -59,9 +69,9 @@ class Computer:
     def mode(self, path):
         return (self.root / path).stat().st_mode & 0o777
 
-    def write(self, path):
+    def write(self, path, text="x"):
         (self.root / path).parent.mkdir(parents=True, exist_ok=True)
-        (self.root / path).write_text("x")
+        (self.root / path).write_text(text)
 
 
 # Each package can install, upgrade and remove, and returns what `Computer.run`
@@ -76,7 +86,8 @@ class Arch:
         return self.computer.run(self.text + "\npost_install 1.0-1")
 
     def upgrade(self):
-        return self.computer.run(self.text + "\npost_upgrade 1.1-1 1.0-1")
+        steps = "pre_upgrade 1.1-1 1.0-1; post_upgrade 1.1-1 1.0-1"
+        return self.computer.run(f"{self.text}\n{steps}")
 
     def remove(self):
         return self.computer.run(self.text + "\npre_remove 1.0-1")
@@ -100,6 +111,7 @@ class Rpm:
         return self.scriptlet("post", 1)
 
     def upgrade(self):
+        self.scriptlet("pre", 2)
         return self.scriptlet("post", 2)
 
     def remove(self):
@@ -171,6 +183,26 @@ def check(package, computer):
     removed()
     assert computer.has(f"{STATE}/rules.db"), "the rules are the user's"
     installed(False)
+    removed()
+
+    # Installed and never started, then an older version for a while.
+    (computer.root / STATE / "rules.db").unlink()
+    (computer.root / STATE).rmdir()
+    installed(True)
+    computer.write(UNIT)
+    package.upgrade()
+    assert computer.has(MARKER), "nothing has run yet"
+    computer.write(f"{STATE}/rules.db")
+    said, _ = package.upgrade()
+    assert not computer.has(MARKER), "its rules are there"
+    assert NOT_FILTERED in said and WILL_FILTER not in said, said
+
+    # The ports that a newer version left open for a boot without a daemon.
+    for unit, stays in ((SHIPPED_NFT_UNIT, True), ("ExecStart=/usr/bin/nft\n", False)):
+        computer.write(NFT_UNIT, unit)
+        computer.write(OPEN)
+        _, commands = package.upgrade()
+        assert (computer.has(OPEN), "opens ports" in commands) == (stays, stays), commands
     removed()
 
     # An upgrade of a daemon that has never run.

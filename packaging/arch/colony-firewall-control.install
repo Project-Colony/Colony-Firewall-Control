@@ -52,7 +52,26 @@ EOF
     fi
 }
 
+pre_upgrade() {
+    # The unit of 0.11 and before does not load this file, and the daemon that
+    # goes with it does not write it. One that is there is from before a return
+    # to that version, and the new unit would open the ports of rules that are
+    # gone since.
+    grep -qs inbound-open.nft /usr/lib/systemd/system/colony-firewall-nft-inbound.service ||
+        rm -f /var/lib/colony-firewall/inbound-open.nft
+}
+
 post_upgrade() {
+    # Left by an installation whose daemon never used it. One has run here since
+    # when there are rules, that of 0.11 after a return to it for example, and
+    # its next start is not a first one.
+    if [ -e /var/lib/colony-firewall/new-install ] && [ -e /var/lib/colony-firewall/rules.db ]; then
+        rm -f /var/lib/colony-firewall/new-install
+        cat <<'EOF'
+==> Incoming connections are not filtered. To filter them:
+           sudo cfc inbound on
+EOF
+    fi
     # Refresh active units only: an upgrade switches inbound filtering neither
     # on nor off. ExecReload applies the new snippet atomically and removes old
     # Fast Allow acceptance.

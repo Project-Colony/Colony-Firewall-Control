@@ -182,6 +182,16 @@ install -pm 0644 man/*.1 %{buildroot}%{_mandir}/man1/
 # run here.
 cargo test --workspace --locked --no-fail-fast
 
+%pre
+if [ $1 -gt 1 ]; then
+    # The unit of 0.11 and before does not load this file, and the daemon that
+    # goes with it does not write it. One that is there is from before a return
+    # to that version, and the new unit would open the ports of rules that are
+    # gone since.
+    grep -qs inbound-open.nft /usr/lib/systemd/system/colony-firewall-nft-inbound.service ||
+        rm -f /var/lib/colony-firewall/inbound-open.nft
+fi
+
 %post
 %systemd_post colony-firewalld.service colony-firewall-nft.service
 %sysusers_create_compat %{_sysusersdir}/colony-firewall.conf
@@ -203,6 +213,13 @@ if [ $1 -eq 1 ]; then
     fi
 fi
 if [ $1 -gt 1 ]; then
+    # Left by an installation whose daemon never used it. One has run here since
+    # when there are rules, that of 0.11 after a return to it for example, and
+    # its next start is not a first one.
+    if [ -e /var/lib/colony-firewall/new-install ] && [ -e /var/lib/colony-firewall/rules.db ]; then
+        rm -f /var/lib/colony-firewall/new-install
+        echo "Incoming connections are not filtered. To filter them: sudo cfc inbound on"
+    fi
     # Reload active nft units atomically before the daemon restart in postun.
     # Reenable only enabled nft units: the daemon's Also= would enable an nft
     # unit the admin disabled.

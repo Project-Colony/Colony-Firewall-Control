@@ -54,9 +54,16 @@ Key design points:
   upgrade never creates it. When the folder is there already, the computer had
   CFC before, and the package says that incoming connections are not filtered and
   how to change that. Each package prints what the file will do and that deleting
-  it leaves everything open. `scripts/check-first-install.py` runs the scripts of
-  the three packages in a scratch root, for a first installation, an upgrade and
-  a removal.
+  it leaves everything open. An upgrade deletes the file when there is a
+  `rules.db` beside it: a daemon has run since, that of 0.11 after a downgrade for
+  example, and an upgrade must not close a server's ports.
+  `scripts/check-first-install.py` runs the scripts of the three packages in a
+  scratch root, for a first installation, an upgrade, a return from an older
+  version and a removal.
+- **`/var/lib/colony-firewall/inbound-open.nft`** is deleted before an upgrade
+  from a version whose inbound unit does not load it, 0.11 and before
+  (`pre_upgrade`, `%pre`, `postInstall`). It would be from before a downgrade, and
+  the reload of the new unit would open ports whose rules are gone.
 - Only the RPM restarts the daemon after an upgrade. The pacman scriptlet and
   the tarball's `install.sh` end by saying to do it. Until then the old daemon
   runs with the new nftables files, which is why the shipped inbound file queues
