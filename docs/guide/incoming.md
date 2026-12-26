@@ -44,9 +44,17 @@ Two things are proposed: SSH from anywhere, on the ports it listens on, and
 `.local` names (UDP port 5353) from the local network. Neither is proposed where
 a rule of yours already says who may connect, or refuses everybody. When all that
 lets SSH in is a rule that ends, or one that needs the daemon, a lasting rule for the
-port and the same addresses is stored beside it. A rule needs the daemon when it
-names `sshd` or a user, or leaves out the protocol or the port. Everything else that
-listens is blocked until you allow it.
+port and the same addresses is stored beside it, if they are any address or the
+local network. With another network in that rule nothing is stored, and SSH closes
+when the rule ends or the daemon stops. Write the lasting rule yourself then:
+
+```sh
+sudo cfc rules add --name office --direction in --protocol tcp --dst-port 22 \
+    --src-net 203.0.113.0/24
+```
+
+A rule needs the daemon when it names `sshd` or a user, or leaves out the protocol
+or the port. Everything else that listens is blocked until you allow it.
 
 An SSH server that is not the one of your system is not proposed. Keep its port
 yourself, with `--keep 2222=anywhere`. That is one in a container or a folder of its
