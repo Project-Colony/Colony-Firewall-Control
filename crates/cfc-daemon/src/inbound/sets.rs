@@ -38,6 +38,8 @@ impl Transport {
 
 /// A port of one protocol.
 pub type Port = (Transport, u16);
+/// A port, and the uid of a socket on it.
+pub type Holder = (Port, u32);
 /// A port, and the network it is open or closed to.
 pub type PortFrom = (Transport, u16, IpNet);
 
@@ -61,9 +63,9 @@ pub struct Host {
     /// [`crate::sock_diag::listeners`]. `None` when it could not be read:
     /// then every refusal counts.
     pub sockets: Option<Vec<LocalSocket>>,
-    /// Ports root held when they were last held by anybody. Empty for the
-    /// computer as it is now: see [`super::remembered`].
-    pub left_by_root: BTreeSet<Port>,
+    /// Who held a port before they left it. Empty for the computer as it is
+    /// now: see [`super::remembered`].
+    pub left_by: BTreeSet<Holder>,
     /// `net.ipv4.ip_unprivileged_port_start`: only root opens a port below.
     pub unprivileged_from: u16,
     /// `net.ipv4.ip_local_port_range`, for the text of the table.
@@ -71,11 +73,12 @@ pub struct Host {
 }
 
 impl Host {
-    /// The ports with a socket that takes packets from anyone, each with the
-    /// uid of the socket.
-    pub(super) fn listening(&self) -> impl Iterator<Item = (Port, u32)> + '_ {
-        let open = self.sockets.iter().flatten().filter(|s| s.is_open());
-        open.filter_map(|s| {
+    /// Who has a socket on which port. Root only with one that takes packets
+    /// from anyone: only that says that the port is root's.
+    pub(super) fn holders(&self) -> impl Iterator<Item = Holder> + '_ {
+        let sockets = self.sockets.iter().flatten();
+        let counts = |s: &&LocalSocket| s.info.uid != 0 || s.is_open();
+        sockets.filter(counts).filter_map(|s| {
             let transport = match s.protocol {
                 Protocol::Tcp => Transport::Tcp,
                 Protocol::Udp => Transport::Udp,
@@ -211,17 +214,22 @@ fn is_about(refusal: &Rule, (transport, port): Port, source: Option<IpNet>) -> b
 /// program that starts to listen is reachable until then when the daemon
 /// cannot be asked, and one that takes the port of a stopped root service
 /// stays so while the daemon is dead.
-fn is_harmless(refusal: &Rule, (transport, port): Port, host: &Host) -> bool {
-    let (Some(uid), Some(sockets)) = (refusal.scope.uid, &host.sockets) else {
+fn is_harmless(refusal: &Rule, port: Port, host: &Host) -> bool {
+    let Some(uid) = refusal.scope.uid.filter(|uid| *uid != 0) else {
         return false;
     };
-    let mut on_port = sockets
-        .iter()
-        .filter(|s| s.protocol == transport.protocol() && s.local.1 == port);
-    let of_root = port < host.unprivileged_from
-        || on_port.clone().any(|s| s.is_open() && s.info.uid == 0)
-        || on_port.clone().next().is_none() && host.left_by_root.contains(&(transport, port));
-    uid != 0 && of_root && !on_port.any(|s| s.info.uid == uid)
+    if host.sockets.is_none() {
+        return false;
+    }
+    let now: Vec<u32> = host
+        .holders()
+        .filter(|h| h.0 == port)
+        .map(|h| h.1)
+        .collect();
+    let left_by = |uid| host.left_by.contains(&(port, uid));
+    let of_root =
+        port.1 < host.unprivileged_from || now.contains(&0) || now.is_empty() && left_by(0);
+    of_root && !now.contains(&uid) && !left_by(uid)
 }
 
 /// Drops the networks that another one contains, for the same port. nft
@@ -350,19 +358,24 @@ mod tests {
     #[test]
     fn a_port_root_has_left_is_still_roots() {
         let rules = [allow_port(Tcp, 2222, None), block(1000)];
-        let opens = |left_by_root: &[Port], held: Vec<LocalSocket>| {
+        let opens = |left_by: &[Holder], held: Vec<LocalSocket>| {
             let host = Host {
                 sockets: Some(held),
-                left_by_root: ports(left_by_root),
+                left_by: left_by.iter().copied().collect(),
                 ..host()
             };
             !Sets::of(&rules, &host, 0).open.is_empty()
         };
+        let by = |uid| ((Tcp, 2222), uid);
         assert!(!opens(&[], vec![]));
-        assert!(opens(&[(Tcp, 2222)], vec![]));
-        assert!(!opens(&[(Udp, 2222)], vec![]));
-        assert!(!opens(&[(Tcp, 2222)], vec![socket(Tcp, 2222, 1000)]));
-        assert!(!opens(&[(Tcp, 2222)], vec![socket(Tcp, 2222, 1001)]));
+        assert!(opens(&[by(0)], vec![]));
+        assert!(!opens(&[((Udp, 2222), 0)], vec![]));
+        assert!(!opens(&[by(0)], vec![socket(Tcp, 2222, 1000)]));
+        assert!(!opens(&[by(0)], vec![socket(Tcp, 2222, 1001)]));
+        // The blocked user had it too, and somebody else did.
+        assert!(!opens(&[by(0), by(1000)], vec![]));
+        assert!(!opens(&[by(0), by(1000)], vec![socket(Tcp, 2222, 0)]));
+        assert!(opens(&[by(0), by(1001)], vec![]));
     }
 
     /// SSH set to "local network" stays reachable from there when the daemon

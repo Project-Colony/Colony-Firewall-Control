@@ -781,8 +781,8 @@ It also keeps `/var/lib/colony-firewall/inbound-open.nft`, the short text for
 the first queue, meant for a boot in which the daemon does not start. The daemon
 starts before the network and stops after it and after sshd, so this file goes
 by what was there last (`remembered.rs`): a network stays in it until the
-computer is on another one, and a port stays root's until somebody else holds
-it.
+computer is on another one, a port stays root's until somebody else holds it, and
+a user who held it beside root counts until the port has been free.
 
 Rule changes go through `rule_change::apply`. A change that closes one of these
 ports is written to the file and to the kernel first, then to the database, then

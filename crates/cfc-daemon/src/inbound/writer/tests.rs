@@ -1034,6 +1034,24 @@ async fn a_shutdown_leaves_the_file_as_it_was() {
     assert_eq!(bench.file_text(), running);
 }
 
+/// A blocked program of a user is on the port of a root service, on another
+/// address or with SO_REUSEPORT. Its session ends before the daemon does, and
+/// the file must not open to it what was closed all the time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_opens_nothing_to_a_blocked_program_that_shared_the_port() {
+    let rules = [ssh(), web(), block()];
+    let bench = Bench::wired(&rules).await;
+    let of_root = vec![socket(Tcp, 22, 0), socket(Tcp, 8080, 0)];
+    let shared = [of_root.clone(), vec![socket(Tcp, 8080, 1000)]].concat();
+    for sockets in [shared, of_root, vec![]] {
+        bench.host.lock().sockets = Some(sockets);
+        bench.write().await;
+        assert!(bench.next_boot_opens(22) && !bench.next_boot_opens(8080));
+    }
+    bench.writer().stop().await;
+    assert!(bench.next_boot_opens(22) && !bench.next_boot_opens(8080));
+}
+
 /// The file belongs to the rules all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_that_goes_during_a_shutdown_leaves_the_file() {
