@@ -288,8 +288,8 @@ fn loss_text(loss: &InboundLoss) -> String {
     } else if loss.kind() == proto::InboundLossKind::Tunnel {
         format!(
             "SSH through {} may be lost: the rules are not known to open its port, or they let \
-             only the local network in to SSH. An open session stays up. Through a VPN it is lost \
-             when the VPN is silent for two minutes, or when the other machine changes address or \
+             nobody behind it in to SSH. An open session stays up. Through a VPN it is lost when \
+             the VPN is silent for two minutes, or when the other machine changes address or \
              port. With WireGuard, a server such as ocserv, or a program that passes SSH on, such \
              as sslh, a rule for each of its ports avoids it: sudo cfc rules add --direction in \
              --protocol udp --dst-port PORT --src-net any (--protocol tcp for a TCP port). A VPN \

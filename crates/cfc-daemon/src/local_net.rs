@@ -123,16 +123,32 @@ pub fn networks() -> Vec<IpNet> {
     networks_of(&interfaces())
 }
 
-/// The networks that the VPNs of this computer have an address of.
+/// The networks behind the VPNs of this computer: those they have an address
+/// of, and those that a route leads into a VPN for. Empty when nobody knows.
 pub fn vpn_networks() -> Vec<IpNet> {
-    vpn_networks_of(&interfaces())
+    let interfaces = interfaces();
+    if !interfaces.iter().any(Interface::is_far) {
+        return Vec::new();
+    }
+    match routes() {
+        Ok(routes) => vpn_networks_of(&interfaces, &routes),
+        Err(e) => {
+            warn!("cannot read the routes, so nobody knows who is behind a VPN: {e}");
+            Vec::new()
+        }
+    }
 }
 
-fn vpn_networks_of(interfaces: &[Interface]) -> Vec<IpNet> {
-    let far = interfaces.iter().filter(|i| i.is_far());
-    let addresses = far.flat_map(|i| &i.addresses);
-    let networks = addresses.filter(|net| !is_link_local(net.addr()));
-    networks.map(IpNet::trunc).collect()
+fn vpn_networks_of(interfaces: &[Interface], routes: &[Route]) -> Vec<IpNet> {
+    let far = || interfaces.iter().filter(|i| i.is_far());
+    let addresses = far().flat_map(|i| &i.addresses).map(IpNet::trunc);
+    let leads_there = |route: &&Route| far().any(|i| route.by.contains(&i.index));
+    let routes = routes.iter().filter(leads_there).map(|route| route.to);
+    let mut networks: Vec<IpNet> = addresses.chain(routes).collect();
+    networks.retain(|net| !is_link_local(net.addr()));
+    networks.sort_unstable();
+    networks.dedup();
+    networks
 }
 
 /// Those of [`networks`] that a peer behind a VPN can have an address of, with
@@ -915,13 +931,25 @@ mod tests {
     }
 
     #[test]
-    fn the_networks_of_a_vpn_are_those_of_its_addresses() {
+    fn the_networks_of_a_vpn_are_those_of_its_addresses_and_routes() {
         let mut lo = interface(1, "lo", &["127.0.0.1/8", "10.255.0.1/32"]);
         let mut vpn = interface(4, "wg0", &["10.8.0.1/24", "fd01::1/64", "fe80::4/64"]);
         (lo.is_virtual, vpn.is_virtual) = (true, true);
         let card = interface(2, "enp1s0", &["10.0.0.5/8"]);
-        let expected = ["10.8.0.0/24", "fd01::/64"].map(|n| n.parse::<IpNet>().unwrap());
-        assert_eq!(vpn_networks_of(&[lo, card, vpn]), expected);
+        let to = |net: &str, by: &[u32]| Route {
+            to: net.parse().unwrap(),
+            is_main: true,
+            by: by.into(),
+        };
+        let routes = [
+            to("10.8.0.0/24", &[4]),
+            to("172.30.0.0/16", &[2, 4]),
+            to("0.0.0.0/0", &[2]),
+            to("fe80::/64", &[4]),
+        ];
+        let expected =
+            ["10.8.0.0/24", "172.30.0.0/16", "fd01::/64"].map(|n| n.parse::<IpNet>().unwrap());
+        assert_eq!(vpn_networks_of(&[lo, card, vpn], &routes), expected);
     }
 
     #[test]

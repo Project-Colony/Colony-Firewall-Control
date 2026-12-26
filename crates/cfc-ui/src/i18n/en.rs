@@ -718,7 +718,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "in_loss_tunnel",
         "SSH through {interface} may be lost: the rules are not known to open its port, or let \
-         only the local network in to SSH",
+         nobody behind it in to SSH",
     ),
     (
         "in_loss_tunnel_detail",

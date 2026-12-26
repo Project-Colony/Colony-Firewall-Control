@@ -815,8 +815,7 @@ fn losses_among(
     if seen.ssh.ports.is_empty() && !seen.ssh.unknown {
         return losses;
     }
-    // The other end of a VPN has an address of the VPN, never a local one.
-    let lets_vpn_in = ports.is_empty() || lets_in_from_afar(rules, seen, &considered);
+    let lets_vpn_in = ports.is_empty() || lets_in_from_vpn(rules, seen, &considered);
     for tunnel in &seen.tunnels {
         let everyone = STRANGERS.map(|ip| (ip, false));
         let is_open = |port: &Port| {
@@ -837,25 +836,33 @@ fn losses_among(
     losses
 }
 
-/// Whether one of the rules `considered` keeps lets anybody in to SSH who is
-/// not on a local network.
-fn lets_in_from_afar(
-    rules: &RuleSet,
-    seen: &Reachable,
-    considered: impl Fn(&Rule) -> bool,
-) -> bool {
-    let overlaps = |a: &IpNet, b: &IpNet| a.contains(b) || b.contains(a);
-    let is_near = |from: Option<SrcNet>| match from {
-        Some(SrcNet::Local) => true,
-        // 10.8.0.0/24 of a VPN, on a card with 10.0.0.0/8.
+/// Whether one of the rules `considered` keeps lets anybody in to SSH who can
+/// be behind a VPN. They have an address of the VPN, never a local one.
+fn lets_in_from_vpn(rules: &RuleSet, seen: &Reachable, considered: impl Fn(&Rule) -> bool) -> bool {
+    let Reachable {
+        networks,
+        vpn_networks,
+        ..
+    } = seen;
+    // The smallest network around an address says where it is: 10.8.0.0/24 of
+    // a VPN, on a card with 10.0.0.0/8.
+    let smallest = |networks: &[IpNet], net: &IpNet| {
+        let around = networks.iter().filter(|other| other.contains(net));
+        around.map(IpNet::prefix_len).max()
+    };
+    let is_behind = |from: Option<SrcNet>| match from {
+        Some(SrcNet::Local) => false,
         Some(SrcNet::Net(net)) => {
-            seen.networks.iter().any(|local| local.contains(&net))
-                && !seen.vpn_networks.iter().any(|vpn| overlaps(vpn, &net))
+            let near = smallest(networks, &net);
+            // Any address but a local one, where nobody knows better.
+            vpn_networks.is_empty() && near.is_none()
+                || vpn_networks.iter().any(|vpn| net.contains(vpn))
+                || smallest(vpn_networks, &net) > near
         }
-        _ => false,
+        None | Some(SrcNet::Any) => true,
     };
     let mut ports = seen.ssh.all();
-    ports.any(|port| let_in_to_ssh(rules, &seen.ssh, port, &considered).any(|from| !is_near(from)))
+    ports.any(|port| let_in_to_ssh(rules, &seen.ssh, port, &considered).any(is_behind))
 }
 
 /// Whom the Allows that `considered` keeps let in to SSH on `port`, each by
@@ -1595,20 +1602,36 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(ids(with(&ssh), &here), lost(&all), "{near:?}");
         }
-        // That of the VPN, also where the card has a network around it, and one
-        // of its peers. Not another part of what the card has.
-        for (card, net, is_open) in [
-            ("192.168.1.0/24", "10.8.0.0/24", true),
-            ("10.0.0.0/8", "10.8.0.0/24", true),
-            ("10.0.0.0/8", "10.8.0.2/32", true),
-            ("10.0.0.0/8", "10.0.0.0/8", true),
-            ("10.0.0.0/8", "10.9.0.0/24", false),
+        // An office, while nobody knows what is behind the VPN.
+        let office = port_rule("ssh".into(), (Tcp, 22), from("198.51.100.7/32"));
+        assert_eq!(ids(with(&[office]), &here), lost(&all[1..2]));
+        // The network of the VPN, also where the card has a network around it,
+        // and one of its peers. Not another part of what the card has, nor an
+        // office that does not come through the VPN.
+        for (card, vpn, net, is_open) in [
+            ("192.168.1.0/24", "10.8.0.0/24", "10.8.0.0/24", true),
+            ("10.0.0.0/8", "10.8.0.0/24", "10.8.0.0/24", true),
+            ("10.0.0.0/8", "10.8.0.0/24", "10.8.0.2/32", true),
+            ("10.0.0.0/8", "10.8.0.0/24", "10.0.0.0/8", true),
+            ("10.0.0.0/8", "10.8.0.0/24", "10.9.0.0/24", false),
+            ("192.168.1.0/24", "10.8.0.0/24", "10.9.0.0/24", false),
+            ("192.168.1.0/24", "10.8.0.0/24", "198.51.100.7/32", false),
+            // A route leads there, around the network of the card.
+            ("192.168.1.0/24", "192.168.0.0/16", "192.168.50.0/24", true),
+            ("192.168.1.0/24", "192.168.0.0/16", "192.168.1.0/25", false),
+            // Everybody comes back by it.
+            ("192.168.1.0/24", "0.0.0.0/0", "198.51.100.7/32", true),
+            ("192.168.1.0/24", "0.0.0.0/0", "192.168.1.0/24", false),
         ] {
             here.networks = vec![card.parse().unwrap()];
-            here.vpn_networks = vec!["10.8.0.0/24".parse().unwrap()];
+            here.vpn_networks = vec![vpn.parse().unwrap()];
             let ssh = port_rule("ssh".into(), (Tcp, 22), from(net));
             let expected = if is_open { &all[1..2] } else { &all };
-            assert_eq!(ids(with(&[ssh]), &here), lost(expected), "{net} of {card}");
+            assert_eq!(
+                ids(with(&[ssh]), &here),
+                lost(expected),
+                "{net}, {vpn}, {card}"
+            );
         }
         // A session through one of them is counted there.
         let mut through = session("10.8.0.2", 22, 0);

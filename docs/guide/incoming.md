@@ -314,7 +314,8 @@ which have no interface until a client connects.
 
 On a WireGuard server, open its port first with the command above, and the warning
 goes away. Its rule has to let any address in, and SSH has to be open to any address
-or to the network of the VPN: nobody behind a VPN is on the local one. In the app,
+or to a network behind the VPN: its own, or one that a route leads there for. Nobody
+behind a VPN is on the local network. In the app,
 port 51820 stands at the end of the list, among the UDP ports that may be temporary.
 `sudo wg show wg0 listen-port` prints the one of `wg0`. Another UDP port that the
 kernel holds, such as 8472 or 4789 of VXLAN, does not have to be open for WireGuard.
