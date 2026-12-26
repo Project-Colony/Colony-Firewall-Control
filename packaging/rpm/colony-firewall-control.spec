@@ -38,7 +38,9 @@ BuildRequires:  libwayland-client
 # talks netlink directly rather than linking libnetfilter_queue, and rusqlite
 # is built with the bundled feature.
 Requires:       nftables
-Requires:       (%{name}-selinux if selinux-policy-%{selinuxtype})
+# The same version: with the policy of an older one, the daemon has no right to
+# what it has learned since.
+Requires:       (%{name}-selinux = %{version}-%{release} if selinux-policy-%{selinuxtype})
 Requires(post): systemd
 Requires(preun): systemd
 Requires(postun): systemd
@@ -47,6 +49,10 @@ Requires(postun): systemd
 # why they are weak. A headless server installs none of them.
 Recommends:     libxkbcommon
 Recommends:     libwayland-client
+# On X11 it opens these as well, and nothing else on the system need have them.
+Recommends:     (libXcursor if libX11)
+Recommends:     (libXi if libX11)
+Recommends:     (libxkbcommon-x11 if libX11)
 Suggests:       libnotify
 # The app and tray ask for an administrator password through polkit before
 # they pause, resume, import rules or let other machines in; without it only
@@ -284,6 +290,15 @@ fi
 %postun selinux
 if [ $1 -eq 0 ]; then
     %selinux_modules_uninstall -s %{selinuxtype} %{modulename}
+    # The types are gone, and what had them counts as unlabeled. systemd may not
+    # start such a program then, nor nft read the ports that stay open without
+    # the daemon: where the firewall stays, SSH would be closed after the next
+    # boot. Where it goes too, the rules it leaves behind get a label again.
+    if /usr/sbin/selinuxenabled 2>/dev/null; then
+        /usr/sbin/restorecon -RFi /usr/bin/colony-firewalld %{_unitdir}/colony-firewall*.service \
+            %{_sysconfdir}/colony-firewall /var/lib/colony-firewall /run/colony-firewall || :
+        systemctl try-restart colony-firewalld.service >/dev/null 2>&1 || :
+    fi
 fi
 
 %posttrans selinux
@@ -307,7 +322,6 @@ fi
 %{_datadir}/colony-firewall/nftables-inbound.conf
 %dir %{_prefix}/lib/colony-firewall
 %attr(0755,root,root) %{_prefix}/lib/colony-firewall/inbound-lockout-guard.sh
-%dir %{_prefix}/lib/colony-firewall
 %{_datadir}/applications/colony-firewall.desktop
 %{_sysconfdir}/xdg/autostart/colony-firewall.desktop
 %{_sysconfdir}/xdg/autostart/colony-firewall-tray.desktop
