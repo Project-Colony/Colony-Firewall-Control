@@ -16,7 +16,7 @@ use cfc_core::rule::Match;
 use cfc_core::{Action, Connection, Direction, Duration, Process, Protocol, Rule, RuleScope};
 use cfc_core::{RuleSet, SrcNet};
 use ipnet::IpNet;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
@@ -309,8 +309,7 @@ fn read(uid: u32) -> Reachable {
         problems.push(format!("the network interfaces could not be read: {e}"));
         Vec::new()
     });
-    let is_wireguard = |name: &str| local_net::is_wireguard(name);
-    let mut tunnels = tunnels(interfaces, is_wireguard, &listeners, &sockets);
+    let mut tunnels = tunnels(interfaces, local_net::wireguard_port, &sockets);
     tunnels.extend(relays(callers(&scan, &within, &ssh), &sockets, &ssh));
     if !tunnels.is_empty() {
         for (session, local) in &mut sessions {
@@ -336,28 +335,27 @@ fn read(uid: u32) -> Reachable {
 }
 
 /// Every VPN of this computer: its `interfaces`, see [`local_net::tunnels`],
-/// and the servers that have none yet.
+/// and the servers that have none yet. `wireguard_port`: see
+/// [`local_net::wireguard_port`].
 fn tunnels(
     interfaces: Vec<String>,
-    is_wireguard: impl Fn(&str) -> bool,
-    listeners: &[Listener],
+    wireguard_port: impl Fn(&str) -> Option<Option<u16>>,
     sockets: &[Open],
 ) -> Vec<Tunnel> {
-    let kernel_ports: Vec<Port> = listeners
-        .iter()
-        .filter(|l| l.kind == Kind::Kernel)
-        .flat_map(|l| &l.ports)
-        .filter(|(protocol, _)| *protocol == Protocol::Udp)
-        .copied()
-        .collect();
+    let udp = |port| (Protocol::Udp, port);
     let of_interface = |name: String| Tunnel {
-        // Which of the kernel's sockets is that of one interface is not
-        // shown, so all of them have to be open.
-        ports: match is_wireguard(&name) {
-            true => kernel_ports.clone(),
-            false => local_net::vpn_ports(&name)
-                .map(|port| (Protocol::Udp, port))
-                .collect(),
+        ports: match wireguard_port(&name) {
+            Some(Some(port)) => vec![udp(port)],
+            // One of the kernel's own, so all of them have to be open.
+            Some(None) => {
+                let of_kernel = sockets.iter().filter(|s| s.receiver.who == Who::Kernel);
+                let ports: BTreeSet<u16> = of_kernel
+                    .filter(|s| s.port.0 == Protocol::Udp)
+                    .map(|s| s.port.1)
+                    .collect();
+                ports.into_iter().map(udp).collect()
+            }
+            None => local_net::vpn_ports(&name).map(udp).collect(),
         },
         name,
         passed_on: 0,
@@ -1552,24 +1550,28 @@ pub(crate) mod tests {
         let any = "0.0.0.0";
         let sockets = [
             open(any, (Udp, 51820), 0, Who::Kernel),
+            open("::", (Udp, 51820), 0, Who::Kernel),
+            // VXLAN, which carries no WireGuard.
+            open(any, (Udp, 8472), 0, Who::Kernel),
             open(any, (Tcp, 2049), 0, Who::Kernel),
             open(any, (Udp, 500), 0, one("/usr/lib/ipsec/charon")),
             open(any, (Tcp, 443), 0, one("/usr/bin/ocserv")),
         ];
-        let (listeners, _) = group(&sockets, |_, _| false);
-        let interfaces = ["wg0", "tun0", "IPsec", "OpenVPN"].map(String::from);
-        let found = tunnels(
-            interfaces.into(),
-            |name| name == "wg0",
-            &listeners,
-            &sockets,
-        );
+        let interfaces = ["wg0", "wg1", "tun0", "IPsec", "OpenVPN"].map(String::from);
+        let wireguard_port = |name: &str| match name {
+            "wg0" => Some(Some(51820)),
+            // The kernel does not tell.
+            "wg1" => Some(None),
+            _ => None,
+        };
+        let found = tunnels(interfaces.into(), wireguard_port, &sockets);
         let named: Vec<_> = found
             .iter()
             .map(|t| (t.name.as_str(), t.ports.as_slice()))
             .collect();
-        let expected: [(&str, &[Port]); 5] = [
+        let expected: [(&str, &[Port]); 6] = [
             ("wg0", &[(Udp, 51820)]),
+            ("wg1", &[(Udp, 8472), (Udp, 51820)]),
             ("tun0", &[]),
             ("IPsec", &[]),
             ("OpenVPN", &[(Udp, 1194)]),
@@ -1582,7 +1584,7 @@ pub(crate) mod tests {
         let rules = opened.map(|port| port_rule("x".into(), port, None));
         let lost = losses(&set(rules.into()), &here);
         let lost: Vec<_> = lost.iter().map(Loss::id).collect();
-        let expected = ["tun0", "IPsec", "OpenVPN", "ocserv"].map(|n| format!("tunnel-{n}"));
+        let expected = ["wg1", "tun0", "IPsec", "OpenVPN", "ocserv"].map(|n| format!("tunnel-{n}"));
         assert_eq!(lost, expected);
     }
 

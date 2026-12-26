@@ -126,6 +126,10 @@ allow colony_firewalld_t self:netlink_tcpdiag_socket { create_socket_perms nlmsg
 # `cfc inbound on` refuses to switch.
 allow colony_firewalld_t self:netlink_route_socket { create_socket_perms nlmsg_read };
 
+# The port of a WireGuard interface. Denied, every UDP port the kernel holds has
+# to be open before `cfc inbound on` takes SSH through WireGuard for safe.
+allow colony_firewalld_t self:netlink_generic_socket create_socket_perms;
+
 kernel_read_network_state(colony_firewalld_t)
 corenet_all_recvfrom_unlabeled(colony_firewalld_t)
 

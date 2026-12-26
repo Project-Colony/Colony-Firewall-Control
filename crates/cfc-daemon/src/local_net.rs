@@ -236,11 +236,17 @@ pub fn tunnel_of(local: IpAddr, remote: IpAddr) -> io::Result<Option<String>> {
     Ok(is_tunnel.then_some(name))
 }
 
-/// Whether the kernel's WireGuard made the interface `name`. False when that
-/// cannot be read.
-pub fn is_wireguard(name: &str) -> bool {
-    let uevent = fs::read_to_string(Path::new(SYS_NET).join(name).join("uevent"));
-    uevent.is_ok_and(|text| text.lines().any(|line| line == "DEVTYPE=wireguard"))
+/// The UDP port of the interface `name`, when the kernel's WireGuard made it.
+/// `Some(None)` when the kernel does not tell: that takes `CAP_NET_ADMIN`.
+pub fn wireguard_port(name: &str) -> Option<Option<u16>> {
+    let uevent = fs::read_to_string(Path::new(SYS_NET).join(name).join("uevent")).ok()?;
+    let is_one = uevent.lines().any(|line| line == "DEVTYPE=wireguard");
+    is_one.then(|| {
+        ask_wireguard(name).unwrap_or_else(|e| {
+            warn!("the port of {name} is not known, so every UDP port of the kernel counts: {e}");
+            None
+        })
+    })
 }
 
 /// The UDP ports that carry a VPN that [`tunnels`] names after its service and
@@ -614,6 +620,90 @@ fn route(from: IpAddr, to: IpAddr) -> io::Result<u32> {
         .and_then(|oif| oif.try_into().ok())
         .map(u32::from_ne_bytes)
         .ok_or_else(malformed)
+}
+
+/// The length of struct genlmsghdr: a command, a version and 2 bytes more.
+const GENL_HDR_LEN: usize = 4;
+
+/// linux/genetlink.h: the family that names the others.
+const GENL_ID_CTRL: u16 = 16;
+const CTRL_CMD_GETFAMILY: u8 = 3;
+const CTRL_ATTR_FAMILY_ID: u16 = 1;
+const CTRL_ATTR_FAMILY_NAME: u16 = 2;
+
+/// linux/wireguard.h.
+const WG_CMD_GET_DEVICE: u8 = 0;
+const WGDEVICE_A_IFNAME: u16 = 2;
+const WGDEVICE_A_LISTEN_PORT: u16 = 6;
+
+/// What `wg show <name> listen-port` prints. `None` while there is none.
+///
+/// The answer holds the private key of the interface too. It is not kept.
+fn ask_wireguard(name: &str) -> io::Result<Option<u16>> {
+    let family = genl_family("wireguard")?;
+    let mut port = None;
+    genl_dump(
+        family,
+        WG_CMD_GET_DEVICE,
+        &text_attribute(WGDEVICE_A_IFNAME, name),
+        |attrs| {
+            // Many peers take several messages, and the first one has it.
+            port = port.or(attribute(attrs, WGDEVICE_A_LISTEN_PORT).and_then(number));
+        },
+    )?;
+    Ok(port.filter(|port| *port != 0))
+}
+
+/// The number the kernel has given to the family `name` of generic netlink.
+fn genl_family(name: &str) -> io::Result<u16> {
+    let mut found = None;
+    genl_dump(GENL_ID_CTRL, CTRL_CMD_GETFAMILY, &[], |attrs| {
+        let called = attribute(attrs, CTRL_ATTR_FAMILY_NAME);
+        if called.and_then(|called| called.strip_suffix(&[0])) == Some(name.as_bytes()) {
+            found = attribute(attrs, CTRL_ATTR_FAMILY_ID).and_then(number);
+        }
+    })?;
+    found.ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
+/// Sends `command` to `family` as a dump, and gives the attributes of every
+/// message of the answer to `each`.
+fn genl_dump(
+    family: u16,
+    command: u8,
+    attrs: &[u8],
+    mut each: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    let seq = 1u32;
+    let len = (NLMSG_HDR_LEN + GENL_HDR_LEN + attrs.len()) as u32;
+    let flags = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
+    let mut req = len.to_ne_bytes().to_vec();
+    req.extend(family.to_ne_bytes());
+    req.extend(flags.to_ne_bytes());
+    req.extend(seq.to_ne_bytes());
+    // The port of the sender, which the kernel fills in, then the command. The
+    // version is 1 for both families.
+    req.extend([0, 0, 0, 0, command, 1, 0, 0]);
+    req.extend(attrs);
+    dump_messages(libc::NETLINK_GENERIC, &req, seq, &mut |message| {
+        let answer = first_message(message, family)?;
+        each(answer.get(GENL_HDR_LEN..).ok_or_else(malformed)?);
+        Ok(())
+    })
+}
+
+/// An attribute with a text that ends in a 0, filled up to 4 bytes.
+fn text_attribute(kind: u16, text: &str) -> Vec<u8> {
+    let len = 4 + text.len() + 1;
+    let mut attribute = (len as u16).to_ne_bytes().to_vec();
+    attribute.extend(kind.to_ne_bytes());
+    attribute.extend(text.as_bytes());
+    attribute.resize((len + 3) & !3, 0);
+    attribute
+}
+
+fn number(value: &[u8]) -> Option<u16> {
+    value.try_into().ok().map(u16::from_ne_bytes)
 }
 
 #[cfg(test)]
@@ -1118,6 +1208,31 @@ mod tests {
         assert!(route(ip("127.0.0.1"), ip("::1")).is_err());
     }
 
+    /// The kernel names its families to anybody, and what it takes as an answer
+    /// about one of them shows that the request is well formed. WireGuard has
+    /// its own test, in a VM.
+    #[test]
+    fn generic_netlink_is_asked_for_a_family_and_by_a_name() {
+        assert_eq!(genl_family("nlctrl").unwrap(), GENL_ID_CTRL);
+        let none = genl_family("nlctr").unwrap_err();
+        assert_eq!(none.kind(), io::ErrorKind::NotFound);
+
+        const CTRL_CMD_GETPOLICY: u8 = 10;
+        let policy_of = |name: &str| {
+            let mut ids = Vec::new();
+            let name = text_attribute(CTRL_ATTR_FAMILY_NAME, name);
+            let done = genl_dump(GENL_ID_CTRL, CTRL_CMD_GETPOLICY, &name, |attrs| {
+                ids.extend(attribute(attrs, CTRL_ATTR_FAMILY_ID).and_then(number));
+            });
+            done.map(|()| ids)
+        };
+        let ids = policy_of("nlctrl").unwrap();
+        assert!(!ids.is_empty() && ids.iter().all(|id| *id == GENL_ID_CTRL));
+        let unknown = policy_of("nlctr").unwrap_err();
+        assert_eq!(unknown.raw_os_error(), Some(libc::ENOENT));
+        assert_eq!(wireguard_port("lo"), None);
+    }
+
     fn run_ip(args: &str) {
         let status = std::process::Command::new("ip")
             .args(args.split(' '))
@@ -1198,6 +1313,13 @@ mod tests {
         assert_eq!(tunnel("10.9.0.1", "10.9.0.2"), wg);
         assert_eq!(tunnel("192.168.77.1", "172.30.0.5"), wg);
         assert_eq!(tunnel("192.168.77.1", "192.168.77.2"), None);
+
+        // The kernel has picked a port, and its own socket is there.
+        let port = wireguard_port("cfcwg").unwrap().unwrap();
+        let sockets = listeners().unwrap();
+        let mut sockets = sockets.iter().filter(|s| s.protocol == Protocol::Udp);
+        assert!(sockets.any(|s| s.local.1 == port));
+        assert_eq!(wireguard_port("cfcoffice"), None);
 
         assert!(has("cfcwg") && !has("cfcoffice"));
         run_ip("link add cfcvrf type vrf table 77");
