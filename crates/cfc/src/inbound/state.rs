@@ -151,8 +151,8 @@ pub fn other_firewalls(inbound: Option<&InboundStatus>) -> Vec<String> {
         .iter()
         .map(|name| {
             format!(
-                "{} also filters incoming connections on this computer, after Colony Firewall. \
-                 What you allow here must be allowed there too.",
+                "{} also filters incoming connections on this computer. What you allow here must \
+                 be allowed there too.",
                 output::terminal_safe(name)
             )
         })

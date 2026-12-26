@@ -222,7 +222,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "confirm_other_firewall",
-        "{name} filtre aussi les connexions entrantes de cet ordinateur, après Colony Firewall. \
+        "{name} filtre aussi les connexions entrantes de cet ordinateur. \
          Ce que vous autorisez ici doit l'être là-bas aussi.",
     ),
     (

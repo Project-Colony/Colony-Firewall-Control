@@ -213,8 +213,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "confirm_other_firewall",
-        "{name} also filters incoming connections on this computer, after Colony Firewall. What \
-         you allow here must be allowed there too.",
+        "{name} also filters incoming connections on this computer. What you allow here must be \
+         allowed there too.",
     ),
     (
         "nobody_let_in",
