@@ -1919,6 +1919,24 @@ fn the_panel_takes_nothing_until_its_rows_have_stood_for_a_second() {
     assert!(app.inbound_confirm_off.is_none());
 }
 
+/// The first start closes everything but SSH, and the tab could only open all of
+/// it again.
+#[test]
+fn a_program_is_opened_while_the_others_stay_blocked() {
+    let mut app = app_on_the_incoming_tab(crate::incoming::tests::on());
+    let _ = app.update(Message::OpenInboundSetup);
+    listed(&mut app);
+    app.now_ms += PROMPT_ARM_MS;
+    let anywhere = proto::InboundFrom::Anywhere;
+    let _ = app.update(Message::KeepInboundOpen("jellyfin".into(), anywhere));
+    let (list, _) = app.inbound_list.as_ref().unwrap();
+    let request = app.inbound_setup.as_ref().unwrap().request(list);
+    let kept = request.keep.iter().map(|k| (&*k.listener_id, k.from()));
+    let kept: Vec<_> = kept.collect();
+    assert_eq!((request.on, &*kept), (true, &[("jellyfin", anywhere)][..]));
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 1);
+}
+
 /// The daemon said nothing was switched, and the app that everything was.
 #[test]
 fn what_the_switch_did_is_what_the_kernel_says() {

@@ -668,6 +668,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          a des adresses du réseau local auquel il est ouvert",
     ),
     ("in_switch_on", "Activer..."),
+    ("in_allow_more", "Autoriser..."),
     ("in_switch_off", "Désactiver"),
     (
         "in_off_confirm",
@@ -714,11 +715,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          Colony Firewall. Ceux des conteneurs lancés sans root le sont : ils apparaissent sous \
          le nom rootlessport ou pasta, et une seule règle les couvre tous.",
     ),
-    ("in_setup_title", "Avant d'activer"),
+    ("in_setup_title", "Ce qui reste ouvert"),
     (
         "in_setup_intro",
-        "Ces programmes sont joignables depuis d'autres machines. Choisissez ceux qui le \
-         restent. Les autres sont bloqués jusqu'à ce que vous les autorisiez.",
+        "Ces programmes attendent des connexions d'autres machines. Choisissez ceux qu'elles \
+         peuvent joindre. Les autres sont bloqués jusqu'à ce que vous les autorisiez.",
     ),
     ("in_choice_closed", "Bloqué"),
     ("in_choice_local", "Réseau local"),
@@ -753,7 +754,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "in_incomplete",
-        "La liste n'a pas pu être lue en entier : le filtrage ne peut pas être activé d'ici.",
+        "La liste n'a pas pu être lue en entier : rien ne peut être activé ni ouvert d'ici.",
     ),
     (
         "in_password",

@@ -117,10 +117,15 @@ pub fn warnings(paused: bool, inbound: &proto::InboundStatus) -> Vec<String> {
     lines
 }
 
-/// Which of the two buttons are there.
+/// Whether it filters and is saved: there is nothing to switch on, and the panel
+/// only opens more.
+pub fn is_on(inbound: Option<&proto::InboundStatus>) -> bool {
+    inbound.is_some_and(|i| i.state() == InboundState::On && i.on_at_boot)
+}
+
+/// Which buttons are there besides the one that opens the panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Buttons {
-    pub on: bool,
     pub off: bool,
     /// They are pale otherwise: nobody can say what they would do.
     pub usable: bool,
@@ -130,15 +135,11 @@ pub fn buttons(connected: bool, inbound: Option<&proto::InboundStatus>) -> Butto
     let known = inbound.filter(|i| connected && i.state() != InboundState::Unknown);
     let Some(inbound) = known else {
         return Buttons {
-            on: true,
             off: true,
             usable: false,
         };
     };
-    // A switch that is on and saved has nothing to switch on. One that is only
-    // saved, or only loaded, can go both ways.
     Buttons {
-        on: inbound.state() != InboundState::On || !inbound.on_at_boot,
         off: inbound.state() != InboundState::Off || inbound.on_at_boot,
         usable: true,
     }
@@ -183,6 +184,9 @@ fn same_row(old: &InboundListener, new: &InboundListener) -> bool {
 /// The panel before switching on.
 #[derive(Debug, Clone, Default)]
 pub struct Setup {
+    /// It was on when the panel opened. Nothing is proposed then: what is closed
+    /// can be closed on purpose.
+    pub was_on: bool,
     /// Who may reach each listener of the list, by its id.
     keep: HashMap<String, InboundFrom>,
     /// The ids of those that get a lasting rule in place of one that lets as
@@ -229,7 +233,7 @@ impl Setup {
         };
         let stays = |new: &InboundListener| match chosen(new) {
             Some(old) if old.allowed_from == new.allowed_from => self.for_good.contains(&old.id),
-            _ => is_to_last(new, rules),
+            _ => !self.was_on && is_to_last(new, rules),
         };
         let for_good: HashSet<_> = now
             .iter()
@@ -240,7 +244,10 @@ impl Setup {
             .iter()
             .map(|new| {
                 let from = chosen(new).map(|old| self.keep[&old.id]);
-                let from = from.unwrap_or_else(|| proposed(new, rules));
+                let from = from.unwrap_or_else(|| match self.was_on {
+                    true => new.allowed_from(),
+                    false => proposed(new, rules),
+                });
                 (new.id.clone(), from)
             })
             .collect();
@@ -629,17 +636,38 @@ pub(crate) mod tests {
                 ..Default::default()
             };
             let buttons = buttons(true, Some(&status));
-            (buttons.on, buttons.off, buttons.usable)
+            (is_on(Some(&status)), buttons.off, buttons.usable)
         };
         use InboundState::{DropsAll, Off, On, Unknown};
-        assert_eq!(shown(On, true), (false, true, true));
-        assert_eq!(shown(On, false), (true, true, true), "save it, or end it");
-        assert_eq!(shown(Off, false), (true, false, true));
-        assert_eq!(shown(Off, true), (true, true, true));
-        assert_eq!(shown(DropsAll, true), (true, true, true));
+        assert_eq!(shown(On, true), (true, true, true));
+        assert_eq!(shown(On, false), (false, true, true), "save it, or end it");
+        assert_eq!(shown(Off, false), (false, false, true));
+        assert_eq!(shown(Off, true), (false, true, true));
+        assert_eq!(shown(DropsAll, true), (false, true, true));
         assert!(!shown(Unknown, true).2);
         assert!(!buttons(false, Some(&on())).usable);
         assert!(!buttons(true, None).usable);
+    }
+
+    /// SSH that somebody closed on purpose stood in the list as "Anywhere" when
+    /// they came to open a web server.
+    #[test]
+    fn nothing_is_proposed_while_it_filters() {
+        let list = list();
+        let mut setup = Setup {
+            was_on: true,
+            ..Setup::default()
+        };
+        setup.follow(&[], &list.listeners, &[]);
+        assert_eq!(kept(&setup, &list), []);
+        setup.choose("jellyfin".into(), InboundFrom::Anywhere);
+        let jellyfin = ("jellyfin".to_string(), InboundFrom::Anywhere);
+        assert_eq!(kept(&setup, &list), [jellyfin]);
+        let mut for_now = list.clone();
+        for_now.listeners[6].allowed_from = InboundFrom::Anywhere as i32;
+        for_now.listeners[6].allowed_for_now = true;
+        setup.follow(&list.listeners, &for_now.listeners, &[]);
+        assert_eq!(kept(&setup, &for_now).len(), 1, "nor to keep it for good");
     }
 
     #[test]

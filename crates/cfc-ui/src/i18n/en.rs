@@ -586,6 +586,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          local network it is open to",
     ),
     ("in_switch_on", "Switch on..."),
+    ("in_allow_more", "Allow more..."),
     ("in_switch_off", "Switch off"),
     (
         "in_off_confirm",
@@ -632,11 +633,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          Firewall. Containers run without root are: they appear as rootlessport or pasta, and \
          one rule covers them all.",
     ),
-    ("in_setup_title", "Before switching on"),
+    ("in_setup_title", "What stays open"),
     (
         "in_setup_intro",
-        "These programs can be reached from other machines. Choose which ones stay open. The \
-         others are blocked until you allow them.",
+        "These programs listen for other machines. Choose which ones can be reached. The others \
+         are blocked until you allow them.",
     ),
     ("in_choice_closed", "Blocked"),
     ("in_choice_local", "Local network"),
@@ -668,7 +669,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "in_incomplete",
-        "The list could not be read in full, so filtering cannot be switched on from here.",
+        "The list could not be read in full, so nothing can be switched on or opened from here.",
     ),
     (
         "in_password",

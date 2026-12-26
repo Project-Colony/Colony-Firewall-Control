@@ -164,13 +164,16 @@ fn state<'a>(args: &Args<'a>) -> Element<'a, Message> {
             decide("editor_cancel", cancel, true, button::secondary),
         ]
     } else {
-        let on = Message::OpenInboundSetup;
-        let on = decide("in_switch_on", on, usable, button::primary);
+        // What is closed can be opened here while it filters too.
+        let label = if incoming::is_on(args.status) {
+            "in_allow_more"
+        } else {
+            "in_switch_on"
+        };
+        let on = decide(label, Message::OpenInboundSetup, usable, button::primary);
         let off = Message::AskSwitchInboundOff(true);
         let off = decide("in_switch_off", off, usable, button::secondary);
-        row![]
-            .push(buttons.on.then_some(on))
-            .push(buttons.off.then_some(off))
+        row![on].push(buttons.off.then_some(off))
     };
     let consequence = args.confirm_off.map(|_| t("in_off_confirm"));
     boxed(
@@ -348,6 +351,8 @@ fn panel<'a>(args: &Args<'a>, setup: &Setup) -> Element<'a, Message> {
     let ready = list.is_some_and(|list| args.list_error.is_none() && setup.is_ready(list));
     let confirm = t(if args.switching {
         "in_switching"
+    } else if incoming::is_on(args.status) {
+        "editor_save"
     } else if setup.accepts_a_loss() {
         "in_confirm_loss"
     } else {
@@ -608,7 +613,8 @@ pub(crate) mod tests {
         let list = (list(), 0);
         let on = on();
         let mut args = args(Some(&on), &list);
-        assert_eq!(sent(&args)[0], "AskSwitchInboundOff(true)");
+        let both = ["OpenInboundSetup", "AskSwitchInboundOff(true)"];
+        assert_eq!(sent(&args)[..2], both);
         args.confirm_off = Some(10_001);
         let ask = sent(&args);
         assert_eq!(ask, ["AskSwitchInboundOff(false)", "ReadInbound"]);
@@ -633,6 +639,14 @@ pub(crate) mod tests {
             assert!(ready.contains(&message.to_string()), "{ready:?}");
         }
         assert!(ready.contains(&"AcceptInboundLoss(\"tunnel-wg0\")".to_string()));
+        // Nothing is switched while it filters.
+        let off = proto::InboundStatus::default();
+        for (status, confirm) in [(&on, "Save"), (&off, "Switch on anyway")] {
+            args.status = Some(status);
+            let said = crate::views::texts(view(&args));
+            assert!(said.contains(confirm), "{said}");
+        }
+        args.status = Some(&on);
         args.switching = true;
         assert_eq!(sent(&args), Vec::<String>::new());
         args.switching = false;

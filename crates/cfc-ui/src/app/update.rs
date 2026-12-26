@@ -843,6 +843,7 @@ impl App {
                 self.now_ms = now_ms();
                 self.inbound_confirm_off = None;
                 let mut setup = Setup::default();
+                setup.was_on = incoming::is_on(self.inbound());
                 setup.hold(self.now_ms);
                 self.inbound_setup = Some(setup);
                 // The choices start from what listens now.
