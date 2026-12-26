@@ -142,6 +142,8 @@ pub struct Reachable {
     pub tunnels: Vec<Tunnel>,
     /// See [`local_net::networks`].
     pub networks: Vec<IpNet>,
+    /// See [`local_net::vpn_networks`].
+    pub vpn_networks: Vec<IpNet>,
     /// See [`local_net::temporary_ports`].
     pub temporary: RangeInclusive<u16>,
     /// What could not be read, for the user. More may listen when it is not
@@ -161,6 +163,7 @@ impl Reachable {
             },
             tunnels: Vec::new(),
             networks: Vec::new(),
+            vpn_networks: Vec::new(),
             temporary: 0..=u16::MAX,
             problems: vec![problem],
         }
@@ -329,6 +332,7 @@ fn read(uid: u32) -> Reachable {
         ssh,
         tunnels,
         networks: local_net::networks(),
+        vpn_networks: local_net::vpn_networks(),
         temporary,
         problems,
     }
@@ -811,9 +815,14 @@ fn lets_in_from_afar(
     seen: &Reachable,
     considered: impl Fn(&Rule) -> bool,
 ) -> bool {
+    let overlaps = |a: &IpNet, b: &IpNet| a.contains(b) || b.contains(a);
     let is_near = |from: Option<SrcNet>| match from {
         Some(SrcNet::Local) => true,
-        Some(SrcNet::Net(net)) => seen.networks.iter().any(|local| local.contains(&net)),
+        // 10.8.0.0/24 of a VPN, on a card with 10.0.0.0/8.
+        Some(SrcNet::Net(net)) => {
+            seen.networks.iter().any(|local| local.contains(&net))
+                && !seen.vpn_networks.iter().any(|vpn| overlaps(vpn, &net))
+        }
         _ => false,
     };
     let mut ports = seen.ssh.all();
@@ -1557,8 +1566,21 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(ids(with(&ssh), &here), lost(&all), "{near:?}");
         }
-        let of_the_vpn = port_rule("ssh".into(), (Tcp, 22), from("10.8.0.0/24"));
-        assert_eq!(ids(with(&[of_the_vpn]), &here), lost(&all[1..2]));
+        // That of the VPN, also where the card has a network around it, and one
+        // of its peers. Not another part of what the card has.
+        for (card, net, is_open) in [
+            ("192.168.1.0/24", "10.8.0.0/24", true),
+            ("10.0.0.0/8", "10.8.0.0/24", true),
+            ("10.0.0.0/8", "10.8.0.2/32", true),
+            ("10.0.0.0/8", "10.0.0.0/8", true),
+            ("10.0.0.0/8", "10.9.0.0/24", false),
+        ] {
+            here.networks = vec![card.parse().unwrap()];
+            here.vpn_networks = vec!["10.8.0.0/24".parse().unwrap()];
+            let ssh = port_rule("ssh".into(), (Tcp, 22), from(net));
+            let expected = if is_open { &all[1..2] } else { &all };
+            assert_eq!(ids(with(&[ssh]), &here), lost(expected), "{net} of {card}");
+        }
         // A session through one of them is counted there.
         let mut through = session("10.8.0.2", 22, 0);
         through.tunnel = Some("wg0".into());
@@ -1859,6 +1881,7 @@ pub(crate) mod tests {
         let sshd = seen.listeners.iter().find(|l| l.ports == [(Tcp, 22)]);
         assert_eq!(seen.suggested(sshd.unwrap()), Some(SrcNet::Any));
         assert!(seen.sessions.iter().any(|s| s.port == 22));
+        assert_eq!(seen.vpn_networks, local_net::vpn_networks());
         println!("{:?}", losses(&RuleSet { rules: vec![] }, &seen));
     }
 }

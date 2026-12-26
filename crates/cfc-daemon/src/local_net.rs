@@ -125,6 +125,18 @@ pub fn networks() -> Vec<IpNet> {
     networks_of(&interfaces())
 }
 
+/// The networks that the VPNs of this computer have an address of.
+pub fn vpn_networks() -> Vec<IpNet> {
+    vpn_networks_of(&interfaces())
+}
+
+fn vpn_networks_of(interfaces: &[Interface]) -> Vec<IpNet> {
+    let far = interfaces.iter().filter(|i| i.is_far());
+    let addresses = far.flat_map(|i| &i.addresses);
+    let networks = addresses.filter(|net| !is_link_local(net.addr()));
+    networks.map(IpNet::trunc).collect()
+}
+
 /// Those of [`networks`] that a peer behind a VPN can have an address of, with
 /// the answers to it leaving by the VPN: 10.0.0.0/8 on the card, and
 /// 10.8.0.0/24 behind WireGuard. [`peer`] goes by the interface and is not
@@ -895,6 +907,16 @@ mod tests {
             .map(|n| n.parse().unwrap())
             .into();
         assert_eq!(networks_of(&all), expected);
+    }
+
+    #[test]
+    fn the_networks_of_a_vpn_are_those_of_its_addresses() {
+        let mut lo = interface(1, "lo", &["127.0.0.1/8", "10.255.0.1/32"]);
+        let mut vpn = interface(4, "wg0", &["10.8.0.1/24", "fd01::1/64", "fe80::4/64"]);
+        (lo.is_virtual, vpn.is_virtual) = (true, true);
+        let card = interface(2, "enp1s0", &["10.0.0.5/8"]);
+        let expected = ["10.8.0.0/24", "fd01::/64"].map(|n| n.parse::<IpNet>().unwrap());
+        assert_eq!(vpn_networks_of(&[lo, card, vpn]), expected);
     }
 
     #[test]

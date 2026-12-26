@@ -300,12 +300,13 @@ It also stops for ocserv, accel-ppp, pptpd, xl2tpd and the SoftEther server,
 which have no interface until a client connects.
 
 On a WireGuard server, open its port first with the command above, and the warning
-goes away. Its rule has to let any address in, and SSH has to be open to more than
-the local network, since nobody behind a VPN is on it. In the app, port 51820
-stands at the end of the list, among the UDP ports that may be temporary. `sudo wg
-show wg0 listen-port` prints the one of `wg0`. Another UDP port that the kernel holds,
-such as 8472 or 4789 of VXLAN, does not have to be open for WireGuard. The servers
-just named need a rule for each port they listen on, which `cfc inbound` lists.
+goes away. Its rule has to let any address in, and SSH has to be open to any address
+or to the network of the VPN: nobody behind a VPN is on the local one. In the app,
+port 51820 stands at the end of the list, among the UDP ports that may be temporary.
+`sudo wg show wg0 listen-port` prints the one of `wg0`. Another UDP port that the
+kernel holds, such as 8472 or 4789 of VXLAN, does not have to be open for WireGuard.
+The servers just named need a rule for each port they listen on, which `cfc inbound`
+lists.
 
 The port of another VPN, such as Tailscale or OpenVPN on a `tun` interface, cannot
 be found out, and the clients of a PPTP server send GRE, which has no port: there
