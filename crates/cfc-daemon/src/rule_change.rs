@@ -10,9 +10,10 @@
 
 use crate::decision::Engine;
 use crate::inbound::writer::{changes_inbound, wait};
+use crate::reachable::port_rule_name;
 use crate::storage::RuleStore;
 use anyhow::Context as _;
-use cfc_core::{Action, Direction, Rule};
+use cfc_core::{Action, Direction, Rule, SrcNet};
 use uuid::Uuid;
 
 /// One change of the rules.
@@ -105,6 +106,31 @@ pub fn apply(engine: &Engine, store: &RuleStore, change: Change) -> anyhow::Resu
         );
     }
     Ok(Changed { removed, note })
+}
+
+/// Whether `new`, an inbound rule the daemon writes for the user, takes the
+/// place of `earlier`: both are about the same program of the same user, as a
+/// whole, or `earlier` has the name of `new` or of a button's rule for that
+/// port. A rule that an administrator wrote for one of the ports of the
+/// program, or for one network, says something else and stays.
+pub(crate) fn is_replaced_by(earlier: &Rule, new: &Rule) -> bool {
+    let (scope, wanted) = (&earlier.scope, &new.scope);
+    if scope.direction != Some(Direction::Inbound) {
+        return false;
+    }
+    if wanted.names_program() {
+        scope.uid.is_some()
+            && scope.uid == wanted.uid
+            && scope.exe_path == wanted.exe_path
+            && scope.dst_port.is_none()
+            && scope.src_port.is_none()
+            && scope.protocol.is_none()
+            && !matches!(scope.src_net, Some(SrcNet::Net(_)))
+    } else {
+        let button = wanted.protocol.zip(wanted.dst_port).map(port_rule_name);
+        let named = [Some(&new.name), button.as_ref()].contains(&Some(&earlier.name));
+        named && !scope.names_owner()
+    }
 }
 
 fn refuses_a_program_of_root(rule: &Rule) -> bool {

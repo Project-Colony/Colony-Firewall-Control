@@ -166,6 +166,17 @@ impl Reachable {
     fn is_ssh(&self, (protocol, port): Port) -> bool {
         protocol == Protocol::Tcp && self.ssh.ports.contains(&port)
     }
+
+    /// The rule that keeps `port` of `listener` open to `from`, whatever
+    /// program listens there.
+    pub fn rule_to_keep(&self, listener: &Listener, port: Port, from: SrcNet) -> Rule {
+        let name = match self.suggested(listener) {
+            Some(_) if port == MDNS => MDNS_RULE.into(),
+            Some(_) => ssh_rule_name(port.1),
+            None => port_rule_name(port),
+        };
+        port_rule(name, port, (from != SrcNet::Any).then_some(from))
+    }
 }
 
 /// Reads this computer; a stub in the tests. Both may block for seconds.
@@ -175,6 +186,8 @@ pub trait Machine: Send + Sync {
     fn reachable(&self, uid: u32) -> Reachable;
     /// The listeners alone, without the search for SSH and for tunnels.
     fn listeners(&self, uid: u32) -> io::Result<Vec<Listener>>;
+    /// The ports of SSH alone.
+    fn ssh(&self) -> io::Result<SshPorts>;
 }
 
 pub struct System;
@@ -190,6 +203,10 @@ impl Machine for System {
             let scan = Scan::read(&[uid])?;
             Ok(group(&open_sockets(&scan), |_, _| false).0)
         })
+    }
+
+    fn ssh(&self) -> io::Result<SshPorts> {
+        on_its_own_thread(|| ssh_ports::find().map_err(io::Error::other))
     }
 }
 
@@ -574,14 +591,27 @@ pub fn port_rule(name: String, (protocol, port): Port, from: Option<SrcNet>) -> 
     Rule::new(name, Action::Allow, scope)
 }
 
+/// The name of the rule a button stores for a port. Always the same, so that
+/// a later answer finds it.
+pub fn port_rule_name((protocol, port): Port) -> String {
+    let protocol = crate::convert::protocol_db_str(protocol);
+    format!("button-in-{protocol}-{port}")
+}
+
+const MDNS_RULE: &str = "inbound-mdns";
+
+fn ssh_rule_name(port: u16) -> String {
+    format!("inbound-ssh-{port}")
+}
+
 /// The rules behind [`Reachable::suggested`], named by their purpose. The same
 /// on every machine with these SSH ports.
 pub fn suggested_rules(ssh: &SshPorts) -> Vec<Rule> {
-    let ssh = ssh.ports.iter().map(|port| {
-        let name = format!("inbound-ssh-{port}");
-        port_rule(name, (Protocol::Tcp, *port), None)
-    });
-    let names = port_rule("inbound-mdns".into(), MDNS, Some(SrcNet::Local));
+    let ssh = ssh
+        .ports
+        .iter()
+        .map(|port| port_rule(ssh_rule_name(*port), (Protocol::Tcp, *port), None));
+    let names = port_rule(MDNS_RULE.into(), MDNS, Some(SrcNet::Local));
     ssh.chain([names]).collect()
 }
 

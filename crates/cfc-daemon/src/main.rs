@@ -68,6 +68,7 @@ struct Args {
 /// SIGKILLed us. Driving the runtime by hand lets `shutdown_timeout` put a
 /// hard ceiling on that: whatever the worker is doing, the process exits.
 fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         // One worker per core is tokio's default and the wrong shape for this
         // daemon. Nothing CPU-bound runs on the runtime: the packet loop is a
@@ -101,14 +102,12 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("building tokio runtime")?;
-    let result = runtime.block_on(run());
+    let result = runtime.block_on(run(args));
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
     result
 }
 
-async fn run() -> anyhow::Result<()> {
-    let args = Args::parse();
-
+async fn run(args: Args) -> anyhow::Result<()> {
     let filter = if args.debug {
         "debug"
     } else {
@@ -174,12 +173,18 @@ async fn run() -> anyhow::Result<()> {
         inbound::writer::spawn(&engine, cfg.nfqueue.queue_num, events.clone())
     };
 
+    let switch = (!args.dry_run).then(|| {
+        let first_queue = cfg.nfqueue.queue_num;
+        inbound::Switch::new(engine.clone(), store.clone(), router.clone(), first_queue)
+    });
+
     let (mut ipc_handle, prompt_tx) = ipc::spawn(
         ipc::IpcOptions {
             socket_path: socket_path.clone(),
             ipc: cfg.ipc.clone(),
             pause_default_secs: cfg.pause.default_secs,
             dry_run: args.dry_run,
+            switch: switch.clone(),
         },
         engine.clone(),
         store.clone(),
@@ -226,6 +231,9 @@ async fn run() -> anyhow::Result<()> {
             Some(_) => writer.queue_bound(),
             None => writer.queue_failed(),
         }
+    }
+    if let Some(switch) = &switch {
+        switch.queues_are_open(nfq.inbound.clone());
     }
 
     let mut flush_handle = maintenance::spawn_hit_flush(engine.clone(), store.clone());

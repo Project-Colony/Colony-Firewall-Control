@@ -79,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
             ipc: IpcConfig::default(),
             pause_default_secs: 120,
             dry_run: true,
+            switch: None,
         },
         engine,
         store,

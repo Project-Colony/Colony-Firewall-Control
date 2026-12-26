@@ -193,14 +193,14 @@ fn queue_numbers(num: &Value) -> Option<(u16, u16)> {
 
 /// nft writes the flags of an object as a list, and one flag alone as a
 /// string in some versions.
-fn has_flag(object: &Value, flag: &str) -> bool {
+pub(super) fn has_flag(object: &Value, flag: &str) -> bool {
     match &object["flags"] {
         Value::Array(flags) => flags.iter().any(|f| f == flag),
         flags => flags == flag,
     }
 }
 
-fn objects(json: &str) -> anyhow::Result<Vec<Value>> {
+pub(super) fn objects(json: &str) -> anyhow::Result<Vec<Value>> {
     let answer: Value = serde_json::from_str(json).context("nft did not answer in JSON")?;
     match answer.get("nftables") {
         Some(Value::Array(objects)) => Ok(objects.clone()),

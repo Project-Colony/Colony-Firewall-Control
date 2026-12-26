@@ -101,6 +101,7 @@ use tracing::{info, warn};
 mod answer;
 mod incoming;
 mod list_inbound;
+mod switch;
 
 /// Validates a rule's explicit executable target without blocking IPC.
 ///
@@ -981,6 +982,9 @@ struct FirewallService {
     dry_run: bool,
     /// Reads who listens on this machine.
     inbound: list_inbound::Lists,
+    /// `None` for a daemon that filters nothing.
+    switch: Option<crate::inbound::Switch>,
+    readings: switch::Readings,
 }
 
 impl FirewallService {
@@ -1455,8 +1459,7 @@ impl Firewall for FirewallService {
             quiet_seconds: policy.quiet_secs,
             blocked_programs: self.router.blocked().count(self.viewer(peer), &self.engine) as u64,
             groups_prompts: true,
-            // Absent: this daemon does not read the inbound chain yet.
-            inbound: None,
+            inbound: self.inbound_status(peer).await,
         }))
     }
 
@@ -1472,11 +1475,9 @@ impl Firewall for FirewallService {
 
     async fn set_inbound(
         &self,
-        _: Request<SetInboundRequest>,
+        req: Request<SetInboundRequest>,
     ) -> Result<Response<SetInboundResponse>, Status> {
-        Err(Status::unimplemented(
-            "this daemon has no switch for incoming connections",
-        ))
+        self.switch_inbound(req).await.map(Response::new)
     }
 
     async fn set_paused(
@@ -1997,6 +1998,8 @@ pub struct IpcOptions {
     /// Whether the daemon was started with `--dry-run` (affects the
     /// `enforcing` field in status).
     pub dry_run: bool,
+    /// The switch for incoming connections; `None` under `--dry-run`.
+    pub switch: Option<crate::inbound::Switch>,
 }
 
 pub async fn spawn(
@@ -2084,6 +2087,8 @@ pub async fn spawn(
         pause_default_secs: opts.pause_default_secs,
         dry_run: opts.dry_run,
         inbound: list_inbound::Lists::new(Arc::new(crate::reachable::System)),
+        switch: opts.switch,
+        readings: switch::Readings::default(),
     };
 
     info!(socket = %socket_path.display(), "IPC listening");

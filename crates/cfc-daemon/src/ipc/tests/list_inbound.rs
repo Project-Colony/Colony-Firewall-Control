@@ -4,6 +4,7 @@ use super::super::list_inbound::{Lists, Row};
 use super::*;
 use crate::reachable::tests::{listener, rule, seen, session};
 use crate::reachable::{Kind, Listener, Machine, Port, Reachable, Tunnel};
+use crate::ssh_ports::SshPorts;
 use cfc_core::{Action, Protocol, Rule, SrcNet};
 use cfc_proto::v1 as pb;
 use cfc_proto::v1::InboundFrom::{Anywhere, LocalNetwork, Unspecified};
@@ -15,7 +16,7 @@ pub(super) struct Stub(pub(super) Arc<Mutex<StubState>>);
 
 #[derive(Default)]
 pub(super) struct StubState {
-    seen: Option<Reachable>,
+    pub(super) seen: Option<Reachable>,
     pub(super) fails: bool,
     readings: usize,
     /// The next reading waits until the other end is dropped.
@@ -47,6 +48,11 @@ impl Machine for Stub {
         let found = state.seen.as_ref().map(|seen| seen.listeners.clone());
         Ok(found.unwrap_or_default())
     }
+
+    fn ssh(&self) -> std::io::Result<SshPorts> {
+        let found = self.0.lock().seen.as_ref().map(|seen| seen.ssh.clone());
+        Ok(found.unwrap_or_default())
+    }
 }
 
 /// Makes `svc` see `reachable`.
@@ -64,6 +70,9 @@ impl Machine for Broken {
         panic!("on purpose")
     }
     fn listeners(&self, _: u32) -> std::io::Result<Vec<Listener>> {
+        panic!("on purpose")
+    }
+    fn ssh(&self) -> std::io::Result<SshPorts> {
         panic!("on purpose")
     }
 }

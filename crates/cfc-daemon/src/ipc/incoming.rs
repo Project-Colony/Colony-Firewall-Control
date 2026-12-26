@@ -14,7 +14,7 @@ use super::answer::{answer_rule, AnswerRule, RULE_WRITE_TIMEOUT};
 use super::*;
 use crate::prompts::{Claim, PromptBinding, Question};
 use crate::question::{Origin, ProgramKey, PromptOutcome};
-use crate::reachable::Port;
+use crate::reachable::{port_rule_name, Port};
 use cfc_core::{Action, Direction, Duration, Process, Rule, SrcNet, Verdict};
 use cfc_proto::v1::{InboundFrom, RuleScope};
 use uuid::Uuid;
@@ -165,16 +165,7 @@ impl Subject {
         for rule in inbound {
             let scope = &rule.scope;
             let same_owner = scope.uid.is_some() && scope.uid == new.scope.uid;
-            let replaced = if new.scope.names_program() {
-                same_owner
-                    && scope.exe_path == new.scope.exe_path
-                    && scope.dst_port.is_none()
-                    && scope.src_port.is_none()
-                    && scope.protocol.is_none()
-                    && !matches!(scope.src_net, Some(SrcNet::Net(_)))
-            } else {
-                rule.name == port_name && !scope.names_owner()
-            };
+            let replaced = rule_change::is_replaced_by(rule, new);
             let of_program = new.scope.names_program()
                 && same_owner
                 && (scope.exe_path == new.scope.exe_path
@@ -222,13 +213,6 @@ fn outlives(rule: &Rule, new: &Rule) -> bool {
         }
         _ => true,
     }
-}
-
-/// The name of the rule a button stores for a port. Always the same, so that
-/// a later answer finds it.
-fn port_rule_name((protocol, port): Port) -> String {
-    let protocol = convert::protocol_db_str(protocol);
-    format!("button-in-{protocol}-{port}")
 }
 
 /// The other rules a button changes, in the transaction that stores its own.

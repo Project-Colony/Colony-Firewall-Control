@@ -14,14 +14,19 @@
 //! - [`table`] reads the table back.
 //! - [`writer`] is the one task that writes, and [`crate::rule_change`] the
 //!   one way to change a rule, which goes through it.
+//! - [`switch`] has the unit load the table, or take it out.
+//! - [`other_firewalls`] names whoever else refuses incoming connections.
 
+mod other_firewalls;
 mod remembered;
 pub mod sets;
+pub mod switch;
 pub mod table;
 pub mod text;
 pub mod writer;
 
 pub use sets::{Host, Sets, Transport};
+pub use switch::Switch;
 pub use writer::Writer;
 
 /// The table of `packaging/systemd/nftables-inbound.conf`.

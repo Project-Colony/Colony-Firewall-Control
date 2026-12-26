@@ -136,6 +136,13 @@ impl Sets {
         sets
     }
 
+    /// Whether the port is open to somebody.
+    pub fn opens(&self, transport: Transport, port: u16) -> bool {
+        let mut from = self.open_from.iter();
+        self.open.contains(&(transport, port))
+            || from.any(|(t, p, _)| (*t, *p) == (transport, port))
+    }
+
     /// Whether `next` closes something that these sets open.
     pub fn closes(&self, next: &Self) -> bool {
         !(self.open.is_subset(&next.open)

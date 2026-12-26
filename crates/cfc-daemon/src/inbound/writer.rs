@@ -36,7 +36,7 @@ use tracing::{debug, error, info, warn};
 /// The short text for the first queue. `colony-firewall-nft-inbound.service`
 /// loads it after the shipped file, so that a machine whose daemon cannot
 /// start after a reboot still answers on the ports a rule opens by number.
-const OPEN_FILE: &str = "/var/lib/colony-firewall/inbound-open.nft";
+pub(super) const OPEN_FILE: &str = "/var/lib/colony-firewall/inbound-open.nft";
 
 /// How often the table and the file are compared with what they should be.
 const LOOK_INTERVAL: Duration = Duration::from_secs(60);
@@ -79,6 +79,8 @@ pub enum FileWrite {
 pub enum KernelWrite {
     /// Nobody has said yet which queue is bound.
     Idle,
+    /// Somebody holds a [`Paused`].
+    Paused,
     /// Inbound filtering is off, or the table is a local copy without the
     /// chain `judge`. There is nothing to write.
     NoChain,
@@ -96,6 +98,16 @@ pub enum KernelWrite {
 pub struct Written {
     pub file: FileWrite,
     pub kernel: KernelWrite,
+}
+
+impl Written {
+    /// Of a write that a [`Paused`] keeps from happening.
+    fn while_paused() -> Self {
+        Self {
+            file: FileWrite::Missing("nothing is written at the moment".into()),
+            kernel: KernelWrite::Paused,
+        }
+    }
 }
 
 /// The inbound table, as last read from the kernel.
@@ -229,7 +241,7 @@ impl Writer {
     /// the daemon stays hidden.
     ///
     /// Do not change a rule while holding the result: a change that closes a
-    /// port would wait for a write that cannot come.
+    /// port is refused meanwhile.
     pub async fn pause(&self) -> Result<Paused, String> {
         let (reply, answer) = oneshot::channel();
         self.send(Request::Pause(reply));
@@ -278,8 +290,18 @@ impl Writer {
             writer: self,
             note: None,
         };
-        if let KernelWrite::Refused(error) = written.kernel {
-            return Err(format!("the kernel refused the inbound rules: {error}"));
+        match written.kernel {
+            KernelWrite::Refused(error) => {
+                return Err(format!("the kernel refused the inbound rules: {error}"));
+            }
+            KernelWrite::Paused => {
+                return Err(
+                    "somebody is switching on the filtering of incoming connections at this \
+                     moment; try again when that is done"
+                        .into(),
+                );
+            }
+            _ => {}
         }
         match written.file {
             FileWrite::Stale(error) => Err(format!(
@@ -385,15 +407,18 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
                 Some(Request::Close(rules, reply)) => {
                     let closes;
                     (kernel, closes) = on_a_thread(kernel, move |kernel| {
-                        kernel.pending = kernel.is_closed_by(&rules).then_some(rules);
-                        kernel.pending.is_some()
+                        let closes = kernel.is_closed_by(&rules);
+                        kernel.pending = (closes && !paused).then_some(rules);
+                        closes
                     })
                     .await;
-                    if closes {
+                    if !closes {
+                        let _ = reply.send(None);
+                    } else if paused {
+                        let _ = reply.send(Some(Written::while_paused()));
+                    } else {
                         waiting.push(reply);
                         must_write = true;
-                    } else {
-                        let _ = reply.send(None);
                     }
                 }
                 Some(Request::Settled) => {
@@ -414,6 +439,12 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
                     })
                     .await;
                     paused = deleted.is_ok();
+                    // Whoever waits for a write holds the rules locked.
+                    if paused {
+                        for reply in waiting.drain(..) {
+                            let _ = reply.send(Some(Written::while_paused()));
+                        }
+                    }
                     // Made here: when nobody waits for the answer any more,
                     // it is dropped, and that resumes.
                     let _ = reply.send(deleted.map(|()| Paused {
@@ -465,7 +496,12 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
             let (report, differs);
             (kernel, (report, differs)) = on_a_thread(kernel, Kernel::look).await;
             must_write |= differs;
-            *writer.last.lock() = Some(report.clone());
+            let before = writer.last.lock().replace(report.clone());
+            if let State::Unknown(why) = &report.state {
+                if before.is_none_or(|before| before.state != report.state) {
+                    warn!("what happens to incoming connections is not known: {why}");
+                }
+            }
             if let Some(reply) = asked_by {
                 let _ = reply.send(report);
             }
@@ -889,7 +925,7 @@ impl Kernel {
             ),
         }
         match &written.kernel {
-            KernelWrite::Idle | KernelWrite::NoChain => {}
+            KernelWrite::Idle | KernelWrite::Paused | KernelWrite::NoChain => {}
             KernelWrite::Full => info!("the kernel filters inbound connections by itself first"),
             KernelWrite::Short(why) if why.is_empty() => {
                 info!("inbound connections go to the first queue");
@@ -923,7 +959,7 @@ fn now_unix_ms() -> i64 {
 }
 
 /// The reason for a refusal. nft goes on with the text it refused.
-fn first_line(failed: Failed) -> String {
+pub(super) fn first_line(failed: Failed) -> String {
     let message = format!("{:#}", failed.into_error("nft"));
     message.lines().next().unwrap_or_default().to_string()
 }

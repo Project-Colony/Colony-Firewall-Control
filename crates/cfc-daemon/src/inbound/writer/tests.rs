@@ -13,14 +13,14 @@ use ipnet::IpNet;
 use serde_json::{json, Value};
 use std::process::ExitStatus;
 
-const Q: u16 = 0;
-const N: u16 = 3324;
+pub(crate) const Q: u16 = 0;
+pub(crate) const N: u16 = 3324;
 
 /// A look that never comes by itself after the one at the start.
-const NEVER: Duration = Duration::from_secs(3600);
+pub(crate) const NEVER: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, PartialEq)]
-enum Loaded {
+pub(crate) enum Loaded {
     Missing,
     /// A local copy of the shipped file, without the chain `judge`.
     Copy,
@@ -41,18 +41,18 @@ pub(crate) struct Seen {
 }
 
 #[derive(Debug)]
-struct Fake {
-    loaded: Loaded,
+pub(crate) struct Fake {
+    pub(crate) loaded: Loaded,
     refuse_long: bool,
-    refuse_all: bool,
+    pub(crate) refuse_all: bool,
     hang: bool,
     /// How long each command takes.
     takes: Duration,
     /// How many of the next commands die of a signal.
     signals: u32,
-    open_excess: u64,
+    pub(crate) open_excess: u64,
     /// Whether nft can list anything.
-    deaf: bool,
+    pub(crate) deaf: bool,
     /// Listed in place of `loaded`, until the next write.
     listed: Option<String>,
     writes: Vec<Seen>,
@@ -159,14 +159,14 @@ pub(crate) struct Bench {
     folder: tempfile::TempDir,
     engine: Engine,
     store: RuleStore,
-    fake: Arc<Mutex<Fake>>,
+    pub(crate) fake: Arc<Mutex<Fake>>,
     host: Arc<Mutex<Host>>,
     events: tokio::sync::mpsc::Receiver<EventRow>,
     task: tokio::task::JoinHandle<()>,
 }
 
 /// A policy, and an engine and a store with these rules.
-fn daemon(rules: &[Rule]) -> (crate::decision::SharedPolicy, Engine, RuleStore) {
+pub(crate) fn daemon(rules: &[Rule]) -> (crate::decision::SharedPolicy, Engine, RuleStore) {
     let store = RuleStore::open_in_memory().unwrap();
     store.apply_rules(rules, false).unwrap();
     let policy = Arc::new(parking_lot::RwLock::new(DefaultPolicy::default()));
@@ -184,7 +184,12 @@ impl Bench {
     }
 
     /// The writer of a daemon that has these already.
-    fn over(engine: &Engine, store: &RuleStore, loaded: Loaded, look_every: Duration) -> Self {
+    pub(crate) fn over(
+        engine: &Engine,
+        store: &RuleStore,
+        loaded: Loaded,
+        look_every: Duration,
+    ) -> Self {
         Self::prepared(engine, store, loaded, look_every, |_, _| {})
     }
 
@@ -324,11 +329,11 @@ impl Bench {
         .unwrap()
     }
 
-    fn file(&self) -> PathBuf {
+    pub(crate) fn file(&self) -> PathBuf {
         self.folder.path().join("inbound-open.nft")
     }
 
-    fn file_text(&self) -> String {
+    pub(crate) fn file_text(&self) -> String {
         std::fs::read_to_string(self.file()).unwrap_or_default()
     }
 
@@ -343,7 +348,7 @@ impl Bench {
         names
     }
 
-    async fn wait_for(&self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+    pub(crate) async fn wait_for(&self, what: &str, mut done: impl FnMut(&Self) -> bool) {
         for _ in 0..1000 {
             if done(self) {
                 return;
@@ -842,7 +847,7 @@ pub(crate) fn fill_the_disk(bench: &Bench) {
     fill_the_disk_beside(&bench.file());
 }
 
-fn fill_the_disk_beside(file: &Path) {
+pub(crate) fn fill_the_disk_beside(file: &Path) {
     let in_the_way = file.with_extension("nft.tmp");
     std::fs::create_dir(&in_the_way).unwrap();
     std::fs::write(in_the_way.join("full"), "").unwrap();
@@ -927,6 +932,21 @@ async fn a_pause_leaves_the_shipped_file_to_be_read_back() {
     bench
         .wait_for("the file", |b| opens(&b.file_text(), 22))
         .await;
+    // A change that closes a port is refused at once, not after five seconds
+    // with the rules locked, and stays refused once the pause is over.
+    let paused = bench.writer().pause().await.unwrap();
+    let id = bench.engine.snapshot().rules[0].id;
+    let started = std::time::Instant::now();
+    let refused = bench.change(Change::Delete(id)).await.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(
+        format!("{refused:#}").contains("switching on"),
+        "{refused:#}"
+    );
+    bench.change(Change::Upsert(vec![web()])).await.unwrap();
+    assert!(!bench.file().exists(), "written during the pause");
+    assert_eq!(paused.write().await.unwrap().kernel, KernelWrite::Full);
+    assert!(bench.kernel_opens(22) && bench.kernel_opens(8080));
     // Nothing to read back while the file stays.
     bench.quiet().await;
     std::fs::remove_file(bench.file()).unwrap();

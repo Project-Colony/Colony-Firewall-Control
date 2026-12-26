@@ -1,0 +1,406 @@
+//! `SetInbound` and `StatusResponse.inbound`, with a stand-in for the unit
+//! and for nft.
+
+use super::list_inbound::{has, Stub};
+use super::*;
+use crate::inbound::switch::tests::{Fault, World};
+use crate::inbound::writer::tests::Loaded;
+use crate::reachable::tests::{listener, rule, seen, session};
+use crate::reachable::{Kind, Reachable, Tunnel};
+use cfc_core::{Action, Protocol, Rule, SrcNet};
+use cfc_proto::v1 as pb;
+use cfc_proto::v1::InboundFrom::{Anywhere, LocalNetwork, Unspecified};
+use Protocol::{Tcp, Udp};
+
+/// A daemon on a machine that looks like `seen`, whose kernel filters
+/// incoming connections or not.
+async fn with(polkit: PolkitCheck, seen: Reachable, filters: bool) -> (FirewallService, World) {
+    let (svc, world, _) = with_machine(polkit, seen, filters).await;
+    (svc, world)
+}
+
+/// The same, with the machine, to change it later.
+async fn with_machine(
+    polkit: PolkitCheck,
+    seen: Reachable,
+    filters: bool,
+) -> (FirewallService, World, Stub) {
+    let mut svc = service_with(true, polkit);
+    let machine = list_inbound::on_machine(&mut svc, seen);
+    let world = World::over(
+        &svc.engine,
+        &svc.store,
+        svc.router.clone(),
+        Arc::new(machine.clone()),
+        filters,
+    )
+    .await;
+    svc.switch = Some(world.switch.clone());
+    (svc, world, machine)
+}
+
+/// sshd, avahi, a web server, a game of uid 1000 and the socket of WireGuard,
+/// with somebody connected to sshd.
+fn computer() -> Reachable {
+    let mut web = listener(
+        Kind::Programs,
+        33,
+        "/usr/bin/httpd",
+        &[(Tcp, 80), (Tcp, 443)],
+    );
+    web.programs[0].service = Some("httpd.service".into());
+    let mut game = listener(
+        Kind::Programs,
+        1000,
+        "/home/u/game",
+        &[(Tcp, 8000), (Udp, 8001)],
+    );
+    game.programs[0].sha256 = Some("ab".repeat(32));
+    let mut seen = seen(vec![
+        listener(Kind::Programs, 0, "/usr/bin/sshd", &[(Tcp, 22)]),
+        listener(Kind::Programs, 978, "/usr/bin/avahi", &[(Udp, 5353)]),
+        web,
+        game,
+        listener(Kind::Kernel, 0, "", &[(Udp, 51820)]),
+    ]);
+    seen.sessions = vec![session("203.0.113.9", 22, 0)];
+    seen
+}
+
+/// The id of the entry with this port, as `who` has it on screen.
+async fn id_of(svc: &FirewallService, who: PeerId, port: u32) -> String {
+    let listed = svc.list_inbound(request(ListInboundRequest {}, who)).await;
+    let listed = listed.unwrap().into_inner().listeners;
+    let on_port = |l: &pb::InboundListener| l.ports.iter().any(|p| p.port == port);
+    listed.into_iter().find(on_port).expect("listed").id
+}
+
+async fn keep(
+    svc: &FirewallService,
+    who: PeerId,
+    ports: &[(u32, pb::InboundFrom)],
+) -> Vec<pb::KeepOpen> {
+    let mut kept = Vec::new();
+    for (port, from) in ports {
+        kept.push(pb::KeepOpen {
+            listener_id: id_of(svc, who, *port).await,
+            from: *from as i32,
+        });
+    }
+    kept
+}
+
+async fn set(
+    svc: &FirewallService,
+    who: PeerId,
+    req: SetInboundRequest,
+) -> Result<SetInboundResponse, Status> {
+    svc.set_inbound(request(req, who))
+        .await
+        .map(Response::into_inner)
+}
+
+fn on(keep: Vec<pb::KeepOpen>, accept: &[&str]) -> SetInboundRequest {
+    SetInboundRequest {
+        on: true,
+        keep,
+        accept_loss: accept.iter().map(|id| id.to_string()).collect(),
+    }
+}
+
+async fn status(svc: &FirewallService) -> pb::InboundStatus {
+    let status = svc.get_status(request(StatusRequest {}, OFFICIAL)).await;
+    status
+        .unwrap()
+        .into_inner()
+        .inbound
+        .expect("a daemon that filters")
+}
+
+/// Name, program, uid, port and source of a rule.
+type Summary = (
+    String,
+    Option<String>,
+    Option<u32>,
+    Option<u16>,
+    Option<SrcNet>,
+);
+
+/// Each rule, sorted by name.
+fn rules(svc: &FirewallService) -> Vec<Summary> {
+    let rules = svc.engine.snapshot().rules.into_iter();
+    let mut rules: Vec<_> = rules
+        .map(|Rule { name, scope, .. }| {
+            let exe = scope.exe_path.map(|exe| exe.to_string_lossy().into_owned());
+            (name, exe, scope.uid, scope.dst_port, scope.src_net)
+        })
+        .collect();
+    rules.sort_by(|a, b| a.0.cmp(&b.0));
+    rules
+}
+
+static ASKED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// One password for the switch and every rule in it, and one for Off.
+fn polkit_counts(
+    _: PeerId,
+    action: &'static str,
+) -> futures::future::BoxFuture<'static, Result<(), String>> {
+    ASKED.lock().push(action);
+    Box::pin(async { Ok(()) })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_kept_gets_the_rule_of_its_button() {
+    let (svc, _world) = with(polkit_counts, computer(), false).await;
+    let kept = [
+        (22, Anywhere),
+        (5353, LocalNetwork),
+        (80, LocalNetwork),
+        (8000, LocalNetwork),
+        (51820, Anywhere),
+    ];
+    let kept = keep(&svc, OFFICIAL, &kept).await;
+    let reply = set(&svc, OFFICIAL, on(kept, &[])).await.unwrap();
+    assert!(reply.losses.is_empty());
+    assert_eq!(reply.rule_ids.len(), 6);
+    let state = reply.inbound.unwrap();
+    assert!(state.state() == pb::InboundState::On && state.on_at_boot);
+    let by_port = |name: &str, port, from| (name.to_string(), None, None, Some(port), from);
+    let expected = [
+        by_port("button-in-tcp-443", 443, Some(SrcNet::Local)),
+        by_port("button-in-tcp-80", 80, Some(SrcNet::Local)),
+        by_port("button-in-udp-51820", 51820, None),
+        by_port("inbound-mdns", 5353, Some(SrcNet::Local)),
+        by_port("inbound-ssh-22", 22, None),
+        (
+            "incoming game".into(),
+            Some("/home/u/game".into()),
+            Some(1000),
+            None,
+            Some(SrcNet::Local),
+        ),
+    ];
+    assert_eq!(rules(&svc), expected);
+    // Its user can change the file, so the rule is for this one.
+    let of_game = svc.engine.snapshot().rules.into_iter();
+    let digests: Vec<_> = of_game.filter_map(|r| r.scope.exe_sha256).collect();
+    assert_eq!(digests, ["ab".repeat(32)]);
+    let reply = set(&svc, OFFICIAL, SetInboundRequest::default())
+        .await
+        .unwrap();
+    let state = reply.inbound.unwrap();
+    assert!(state.state() == pb::InboundState::Off && !state.on_at_boot);
+    assert_eq!(*ASKED.lock(), [crate::polkit::INBOUND; 2]);
+    assert_eq!(rules(&svc).len(), 6, "the rules stay");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loss_nobody_accepted_is_listed_and_changes_nothing() {
+    let mut machine = computer();
+    machine.tunnels = vec![Tunnel {
+        name: "wg0".into(),
+        ports: vec![51820],
+    }];
+    let (svc, _world) = with(polkit_allows, machine, false).await;
+    let reply = set(&svc, ROOT, on(vec![], &["tunnel-wg0"])).await.unwrap();
+    let losses: Vec<_> = reply
+        .losses
+        .iter()
+        .map(|l| (&*l.id, l.port, l.sessions))
+        .collect();
+    assert_eq!(losses, [("ssh-22", 22, 1)]);
+    assert_eq!(reply.inbound.unwrap().state(), pb::InboundState::Off);
+    assert!(reply.rule_ids.is_empty() && rules(&svc).is_empty());
+    let both = on(vec![], &["tunnel-wg0", "ssh-22"]);
+    let reply = set(&svc, ROOT, both).await.unwrap();
+    assert!(reply.losses.is_empty());
+    assert_eq!(reply.inbound.unwrap().state(), pb::InboundState::On);
+}
+
+/// Each before anybody types a password.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_request_costs_no_password() {
+    let (svc, _world) = with(polkit_must_not_be_asked, computer(), false).await;
+    let ssh = keep(&svc, OFFICIAL, &[(22, Anywhere)]).await;
+    let twice = [ssh.clone(), ssh.clone()].concat();
+    let off = SetInboundRequest {
+        keep: ssh,
+        ..Default::default()
+    };
+    let nobody = keep(&svc, OFFICIAL, &[(22, Unspecified)]).await;
+    for req in [on(twice, &[]), on(nobody, &[]), off] {
+        let status = set(&svc, OFFICIAL, req).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    }
+    // And one from a program that may not ask at all.
+    let status = set(&svc, peer(1000, GROUP_GID, 5), on(vec![], &[])).await;
+    assert_eq!(status.unwrap_err().code(), tonic::Code::PermissionDenied);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_switched_without_the_password() {
+    let (svc, _world) = with(polkit_denies, computer(), true).await;
+    for req in [on(vec![], &["ssh-22"]), SetInboundRequest::default()] {
+        let status = set(&svc, OFFICIAL, req).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert!(status.message().contains(crate::polkit::INBOUND));
+    }
+    assert_eq!(state(&svc).await, pb::InboundState::On);
+}
+
+async fn state(svc: &FirewallService) -> pb::InboundState {
+    status(svc).await.state()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_is_out_of_date_switches_nothing() {
+    let (svc, world, machine) = with_machine(polkit_allows, computer(), false).await;
+    let refused = |reply: Result<SetInboundResponse, Status>, says: &str| {
+        let status = reply.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains(says), "{status:?}");
+    };
+    let accept = &["ssh-22"];
+    let game = keep(&svc, OFFICIAL, &[(8000, LocalNetwork)]).await;
+    // The program listens on another port by now.
+    let mut moved = computer();
+    moved.listeners[3].ports[0].1 = 8002;
+    machine.0.lock().seen = Some(moved);
+    let reply = set(&svc, OFFICIAL, on(game.clone(), accept)).await;
+    refused(reply, "look at the list again");
+    let mut half = computer();
+    half.problems = vec!["the open connections could not be read".into()];
+    machine.0.lock().seen = Some(half);
+    refused(
+        set(&svc, OFFICIAL, on(game, accept)).await,
+        "could not be read",
+    );
+    assert!(rules(&svc).is_empty());
+    assert_eq!(world.bench.fake.lock().loaded, Loaded::Missing);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_that_fails_is_an_error_with_its_reason() {
+    let (svc, world) = with(polkit_allows, computer(), false).await;
+    world.unit.lock().faults.insert("enable", Fault::Refuses);
+    let kept = keep(&svc, ROOT, &[(22, Anywhere)]).await;
+    let status = set(&svc, ROOT, on(kept, &[])).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert!(status.message().contains("systemctl enable failed"));
+    assert!(rules(&svc).is_empty());
+    assert_eq!(state(&svc).await, pb::InboundState::Off);
+}
+
+/// tonic drops the call when its client goes away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_hangs_up_leaves_a_whole_switch() {
+    let (svc, world) = with(polkit_allows, computer(), false).await;
+    let kept = keep(&svc, ROOT, &[(22, Anywhere)]).await;
+    let hold = world.hold_the_next_load();
+    let call = {
+        let svc = svc.clone();
+        tokio::spawn(async move { set(&svc, ROOT, on(kept, &[])).await })
+    };
+    world.is_loading().await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    drop(hold);
+    let done = |_: &crate::inbound::writer::tests::Bench| world.unit.lock().enabled;
+    world.bench.wait_for("the unit to be enabled", done).await;
+    assert_eq!(rules(&svc).len(), 1);
+    assert_eq!(state(&svc).await, pb::InboundState::On);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_is_what_the_kernel_says_now() {
+    let mut machine = computer();
+    machine.ssh.ports = [22, 2222, 2200].into();
+    let (svc, world) = with(polkit_allows, machine, true).await;
+    let ssh = |port, from: Option<&str>, uid| {
+        rule(Action::Allow, |scope| {
+            scope.protocol = Some(Tcp);
+            scope.dst_port = Some(port);
+            scope.src_net = from.map(|from| from.parse().unwrap());
+            scope.uid = uid;
+        })
+    };
+    // The second needs a daemon that runs, and the third has none.
+    has(&svc, &ssh(22, None, None));
+    has(&svc, &ssh(2222, Some("any"), Some(0)));
+    world.unit.lock().ruleset = r#"{"nftables": [{"chain": {"family": "inet",
+        "table": "firewalld", "name": "i", "hook": "input", "policy": "drop"}}]}"#
+        .into();
+    world.bench.quiet().await;
+    world.bench.fake.lock().open_excess = 7;
+    let found = status(&svc).await;
+    let expected = pb::InboundStatus {
+        state: pb::InboundState::On as i32,
+        on_at_boot: true,
+        can_ask: false,
+        cannot_ask_reason: "the daemon is still starting".into(),
+        unmatched_action: pb::Action::Deny as i32,
+        blocked: 0,
+        kernel_filter: true,
+        closed_ports_refused: 12,
+        over_budget_refused: 3,
+        accepted_unrecorded: 7,
+        other_input_filters: vec!["firewalld".into()],
+        ssh_ports_without_rule: vec![2200],
+        ssh_ports_unprotected: vec![2222],
+        off_reason: 0,
+        off_detail: String::new(),
+    };
+    assert_eq!(found, expected);
+
+    // A change of the rules is not ten seconds behind.
+    has(&svc, &ssh(2200, None, None));
+    let found = status(&svc).await;
+    assert!(found.ssh_ports_without_rule.is_empty());
+    assert_eq!(found.ssh_ports_unprotected, [2222]);
+
+    // A queue nobody reads, then nothing at all, then no answer. Each after
+    // the last one was used up, which a change of the rules does as well. It
+    // also has the writer repair the table, so nft takes nothing from it.
+    world.bench.refuse(true);
+    let mut found = Vec::new();
+    for loaded in [Loaded::Shipped(7), Loaded::Missing] {
+        world.bench.fake.lock().loaded = loaded;
+        has(&svc, &ssh(1, None, None));
+        found.push(state(&svc).await);
+    }
+    world.bench.fake.lock().deaf = true;
+    has(&svc, &ssh(1, None, None));
+    found.push(state(&svc).await);
+    use pb::InboundState::{DropsAll, Off, Unknown};
+    assert_eq!(found, [DropsAll, Off, Unknown]);
+}
+
+/// Refused incoming connections that need the user are counted apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn blocked_programs_are_counted_by_direction() {
+    let (svc, _world) = with(polkit_allows, computer(), true).await;
+    incoming::entry(
+        &svc,
+        crate::blocked::tests::tool(1000, 1),
+        (Tcp, 8000),
+        true,
+    );
+    let reply = svc.get_status(request(StatusRequest {}, OFFICIAL)).await;
+    let reply = reply.unwrap().into_inner();
+    assert_eq!(
+        (reply.blocked_programs, reply.inbound.unwrap().blocked),
+        (0, 1)
+    );
+}
+
+/// A daemon under `--dry-run`: it says nothing about incoming connections, and
+/// asks for no password.
+#[tokio::test]
+async fn a_daemon_that_filters_nothing_has_no_switch() {
+    let svc = service_with(true, polkit_must_not_be_asked);
+    let status = set(&svc, OFFICIAL, on(vec![], &[])).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    let status = svc.get_status(request(StatusRequest {}, OFFICIAL)).await;
+    assert_eq!(status.unwrap().into_inner().inbound, None);
+}

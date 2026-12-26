@@ -5,6 +5,7 @@ use crate::stats::TablePresence;
 mod incoming;
 mod kernel;
 mod list_inbound;
+mod switch;
 
 #[tokio::test]
 async fn executable_policy_validation_refuses_alias_without_rewriting_scope() {
@@ -182,6 +183,8 @@ fn service_parts(
         pause_default_secs: 600,
         dry_run: true,
         inbound: super::list_inbound::Lists::new(Arc::new(list_inbound::Stub::default())),
+        switch: None,
+        readings: super::switch::Readings::default(),
     };
     (svc, verdicts)
 }
@@ -2712,17 +2715,6 @@ async fn a_program_that_answers_by_itself_cannot_ask_for_inbound_questions() {
     );
     subscribe(false, true).await.unwrap();
     subscribe(true, false).await.unwrap();
-}
-
-/// What a client gets from a daemon before 0.12, so it needs one case only.
-#[tokio::test]
-async fn the_inbound_switch_is_not_there_yet() {
-    let svc = service_with(true, polkit_must_not_be_asked);
-    let switch = svc.set_inbound(request(SetInboundRequest::default(), OFFICIAL));
-    let code = switch.await.unwrap_err().code();
-    assert_eq!(code, tonic::Code::Unimplemented);
-    let status = svc.get_status(request(StatusRequest {}, OFFICIAL)).await;
-    assert_eq!(status.unwrap().into_inner().inbound, None);
 }
 
 #[tokio::test]

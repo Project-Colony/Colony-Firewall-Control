@@ -131,6 +131,7 @@ impl TestDaemonBuilder {
                 },
                 pause_default_secs: self.pause_default_secs,
                 dry_run: false,
+                switch: None,
             },
             engine,
             store.clone(),

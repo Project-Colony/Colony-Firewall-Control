@@ -618,6 +618,26 @@ impl PromptRouter {
             .tell(direction, RouterMessage::LiftQuiet(program));
     }
 
+    /// Incoming connections are not filtered any more, so every open question
+    /// about one ends. What waits is refused: the kernel has dropped it with
+    /// its table, and the caller tries again. A question somebody is answering
+    /// is left to its [`Claim`].
+    pub fn close_incoming(&self) {
+        let open: Vec<String> = {
+            let pending = self.inner.pending.lock();
+            let incoming = pending
+                .iter()
+                .filter(|(_, question)| question.program.direction == Direction::Inbound);
+            incoming.map(|(id, _)| id.to_string()).collect()
+        };
+        for mut claim in open.iter().filter_map(|id| self.claim(id)) {
+            claim.send(PromptOutcome::RefuseAll {
+                verdict: Verdict::from_policy(Action::Deny),
+                quiet: false,
+            });
+        }
+    }
+
     /// Every question still open, oldest first, as last published. A
     /// subscriber filters it like the live feed. One being answered is left
     /// out: nobody could answer it.
