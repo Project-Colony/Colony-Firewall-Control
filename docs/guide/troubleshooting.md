@@ -446,7 +446,15 @@ Work down this list:
 4. Nothing listed and nothing asked: an app or tray from before the upgrade does
    not receive these questions, so start both again. "Not now" lasts until the
    program restarts. Nobody is asked during a pause, or while another question
-   about an incoming connection is open for the same user.
+   about an incoming connection is open for the same user. A program that other
+   machines look for with a message to the whole network, such as a game or KDE
+   Connect, is not asked about until one of them connects to it. Choose "Local
+   network" for it under "Allow more..." in the app, or add its rule:
+
+   ```sh
+   sudo cfc rules add --name game --direction in --exe PATH --uid UID --src-net local
+   ```
+
 5. A name in `.local` that does not resolve, or a printer that is not found:
    allow UDP port 5353 from the local network. New installs have that rule:
 
@@ -474,7 +482,8 @@ off](incoming.md#switching-it-on-and-off)).
 `SSH is in use and its port was not found` means that the service of SSH is
 enabled and nothing listens for other machines, or that a server runs which the
 daemon cannot tell from any program called `sshd`. Start the service, then use
-`sudo cfc inbound on`. In the second case, name the port:
+`sudo cfc inbound on`. When it listens on 127.0.0.1 only, nothing of it can close:
+`sudo cfc inbound on --accept-loss ssh-unknown`. In the second case, name the port:
 `sudo cfc inbound on --keep 2222=anywhere`.
 
 `this daemon is older than cfc and has no switch for incoming connections` means

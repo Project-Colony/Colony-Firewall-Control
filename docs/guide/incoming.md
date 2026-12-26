@@ -71,7 +71,10 @@ through it, when it runs as a service of the system. One that a person has start
 rootless containers included, is not. Nor is one that only has UDP ports from the
 range of temporary ports (`net.ipv4.ip_local_port_range`), except 41641 and 51820, the
 usual ones of Tailscale and WireGuard. `cloudflared` is such a program. It opens the
-connection from here, so SSH through it needs no rule for incoming connections.
+connection from here, so SSH through it needs no rule for incoming connections. When
+its metrics page is open to other machines (`--metrics 0.0.0.0:PORT`), it is named
+all the same: accept that with `--accept-loss tunnel-cloudflared`, and do not open the
+port for it.
 
 `--keep` takes a port, the name or the path of a program, or a service, as
 `cfc inbound` lists them. `=local` and `=anywhere` say who may connect. Without
@@ -100,7 +103,9 @@ which one:
   is not proposed there, keep it yourself, as described above. With `--yes` nobody
   reads that list, so `cfc` prints the rule to add first;
 - SSH on a port that was not found, because its service is enabled and nothing
-  listens. Start the service first, and its port is proposed as above;
+  listens. Start the service first, and its port is proposed as above. When `sshd`
+  listens on 127.0.0.1 only, for people who come in through `cloudflared` or a Tor
+  service, nothing of it can close: accept that with `--accept-loss ssh-unknown`;
 - a VPN (see [below](#vpn)), or a relay on this computer through which somebody is
   connected to SSH. Of the ports of a relay, those have to be open that another
   machine is connected to at that moment.
@@ -138,8 +143,8 @@ answering until you allow it. To keep incoming connections open, delete
 The first start leaves them unfiltered in these cases, and does not try again:
 
 - SSH is in use and its port was not found, for example because its service is
-  enabled and does not run, or because a server of the kinds [listed
-  above](#switching-it-on-and-off) was noticed;
+  enabled and does not run or listens on 127.0.0.1 only, or because a server of the
+  kinds [listed above](#switching-it-on-and-off) was noticed;
 - SSH is in use and the computer has a VPN, which may be the only way to SSH, or
   somebody is connected through a relay such as sslh;
 - SSH is in use and your own rules let nobody in, such as one for the local network
@@ -167,7 +172,10 @@ the same, a VPN for example, is in the journal of `colony-firewalld`. When it co
 look for the port of SSH, it stores nothing, and the next start tries again.
 
 An upgrade switches nothing on or off. Restart the app and the tray after it:
-until then nobody is asked about incoming connections. If the filter was already
+until then nobody is asked about incoming connections. A script that reads
+`/var/lib/colony-firewall/rules.db` with `sqlite3` gets `database is locked` from 0.12
+on, for as long as the daemon runs. Use `sudo cfc log --json` and
+`sudo cfc rules export` there, or stop the daemon first. If the filter was already
 on, what 0.11.1 let in still gets in, except above [the flood limits](#floods)
 on a port that no rule opens by protocol and number, and three things open that
 were closed before: DHCP answers, DNS and DHCP for virtual machines, and answers
