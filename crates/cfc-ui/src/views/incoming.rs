@@ -1,6 +1,7 @@
 //! The "Incoming connections" tab: what happens to them, the switch, what
 //! other machines can reach here, and the panel before switching on.
 
+use cfc_client::incoming::{is_refused, refusal_that_wins};
 use cfc_client::{convert, proto};
 use colony_ui::{widgets, Palette, Typography};
 use iced::widget::{button, column, container, row, scrollable, text::Wrapping, Id};
@@ -179,15 +180,19 @@ type ButtonStyle = fn(&iced::Theme, button::Status) -> button::Style;
 
 /// What other machines could connect to, as it was when it was read.
 fn listening<'a>(args: &Args<'a>) -> Element<'a, Message> {
+    // Otherwise everybody gets in, or nobody whom a rule about a program
+    // lets in. Then only the rule can be named, and nothing is "allowed".
+    let on = args.status.map(|status| status.state()) == Some(proto::InboundState::On);
+    let label = |allowed, rule| if on { allowed } else { rule };
     let rows = args.list.map(|(list, _)| {
         let rows = listeners(list, |listener| {
             let allowed = match listener.allowed_from() {
                 InboundFrom::Unspecified => {
                     let partly = incoming::is_open_in_part(listener, args.rules);
-                    partly.then_some("in_allowed_partly")
+                    partly.then_some(label("in_allowed_partly", "in_rule_partly"))
                 }
-                InboundFrom::LocalNetwork => Some("in_allowed_local"),
-                InboundFrom::Anywhere => Some("in_allowed_anywhere"),
+                InboundFrom::LocalNetwork => Some(label("in_allowed_local", "in_rule_local")),
+                InboundFrom::Anywhere => Some(label("in_allowed_anywhere", "in_rule_anywhere")),
             };
             let allowed = allowed.map(|key| small(t(key)).into());
             listener_row(listener, allowed, Vec::new())
@@ -455,9 +460,16 @@ fn notes(
     let allowed = listener.allowed_from() != InboundFrom::Unspecified;
     // The daemon proposes "anywhere" for SSH and for nothing else.
     let ssh = listener.suggested() == InboundFrom::Anywhere;
+    let mut ports = listener.ports.iter();
+    let refused = if ports.any(|port| refusal_that_wins(listener, port, rules).is_some()) {
+        Some("in_refused_wins")
+    } else {
+        is_refused(listener, rules).then_some("in_refused")
+    };
     [
         allowed.then_some("in_already"),
         incoming::is_open_in_part(listener, rules).then_some("in_partly"),
+        refused,
         (listener.by_port && choice != InboundFrom::Unspecified).then_some("in_by_port"),
         (ssh && choice == InboundFrom::LocalNetwork).then_some("incoming_ssh_local_note"),
     ]
@@ -577,6 +589,68 @@ pub(crate) mod tests {
         assert!(!sent(&args).contains(&"SwitchInboundOn".to_string()));
     }
 
+    /// "Allowed: local network" stood beside a program that every address
+    /// reached.
+    #[test]
+    fn nothing_is_called_allowed_unless_the_rules_decide() {
+        let mut allowed = list();
+        for (listener, from) in allowed.listeners.iter_mut().zip([1, 2]) {
+            listener.allowed_from = from;
+        }
+        let list = (allowed, 0);
+        for state in [
+            proto::InboundState::On,
+            proto::InboundState::Off,
+            proto::InboundState::DropsAll,
+            proto::InboundState::Unknown,
+        ] {
+            let status = proto::InboundStatus {
+                state: state as i32,
+                ..on()
+            };
+            let said = crate::views::texts(view(&args(Some(&status), &list)));
+            let (word, other) = if state == proto::InboundState::On {
+                ("Allowed", "Rule")
+            } else {
+                ("Rule", "Allowed")
+            };
+            for from in ["local network", "anywhere"] {
+                assert!(said.contains(&format!("{word}: {from}")), "{state:?}");
+                assert!(!said.contains(&format!("{other}: {from}")), "{state:?}");
+            }
+        }
+    }
+
+    /// SSH was proposed to everybody although a rule refuses it, and the panel
+    /// did not say that the rule wins.
+    #[test]
+    fn a_rule_that_refuses_is_named_before_switching_on() {
+        let rule = |port| proto::RuleInfo {
+            enabled: true,
+            action: proto::Action::Deny as i32,
+            scope: Some(proto::RuleScope {
+                direction: proto::Direction::Inbound as i32,
+                has_direction: true,
+                protocol: proto::Protocol::Tcp as i32,
+                has_protocol: port != 0,
+                dst_port: port,
+                has_dst_port: port != 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let list = list();
+        let ssh = &list.listeners[6];
+        let said = |rules: &[proto::RuleInfo]| {
+            let mut setup = Setup::default();
+            setup.follow(&[], &list.listeners, rules);
+            assert_eq!(setup.choice(ssh), InboundFrom::Unspecified);
+            notes(&setup, ssh, rules)
+        };
+        assert_eq!(said(&[rule(22)]), ["in_refused_wins"]);
+        assert_eq!(said(&[rule(0)]), ["in_refused"], "a choice wins over it");
+    }
+
     /// Every text of the tab is whole, in each of its states. Called for every
     /// language, font and text size.
     pub(crate) fn check_tab(case: &str) {
@@ -610,6 +684,15 @@ pub(crate) mod tests {
             }),
             ..Default::default()
         }];
+        // And this one refuses all that has a TCP port.
+        let mut refused = partly.clone();
+        refused[0].action = proto::Action::Deny as i32;
+        let scope = refused[0].scope.as_mut().unwrap();
+        scope.src_net.clear();
+        scope.has_uid = true;
+        scope.uid = 1000;
+        scope.has_protocol = true;
+        scope.protocol = proto::Protocol::Tcp as i32;
         let mut setup = Setup::default();
         setup.follow(&[], &allowed.0.listeners, &[]);
         for id in ["kernel", "ssh"] {
@@ -636,6 +719,8 @@ pub(crate) mod tests {
             let mut args = args(Some(&long), &allowed);
             args.rules = &partly;
             args.setup = Some(&setup);
+            crate::views::check_texts(view(&args), width, case);
+            args.rules = &refused;
             crate::views::check_texts(view(&args), width, case);
             args.switching = true;
             crate::views::check_texts(view(&args), width, case);

@@ -1702,9 +1702,14 @@ fn deciding_an_incoming_entry_says_who_may_connect() {
         daemon.serve(&socket);
         let listed = fetch_blocked(socket.clone()).await.unwrap();
         assert_eq!(listed.len(), 1, "the incoming entries were asked for");
-        decide_blocked(socket, "i".into(), Allow, LocalNetwork, "saved".into()).await
+        let said = OnceDecided {
+            saved: "saved".into(),
+            after: vec!["after".into()],
+            ..Default::default()
+        };
+        decide_blocked(socket, "i".into(), Allow, LocalNetwork, said).await
     });
-    assert_eq!(lines.unwrap(), ["saved", "a note"]);
+    assert_eq!(lines.unwrap(), ["saved", "a note", "after"]);
     let decided = &daemon.0.lock().unwrap().decided[0];
     assert_eq!(decided.inbound_from(), LocalNetwork);
     assert_eq!(decided.duration(), proto::Duration::Always);
@@ -1726,6 +1731,85 @@ fn deciding_an_incoming_entry_says_who_may_connect() {
     assert!(!waits(incoming("x"), Allow, Anywhere));
 }
 
+/// The daemon blocks the port when several programs of the user hold it, and
+/// only the rule it stores says so. The log named the program all the same.
+#[test]
+fn a_block_that_was_stored_for_the_port_is_logged_as_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cfc.sock");
+    let daemon = crate::prompt_window::tests::daemon::Daemon::default();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut shared = views::blocked::tests::incoming("i");
+    shared.cannot_allow_program = true;
+    shared.reason = proto::BlockedReason::NeverAsked as i32;
+    let app = app_on_the_incoming_tab(crate::incoming::tests::on());
+    runtime.block_on(async { daemon.serve(&socket) });
+    let first_line = |exe: &str| {
+        daemon.0.lock().unwrap().rules = vec![proto::RuleInfo {
+            id: "rule".into(),
+            scope: Some(proto::RuleScope {
+                exe_path: exe.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let (deny, anywhere) = (proto::Action::Deny, proto::InboundFrom::Anywhere);
+        let said = app.said_once_decided(&shared, deny, anywhere);
+        let decided = decide_blocked(socket.clone(), "i".into(), deny, anywhere, said);
+        runtime.block_on(decided).unwrap().remove(0)
+    };
+    assert_eq!(
+        first_line(""),
+        "rule saved: incoming connections to port 22000 tcp are refused"
+    );
+    assert_eq!(
+        first_line("/usr/bin/syncthing"),
+        "rule saved: incoming connections to /usr/bin/syncthing are refused"
+    );
+}
+
+/// "Refused" after a click on Block, while every machine still got in.
+#[test]
+fn a_block_says_when_nothing_is_filtered() {
+    use proto::InboundState::{DropsAll, Off, On, Unknown};
+    let program = views::blocked::tests::incoming("i");
+    let said = |state: proto::InboundState| {
+        let app = app_on_the_incoming_tab(proto::InboundStatus {
+            state: state as i32,
+            on_at_boot: state == On,
+            can_ask: true,
+            ..Default::default()
+        });
+        let (deny, anywhere) = (proto::Action::Deny, proto::InboundFrom::Anywhere);
+        let said = app.said_once_decided(&program, deny, anywhere);
+        (said.saved, said.after.join("\n"))
+    };
+    let (saved, after) = said(On);
+    assert!(saved.ends_with("syncthing are refused"), "{saved}");
+    assert_eq!(after, "");
+    for (state, title) in [(Off, "Not filtered"), (Unknown, "Unknown")] {
+        let (saved, after) = said(state);
+        assert!(saved.ends_with("will be refused once they are filtered"));
+        assert_eq!(after, format!("incoming connections: {title}"));
+    }
+    let (saved, after) = said(DropsAll);
+    assert!(saved.ends_with("are refused") && after.contains("All dropped"));
+}
+
+/// What is said while nothing is filtered takes another height, and so does
+/// the warning above it.
+#[test]
+fn switching_the_filter_disarms_the_blocked_list() {
+    let mut app = app_on_the_incoming_tab(crate::incoming::tests::on());
+    app.buttons_armed_at_ms = 0;
+    let mut status = app.status.clone().unwrap();
+    let _ = app.update(Message::StatusLoaded(Ok(status.clone())));
+    assert_eq!(app.buttons_armed_at_ms, 0, "nothing changed");
+    status.inbound = Some(off());
+    let _ = app.update(Message::StatusLoaded(Ok(status)));
+    assert!(app.now_ms < app.buttons_armed_at_ms);
+}
+
 #[test]
 fn the_badge_counts_what_was_refused_both_ways() {
     let (mut app, _) = App::new(Startup::default());
@@ -1740,10 +1824,14 @@ fn the_badge_counts_what_was_refused_both_ways() {
     );
     status.inbound = Some(proto::InboundStatus {
         blocked: 3,
-        ..Default::default()
+        ..crate::incoming::tests::on()
     });
-    app.status = Some(status);
+    app.status = Some(status.clone());
     assert_eq!(shown(&app), Some(5));
+    // The daemon keeps those entries, and everybody reaches the programs.
+    status.inbound.as_mut().unwrap().state = proto::InboundState::Off as i32;
+    app.status = Some(status);
+    assert_eq!(shown(&app), Some(2));
     app.status = Some(proto::StatusResponse::default());
     assert_eq!(shown(&app), None, "a daemon without the list");
 }

@@ -7,8 +7,8 @@ use tracing::info;
 use super::{
     asks_for_admin, decide_blocked, delete_rule, fetch_blocked, fetch_rules, fetch_status,
     list_inbound, now_ms, prompt_label, raise_window, set_inbound, set_paused, should_raise,
-    submit_verdict, upsert_rule, App, DaemonState, KeyPress, Message, PromptCard, Tab, CONFIRM_MS,
-    LIVE_CAP, PROMPT_ARM_MS, RULES_REFRESH_EVERY_TICKS, STATUS_FAILURES_BEFORE_DEAD,
+    submit_verdict, upsert_rule, App, DaemonState, KeyPress, Message, OnceDecided, PromptCard, Tab,
+    CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS, RULES_REFRESH_EVERY_TICKS, STATUS_FAILURES_BEFORE_DEAD,
 };
 use crate::editor::{
     build_rule_from_editor, prompt_answer, saved_rule_summary, scope_covers_prompt, toggled_rule,
@@ -774,40 +774,14 @@ impl App {
                 if !self.blocked_deciding.insert(id.clone()) {
                     return Task::none();
                 }
-                let allows = action == proto::Action::Allow;
-                let inbound = views::blocked::section(program) != Section::Outgoing;
-                let saved = if inbound {
-                    let name = views::blocked::receiver_label(program, action);
-                    let key = match (allows, inbound_from) {
-                        (true, proto::InboundFrom::LocalNetwork) => "log_in_allowed_local",
-                        (true, _) => "log_in_allowed_anywhere",
-                        (false, _) => "log_in_blocked",
-                    };
-                    t_fmt(key, &[("name", &name)])
-                } else {
-                    let exe = views::blocked::path_label(program);
-                    let summary = format!("{} {exe}", format::action_label(action as i32));
-                    let duration = t("duration_always");
-                    t_fmt(
-                        "log_rule_saved",
-                        &[("summary", &summary), ("duration", duration)],
-                    )
-                };
-                if allows && views::blocked::asks_for_admin(program) {
+                if action == proto::Action::Allow && views::blocked::asks_for_admin(program) {
                     self.log.info(t("log_waiting_for_admin"), self.now_ms);
                 }
-                let others = if allows && inbound {
-                    self.other_firewalls()
-                } else {
-                    Vec::new()
-                };
+                let said = self.said_once_decided(program, action, inbound_from);
                 let socket = self.socket_path.clone();
                 Task::perform(
-                    decide_blocked(socket, id.clone(), action, inbound_from, saved),
-                    move |result| {
-                        let lines = result.map(|lines| [lines, others.clone()].concat());
-                        Message::BlockedDecided(id.clone(), lines)
-                    },
+                    decide_blocked(socket, id.clone(), action, inbound_from, said),
+                    move |result| Message::BlockedDecided(id.clone(), result),
                 )
             }
             Message::BlockedDecided(id, result) => {
@@ -1086,17 +1060,62 @@ impl App {
             (false, Some(proto::InboundState::Off)) => {
                 self.log.info(t("log_in_off"), self.now_ms);
             }
-            _ => {
-                let said = incoming::headline(self.connected(), self.inbound());
-                let line = t_fmt("log_in_state", &[("state", said.title)]);
-                self.log.warn(line, self.now_ms);
-            }
+            _ => self.log.warn(self.incoming_state(), self.now_ms),
         }
         if on {
             self.inbound_setup = None;
         }
         let rules = Task::perform(fetch_rules(self.socket_path.clone()), Message::RulesLoaded);
         Task::batch([rules, self.read_inbound()])
+    }
+
+    /// What to say about a blocked program once its rule is stored.
+    pub(super) fn said_once_decided(
+        &self,
+        program: &proto::BlockedProgram,
+        action: proto::Action,
+        inbound_from: proto::InboundFrom,
+    ) -> OnceDecided {
+        use views::blocked::{label_by_port, path_label, receiver_label, section};
+        if section(program) == Section::Outgoing {
+            let action = format::action_label(action as i32);
+            let summary = format!("{action} {}", path_label(program));
+            let duration = t("duration_always");
+            let vars = [("summary", &*summary), ("duration", duration)];
+            return OnceDecided {
+                saved: t_fmt("log_rule_saved", &vars),
+                ..Default::default()
+            };
+        }
+        let allows = action == proto::Action::Allow;
+        let inbound = self.inbound();
+        let filtered = inbound.is_some_and(cfc_client::incoming::filters);
+        let key = match (allows, inbound_from) {
+            (true, proto::InboundFrom::LocalNetwork) => "log_in_allowed_local",
+            (true, _) => "log_in_allowed_anywhere",
+            (false, _) if filtered => "log_in_blocked",
+            (false, _) => "log_in_blocked_later",
+        };
+        let saved = |name: String| t_fmt(key, &[("name", &name)]);
+        let mut after = Vec::new();
+        if allows {
+            after.extend(self.other_firewalls());
+        }
+        // Everybody still gets in, or fewer than the rule says.
+        if inbound.is_some_and(|i| i.state() != proto::InboundState::On) {
+            after.push(self.incoming_state());
+        }
+        OnceDecided {
+            saved: saved(receiver_label(program, action)),
+            saved_by_port: label_by_port(program, action).map(saved),
+            after,
+        }
+    }
+
+    /// What the kernel does with incoming connections, for the status log.
+    fn incoming_state(&self) -> String {
+        let said = incoming::headline(self.connected(), self.inbound());
+        t_fmt("log_in_state", &[("state", said.title)])
     }
 
     /// Said after an Allow about an incoming connection: another firewall may

@@ -59,6 +59,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("log_in_allowed_local", "rule saved: the local network can reach {name}"),
     ("log_in_allowed_anywhere", "rule saved: any address can reach {name}"),
     ("log_in_blocked", "rule saved: incoming connections to {name} are refused"),
+    (
+        "log_in_blocked_later",
+        "rule saved: incoming connections to {name} will be refused once they are filtered",
+    ),
     ("log_rule_deleted", "rule deleted"),
     (
         "log_rule_already_gone",
@@ -458,6 +462,13 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("blocked_section_in", "Incoming, your programs"),
     ("blocked_section_system", "Incoming, system services"),
     (
+        "blocked_not_filtered",
+        "Incoming connections are not filtered, so nothing below is refused now. Allow and Block \
+         store rules that count once the filtering is on.",
+    ),
+    ("blocked_refused_before", "Refusals while it was filtered: {count}"),
+    ("blocked_open_now", "Not refused now"),
+    (
         "blocked_system_intro",
         "Services of the whole computer, and ports whose program was not found. Allowing one \
          needs an administrator password.",
@@ -487,6 +498,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("blocked_by_port", "Allow and Block are about port {port}, whatever program listens there."),
     (
+        "blocked_maybe_by_port",
+        "No Allow can name this program: Allow opens port {port} for any program that listens \
+         there, with an administrator password. Block may cover that port alone, when several \
+         programs share it.",
+    ),
+    (
         "blocked_leftover",
         "Refused without asking: usually a leftover of a call or a web page, nothing to allow \
          unless you run a server on port {port}.",
@@ -502,7 +519,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "in_cannot_ask",
-        "The daemon asks about nothing, and only rules about a port let a connection in. \
+        "The daemon asks about no incoming connection, and only rules about a port let one in. \
          Reason: {reason}.",
     ),
     ("in_off_title", "Not filtered"),
@@ -555,7 +572,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("incoming_sshd_no_rule", "sshd listens on port {port} and no rule lets it in"),
     (
         "incoming_ssh_unprotected",
-        "SSH on port {port} closes if Colony Firewall stops, because of another rule",
+        "SSH on port {port} closes if Colony Firewall stops: its rule is not a lasting one for \
+         TCP and this port alone, or another rule could refuse it",
     ),
     ("in_switch_on", "Switch on..."),
     ("in_switch_off", "Switch off"),
@@ -574,6 +592,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_allowed_local", "Allowed: local network"),
     ("in_allowed_anywhere", "Allowed: anywhere"),
     ("in_allowed_partly", "Allowed: in part"),
+    ("in_rule_local", "Rule: local network"),
+    ("in_rule_anywhere", "Rule: anywhere"),
+    ("in_rule_partly", "Rule: in part"),
     ("in_sessions_title", "Connected from another machine now"),
     ("in_session", "{peer} to {program}, port {port}"),
     ("in_session_lost", "It stays connected, but could not connect again."),
@@ -609,6 +630,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_choice_anywhere", "Anywhere"),
     ("in_already", "Already allowed by a rule"),
     ("in_partly", "A rule already lets in some addresses, or some of its ports"),
+    ("in_refused", "One of your rules refuses connections to it, so nothing is proposed."),
+    (
+        "in_refused_wins",
+        "One of your rules refuses connections to it, whatever is chosen here.",
+    ),
     ("in_by_port", "The rule is about the port: any program that listens there can be reached."),
     ("incoming_ssh_local_note", "A return to version 0.11.1 closes SSH with this choice."),
     (
@@ -623,18 +649,22 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "in_losses_intro",
         "Nothing was changed. These ways in would close. Accept each of them, or keep its port \
-         open below.",
+         open below. For a VPN, that works with WireGuard and IPsec only: with another one, \
+         such as Tailscale or OpenVPN, accept the loss.",
     ),
     ("in_accept", "Accept"),
     ("in_accepted", "Accepted"),
     ("in_loss_ssh", "SSH on port {port}: whoever no rule lets in cannot connect again"),
     ("in_loss_ssh_detail", "Connected now: {count}. An open session stays up."),
-    ("in_loss_tunnel", "SSH through {interface} may be lost: no rule opens the port of that VPN"),
+    (
+        "in_loss_tunnel",
+        "SSH through {interface} may be lost: no rule is known to open the port of that VPN",
+    ),
     (
         "in_loss_tunnel_detail",
         "An open session stays up. It is lost when the VPN is silent for two minutes, or when \
-         the other machine changes address or port. A rule for the UDP port of the VPN avoids \
-         it.",
+         the other machine changes address or port. With WireGuard or IPsec, a rule for its UDP \
+         port avoids it.",
     ),
     ("blocked_allow", "Allow"),
     ("blocked_block", "Block"),

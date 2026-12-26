@@ -63,6 +63,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("log_in_allowed_local", "règle enregistrée : le réseau local peut joindre {name}"),
     ("log_in_allowed_anywhere", "règle enregistrée : toute adresse peut joindre {name}"),
     ("log_in_blocked", "règle enregistrée : les connexions entrantes vers {name} sont refusées"),
+    (
+        "log_in_blocked_later",
+        "règle enregistrée : les connexions entrantes vers {name} seront refusées dès que le \
+         filtrage sera actif",
+    ),
     ("log_rule_deleted", "règle supprimée"),
     (
         "log_rule_already_gone",
@@ -112,7 +117,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "les connexions entrantes sont maintenant bloquées sauf si une règle les autorise",
     ),
     ("log_in_off", "les connexions entrantes ne sont plus filtrées"),
-    ("log_in_failed", "échec de l'interrupteur des connexions entrantes : {error}"),
+    (
+        "log_in_failed",
+        "le filtrage des connexions entrantes n'a pas pu être changé : {error}",
+    ),
     (
         "log_in_losses",
         "rien n'a changé pour les connexions entrantes : l'onglet « Connexions entrantes » dit \
@@ -521,6 +529,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("blocked_section_in", "Entrant, vos programmes"),
     ("blocked_section_system", "Entrant, services système"),
     (
+        "blocked_not_filtered",
+        "Les connexions entrantes ne sont pas filtrées : rien de ce qui suit n'est refusé en ce \
+         moment. Autoriser et Bloquer enregistrent des règles qui compteront une fois le filtrage \
+         actif.",
+    ),
+    ("blocked_refused_before", "Refus tant que le filtrage était actif : {count}"),
+    ("blocked_open_now", "Pas refusé en ce moment"),
+    (
         "blocked_system_intro",
         "Services de tout l'ordinateur, et ports dont le programme n'a pas été trouvé. En \
          autoriser un demande un mot de passe administrateur.",
@@ -558,6 +574,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          écoute.",
     ),
     (
+        "blocked_maybe_by_port",
+        "Aucune autorisation ne peut désigner ce programme : Autoriser ouvre le port {port} à \
+         tout programme qui y écoute, avec un mot de passe administrateur. Bloquer peut ne \
+         porter que sur ce port, quand plusieurs programmes se le partagent.",
+    ),
+    (
         "blocked_leftover",
         "Refusé sans demander : en général le reste d'un appel ou d'une page web, rien à \
          autoriser sauf si vous faites tourner un serveur sur le port {port}.",
@@ -573,8 +595,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "in_cannot_ask",
-        "Le démon ne pose aucune question, et seules les règles sur un port laissent entrer une \
-         connexion. Raison : {reason}.",
+        "Le démon ne pose aucune question sur les connexions entrantes, et seules les règles sur \
+         un port en laissent entrer. Raison : {reason}.",
     ),
     ("in_off_title", "Non filtrées"),
     (
@@ -582,7 +604,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Les autres machines peuvent joindre tout programme à l'écoute ici, sauf si un autre \
          pare-feu les arrête.",
     ),
-    ("in_not_loaded_title", "Activé, mais NON filtrées"),
+    ("in_not_loaded_title", "Filtrage activé, mais rien n'est filtré"),
     (
         "in_not_loaded_text",
         "Le noyau n'a aucune règle chargée pour les connexions entrantes : tout entre. Activez \
@@ -634,7 +656,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("incoming_sshd_no_rule", "sshd écoute sur le port {port} et aucune règle ne le laisse entrer"),
     (
         "incoming_ssh_unprotected",
-        "SSH sur le port {port} se ferme si Colony Firewall s'arrête, à cause d'une autre règle",
+        "SSH sur le port {port} se ferme si Colony Firewall s'arrête : sa règle n'est pas une \
+         règle durable pour TCP et ce port seuls, ou une autre règle pourrait le refuser",
     ),
     ("in_switch_on", "Activer..."),
     ("in_switch_off", "Désactiver"),
@@ -653,6 +676,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_allowed_local", "Autorisé : réseau local"),
     ("in_allowed_anywhere", "Autorisé : partout"),
     ("in_allowed_partly", "Autorisé : en partie"),
+    ("in_rule_local", "Règle : réseau local"),
+    ("in_rule_anywhere", "Règle : partout"),
+    ("in_rule_partly", "Règle : en partie"),
     ("in_sessions_title", "Connectés depuis une autre machine en ce moment"),
     ("in_session", "{peer} vers {program}, port {port}"),
     ("in_session_lost", "La connexion reste ouverte, mais ne pourrait pas être rétablie."),
@@ -691,6 +717,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_choice_anywhere", "Partout"),
     ("in_already", "Déjà autorisé par une règle"),
     ("in_partly", "Une règle laisse déjà entrer certaines adresses, ou certains de ses ports"),
+    ("in_refused", "Une de vos règles refuse les connexions vers lui : rien n'est proposé."),
+    (
+        "in_refused_wins",
+        "Une de vos règles refuse les connexions vers lui, quel que soit le choix fait ici.",
+    ),
     ("in_by_port", "La règle porte sur le port : tout programme qui y écoute est joignable."),
     ("incoming_ssh_local_note", "Un retour à la version 0.11.1 ferme SSH avec ce choix."),
     (
@@ -708,25 +739,26 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "in_losses_intro",
         "Rien n'a changé. Ces accès se fermeraient. Acceptez chacun d'eux, ou gardez son port \
-         ouvert plus bas.",
+         ouvert plus bas. Pour un VPN, cela ne marche qu'avec WireGuard et IPsec : avec un autre, \
+         comme Tailscale ou OpenVPN, acceptez la perte.",
     ),
     ("in_accept", "Accepter"),
     ("in_accepted", "Accepté"),
     (
         "in_loss_ssh",
         "SSH sur le port {port} : ceux qu'aucune règle ne laisse entrer ne pourront plus se \
-         reconnecter",
+         connecter",
     ),
     ("in_loss_ssh_detail", "Connectés en ce moment : {count}. Une session ouverte le reste."),
     (
         "in_loss_tunnel",
-        "SSH par {interface} peut être perdu : aucune règle n'ouvre le port de ce VPN",
+        "SSH par {interface} peut être perdu : aucune règle connue n'ouvre le port de ce VPN",
     ),
     (
         "in_loss_tunnel_detail",
         "Une session ouverte le reste. Elle est perdue quand le VPN se tait pendant deux \
-         minutes, ou quand l'autre machine change d'adresse ou de port. Une règle pour le port \
-         UDP du VPN l'évite.",
+         minutes, ou quand l'autre machine change d'adresse ou de port. Avec WireGuard ou IPsec, \
+         une règle pour son port UDP l'évite.",
     ),
     ("blocked_allow", "Autoriser"),
     ("blocked_block", "Bloquer"),

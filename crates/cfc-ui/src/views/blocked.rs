@@ -6,7 +6,7 @@
 //! refused the way out: the user's own programs, then the services of the
 //! computer, which nobody is asked about.
 
-use cfc_client::incoming::temporary_ports;
+use cfc_client::incoming::{block_may_be_by_port, filters, temporary_ports};
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
 use iced::widget::{button, column, container, row, scrollable, stack, text::Wrapping, Space};
@@ -36,6 +36,9 @@ pub struct ListArgs<'a> {
     /// False for a moment after the rows appeared or moved.
     pub armed: bool,
     pub icons: &'a Icons,
+    /// What happens to incoming connections; `None` from a daemon that lists
+    /// none.
+    pub inbound: Option<&'a proto::InboundStatus>,
 }
 
 pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
@@ -49,11 +52,24 @@ pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
         .into(),
         Some(programs) => {
             let mut rows: Vec<Element<'_, Message>> = Vec::new();
+            // The daemon keeps the list when the filtering ends.
+            let mut warning = args.inbound.and_then(not_refused);
+            let open = args.inbound.is_some_and(is_open);
             for of_one in programs.chunk_by(|a, b| section(a) == section(b)) {
-                rows.push(section_title(section(&of_one[0])));
+                let section = section(&of_one[0]);
+                if section != Section::Outgoing {
+                    rows.extend(warning.take().map(|text| {
+                        container(ui_text(text).size(sz(12)))
+                            .padding(10)
+                            .width(Length::Fill)
+                            .style(theme::banner_warn)
+                            .into()
+                    }));
+                }
+                rows.push(section_title(section));
                 rows.extend(of_one.iter().map(|p| {
                     let armed = args.armed && !args.deciding.contains(&p.id);
-                    program_row(p, args.icons, armed)
+                    program_row(p, args.icons, armed, open)
                 }));
             }
             column![
@@ -74,6 +90,20 @@ pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+/// Whether everybody reaches the programs of the incoming entries.
+fn is_open(inbound: &proto::InboundStatus) -> bool {
+    inbound.state() == proto::InboundState::Off
+}
+
+/// Why the incoming entries may not be refused at this moment.
+fn not_refused(inbound: &proto::InboundStatus) -> Option<&'static str> {
+    match inbound.state() {
+        _ if filters(inbound) => None,
+        proto::InboundState::Off => Some(t("blocked_not_filtered")),
+        _ => Some(t("in_unknown_text")),
+    }
 }
 
 /// The parts of the list, in the order they are shown.
@@ -129,7 +159,8 @@ fn asked_port(p: &proto::BlockedProgram) -> Option<&proto::PromptTarget> {
 }
 
 /// Whether the rule an answer stores for this incoming entry is about its
-/// port, whatever program listens there.
+/// port, whatever program listens there. Of a Block of the user's own program
+/// it is not always known: see [`block_may_be_by_port`].
 fn is_by_port(p: &proto::BlockedProgram, action: proto::Action) -> bool {
     let of_the_user = p.owner() == proto::ListenerOwner::Self_;
     p.cannot_allow_program && (action == proto::Action::Allow || !of_the_user)
@@ -144,15 +175,26 @@ pub fn asks_for_admin(p: &proto::BlockedProgram) -> bool {
 /// What a decision about an incoming entry is about: "/usr/bin/syncthing", or
 /// "port 445 tcp".
 pub fn receiver_label(p: &proto::BlockedProgram, action: proto::Action) -> String {
-    let port = asked_port(p).filter(|_| is_by_port(p, action));
-    port.map_or_else(
-        || path_label(p),
-        |target| {
-            let protocol = convert::protocol_label(target.protocol);
-            let port = format!("{} {protocol}", target.port);
-            t_fmt("blocked_port", &[("port", &port)])
-        },
-    )
+    let by_port = is_by_port(p, action).then(|| port_label(p)).flatten();
+    by_port.unwrap_or_else(|| path_label(p))
+}
+
+fn port_label(p: &proto::BlockedProgram) -> Option<String> {
+    let target = asked_port(p)?;
+    let protocol = convert::protocol_label(target.protocol);
+    let port = format!("{} {protocol}", target.port);
+    Some(t_fmt("blocked_port", &[("port", &port)]))
+}
+
+/// What a decision turns out to be about when the daemon stores a rule about
+/// the port, where [`receiver_label`] names the program.
+pub fn label_by_port(p: &proto::BlockedProgram, action: proto::Action) -> Option<String> {
+    let unsure = action != proto::Action::Allow && block_may_be_by_port(p);
+    if unsure && !is_by_port(p, action) {
+        port_label(p)
+    } else {
+        None
+    }
 }
 
 /// What the user should know before deciding, besides the lines every entry
@@ -172,6 +214,8 @@ fn notes(p: &proto::BlockedProgram, temporary: &RangeInclusive<u32>) -> Vec<Stri
         && temporary.contains(&target.port);
     let by_port = if is_by_port(p, proto::Action::Deny) {
         Some("blocked_by_port")
+    } else if block_may_be_by_port(p) {
+        Some("blocked_maybe_by_port")
     } else if is_by_port(p, proto::Action::Allow) {
         Some("prompt_in_allow_by_port")
     } else {
@@ -285,10 +329,13 @@ fn in_the_longest<'a>(peer: String) -> Element<'a, Message> {
     stack![line(longest).color(Color::TRANSPARENT), line(peer)].into()
 }
 
+/// `open`: nothing filters incoming connections, so an incoming entry says what
+/// was refused before, and not that anything is.
 fn program_row<'a>(
     p: &'a proto::BlockedProgram,
     icons: &Icons,
     armed: bool,
+    open: bool,
 ) -> Element<'a, Message> {
     let inbound = p.direction() == proto::Direction::Inbound;
     let name = if inbound {
@@ -297,7 +344,12 @@ fn program_row<'a>(
         let process = p.process.as_ref();
         process.map_or_else(|| t("unknown").to_string(), convert::process_display)
     };
-    let [why, last, next, target] = detail_lines(p);
+    let [mut why, last, mut next, target] = detail_lines(p);
+    if inbound && open {
+        let count = p.refused.to_string();
+        why = t_fmt("blocked_refused_before", &[("count", &count)]);
+        next = t("blocked_open_now").to_string();
+    }
     // Cut at the edge rather than wrapped, for the same reason. The lines of
     // an incoming entry are longer and wrap; what can change how many there
     // are holds the buttons (see `shape`).
@@ -558,7 +610,7 @@ pub(crate) mod tests {
         use proto::Action::{Allow, Deny};
         use proto::InboundFrom::{Anywhere, LocalNetwork, Unspecified};
         let sent = |p: &proto::BlockedProgram, armed| {
-            let row = program_row(p, &Icons::default(), armed);
+            let row = program_row(p, &Icons::default(), armed, false);
             let mut sent = Vec::new();
             for message in crate::views::clicks(row, 760.0) {
                 if let Message::DecideBlocked {
@@ -594,7 +646,7 @@ pub(crate) mod tests {
     #[test]
     fn an_incoming_row_keeps_its_height_whoever_knocks() {
         let height = |p: &proto::BlockedProgram, width| {
-            let row = program_row(p, &Icons::default(), true);
+            let row = program_row(p, &Icons::default(), true, false);
             crate::views::lay_out(row, width).size().height
         };
         let mut p = incoming("a");
@@ -639,17 +691,89 @@ pub(crate) mod tests {
         nobody.owner = proto::ListenerOwner::None as i32;
         nobody.process = None;
         nobody.reason = proto::BlockedReason::OutsideRule as i32;
-        let programs = [quiet, leftover, service("c"), nobody];
-        let (deciding, icons) = (HashSet::new(), Icons::default());
+        let mut shared = incoming("e");
+        shared.reason = proto::BlockedReason::NeverAsked as i32;
+        shared.cannot_allow_program = true;
+        let programs = [quiet, leftover, shared, service("c"), nobody];
         for width in crate::views::rooms() {
-            let list = view(ListArgs {
-                programs: Some(&programs),
-                deciding: &deciding,
-                armed: true,
-                icons: &icons,
-            });
-            crate::views::check_texts(list, width, case);
+            for state in [On, Off, Unknown] {
+                with_list(&programs, state, |list| {
+                    crate::views::check_texts(list, width, case);
+                });
+            }
         }
+    }
+
+    use proto::InboundState::{DropsAll, Off, On, Unknown};
+
+    /// The list as a daemon in this state gives it, handed to `look`.
+    fn with_list<T>(
+        programs: &[proto::BlockedProgram],
+        state: proto::InboundState,
+        look: impl FnOnce(Element<'_, Message>) -> T,
+    ) -> T {
+        look(view(ListArgs {
+            programs: Some(programs),
+            deciding: &HashSet::new(),
+            armed: true,
+            icons: &Icons::default(),
+            inbound: Some(&proto::InboundStatus {
+                state: state as i32,
+                ..Default::default()
+            }),
+        }))
+    }
+
+    /// The daemon keeps the entries when the filtering is switched off, and
+    /// everybody reaches those programs then.
+    #[test]
+    fn nothing_is_called_refused_while_nothing_is_filtered() {
+        let mut quiet = incoming("a");
+        quiet.quiet_until_restart = true;
+        quiet.quiet_until_unix_ms = 1_700_000_600_000;
+        let programs = [quiet, service("b")];
+        let said = |state| with_list(&programs, state, crate::views::texts);
+        for state in [On, DropsAll] {
+            let said = said(state);
+            assert!(said.contains("Refused without asking until it restarts"));
+            assert!(!said.contains("not filtered"), "{said}");
+        }
+        let off = said(Off);
+        assert!(off.contains("Incoming connections are not filtered"));
+        assert_eq!(off.matches("Not refused now").count(), 2, "{off}");
+        assert_eq!(off.matches("Refusals while it was filtered: 3").count(), 2);
+        for wrong in ["without asking", "Blocked for now", "does not ask"] {
+            assert!(!off.contains(wrong), "{wrong}: {off}");
+        }
+        assert!(said(Unknown).contains("cannot say whether incoming connections are filtered"));
+
+        // What is refused on its way out still is.
+        let mut outgoing = programs[0].clone();
+        outgoing.direction = proto::Direction::Outbound as i32;
+        let programs = [outgoing];
+        let off = with_list(&programs, Off, crate::views::texts);
+        assert!(off.contains("Refused without asking until it restarts"));
+        assert!(!off.contains("not filtered"), "{off}");
+    }
+
+    /// Two programs of the user hold the socket: the daemon blocks the port,
+    /// and nothing in the entry says so.
+    #[test]
+    fn a_block_that_may_be_about_the_port_does_not_promise_the_program() {
+        use proto::Action::{Allow, Deny};
+        let mut shared = incoming("a");
+        shared.cannot_allow_program = true;
+        assert_eq!(label_by_port(&shared, Deny), None, "it was asked about");
+        shared.reason = proto::BlockedReason::NeverAsked as i32;
+        let note = &notes_of(&shared)[0];
+        assert!(note.contains("Block may cover that port alone"), "{note}");
+        assert_eq!(
+            label_by_port(&shared, Deny).as_deref(),
+            Some("port 22000 tcp")
+        );
+        assert_eq!(label_by_port(&shared, Allow), None, "known already");
+        // A service is always about its port.
+        assert_eq!(label_by_port(&service("b"), Deny), None);
     }
 
     #[test]
@@ -750,7 +874,8 @@ pub(crate) mod tests {
             ..Default::default()
         };
         for width in [420.0, 760.0] {
-            let node = crate::views::lay_out(program_row(&p, &Icons::default(), true), width);
+            let node =
+                crate::views::lay_out(program_row(&p, &Icons::default(), true, false), width);
             let row = iced::advanced::Layout::new(&node).child(0);
             let about = row.child(0).child(0);
             let (path, why) = (about.child(1).child(1), about.child(2));
@@ -770,7 +895,7 @@ pub(crate) mod tests {
             }),
             ..Default::default()
         };
-        let node = crate::views::lay_out(program_row(&p, &Icons::default(), true), 416.0);
+        let node = crate::views::lay_out(program_row(&p, &Icons::default(), true, false), 416.0);
         let about = iced::advanced::Layout::new(&node)
             .child(0)
             .child(0)
@@ -790,7 +915,7 @@ pub(crate) mod tests {
         };
         let icons = crate::icons::with("/usr/bin/curl");
         let row = |p: &proto::BlockedProgram, icons: &Icons| {
-            let node = crate::views::lay_out(program_row(p, icons, true), 420.0);
+            let node = crate::views::lay_out(program_row(p, icons, true, false), 420.0);
             let row = iced::advanced::Layout::new(&node);
             let place = row.child(0).child(0).child(0).child(0).child(0);
             let fills = place.child(0).bounds().width == place.bounds().width;
@@ -813,7 +938,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let height = |p: &proto::BlockedProgram| {
-            crate::views::lay_out(program_row(p, &Icons::default(), true), 420.0)
+            crate::views::lay_out(program_row(p, &Icons::default(), true, false), 420.0)
                 .size()
                 .height
         };

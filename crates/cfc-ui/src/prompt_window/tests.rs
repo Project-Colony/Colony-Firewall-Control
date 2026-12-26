@@ -931,6 +931,7 @@ pub(crate) mod daemon {
         /// Why it stores no rule.
         pub persist_error: String,
         pub decided: Vec<proto::DecideBlockedProgramRequest>,
+        pub rules: Vec<proto::RuleInfo>,
         /// What listens; `None` as before 0.12.
         pub listening: Option<proto::ListInboundResponse>,
         pub switched: Vec<proto::SetInboundRequest>,
@@ -1013,7 +1014,8 @@ pub(crate) mod daemon {
             &self,
             _: Request<proto::ListRulesRequest>,
         ) -> Result<Response<proto::ListRulesResponse>, Status> {
-            Ok(Response::new(Default::default()))
+            let rules = self.0.lock().unwrap().rules.clone();
+            Ok(Response::new(proto::ListRulesResponse { rules }))
         }
 
         async fn stream_connections(

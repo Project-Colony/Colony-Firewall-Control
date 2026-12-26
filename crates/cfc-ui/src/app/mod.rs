@@ -529,12 +529,10 @@ impl App {
     }
 
     /// What the sidebar counts beside the blocked programs; `None` with a
-    /// daemon that keeps no such list. Of the incoming entries, those that
-    /// probably need the user, which the daemon decides.
+    /// daemon that keeps no such list.
     fn blocked_badge(&self) -> Option<u64> {
         let status = self.status.as_ref().filter(|s| s.groups_prompts)?;
-        let incoming = status.inbound.as_ref().map_or(0, |i| i.blocked);
-        Some(status.blocked_programs + incoming)
+        Some(cfc_client::incoming::blocked_programs(status))
     }
 
     fn set_status(&mut self, status: proto::StatusResponse) {
@@ -808,14 +806,16 @@ impl App {
     }
 
     /// The text of the banners above the tab's content and of the status log
-    /// below it. A line more or less there moves the content.
-    fn surroundings(&self) -> (Vec<String>, Option<String>, Option<String>) {
+    /// below it. A line more or less there moves the content, and so does what
+    /// is said while incoming connections are not filtered.
+    fn surroundings(&self) -> (Vec<String>, Option<String>, Option<String>, Option<i32>) {
         let failure = match &self.daemon {
             DaemonState::Failed(detail) => Some(detail.clone()),
             _ => None,
         };
         let log = self.log.iter().map(LogEntry::display).collect();
-        (log, self.read_only.clone(), failure)
+        let state = self.inbound().map(|inbound| inbound.state);
+        (log, self.read_only.clone(), failure, state)
     }
 
     /// Settles the card a verdict was sent for: gone once the daemon has
@@ -925,6 +925,7 @@ impl App {
                 deciding: &self.blocked_deciding,
                 armed: self.now_ms >= self.buttons_armed_at_ms,
                 icons: &self.icons,
+                inbound: self.inbound(),
             }),
             Tab::Incoming => views::incoming::view(&views::incoming::Args {
                 connected: self.connected(),
@@ -1391,14 +1392,25 @@ async fn set_inbound(
     client.set_inbound(request).await.map_err(inbound_reason)
 }
 
-/// Stores a lasting rule for one blocked program. `saved` is the line that
-/// says so; the daemon may add a note about the rule.
+/// What to say once the rule about a blocked program is stored.
+#[derive(Debug, Default)]
+struct OnceDecided {
+    saved: String,
+    /// Instead, when that rule turns out to be about a port: only the daemon
+    /// knows it before.
+    saved_by_port: Option<String>,
+    /// Below what the daemon has to say about the rule.
+    after: Vec<String>,
+}
+
+/// Stores a lasting rule for one blocked program and returns the lines that
+/// say so.
 async fn decide_blocked(
     path: PathBuf,
     id: String,
     action: proto::Action,
     inbound_from: proto::InboundFrom,
-    saved: String,
+    said: OnceDecided,
 ) -> Result<Vec<String>, String> {
     // Reading the program's file and writing the rule may each take the
     // daemon 10 s, longer than an ordinary call waits, and a service that
@@ -1416,8 +1428,14 @@ async fn decide_blocked(
         })
         .await
         .map_err(reason)?;
-    let mut lines = vec![saved];
+    let mut lines = vec![said.saved];
+    if let Some(by_port) = said.saved_by_port {
+        if cfc_client::incoming::is_stored_by_port(&mut client, &done.rule_id).await {
+            lines = vec![by_port];
+        }
+    }
     lines.extend(Some(done.note).filter(|note| !note.is_empty()));
+    lines.extend(said.after);
     Ok(lines)
 }
 
