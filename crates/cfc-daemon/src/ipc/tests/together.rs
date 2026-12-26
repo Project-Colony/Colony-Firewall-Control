@@ -450,6 +450,25 @@ async fn the_guard_asks_the_daemon_that_has_the_database() {
     for rule in [&named, &refused] {
         has(&svc, rule);
     }
+    // An older version stored these. The daemon keeps them, and takes none of
+    // them from a client any more.
+    let old = [
+        rule(cfc_core::Action::Deny, |scope| {
+            scope.direction = None;
+            scope.dst_host = Some("ads.example.com".into());
+        }),
+        rule(cfc_core::Action::Allow, |scope| {
+            scope.direction = None;
+            scope.dst_net = Some("0.0.0.0/0".parse().unwrap());
+        }),
+        rule(cfc_core::Action::Allow, |scope| {
+            scope.src_net = Some("0.0.0.0/0".parse().unwrap());
+        }),
+    ];
+    for rule in old {
+        assert!(convert::rule_from_pb(&convert::rule_to_pb(&rule)).is_err());
+        svc.engine.upsert_rule(rule);
+    }
     let config = format!("[storage]\npath = {:?}\n", path("rules.db"));
     std::fs::write(path("daemon.toml"), config).unwrap();
     let daemon = crate::inbound::guard::Daemon {

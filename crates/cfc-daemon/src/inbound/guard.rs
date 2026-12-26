@@ -16,6 +16,7 @@ use crate::convert;
 use crate::reachable::{is_connected, losses, Loss, LossKind, Machine, System};
 use crate::storage::{self, RuleStore};
 use cfc_core::RuleSet;
+use cfc_proto::v1 as pb;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -119,8 +120,8 @@ fn check(
     Ok(lost)
 }
 
-/// The rules the daemon starts with, or those it has now when it runs: it lets
-/// nobody else read the database.
+/// The rules the daemon starts with, or the inbound ones it has now when it
+/// runs: it lets nobody else read the database.
 pub(crate) fn rules_of(daemon: &Daemon) -> Result<RuleSet, String> {
     // Without a configuration nobody knows where the rules are.
     let config = Config::load_or_default(&daemon.config).map_err(|e| format!("{e:#}"))?;
@@ -148,9 +149,20 @@ fn ask_for_the_rules(socket: &Path) -> Result<RuleSet, String> {
         let mut daemon = cfc_client::Client::connect(socket).await?;
         daemon.list_rules().await
     });
-    let listed = listed.map_err(|e| e.to_string())?;
-    let rules: Result<_, _> = listed.iter().map(convert::rule_from_pb).collect();
-    let mut rules = RuleSet { rules: rules? };
+    let mut rules = RuleSet::default();
+    for rule in &listed.map_err(|e| e.to_string())? {
+        let scope = rule.scope.as_ref().filter(|scope| scope.has_direction);
+        if scope.is_none_or(|scope| scope.direction() != pb::Direction::Inbound) {
+            continue;
+        }
+        match convert::rule_from_pb(rule) {
+            Ok(rule) => rules.rules.push(rule),
+            // The daemon keeps some rules of older versions that no client may
+            // store any more. Without an Allow there can only be more losses.
+            Err(_) if rule.action() == pb::Action::Allow => {}
+            Err(why) => return Err(why),
+        }
+    }
     rules.sort_deterministic();
     Ok(rules)
 }
