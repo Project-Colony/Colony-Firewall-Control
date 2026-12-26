@@ -214,6 +214,12 @@ pub fn refusal_that_wins<'a>(
     const RANK_OF_THE_NEW: u8 = 2;
     let protocol = convert::protocol_label(port.protocol);
     let button = format!("button-in-{protocol}-{}", port.port);
+    // What the daemon proposes has a rule with a name of its own.
+    let proposed = match listener.suggested() {
+        InboundFrom::Unspecified => button.clone(),
+        InboundFrom::LocalNetwork => "inbound-mdns".into(),
+        InboundFrom::Anywhere => format!("inbound-ssh-{}", port.port),
+    };
     let wins = |rule: &proto::RuleInfo, scope: &proto::RuleScope| {
         let filled = |text: &String| (!text.is_empty()).then(|| text.clone());
         let ranked = RuleScope {
@@ -227,7 +233,7 @@ pub fn refusal_that_wins<'a>(
         let names_program = ranked.names_program();
         let on_a_port = scope.has_dst_port || scope.has_protocol;
         let replaced = if listener.by_port {
-            !ranked.names_owner() && rule.name == button
+            !ranked.names_owner() && [&button, &proposed].contains(&&rule.name)
         } else {
             ranked.exe_path.is_some() && scope.has_uid && !on_a_port
         };
@@ -378,11 +384,15 @@ mod tests {
         ] {
             assert_eq!(wins(&listener, refusal), expected, "{refusal:?}");
         }
-        let button = proto::RuleInfo {
-            name: "button-in-tcp-22".into(),
-            ..port
-        };
-        assert!(!wins(&sshd(), &button));
+        // The names of the daemon's own rules, also when somebody has turned
+        // one into a refusal.
+        for name in ["button-in-tcp-22", "inbound-ssh-22"] {
+            let named = proto::RuleInfo {
+                name: name.into(),
+                ..port.clone()
+            };
+            assert!(!wins(&sshd(), &named), "{name}");
+        }
 
         // Whoever is connected cannot come back past it.
         let session = InboundSession {
