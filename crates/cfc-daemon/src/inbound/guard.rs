@@ -490,11 +490,15 @@ mod tests {
         let before = std::fs::read(disk.database()).unwrap();
         assert_eq!(disk.check(in_use()), Ok(vec![]));
         assert_eq!(std::fs::read(disk.database()).unwrap(), before);
-        let mut of_root = ssh(None);
-        of_root.scope.uid = Some(0);
-        assert_eq!(old(std::slice::from_ref(&of_root)).check(in_use()), lost(2));
+        let mut refused = Rule {
+            action: Action::Deny,
+            ..ssh(None)
+        };
+        refused.scope.uid = Some(0);
+        let rules = [ssh(None), refused];
+        assert_eq!(old(&rules).check(in_use()), Ok(vec![]));
         // The same rule counts once this version has written it.
-        assert_eq!(Disk::with(&[of_root]).check(in_use()), Ok(vec![]));
+        assert_eq!(Disk::with(&rules).check(in_use()), lost(2));
     }
 
     /// The journal has gone away: the write gives EPIPE. Runs itself, for a

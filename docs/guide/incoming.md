@@ -43,9 +43,10 @@ sudo cfc inbound off
 Two things are proposed: SSH from anywhere, on the ports it listens on, and
 `.local` names (UDP port 5353) from the local network. Neither is proposed where
 a rule of yours already says who may connect, or refuses everybody. When all that
-lets SSH in is a rule that ends, or one that names `sshd` and so needs the daemon,
-a lasting rule for the port and the same addresses is stored beside it. Everything
-else that listens is blocked until you allow it.
+lets SSH in is a rule that ends, or one that needs the daemon, a lasting rule for the
+port and the same addresses is stored beside it. A rule needs the daemon when it
+names `sshd` or a user, or leaves out the protocol or the port. Everything else that
+listens is blocked until you allow it.
 
 An SSH server that is not the one of your system is not proposed. Keep its port
 yourself, with `--keep 2222=anywhere`. That is one in a container or a folder of its
@@ -77,7 +78,7 @@ When it would close a way in that somebody may need, it changes nothing and says
 which one:
 
 - a port of SSH with a session open that no lasting rule would let in again. A rule
-  that names a program does not count, since the port closes with the daemon;
+  that needs the daemon does not count, since the port closes with it;
 - SSH on a port that was not found, because its service is enabled and nothing
   listens. Start the service first, and its port is proposed as above;
 - a VPN (see [below](#vpn)), or a relay on this computer through which somebody is

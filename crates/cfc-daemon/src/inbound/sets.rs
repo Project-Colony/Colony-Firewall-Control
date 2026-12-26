@@ -176,9 +176,9 @@ impl Sets {
     }
 }
 
-/// The port a rule opens by its number, with the networks it opens it to:
-/// `None` for everyone. `None` for a rule that says anything more, or less.
-fn opened_by_number(allow: &Rule, host: &Host) -> Option<(Port, Vec<Option<IpNet>>)> {
+/// The port a lasting rule opens by its number. `None` for one that says
+/// anything more besides a source, or less: it needs the daemon.
+pub(crate) fn port_opened_for_good(allow: &Rule) -> Option<Port> {
     let scope = &allow.scope;
     let nothing_else = !scope.names_owner()
         && scope.parent_exe.is_none()
@@ -193,20 +193,26 @@ fn opened_by_number(allow: &Rule, host: &Host) -> Option<(Port, Vec<Option<IpNet
         Protocol::Udp => Transport::Udp,
         _ => return None,
     };
-    let sources = match scope.src_net {
+    Some((transport, scope.dst_port?))
+}
+
+/// The same with the networks it opens the port to: `None` for everyone.
+fn opened_by_number(allow: &Rule, host: &Host) -> Option<(Port, Vec<Option<IpNet>>)> {
+    let port = port_opened_for_good(allow)?;
+    let sources = match allow.scope.src_net {
         None | Some(SrcNet::Any) => vec![None],
         Some(SrcNet::Net(net)) => vec![Some(net.trunc())],
         // The answer to a forged source leaves by the local card, so it opens
         // no TCP connection. One forged UDP datagram is enough, and the sets
         // do not know the interface: such a rule needs the daemon.
-        Some(SrcNet::Local) if transport == Transport::Udp => return None,
+        Some(SrcNet::Local) if port.0 == Transport::Udp => return None,
         // Not from a network whose answers can leave by a VPN.
         Some(SrcNet::Local) => {
             let own = host.networks.iter().filter(|n| !host.shared.contains(n));
             own.map(|net| Some(net.trunc())).collect()
         }
     };
-    Some(((transport, scope.dst_port?), sources))
+    Some((port, sources))
 }
 
 /// Whether `refusal` can win against `allow`, which names no program, where

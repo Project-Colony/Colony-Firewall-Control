@@ -7,6 +7,7 @@
 //! rules let in ([`allowed_from`]), which ways in they close ([`losses`]) and
 //! which SSH ports they forget ([`ssh_ports_without_rule`]).
 
+use crate::inbound::sets::port_opened_for_good;
 use crate::local_net::{self, Peer};
 use crate::receivers::{Receiver, Scan, Who};
 use crate::sock_diag::{self, LocalSocket};
@@ -634,11 +635,10 @@ fn opens_to_everyone(
 }
 
 /// Keeps what still holds tomorrow, with a daemon that does not run: a way in
-/// must not close when an Allow runs out, nor when nobody is there to find the
-/// program that an Allow names. A refusal counts whatever it names and however
-/// long it lasts.
+/// must not close when an Allow runs out, nor when only the daemon could judge
+/// by it. A refusal counts whatever it names and however long it lasts.
 fn is_lasting(rule: &Rule) -> bool {
-    rule.action != Action::Allow || rule.duration == Duration::Always && !rule.scope.names_program()
+    rule.action != Action::Allow || port_opened_for_good(rule).is_some()
 }
 
 /// Whom the rules let reach `listener` on every one of `ports`:
@@ -1330,8 +1330,8 @@ pub(crate) mod tests {
         assert_eq!(ids(vec![ssh(None)], &here), none);
         assert_eq!(ids(vec![ssh(Some(SrcNet::Local))], &here), lost(2));
         assert_eq!(ids(vec![ssh(from("203.0.113.0/24"))], &here), lost(2));
-        // These do not hold tomorrow, or need a daemon that runs, or the
-        // source port of a connection nobody knows yet.
+        // These do not hold tomorrow, or need a daemon that runs: the kernel
+        // only knows a protocol with a port.
         let mut other = Vec::new();
         for duration in [Duration::UntilRestart, Duration::Seconds(9999)] {
             other.push(Rule {
@@ -1348,10 +1348,16 @@ pub(crate) mod tests {
             scope.uid = Some(0);
             scope.src_net = Some(SrcNet::Any);
         }));
-        other.push(rule(Action::Allow, |scope| {
-            scope.dst_port = Some(22);
-            scope.src_port = Some(50_000);
-        }));
+        let to_ssh = |change: fn(&mut RuleScope)| {
+            let mut rule = ssh(None);
+            change(&mut rule.scope);
+            rule
+        };
+        other.push(to_ssh(|scope| scope.uid = Some(0)));
+        other.push(to_ssh(|scope| scope.protocol = None));
+        other.push(to_ssh(|scope| scope.dst_port = None));
+        // Nor does anybody know the next source port.
+        other.push(to_ssh(|scope| scope.src_port = Some(50_000)));
         let mut named = here.clone();
         let sshd = Process {
             uid: Some(0),

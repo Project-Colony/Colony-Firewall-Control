@@ -739,8 +739,9 @@ message InboundListener {
   // What to propose: ANYWHERE for SSH, LOCAL_NETWORK for UDP port 5353,
   // UNSPECIFIED for everything else.
   InboundFrom suggested = 7;
-  // `allowed_from` holds for now: its rule ends, or it names a program where
-  // SSH or a VPN comes in, and so needs the daemon. In
+  // `allowed_from` holds for now: its rule ends, or SSH or a VPN comes in here
+  // and the rule needs the daemon, as every rule does that is not about a
+  // protocol, a port and a source alone. In
   // SetInboundRequest.keep, with the same `allowed_from`, this entry gets a
   // rule that stays.
   bool allowed_for_now = 8;
