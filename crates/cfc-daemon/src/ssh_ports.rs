@@ -388,16 +388,29 @@ fn is_server_name(file: &str) -> bool {
 
 /// The SSH units that are enabled.
 fn enabled_units() -> anyhow::Result<Vec<String>> {
-    // The instances of a template can have a file of their own.
-    let patterns: Vec<String> = UNITS
-        .iter()
-        .flat_map(|name| ["", "@*"].map(|instance| format!("{name}{instance}")))
-        .flat_map(|name| ["service", "socket"].map(|kind| format!("{name}.{kind}")))
-        .collect();
-    let mut args = vec!["list-unit-files", "--"];
-    args.extend(patterns.iter().map(String::as_str));
-    let (code, stdout, stderr) = systemctl(&args)?;
-    parse_unit_files(code, &stdout, &stderr)
+    let ask = |args: &[&str], names: &[&str]| -> anyhow::Result<Answer> {
+        let mut args = args.to_vec();
+        let patterns: Vec<String> = UNITS
+            .iter()
+            .flat_map(|unit| names.iter().map(move |name| format!("{unit}{name}")))
+            .collect();
+        args.extend(patterns.iter().map(String::as_str));
+        systemctl(&args)
+    };
+    // An instance can have a file of its own.
+    let names = [".service", ".socket", "@*.service", "@*.socket"];
+    let (code, stdout, stderr) = ask(&["list-unit-files", "--"], &names)?;
+    let mut enabled = parse_unit_files(code, &stdout, &stderr)?;
+    // Without `--all`, one that does not run is left out.
+    let show = ["show", "--all", "--property=Id,UnitFileState", "--"];
+    let (code, stdout, stderr) = ask(&show, &names[2..])?;
+    anyhow::ensure!(
+        code == Some(0),
+        "systemctl show failed (exit code {code:?}): {}",
+        stderr.trim()
+    );
+    enabled.extend(enabled_instances(&stdout));
+    Ok(enabled)
 }
 
 fn systemctl(args: &[&str]) -> anyhow::Result<Answer> {
@@ -407,6 +420,10 @@ fn systemctl(args: &[&str]) -> anyhow::Result<Answer> {
 
 /// The enabled units in the answer of `systemctl list-unit-files`, whose
 /// lines are the name, the state and the preset.
+///
+/// `indirect` does not count. It says of a template that something else links
+/// to it: an instance that is enabled, or no more than another name. Since
+/// systemd 256 a generator gives `sshd@.service` such a name at every boot.
 fn parse_unit_files(code: Option<i32>, stdout: &str, stderr: &str) -> anyhow::Result<Vec<String>> {
     // 1 with nothing printed is how systemctl says that no such unit exists.
     let none = code == Some(1) && stdout.trim().is_empty() && stderr.trim().is_empty();
@@ -418,15 +435,26 @@ fn parse_unit_files(code: Option<i32>, stdout: &str, stderr: &str) -> anyhow::Re
     let enabled = |line: &str| {
         let mut fields = line.split_whitespace();
         let (name, state) = (fields.next()?, fields.next()?);
-        let counts = match state {
-            "enabled" | "enabled-runtime" | "linked" => true,
-            // What a template is called when one of its instances is enabled.
-            "indirect" => name.contains('@'),
-            _ => false,
-        };
+        let counts = ["enabled", "enabled-runtime", "linked"].contains(&state);
         (counts && is_ssh_unit(name)).then(|| name.to_string())
     };
     Ok(stdout.lines().filter_map(enabled).collect())
+}
+
+/// The enabled units in the answer of `systemctl show`, a paragraph for each.
+/// `list-unit-files` names no instance that has no file. One that runs without
+/// being enabled is found by where it listens, and can be a single login.
+fn enabled_instances(shown: &str) -> Vec<String> {
+    let enabled = |unit: &str| {
+        let property = |name: &str| unit.lines().find_map(|line| line.strip_prefix(name));
+        let is_enabled = matches!(
+            property("UnitFileState="),
+            Some("enabled" | "enabled-runtime")
+        );
+        let name = property("Id=").filter(|name| is_enabled && is_ssh_unit(name));
+        name.map(str::to_string)
+    };
+    shown.split("\n\n").filter_map(enabled).collect()
 }
 
 #[cfg(test)]
@@ -519,7 +547,7 @@ mod tests {
         assert_eq!(ports(&["ssh.socket"], &socket), (vec![2222], false));
         // How Arch starts tinyssh, on the port of the instance's name.
         let instance = [waiting("[::]:22", "tinyssh@22.socket")];
-        assert_eq!(ports(&["tinyssh@.socket"], &instance), (vec![22], false));
+        assert_eq!(ports(&["tinyssh@22.socket"], &instance), (vec![22], false));
         assert_eq!(ports(&[], &instance), (vec![22], false), "started by hand");
     }
 
@@ -749,7 +777,6 @@ broken
                 "ssh.socket",
                 "dropbear.service",
                 "tinyssh.socket",
-                "tinyssh@.socket",
                 "sshd@2222.service"
             ]
         );
@@ -759,6 +786,41 @@ broken
         assert!(parse_unit_files(Some(1), "", error).is_err());
         assert!(parse_unit_files(None, "", "").is_err(), "killed");
         assert!(parse_unit_files(Some(1), listed, "").is_err());
+    }
+
+    /// Arch with OpenSSH installed and switched off: systemd-ssh-generator has
+    /// given `sshd@.service` a second name. The first start left a new
+    /// installation unfiltered over it.
+    #[test]
+    fn a_template_is_in_use_when_one_of_its_instances_is_enabled() {
+        let listed = "\
+sshd.service             disabled  disabled
+sshd@.service            indirect  disabled
+tinyssh@.socket          indirect  disabled
+sshd-unix-local.socket   generated -
+";
+        let files = parse_unit_files(Some(0), listed, "").unwrap();
+        assert_eq!(files, [""; 0]);
+        // The second is a login over the socket of that generator.
+        let shown = "\
+Id=tinyssh@2222.socket
+UnitFileState=enabled
+
+Id=sshd@0-4106-595_241-0.service
+UnitFileState=static
+
+Id=tinyssh@3333.socket
+UnitFileState=disabled
+
+Id=dropbear@22.socket
+UnitFileState=enabled-runtime
+
+Id=sshguard@1.service
+UnitFileState=enabled
+";
+        let enabled = ["tinyssh@2222.socket", "dropbear@22.socket"];
+        assert_eq!(enabled_instances(shown), enabled);
+        assert_eq!(enabled_instances(""), [""; 0], "none is loaded");
     }
 
     #[test]
