@@ -241,10 +241,17 @@ pub fn receiver(process: Option<&proto::ProcessInfo>, owner: proto::ListenerOwne
 
 fn raw_receiver(process: Option<&proto::ProcessInfo>, owner: proto::ListenerOwner) -> String {
     let named = process.filter(|p| convert::exe_is_rule_scopable(&p.exe));
+    // Whoever may not know the program is told nothing instead of this.
+    let is_unknown = process.is_some_and(|p| p.exe == convert::UNKNOWN_EXE);
+    // The kernel opens its own sockets as root.
+    let may_be_the_kernel = process.and_then(|p| p.uid).unwrap_or(0) == 0;
     let name = match (named, owner) {
         (Some(process), _) => process.exe.as_str(),
-        (None, proto::ListenerOwner::OtherUser) => "a program of another user",
-        (None, _) => "no program found (WireGuard, for example, runs in the kernel)",
+        (None, proto::ListenerOwner::OtherUser) if !is_unknown => "a program of another user",
+        (None, _) if may_be_the_kernel => {
+            "no program found (not identified, or a part of the kernel like WireGuard)"
+        }
+        (None, _) => "a program that could not be identified",
     };
     match process.and_then(|p| opt(&p.service)) {
         Some(service) => format!("{name} ({service})"),

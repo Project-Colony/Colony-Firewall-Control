@@ -139,16 +139,19 @@ fn section_title<'a>(section: Section) -> Element<'a, Message> {
 }
 
 /// The name of what another machine reached or can reach. Another person's
-/// program is not named to this user, and some sockets no program holds.
+/// program is not named to this user, and the daemon says "unknown" about one
+/// it could not identify. Some sockets no program holds: the kernel opens its
+/// own, as root.
 pub fn receiver_name(process: Option<&proto::ProcessInfo>, owner: proto::ListenerOwner) -> String {
     let named = process.filter(|p| convert::exe_is_rule_scopable(&p.exe));
+    let uid = process.and_then(|p| p.uid);
+    let is_unknown = process.is_some_and(|p| p.exe == cfc_core::UNKNOWN_EXE);
+    let with_uid = |key| t_fmt(key, &[("uid", &format::uid_label(uid))]);
     match (named, owner) {
         (Some(process), _) => convert::process_display(process),
-        (None, proto::ListenerOwner::OtherUser) => {
-            let uid = format::uid_label(process.and_then(|p| p.uid));
-            t_fmt("receiver_other_user", &[("uid", &uid)])
-        }
-        (None, _) => t("receiver_none").to_string(),
+        (None, proto::ListenerOwner::OtherUser) if !is_unknown => with_uid("receiver_other_user"),
+        (None, _) if uid.unwrap_or(0) == 0 => t("receiver_none").to_string(),
+        (None, _) => with_uid("receiver_unknown"),
     }
 }
 
@@ -585,13 +588,21 @@ pub(crate) mod tests {
             uid: Some(1001),
             ..Default::default()
         };
-        let hidden = process(cfc_core::UNKNOWN_EXE);
         assert_eq!(
-            receiver_name(Some(&hidden), OtherUser),
+            receiver_name(Some(&process("")), OtherUser),
             "A program of another user (uid 1001)"
         );
-        assert!(receiver_name(Some(&hidden), Nobody).starts_with("No program found"));
-        assert!(receiver_name(None, Nobody).starts_with("No program found"));
+        // A program of this user, or root looks: the search failed.
+        let mut unknown = process(cfc_core::UNKNOWN_EXE);
+        for owner in [Nobody, OtherUser] {
+            assert_eq!(
+                receiver_name(Some(&unknown), owner),
+                "A program that could not be identified (uid 1001)"
+            );
+        }
+        unknown.uid = Some(0);
+        assert!(receiver_name(Some(&unknown), Nobody).contains("WireGuard"));
+        assert!(receiver_name(None, Nobody).contains("WireGuard"));
         let named = process("/opt/\u{202e}x");
         assert_eq!(receiver_name(Some(&named), Self_), "\\u{202e}x");
     }

@@ -515,7 +515,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("blocked_port", "port {port}"),
     ("receiver_other_user", "A program of another user (uid {uid})"),
-    ("receiver_none", "No program found (WireGuard, for example, runs in the kernel)"),
+    ("receiver_unknown", "A program that could not be identified (uid {uid})"),
+    ("receiver_none", "No program found (not identified, or a part of the kernel like WireGuard)"),
     ("in_on_title", "Blocked unless a rule allows them"),
     (
         "in_on_text",

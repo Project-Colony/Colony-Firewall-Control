@@ -545,6 +545,23 @@ mod tests {
             assert!(!subject(&unknown).contains('<'), "{}", subject(&unknown));
         }
 
+        // The search failed. Only what root holds may be the kernel, and only
+        // who may not know a program reads that it is somebody else's.
+        for (exe, uid, says) in [
+            ("", 1000, "a program of another user"),
+            (
+                convert::UNKNOWN_EXE,
+                1000,
+                "a program that could not be identified",
+            ),
+            (convert::UNKNOWN_EXE, 0, "no program found (not identified"),
+        ] {
+            let mut nameless = incoming(OtherUser, exe, 9000);
+            nameless.process.as_mut().unwrap().uid = Some(uid);
+            let subject = subject(&nameless);
+            assert!(subject.starts_with(says), "{subject}");
+        }
+
         // The other end of a call that is over.
         let mut leftover = incoming(Self_, "/usr/lib/firefox/firefox", 0);
         leftover.reason = proto::BlockedReason::NeverAsked as i32;

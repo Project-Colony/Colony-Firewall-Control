@@ -591,7 +591,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("blocked_port", "le port {port}"),
     ("receiver_other_user", "Programme d'un autre utilisateur (uid {uid})"),
-    ("receiver_none", "Aucun programme trouvé (WireGuard, par exemple, est dans le noyau)"),
+    ("receiver_unknown", "Programme qui n'a pas pu être identifié (uid {uid})"),
+    ("receiver_none", "Aucun programme trouvé (non identifié, ou une partie du noyau comme WireGuard)"),
     ("in_on_title", "Bloquées sauf si une règle les autorise"),
     (
         "in_on_text",
