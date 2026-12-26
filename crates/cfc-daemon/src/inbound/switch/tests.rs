@@ -45,6 +45,8 @@ pub(crate) struct Unit {
     pub(super) enabled_on_disk: bool,
     /// When the boot was over, as systemctl says it.
     pub(super) finished: &'static str,
+    /// What systemd is doing, as systemctl says it.
+    pub(super) system_state: &'static str,
     /// The queue in the file it loads; `None` for a local copy that lacks the
     /// chain `judge`.
     pub(crate) sends_to: Option<u16>,
@@ -269,6 +271,7 @@ impl World {
             enabled: filters,
             enabled_on_disk: filters,
             finished: "3000000",
+            system_state: "running",
             sends_to: Some(Q),
             faults: HashMap::new(),
             commands: Vec::new(),
@@ -349,10 +352,9 @@ impl World {
                     Some(Fault::Lies) => answer(0, "", ""),
                     None if verb == "is-enabled" && state.enabled => answer(0, "enabled\n", ""),
                     None if verb == "is-enabled" => answer(1, "disabled\n", ""),
-                    None if verb == "show" => {
-                        assert_eq!(args, first_start::FINISHED);
-                        answer(0, state.finished, "")
-                    }
+                    None if args == first_start::FINISHED => answer(0, state.finished, ""),
+                    None if args == first_start::SYSTEM_STATE => answer(0, state.system_state, ""),
+                    None if verb == "show" => panic!("something new: {args:?}"),
                     None => answer(0, "", ""),
                 }
             }

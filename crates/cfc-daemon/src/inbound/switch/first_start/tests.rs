@@ -593,6 +593,25 @@ async fn a_stop_in_the_middle_leaves_the_marker() {
     assert!(life.world.is_on() && life.world.rules() == KEPT);
 }
 
+/// `systemctl enable --now colony-firewalld && reboot` on a computer that has
+/// been up for long. systemd refuses the load, long before it stops the daemon.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reboot_in_the_middle_leaves_the_marker() {
+    for (state, begins_again) in [("stopping", true), ("degraded", false)] {
+        let life = Life::new(&Left::new(), computer(), Fate::default()).await;
+        life.world.fault("reload-or-restart", Fault::Refuses);
+        life.world.unit.lock().system_state = state;
+        life.run().await;
+        assert!(life.world.is_off());
+        let left = life.after_a_power_cut();
+        assert_eq!(left.has(MARKER), begins_again, "{state}");
+        assert_eq!(left.has(REASON), !begins_again, "{state}");
+        let life = Life::new(&left, computer(), Fate::default()).await;
+        life.run().await;
+        assert_eq!(life.world.is_on(), begins_again, "{state}");
+    }
+}
+
 /// `main` drops the runtime when the daemon is told to stop, and waits for the
 /// threads it has started.
 #[test]

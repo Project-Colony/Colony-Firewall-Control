@@ -888,10 +888,10 @@ on; only the kernel does.
 
 The daemon does not try twice. A server that was stopped at the first start would
 otherwise be closed at some boot months later. Only a crash, a power cut or a stop
-of the daemon leaves the file, and the next start then does the whole sequence
-again. It finds the rules by name, and completes or takes out a table that was
-loaded but not enabled. Turning the switch during the wait, on or off, or deleting
-the file ends the first start without a change.
+of the daemon or of the computer leaves the file, and the next start then does the
+whole sequence again. It finds the rules by name, and completes or takes out a
+table that was loaded but not enabled. Turning the switch during the wait, on or
+off, or deleting the file ends the first start without a change.
 
 A daemon that systemd did not start (`STATE_DIRECTORY` is missing) and one under
 `--dry-run` leave the file to the next one: their rules can be in another database.

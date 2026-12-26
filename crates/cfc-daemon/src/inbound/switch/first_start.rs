@@ -10,8 +10,8 @@
 //!
 //! Every end deletes the marker. Otherwise a server that was not running this
 //! time would have filtering switched on at some boot months later. Only a
-//! crash, a power cut or a stop of the daemon leaves it, and the next start
-//! begins again.
+//! crash, a power cut or a stop of the daemon or of the computer leaves it, and
+//! the next start begins again.
 
 use super::*;
 use crate::inbound::writer::{delete_file, replace_file};
@@ -251,6 +251,10 @@ pub(super) fn monotonic() -> Duration {
 /// again meanwhile.
 pub(super) const FINISHED: [&str; 4] = ["show", "--value", "-p", "FinishTimestampMonotonic"];
 
+/// Asks what systemd is doing. `stopping` from the moment a reboot is queued:
+/// it then refuses to load any unit.
+pub(super) const SYSTEM_STATE: [&str; 4] = ["show", "--value", "-p", "SystemState"];
+
 /// The answer to [`FINISHED`]. `None` while the computer is starting.
 fn finished_at(answer: anyhow::Result<systemctl::Answer>) -> Result<Option<Duration>, String> {
     let (_, out, errors) = answer.map_err(|e| format!("{e:#}"))?;
@@ -349,7 +353,9 @@ impl Switch {
                 warn!("{error}");
             }
         } else if let Err(why) = self.first_switch(boot).await {
-            if self.0.tools.installation.stops.load(Ordering::SeqCst) {
+            if self.0.tools.installation.stops.load(Ordering::SeqCst) || self.computer_stops().await
+            {
+                info!("the first start was cut short, and the next one begins again: {why:?}");
                 return;
             }
             off = Some(why);
@@ -364,6 +370,14 @@ impl Switch {
             ),
         }
         self.settle(off).await;
+    }
+
+    /// Whether a reboot or a shutdown has begun. The daemon is stopped late in
+    /// it, after the user sessions and the network.
+    async fn computer_stops(&self) -> bool {
+        let this = self.clone();
+        let answer = blocking(move || (this.0.tools.systemctl)(&SYSTEM_STATE)).await;
+        matches!(answer, Ok(Ok((_, state, _))) if state.trim() == "stopping")
     }
 
     async fn first_switch(&self, boot: Result<(), OffReason>) -> Result<(), OffReason> {
