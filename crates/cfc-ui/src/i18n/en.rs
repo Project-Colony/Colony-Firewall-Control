@@ -578,6 +578,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "off_boot",
         "Left off at the installation: the computer had not finished starting after 5 minutes.",
     ),
+    ("off_end", "\"Switch off\" leaves incoming connections open and ends this message."),
     ("incoming_sshd_no_rule", "sshd listens on port {port} and no rule lets it in"),
     (
         "incoming_ssh_unprotected",

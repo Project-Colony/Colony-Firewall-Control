@@ -660,6 +660,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Laissé désactivé à l'installation : l'ordinateur n'avait pas fini de démarrer après 5 \
          minutes.",
     ),
+    (
+        "off_end",
+        "« Désactiver » laisse les connexions entrantes ouvertes et supprime ce message.",
+    ),
     ("incoming_sshd_no_rule", "sshd écoute sur le port {port} et aucune règle ne le laisse entrer"),
     (
         "incoming_ssh_unprotected",

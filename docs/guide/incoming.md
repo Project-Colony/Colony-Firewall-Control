@@ -144,8 +144,10 @@ The first start leaves them unfiltered in these cases, and does not try again:
 - the switch failed.
 
 The app, `cfc inbound` and `cfc status` then say why, and the menu of the tray has
-a line that opens the app there. A reboot, a crash or a power cut before the end
-is not one of these cases: the next start begins again. When
+a line that opens the app there. To leave incoming connections open and end the
+message, press "Switch off" in the tab or run `sudo cfc inbound off`. A reboot, a
+crash or a power cut before the end is not one of these cases: the next start begins
+again. When
 `/var/lib/colony-firewall` already exists, after a reinstall for example, the
 switch stays as it is and the message of the installation says so.
 

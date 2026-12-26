@@ -58,28 +58,31 @@ pub fn warnings(inbound: &InboundStatus) -> Vec<String> {
              off for the next boots too (sudo cfc inbound off)"
                 .to_string(),
         ),
-        (InboundState::Off, false) => lines.extend(match inbound.off_reason() {
-            InboundOffReason::None => None,
-            InboundOffReason::SshPortUnknown => Some(
-                "incoming connections were left unfiltered at the installation: SSH is in use \
-                 and its port was not found; check that SSH is running, then run sudo cfc \
-                 inbound on and keep its port open"
-                    .to_string(),
-            ),
-            InboundOffReason::Tunnel => Some(format!(
-                "incoming connections were left unfiltered at the installation: SSH may be \
-                 reached through {detail}, and the rules are not known to open its port, or they \
-                 let nobody behind it in to SSH"
-            )),
-            InboundOffReason::Failed => Some(format!(
-                "incoming connections were left unfiltered at the installation: {detail}"
-            )),
-            InboundOffReason::BootNotFinished => Some(
-                "incoming connections were left unfiltered at the installation: the computer had \
-                 not finished starting after 5 minutes"
-                    .to_string(),
-            ),
-        }),
+        (InboundState::Off, false) => {
+            let why = match inbound.off_reason() {
+                InboundOffReason::None => None,
+                InboundOffReason::SshPortUnknown => Some(
+                    "SSH is in use and its port was not found (start SSH if it does not run, and \
+                     keep its port open)"
+                        .to_string(),
+                ),
+                InboundOffReason::Tunnel => Some(format!(
+                    "SSH may be reached through {detail}, and the rules are not known to open its \
+                     port, or they let nobody behind it in to SSH"
+                )),
+                InboundOffReason::Failed => Some(detail),
+                InboundOffReason::BootNotFinished => {
+                    Some("the computer had not finished starting after 5 minutes".to_string())
+                }
+            };
+            lines.extend(why.map(|why| {
+                format!(
+                    "incoming connections were left unfiltered at the installation: {why}; sudo \
+                     cfc inbound on filters them, sudo cfc inbound off leaves them open and ends \
+                     this message"
+                )
+            }));
+        }
         (InboundState::On | InboundState::DropsAll, false) => lines.push(
             "incoming connections are filtered only until the next boot, because the saved \
              setting is off (sudo cfc inbound on saves it)"
@@ -279,6 +282,7 @@ mod tests {
         assert_eq!(off(InboundOffReason::None, ""), "");
         assert!(off(InboundOffReason::SshPortUnknown, "").contains("port was not found"));
         let tunnel = off(InboundOffReason::Tunnel, "wg0");
+        assert!(tunnel.contains("sudo cfc inbound off leaves them open"));
         assert!(tunnel.contains("through wg0"), "{tunnel}");
         // Its port can be open, and SSH for an office only.
         assert!(tunnel.contains("or they let nobody behind it in to SSH"));

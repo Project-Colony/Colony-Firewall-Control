@@ -93,6 +93,7 @@ pub fn warnings(paused: bool, inbound: &proto::InboundStatus) -> Vec<String> {
     // It says why the installation left it off, not whether it is off.
     if let Some(key) = left_off.filter(|_| inbound.state() == InboundState::Off) {
         lines.push(t_fmt(key, &[("interface", &detail), ("error", &detail)]));
+        lines.push(t("off_end").into());
     }
     if inbound.state() == InboundState::DropsAll && !inbound.on_at_boot {
         lines.push(t("in_until_boot_text").into());
@@ -139,8 +140,10 @@ pub fn buttons(connected: bool, inbound: Option<&proto::InboundStatus>) -> Butto
             usable: false,
         };
     };
+    // Where the installation left it off, that says that it is meant to be.
+    let left_off = inbound.off_reason() != InboundOffReason::None;
     Buttons {
-        off: inbound.state() != InboundState::Off || inbound.on_at_boot,
+        off: inbound.state() != InboundState::Off || inbound.on_at_boot || left_off,
         usable: true,
     }
 }
@@ -647,6 +650,14 @@ pub(crate) mod tests {
         assert!(!shown(Unknown, true).2);
         assert!(!buttons(false, Some(&on())).usable);
         assert!(!buttons(true, None).usable);
+        // Off as the user wants it, and the warning about it stayed for ever.
+        let left_off = proto::InboundStatus {
+            state: Off as i32,
+            off_reason: InboundOffReason::Tunnel as i32,
+            ..Default::default()
+        };
+        assert!(buttons(true, Some(&left_off)).off);
+        assert!(warnings(false, &left_off)[1].contains("ends this message"));
     }
 
     /// SSH that somebody closed on purpose stood in the list as "Anywhere" when
