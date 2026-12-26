@@ -455,6 +455,9 @@ impl App {
                 // Optimistic: the row flips now, the next RulesLoaded (or
                 // the RuleToggled result) re-reads the daemon's truth.
                 rule.enabled = updated.enabled;
+                if asks_for_admin(&updated, cfc_client::own_uid()) {
+                    self.log.info(t("log_waiting_for_admin"), self.now_ms);
+                }
                 let socket = self.socket_path.clone();
                 Task::perform(upsert_rule(socket, updated), Message::RuleToggled)
             }

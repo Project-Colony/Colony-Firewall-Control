@@ -1628,8 +1628,11 @@ fn a_rule_that_lets_other_machines_in_is_switched_on_with_two_clicks() {
         rule("out", Outbound, proto::Action::Allow, false),
     ];
     let toggle = |id: &str| Message::ToggleRuleEnabled(id.into());
-    for at_once in ["refuses", "open", "out"] {
+    // To switch "open" off opens nothing.
+    for (at_once, password) in [("refuses", false), ("open", false), ("out", true)] {
         assert_eq!(app.update(toggle(at_once)).units(), 1, "{at_once}");
+        let said = logged(&app, "administrator authorization");
+        assert_eq!(said, password, "{at_once}");
     }
     assert_eq!(app.update(toggle("opens")).units(), 0);
     assert!(!app.rules[0].enabled);
