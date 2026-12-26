@@ -37,9 +37,9 @@ impl From<pb::VerdictRequest> for Verdict {
 }
 
 /// How the daemon refuses a regular user: `standing` in cfc-daemon's ipc/mod.rs.
-const READ_ONLY: &str = "read-only access: the caller did not seal itself at startup \
-    (an old or modified build; restart the app after an upgrade). Firewall changes are \
-    accepted only from the installed Colony Firewall app and tray, or from root (sudo cfc ...).";
+const READ_ONLY: &str = "read-only access: cfc changes nothing unless root runs it. \
+    Firewall changes are accepted only from the installed Colony Firewall app and tray, or \
+    from root (sudo cfc ...).";
 
 /// How the daemon refuses an answer to a prompt it no longer lists for the
 /// caller, after another UI answered it first: `submit_verdict` in ipc/mod.rs.
@@ -528,6 +528,21 @@ fn run_cli(args: &[&str], timeout: Duration) -> std::process::Output {
 ///
 /// Piped stdin is not a terminal, so the CLI takes its documented
 /// line-mode path: one answer per line, confirmed with Enter.
+/// `cfc rules list | head -1` left a core dump: the release build aborts at a
+/// panic.
+#[test]
+fn a_reader_that_goes_away_is_no_error() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cfc"))
+        .args(["completions", "bash"])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(141), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+}
+
 fn run_cli_with_stdin(
     args: &[&str],
     stdin_text: Option<&str>,
