@@ -269,6 +269,10 @@ if [ $1 -eq 0 ]; then
     # again.
     rm -f /var/lib/colony-firewall/new-install /var/lib/colony-firewall/inbound-off-reason
     rmdir --ignore-fail-on-non-empty /var/lib/colony-firewall 2>/dev/null || :
+    if [ -e /var/lib/colony-firewall ]; then
+        echo "Your rules and the log of connections stay in /var/lib/colony-firewall."
+        echo "Once you delete that folder, a later installation is a first one again."
+    fi
 fi
 
 %pre selinux

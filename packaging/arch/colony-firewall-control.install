@@ -143,4 +143,8 @@ pre_remove() {
     # again.
     rm -f /var/lib/colony-firewall/new-install /var/lib/colony-firewall/inbound-off-reason
     rmdir --ignore-fail-on-non-empty /var/lib/colony-firewall 2>/dev/null || true
+    [ ! -e /var/lib/colony-firewall ] || cat <<'EOF'
+==> Your rules and the log of connections stay in /var/lib/colony-firewall.
+    Once you delete that folder, a later installation is a first one again.
+EOF
 }

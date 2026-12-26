@@ -207,8 +207,9 @@ other machines until you allow them, in the app or with a command such as
 run `sudo rm /var/lib/colony-firewall/new-install` between `install.sh` and the
 first start.
 
-`sudo ./uninstall.sh` from the same directory removes it again. What the
-tarball contains and how its scripts are generated:
+`sudo ./uninstall.sh` from the same directory removes it again. Your rules and the
+log of connections stay in `/var/lib/colony-firewall`; delete that folder if you do
+not want them. What the tarball contains and how its scripts are generated:
 [docs/internals/packaging.md](docs/internals/packaging.md#release-tarball).
 
 ### Build from source

@@ -26,6 +26,8 @@ WILL_FILTER = "only SSH and .local names get in"
 HOW_TO_OPEN = "sudo cfc inbound on --keep NAME=anywhere"
 NOT_FILTERED = "Incoming connections are not filtered. To filter them: sudo cfc inbound on"
 
+RULES_STAY = "Your rules and the log of connections stay in"
+
 assert os.geteuid() != 0, "root would reach any path that is not replaced below"
 
 
@@ -157,7 +159,8 @@ def check(package, computer):
         assert " enable" not in commands, commands
 
     def removed():
-        _, commands = package.remove()
+        said, commands = package.remove()
+        assert (RULES_STAY in said) == computer.has(STATE), said
         lifted = "disable --now colony-firewall-nft-inbound.service"
         table = "delete table inet colony_firewall_inbound"
         assert lifted in commands and table in commands, commands

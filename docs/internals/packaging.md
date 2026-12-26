@@ -351,7 +351,7 @@ Order matters because the nftables snippet is fail-closed:
 4. Remove `new-install` and `inbound-off-reason` from
    `/var/lib/colony-firewall`, and the folder when nothing else is in it. A file
    that no daemon has used would otherwise wait for the next installation. The
-   rules stay.
+   rules and the log of connections stay, and the scripts say so.
 5. Remove files. `/etc/colony-firewall/daemon.toml` is user config and is
    left behind (pacman saves it as `.pacsave`).
 
