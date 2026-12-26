@@ -417,7 +417,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("card_to_port", "vers le port {port}"),
     ("card_allow", "Autoriser"),
     ("card_allow_local", "réseau local"),
-    ("card_allow_anywhere", "partout"),
     ("card_block", "Bloquer"),
     ("card_not_now", "Pas maintenant"),
     ("card_until_relaunch", "jusqu'à relance, {time}+"),
@@ -454,6 +453,16 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("card_note_in_guest", "Une VM ou un conteneur compte comme réseau local."),
     ("card_note_in_pinned", "Autoriser est lié à ce fichier."),
+    (
+        "card_note_in_allow_by_port",
+        "Fichier non identifié : Autoriser ouvre le port {port} à tout programme, avec un mot de \
+         passe.",
+    ),
+    (
+        "card_note_in_by_port",
+        "Les réponses portent sur le port {port}, pas sur le programme. Autoriser demande un mot \
+         de passe.",
+    ),
     (
         "incoming_other_firewall",
         "{name} filtre aussi les connexions entrantes de cet ordinateur, après Colony Firewall. \

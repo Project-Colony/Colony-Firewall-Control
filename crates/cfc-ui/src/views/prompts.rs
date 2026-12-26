@@ -20,7 +20,7 @@ use iced::widget::{
 };
 use iced::{Element, Length, Padding};
 
-use crate::app::{Message, PromptCard};
+use crate::app::{Message, PromptCard, PROMPT_ARM_MS};
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::icons::{self, Icons};
@@ -281,21 +281,22 @@ pub fn detail_rows(ev: &proto::PromptEvent) -> Vec<DetailRow> {
         }
 
         rows.extend(shown_remote(ev));
+        let protocol = (c.protocol() != proto::Protocol::Unspecified)
+            .then(|| convert::protocol_label(c.protocol));
         if inbound {
-            rows.push(plain(t("prompt_row_local_port"), c.dst_port.to_string()));
+            // One row for both: with its service, an incoming card then has no
+            // more rows than an outgoing one (see `prompt_card`).
+            let port = c.dst_port.to_string();
+            let port = [port.as_str()].into_iter().chain(protocol);
+            let port = port.collect::<Vec<_>>().join(" ");
+            rows.push(plain(t("prompt_row_local_port"), port));
+        } else if let Some(protocol) = protocol {
+            rows.push(plain(t("prompt_row_protocol"), protocol.to_string()));
         }
 
-        if !matches!(
-            proto::Protocol::try_from(c.protocol).unwrap_or(proto::Protocol::Unspecified),
-            proto::Protocol::Unspecified
-        ) {
-            rows.push(plain(
-                t("prompt_row_protocol"),
-                convert::protocol_label(c.protocol).to_string(),
-            ));
-        }
-
-        if c.timestamp_unix_ms > 0 {
+        // The title of the card says it too, and an incoming one has more to
+        // say below (see `prompt_card`).
+        if c.timestamp_unix_ms > 0 && !inbound {
             rows.push(plain(
                 t("prompt_row_started"),
                 format::format_local_clock_ms(c.timestamp_unix_ms),
@@ -534,7 +535,9 @@ impl PromptAction {
 /// "this connection only" is a duration in Customize.
 ///
 /// About an incoming connection all four are always there: what no rule can
-/// name is answered about its port.
+/// name is answered about its port. The first three stand where an outgoing
+/// card has its own, and what lets everybody in comes last (see
+/// [`prompt_card`]).
 pub fn choices(
     ev: &proto::PromptEvent,
     status: Option<&proto::StatusResponse>,
@@ -542,11 +545,11 @@ pub fn choices(
     if is_inbound(ev) {
         return vec![
             PromptAction::AllowLocal,
-            PromptAction::AllowAnywhere,
             PromptAction::BlockProgram,
             PromptAction::BlockForNow {
                 quiet_secs: status.map_or(0, |s| s.quiet_seconds),
             },
+            PromptAction::AllowAnywhere,
         ];
     }
     let Some(status) = status.filter(|s| s.groups_prompts) else {
@@ -674,7 +677,7 @@ pub fn is_by_port(choice: PromptAction, ev: &proto::PromptEvent) -> bool {
 }
 
 /// The port on the card.
-fn shown_port(ev: &proto::PromptEvent) -> String {
+pub fn shown_port(ev: &proto::PromptEvent) -> String {
     let connection = ev.connection.as_ref();
     connection.map_or(0, |c| c.dst_port).to_string()
 }
@@ -833,33 +836,38 @@ fn prompt_card<'a>(
     // whatever was here before cannot land on a verdict, or on Customize,
     // where Enter saves an Allow, and while its verdict is on the way.
     let armed = card.armed(now_ms);
+    let inbound = is_inbound(ev);
+    // The other machine chooses when its card takes the place of another, and
+    // what stands above the buttons differs from card to card. So an Allow that
+    // lets it in waits a second more than what refuses it.
+    let armed_for = |choice: PromptAction| {
+        if inbound && choice.allows() {
+            card.armed(now_ms.saturating_sub(PROMPT_ARM_MS))
+        } else {
+            armed
+        }
+    };
 
-    let marker: Element<'a, Message> = if key_target {
-        ui_text(t(if is_inbound(ev) {
+    let marker = key_target.then(|| {
+        let key = if inbound {
             "prompt_key_target_in"
         } else if grouped {
             "prompt_key_target_once"
         } else {
             "prompt_key_target"
-        }))
-        .size(sz(10))
-        .color(Palette::TEXT_MUTED())
-        .into()
-    } else {
-        Space::new().into()
-    };
+        };
+        let marker = ui_text(t(key)).size(sz(10));
+        marker.color(Palette::TEXT_MUTED()).into()
+    });
     let title = ui_text(heading(ev)).size(sz(16));
-    let header: Element<'a, Message> = if is_inbound(ev) {
-        // A longer text, which has no room beside the title in large letters.
-        column![title]
-            .extend(key_target.then_some(marker))
-            .spacing(2)
-            .into()
+    let mut header = row![title, Space::new().width(Length::Fill)];
+    let mut said: Vec<Element<'a, Message>> = Vec::new();
+    if inbound {
+        said.extend(marker);
     } else {
-        row![title, Space::new().width(Length::Fill), marker]
-            .align_y(iced::Alignment::Center)
-            .into()
-    };
+        header = header.extend(marker);
+    }
+    let header = header.align_y(iced::Alignment::Center);
     let countdown = countdown_row(card, status, now_ms);
 
     // Asked for every card: another program can show the same path, from a
@@ -884,12 +892,13 @@ fn prompt_card<'a>(
     let customize = armed.then(|| Message::CustomizePromptRule(ev.prompt_id.clone()));
     let mut actions: Vec<Element<'a, Message>> = choices(ev, status)
         .into_iter()
-        .map(|choice| action_row(choice, ev, armed))
+        .map(|choice| action_row(choice, ev, armed_for(choice)))
         .collect();
+    let anywhere = if inbound { actions.pop() } else { None };
     let customize_link: Option<Element<'a, Message>> = if grouped {
         actions.push(choice_button(
             t("prompt_customize_title"),
-            t(if is_inbound(ev) {
+            t(if inbound {
                 "prompt_customize_consequence_in"
             } else {
                 "prompt_customize_consequence"
@@ -919,15 +928,25 @@ fn prompt_card<'a>(
         .map(|line| ui_text(line).size(sz(11)).into());
 
     // Only what is there: an empty element still takes its spacing.
+    said.extend(others.into_iter().chain(missing).chain(about_the_rule));
+    let (above, below) = if inbound {
+        (Vec::new(), said)
+    } else {
+        (said, Vec::new())
+    };
     container(
         column![header, countdown]
             .extend(undecided)
             .push(table)
-            .extend(others)
-            .extend(missing)
-            .extend(about_the_rule)
+            .extend(above)
             .extend(customize_link)
             .push(column(actions).spacing(6))
+            // An incoming card has more to say, and what stands above the
+            // buttons pushes them down: an Allow would take the place that
+            // Block has on an outgoing card, for a click meant for that one.
+            // The widest Allow is out of reach of every button of the other.
+            .extend(below)
+            .extend(anywhere)
             .spacing(9),
     )
     .padding(12)
@@ -2069,12 +2088,14 @@ pub(crate) mod tests {
         let ev = inbound_event();
         let rows = labels(&ev);
         assert!(
-            rows.ends_with(&["Service", "From", "Local port", "Protocol", "Started"]),
+            rows.ends_with(&["Service", "From", "Local port"]),
             "{rows:?}"
         );
-        assert!(!rows.contains(&"Source") && !rows.contains(&"Remote"));
+        for outgoing in ["Source", "Remote", "Protocol"] {
+            assert!(!rows.contains(&outgoing), "{outgoing}");
+        }
         assert_eq!(value_of(&ev, "From").unwrap(), "192.168.1.20");
-        assert_eq!(value_of(&ev, "Local port").unwrap(), "22000");
+        assert_eq!(value_of(&ev, "Local port").unwrap(), "22000 tcp");
         assert_eq!(value_of(&ev, "Service").unwrap(), "syncthing.service");
         assert!(heading(&ev).starts_with("Incoming connection - "));
         assert_eq!(shown_remote(&ev).unwrap().note, "(on the local network)");
@@ -2106,16 +2127,16 @@ pub(crate) mod tests {
                     (Action::Allow, Duration::Always, InboundFrom::LocalNetwork),
                 ),
                 (
-                    PromptAction::AllowAnywhere,
-                    (Action::Allow, Duration::Always, InboundFrom::Anywhere),
-                ),
-                (
                     PromptAction::BlockProgram,
                     (Action::Deny, Duration::Always, InboundFrom::Anywhere),
                 ),
                 (
                     not_now,
                     (Action::Deny, Duration::Once, InboundFrom::Unspecified),
+                ),
+                (
+                    PromptAction::AllowAnywhere,
+                    (Action::Allow, Duration::Always, InboundFrom::Anywhere),
                 ),
             ];
             assert_eq!(offered, answers.map(|(choice, _)| choice));
@@ -2274,14 +2295,18 @@ pub(crate) mod tests {
                 Action::{Allow, Deny},
                 InboundFrom::*,
             };
-            assert_eq!(sent(crate::app::PROMPT_ARM_MS - 1), []);
+            // What lets a machine in waits a second more than a refusal.
+            let refusals = [(Deny, Anywhere), (Deny, Unspecified)];
+            assert_eq!(sent(PROMPT_ARM_MS - 1), []);
+            assert_eq!(sent(PROMPT_ARM_MS), refusals);
+            assert_eq!(sent(2 * PROMPT_ARM_MS - 1), refusals);
             assert_eq!(
-                sent(crate::app::PROMPT_ARM_MS),
+                sent(2 * PROMPT_ARM_MS),
                 [
                     (Allow, LocalNetwork),
-                    (Allow, Anywhere),
                     (Deny, Anywhere),
-                    (Deny, Unspecified)
+                    (Deny, Unspecified),
+                    (Allow, Anywhere)
                 ]
             );
 
@@ -2295,9 +2320,58 @@ pub(crate) mod tests {
         }
     }
 
+    /// The user answers a card and clicks again in the same place, where an
+    /// incoming card has come up: no refusal of the first is an Allow of the
+    /// second, and nothing is the widest Allow. With the same details on both,
+    /// and the service that only an incoming card names.
+    fn check_places(case: &str, width: f32) {
+        let status = grouping_status();
+        let answers = |ev: &proto::PromptEvent| -> Vec<_> {
+            let card = PromptCard::new(ev.clone(), 0);
+            let icons = Icons::default();
+            let card = prompt_card(&card, &[], Some(&status), &icons, 60_000, true);
+            let middle = [width as usize / 2];
+            let clicks = crate::views::clicks_in(card, width, &middle, &[]).into_iter();
+            let answers = clicks.filter_map(|(y, message)| match message {
+                Message::SubmitVerdict {
+                    action,
+                    inbound_from,
+                    ..
+                } => Some((y, Some((action, inbound_from)))),
+                Message::CustomizePromptRule(_) => Some((y, None)),
+                _ => None,
+            });
+            answers.collect()
+        };
+        let mut outgoing = event();
+        outgoing.waiting_connections = 1;
+        let outgoing = answers(&outgoing);
+        let mut home = inbound_event();
+        home.process.as_mut().unwrap().service.clear();
+        for ev in [inbound_event(), home, by_port(from_outside(), true)] {
+            let incoming = answers(&ev);
+            assert!(outgoing.len() > 10 && incoming.len() > 10);
+            for (y, was) in &outgoing {
+                let now = incoming.iter().find(|(place, _)| place == y);
+                let Some((_, Some((proto::Action::Allow, from)))) = now else {
+                    continue;
+                };
+                let meant_yes = matches!(was, Some((proto::Action::Allow, _)));
+                let local = *from == proto::InboundFrom::LocalNetwork;
+                assert!(
+                    meant_yes && local,
+                    "{case}, {width}: at {y}, {was:?} then {from:?}"
+                );
+            }
+        }
+    }
+
     /// Every text of an incoming card is whole. Called for every language,
     /// font and text size.
     pub(crate) fn check_incoming_cards(case: &str) {
+        for room in crate::views::rooms() {
+            check_places(case, room - 38.0);
+        }
         let status = grouping_status();
         let pinned = proto::PromptEvent {
             binds_to_hash: true,

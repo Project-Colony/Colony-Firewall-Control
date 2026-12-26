@@ -366,7 +366,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("card_to_port", "to port {port}"),
     ("card_allow", "Allow"),
     ("card_allow_local", "local network"),
-    ("card_allow_anywhere", "from anywhere"),
     ("card_block", "Block"),
     ("card_not_now", "Not now"),
     ("card_until_relaunch", "until it restarts, {time}+"),
@@ -399,6 +398,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("card_note_in_guest", "A VM or container counts as local network."),
     ("card_note_in_pinned", "Allow is tied to this exact file."),
+    (
+        "card_note_in_allow_by_port",
+        "File not identified: Allow opens port {port}, whatever listens there, with a password.",
+    ),
+    (
+        "card_note_in_by_port",
+        "The answers are about port {port}, not the program. Allow asks for a password.",
+    ),
     (
         "incoming_other_firewall",
         "{name} also filters incoming connections on this computer, after Colony Firewall. What \

@@ -175,8 +175,8 @@ fn a_pointer_at_rest_is_on_the_same_button_of_a_card_of_another_height() {
     }
 }
 
-/// An incoming connection has a third large button, between the other two: a
-/// pointer that rests on Allow or on Block finds the narrower Allow or Block.
+/// A pointer that rests on Allow, Block or "Not now" finds the same on a card
+/// about an incoming connection, whose third Allow stands above those.
 #[test]
 fn a_pointer_at_rest_on_block_does_not_let_the_next_machine_in() {
     use proto::{Action, InboundFrom};
@@ -197,17 +197,71 @@ fn a_pointer_at_rest_on_block_does_not_let_the_next_machine_in() {
         assert!(click(&mut painter, &window, side).is_empty());
         pass(&mut window, 2);
         let sent = click(&mut painter, &window, side);
-        let [Message::App(ForApp::SubmitVerdict {
+        assert_eq!(incoming_answer(&sent), Some(meant));
+    }
+}
+
+/// The same for every place on the card, not only for the middle of its
+/// buttons.
+#[test]
+fn no_place_on_an_outgoing_card_answers_more_on_an_incoming_one() {
+    use proto::{Action, InboundFrom};
+    let ready = |ev: proto::PromptEvent| {
+        let (mut window, _) = window(&[]);
+        tell(&mut window, ForApp::PromptEvent(ev));
+        window.drawn();
+        pass(&mut window, 2);
+        window
+    };
+    let nameless = proto::PromptEvent {
+        cannot_allow_program: true,
+        cannot_block_program: true,
+        ..incoming("2")
+    };
+    let outgoing = ready(prompt("1"));
+    let scale = colony_ui::font_scale();
+    for next in [ready(incoming("2")), ready(nameless)] {
+        let (mut one, mut other) = (painter(), painter());
+        let (mut refusals, mut allows, mut anywhere) = (0, 0, 0);
+        for up in (2..160).step_by(5) {
+            for x in (2..400).step_by(4) {
+                let point = Point::new(x as f32 * scale, -(up as f32) * scale);
+                let after = incoming_answer(&click_at(&mut other, &next, point));
+                anywhere += i32::from(after == Some((Action::Allow, InboundFrom::Anywhere)));
+                match answer(click_at(&mut one, &outgoing, point)) {
+                    Some((_, Action::Deny)) => {
+                        refusals += 1;
+                        let refused = after.is_none_or(|(action, _)| action == Action::Deny);
+                        assert!(refused, "{point:?}: {after:?}");
+                    }
+                    Some(_) => {
+                        allows += 1;
+                        let local = Some((Action::Allow, InboundFrom::LocalNetwork));
+                        assert_eq!(after, local, "{point:?}");
+                    }
+                    None => {}
+                }
+            }
+        }
+        assert!(refusals > 100 && allows > 100 && anywhere > 100);
+    }
+}
+
+/// What the one answer in `messages` about an incoming connection says.
+fn incoming_answer(messages: &[Message]) -> Option<(proto::Action, proto::InboundFrom)> {
+    match messages {
+        [] | [Message::Details(_)] => None,
+        [Message::App(ForApp::SubmitVerdict {
             prompt_id,
             action,
             scope: None,
             inbound_from,
             ..
-        })] = &sent[..]
-        else {
-            panic!("not one answer: {sent:?}");
-        };
-        assert_eq!((prompt_id.as_str(), (*action, *inbound_from)), ("2", meant));
+        })] => {
+            assert_eq!(prompt_id, "2");
+            Some((*action, *inbound_from))
+        }
+        other => panic!("not one answer: {other:?}"),
     }
 }
 
@@ -233,12 +287,25 @@ fn click(painter: &mut Painter, window: &PromptWindow, side: Side) -> Vec<Messag
     sent
 }
 
+/// Pressed and released at a place counted from the bottom left corner.
+fn click_at(painter: &mut Painter, window: &PromptWindow, point: Point) -> Vec<Message> {
+    let size = painter.size(window).unwrap();
+    let left = mouse::Button::Left;
+    let events = [
+        mouse::Event::ButtonPressed(left),
+        mouse::Event::ButtonReleased(left),
+    ];
+    let events = events.map(|event| at(point, event)).to_vec();
+    painter.handle(window, size, events).0
+}
+
 /// The prompt and the action of the one answer in `messages`.
 fn answer(messages: Vec<Message>) -> Option<(String, proto::Action)> {
-    let mut answers = messages.into_iter().map(|message| match message {
+    let mut answers = messages.into_iter().filter_map(|message| match message {
         Message::App(ForApp::SubmitVerdict {
             prompt_id, action, ..
-        }) => (prompt_id, action),
+        }) => Some((prompt_id, action)),
+        Message::Details(_) => None,
         other => panic!("not an answer: {other:?}"),
     });
     let first = answers.next();

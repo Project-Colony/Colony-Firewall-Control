@@ -412,17 +412,26 @@ fn what_answers_do(args: &Args<'_>) -> String {
     }
 }
 
-/// Which port the answers are about, when no rule can name the program.
-/// Otherwise what a rule covers, then what "local network" is, or whether this
-/// address counts as on it.
+/// What the rules cover: the program, or a port when no rule can name it. Then
+/// what "local network" is, or whether this address counts as on it.
 fn what_inbound_answers_do(ev: &proto::PromptEvent) -> String {
-    if let Some(by_port) = prompts::missing_answer(ev, true) {
-        return by_port;
-    }
-    let covers = t("card_note_in");
+    let port = [("port", prompts::shown_port(ev))];
+    let port = port.each_ref().map(|(name, port)| (*name, port.as_str()));
+    let by_port = |choice| prompts::is_by_port(choice, ev);
+    let covers = if by_port(PromptAction::BlockProgram) {
+        t_fmt("card_note_in_by_port", &port)
+    } else if by_port(PromptAction::AllowLocal) {
+        t_fmt("card_note_in_allow_by_port", &port)
+    } else {
+        t("card_note_in").to_string()
+    };
     let network = prompts::about_the_peer(ev).unwrap_or_else(|| t("card_note_in_local"));
-    let pinned = ev.binds_to_hash.then(|| t("card_note_in_pinned"));
-    let said: Vec<&str> = [covers, network].into_iter().chain(pinned).collect();
+    let pinned =
+        (ev.binds_to_hash && prompts::covers_the_program(ev)).then(|| t("card_note_in_pinned"));
+    let said: Vec<&str> = [covers.as_str(), network]
+        .into_iter()
+        .chain(pinned)
+        .collect();
     said.join(" ")
 }
 
@@ -436,7 +445,7 @@ fn quiet_secs(choices: &[PromptAction]) -> u32 {
 }
 
 /// The two large buttons. A program that no rule can name has no Block, and
-/// "Not now" takes its place. An incoming connection has two ways to say yes.
+/// "Not now" takes its place. An incoming connection has a third.
 fn answers<'a>(args: &Args<'_>) -> Element<'a, Message> {
     if prompts::is_inbound(&args.card.event) {
         return inbound_answers(args);
@@ -455,45 +464,54 @@ fn answers<'a>(args: &Args<'_>) -> Element<'a, Message> {
             _ => return None,
         };
         let label = whole(label, true, sz(14), room);
-        Some(large_button(label.into(), press(args, choice), fill))
+        Some(large_button(label.into(), press(args, choice), fill).into())
     }))
     .spacing(px(10.0))
     .into()
 }
 
-/// Three buttons as high as the two of the others, the first Allow and Block
-/// where a pointer at rest finds them on the next card too.
+/// Allow and Block each where every other card has its own, and the Allow that
+/// opens more above them, where the other cards have only text. The other
+/// machine chooses when its card comes up: a click meant for the card before
+/// must not find a wider answer in the same place.
 fn inbound_answers<'a>(args: &Args<'_>) -> Element<'a, Message> {
-    let room = (width() - px(2.0 * EDGE + 20.0)) / 3.0 - px(12.0);
-    let button = |choice, label, who: Option<&'static str>, fill| {
-        let who = who.map(|who| whole(who, false, sz(11), room).into());
-        let label = column![whole(t(label), true, sz(14), room)]
-            .extend(who)
-            .align_x(Alignment::Center);
-        large_button(label.into(), press(args, choice), fill)
-    };
-    row![
-        button(
-            PromptAction::AllowLocal,
-            "card_allow",
-            Some(t("card_allow_local")),
-            Palette::SUCCESS()
-        ),
-        // Amber: it opens more than the one before it.
-        button(
-            PromptAction::AllowAnywhere,
-            "card_allow",
-            Some(t("card_allow_anywhere")),
-            Palette::WARNING()
-        ),
-        button(
-            PromptAction::BlockProgram,
-            "card_block",
-            None,
-            Palette::ERROR()
-        ),
+    let room = (width() - px(2.0 * EDGE + 10.0)) / 2.0 - px(12.0);
+    let label = |key| whole(t(key), true, sz(14), room);
+    let local = column![
+        label("card_allow"),
+        whole(t("card_allow_local"), false, sz(11), room)
     ]
-    .spacing(px(10.0))
+    .align_x(Alignment::Center);
+    let anywhere = whole(
+        t("prompt_action_allow_anywhere"),
+        true,
+        sz(13),
+        width() - px(2.0 * EDGE + 12.0),
+    );
+    let send = |choice| press(args, choice);
+    column![
+        // Amber: it opens more than the one below it.
+        large_button(
+            anywhere.into(),
+            send(PromptAction::AllowAnywhere),
+            Palette::WARNING()
+        )
+        .height(px(30.0)),
+        row![
+            large_button(
+                local.into(),
+                send(PromptAction::AllowLocal),
+                Palette::SUCCESS()
+            ),
+            large_button(
+                label("card_block").into(),
+                send(PromptAction::BlockProgram),
+                Palette::ERROR()
+            ),
+        ]
+        .spacing(px(10.0)),
+    ]
+    .spacing(px(8.0))
     .into()
 }
 
@@ -501,7 +519,7 @@ fn large_button<'a>(
     label: Element<'a, Message>,
     press: Option<Message>,
     fill: Color,
-) -> Element<'a, Message> {
+) -> button::Button<'a, Message> {
     button(container(label).center(Length::Fill))
         .width(Length::Fill)
         .height(px(44.0))
@@ -509,7 +527,6 @@ fn large_button<'a>(
         .clip(true)
         .on_press_maybe(press)
         .style(move |_, status| theme::answer(fill, status))
-        .into()
 }
 
 /// The quieter line: "Not now" with how long it lasts, and "Details".
@@ -960,7 +977,7 @@ pub(crate) mod tests {
                 "prompt_action_allow_once",
                 "card_receives",
                 "card_allow_local",
-                "card_allow_anywhere",
+                "prompt_action_allow_anywhere",
             ];
             let ours = ours.map(|key| t(key).to_string());
             let others = prompts::others_line(&ev);
@@ -1090,6 +1107,32 @@ pub(crate) mod tests {
         }
         assert_eq!(under_home("/usr/bin/x", Some(Path::new("/"))), "/usr/bin/x");
         assert_eq!(under_home("/usr/bin/x", None), "/usr/bin/x");
+    }
+
+    /// The rule opens the port to the local network, after a password, and the
+    /// machine on the card stays outside.
+    #[test]
+    fn a_card_about_a_port_says_when_the_address_is_not_on_the_local_network() {
+        let said = |ev| {
+            let texts = texts(&ev).into_iter().map(|(_, text)| text);
+            texts.collect::<Vec<_>>().join("\n")
+        };
+        for block_too in [false, true] {
+            let outside = said(cannot(inbound(STRANGER, false, false), true, block_too));
+            assert!(outside.contains("port 65535, "), "{outside}");
+            assert!(
+                outside.contains("only \"from anywhere\" lets it in"),
+                "{outside}"
+            );
+            let home = said(cannot(
+                inbound("192.168.1.20", true, false),
+                true,
+                block_too,
+            ));
+            assert!(!home.contains("lets it in"), "{home}");
+            // A program that no rule can name is not tied to its file.
+            assert!(!home.contains("exact file"), "{home}");
+        }
     }
 
     /// The answers of a card, whether each stores a rule, and "Details".

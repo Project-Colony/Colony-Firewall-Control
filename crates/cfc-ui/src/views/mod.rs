@@ -54,13 +54,30 @@ pub(crate) fn clicks<Message>(element: iced::Element<'_, Message>, width: f32) -
 /// [`clicks`], with `then` after each of them: a key in a field, for one.
 #[cfg(test)]
 pub(crate) fn clicks_and<Message>(
-    mut element: iced::Element<'_, Message>,
+    element: iced::Element<'_, Message>,
     width: f32,
     then: &[iced::Event],
 ) -> Vec<Message> {
+    let columns: Vec<usize> = (0..width as usize).step_by(CLICK_STEP).collect();
+    let sent = clicks_in(element, width, &columns, then);
+    sent.into_iter().map(|(_, message)| message).collect()
+}
+
+/// How far apart the spots are that these click.
+#[cfg(test)]
+const CLICK_STEP: usize = 8;
+
+/// [`clicks_and`] in these columns alone, each message with how far down the
+/// spot is.
+#[cfg(test)]
+pub(crate) fn clicks_in<Message>(
+    mut element: iced::Element<'_, Message>,
+    width: f32,
+    columns: &[usize],
+    then: &[iced::Event],
+) -> Vec<(usize, Message)> {
     use iced::advanced::{clipboard, layout, widget::Tree, Layout, Shell};
     use iced::mouse::{Button, Cursor, Event};
-    const STEP: usize = 8;
     let renderer = renderer();
     let mut tree = Tree::new(element.as_widget());
     let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 2_000.0));
@@ -69,10 +86,11 @@ pub(crate) fn clicks_and<Message>(
         .layout(&mut tree, &renderer, &limits);
     let layout = Layout::new(&node);
     let area = layout.bounds();
-    let mut messages = Vec::new();
-    for y in (0..area.height as usize).step_by(STEP) {
-        for x in (0..area.width as usize).step_by(STEP) {
+    let mut all = Vec::new();
+    for y in (0..area.height as usize).step_by(CLICK_STEP) {
+        for &x in columns {
             let cursor = Cursor::Available(iced::Point::new(x as f32, y as f32));
+            let mut messages = Vec::new();
             let click = [
                 iced::Event::Mouse(Event::ButtonPressed(Button::Left)),
                 iced::Event::Mouse(Event::ButtonReleased(Button::Left)),
@@ -89,9 +107,10 @@ pub(crate) fn clicks_and<Message>(
                     &area,
                 );
             }
+            all.extend(messages.into_iter().map(|message| (y, message)));
         }
     }
-    messages
+    all
 }
 
 /// What the 1024 px window the app opens with, and one of 760 px, leave for
