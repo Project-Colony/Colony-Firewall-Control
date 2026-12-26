@@ -31,10 +31,10 @@ the daemon refuses its first answer and it only watches from then on (see
 
 **No profile ever permits a remote connection by itself.** Not on timeout, not
 when nothing is subscribed. The presets differ only in how long a prompt
-waits for an answer and, for the opt-in inbound table, whether an
-unmatched inbound flow is rejected (relaxed) or dropped (balanced,
-strict). Under these presets, a stored rule or a prompt answer
-permits remote traffic. Unmatched local IPC is allowed without prompting.
+waits for an answer and in whether an [incoming connection](incoming.md) that no
+rule allows is rejected (relaxed) or dropped (balanced, strict). Under these
+presets, a stored rule or a prompt answer permits remote traffic. Unmatched local
+IPC is allowed without prompting.
 
 A timeout means the question *was* put to you and went unanswered; if
 that granted access, the cheapest attack would be to connect while
@@ -55,7 +55,9 @@ asked and did not answer" is a decision you made by not making one. Both
 now answer *deny*, for different reasons.
 
 You can still set either to `"Allow"` explicitly under `[default_policy]`
-(see below). The change is that nothing does it on your behalf.
+(see below). The change is that nothing does it on your behalf. Neither setting
+lets another machine in: an incoming connection that no rule allows and nobody
+answers for gets `inbound_action`, which cannot be `Allow`.
 
 The danger in every profile is bootstrap: the units are ordered
 before the daemon and `network-pre.target`. Enabled enforcement is required
@@ -104,6 +106,11 @@ sudo cfc rules bootstrap-defaults
 This is idempotent: it skips the rules it installed earlier and identical
 same-named rules seeded before 0.7.0. A different rule with one of its names
 stops it before anything changes.
+
+Other machines need less. On a desktop, `.local` names (UDP port 5353 from the
+local network), and SSH if you use it: both are proposed when you switch on the
+filter for [incoming connections](incoming.md). Prefer "local network" to
+"anywhere" for everything else.
 
 ## What to *deny* first
 
@@ -237,8 +244,7 @@ rules that name a program the more specific one still wins, so an
 A `/0` network (`--dst-net 0.0.0.0/0`) does not count as a predicate when
 rules are ranked, and a new enabled Allow scoped only by one (`--direction in
 --src-net 0.0.0.0/0`) is refused: add a port, a protocol or a narrower
-network. An outbound rule may also name a uid or a program; an inbound rule
-cannot name either.
+network, or name a uid or a program.
 
 With the eBPF layer up, a program Deny is also enforced in the kernel, where
 `connect()` fails with `EPERM` (see the [architecture](../internals/architecture.md#the-ebpf-layer)).
@@ -251,6 +257,17 @@ can tell which flows it opens. It also covers one pinned to a digest
 (`allow --exe X --sha256 H`), because the kernel side has no digest to
 compare. While the daemon runs, the packet path still applies the Deny to
 every flow the Allow does not cover.
+
+**A rule about incoming connections names a program or a port.** One that names a
+program (`--direction in --exe X --uid U --src-net local`) covers all its ports
+and stops counting when the program is replaced. The daemon applies it, so it
+lets nobody in while the daemon is down. One that names a protocol and a port,
+and no program, opens the port to whatever listens there, and the kernel keeps it
+open while the daemon is down. Use the second kind for SSH and for services, the
+first for programs of your own. Neither `local` nor `any` counts as a predicate
+when rules are ranked. Beside a refusal of the same port, an Allow with `local`
+lets nobody in; name the network there. A refusal that names a program or a user
+does not stop ping, nor announcements sent to everybody by multicast.
 
 **A rule's uid is the filesystem uid.** The packet path matches `--uid`
 against the uid the kernel reports with each queued packet: the filesystem
@@ -472,10 +489,10 @@ Each limit above in more detail, and the ones the table does not list:
   remote flows delegated through AF_UNIX or D-Bus brokers. Existing local
   connections retain their authorization. Hostname rules and observed answers
   do not isolate DNS queries.
-- **Inbound-initiated connections**: with inbound filtering off (the
-  default) a connection a remote peer opens is never queued: its replies are
-  established traffic. A program that outbound rules deny still answers on
-  any port it listens on. Enable inbound filtering to decide those flows.
+- **Inbound-initiated connections**: while incoming connections are not filtered
+  (`cfc inbound` says so), one that a remote peer opens is never queued: its
+  replies are established traffic. A program that outbound rules deny still
+  answers on any port it listens on. Switch the filter on to decide those flows.
 - **Inherited or passed sockets**: established traffic, and ICMP errors
   about a judged flow, keep that flow's authorization. An inherited or passed
   descriptor is not reauthorized for each sending executable. Current
@@ -499,16 +516,16 @@ Each limit above in more detail, and the ones the table does not list:
   ICMP echo should behave the same, for a ping socket that binds a chosen
   echo id where `net.ipv4.ping_group_range` admits its group; that variant
   has not been tested.
-- **Connections a conntrack helper expects**: the first packets of an FTP
-  data connection, SIP media, TFTP or PPTP GRE that a helper set up are
-  queued and judged like a new flow, in both tables. Helpers come from other
-  tables (firewalld's `ftp`, `sip` and `tftp` services, an administrator's
-  `ct helper set`, or `net.netfilter.nf_conntrack_helper=1` on kernels before
-  6.0). With one attached, those connections need a rule or a prompt answer:
-  outbound, one that covers the program and the data port; inbound, with the
-  inbound table on, an inbound rule. While the daemon is down they drop, except
-  outbound loopback ones and inbound ones to a port that a lasting rule opens by
-  number.
+- **Connections a conntrack helper expects**: the first packets of an FTP data
+  connection, SIP media, TFTP or PPTP GRE that a helper set up are queued and
+  judged like a new flow, in both tables. Helpers come from other tables
+  (firewalld's `ftp`, `sip` and `tftp` services, an administrator's `ct helper
+  set`, or `net.netfilter.nf_conntrack_helper=1` on kernels before 6.0). With
+  one attached, those connections need a rule or a prompt answer: outbound, one
+  that covers the program and the data port; inbound, while incoming connections
+  are filtered, an inbound rule or an answer. While the daemon is down they
+  drop, except outbound loopback ones and inbound ones to a port that a lasting
+  rule opens by number.
 - **Mount namespaces and same-user code**: a process reports its executable
   path as its own mount namespace sees it. When that path names a different
   file in the daemon's view (a container's or `unshare -rm` user's
@@ -571,6 +588,45 @@ Each limit above in more detail, and the ones the table does not list:
 - **Container traffic**: Docker / Podman / LXC route through their own
   bridges. You need to enqueue their veth interfaces explicitly in nftables.
 
+### Incoming connections
+
+What the filter described in [Incoming connections](incoming.md) does not do:
+
+- **It does not prove who connects.** The address on a card and in the log is the
+  one in the packet. For UDP any machine can write another one there; for TCP the
+  question comes before the handshake that would prove it.
+- **A program can lend its socket.** A program of yours can hand a listening
+  socket to another program of yours that is allowed, and be reached under its
+  name. Several programs that hold the same socket all have to be allowed, and
+  the daemon looks again before it lets a held connection in, but a program that
+  hides its copy (in a message between processes, or in an `io_uring` table)
+  leaves only the other holder visible.
+- **A listener kept only in `io_uring` has no name.** `/proc` does not show who
+  holds it, so nobody is asked and no rule about the program matches. A rule
+  about the port opens it, unless a refusal could be about its program.
+- **UDP is judged at the first datagram.** Once the program has answered, the
+  exchange is established traffic. Another program that takes the port in the
+  meantime receives the rest, until conntrack forgets the exchange. Blocking the
+  program does not end it either.
+- **Announcements reach every listener.** The kernel gives a multicast or
+  broadcast datagram to each program on the port. When a rule allows one of
+  them, a blocked program on the same port hears it too.
+- **A device this computer has just asked can answer.** For 6 seconds the port
+  that sent a multicast question takes answers from any private address, a
+  refused device included. A program that serves on a port above 32767 and
+  announces itself to another port opens its own port that way.
+- **A flood closes what only a program rule opens.** Above
+  [the limits](incoming.md#floods), such a port is closed to everybody. On a port
+  that a rule opens by number, what exceeds them gets in without a record. A
+  flood that fills the kernel's connection table (`nf_conntrack_max`) stops new
+  connections of every kind.
+- **A Block reaches the kernel's own list with a delay.** When a program you have
+  blocked starts to listen on a port that another rule opens by number, up to a
+  minute passes before that port stops being kept open without the daemon. If the
+  daemon is already down, a blocked program that takes the port of a stopped
+  service of root is reachable there.
+- **Nothing counts what gets in while the daemon is down.**
+
 ### Next to other tools
 
 None of these substitutes for another:
@@ -586,7 +642,7 @@ None of these substitutes for another:
 - **UTM appliances** cover the network perimeter: IDS/IPS, content filtering,
   VPN, captive portal, and devices that cannot run an agent. A C2 channel over
   443 to a reputable CDN passes a content filter and is what CFC catches;
-  inbound traffic and an IoT device are what they catch and CFC cannot.
+  the traffic of an IoT device is what they catch and CFC cannot.
 
 ## The control socket and who can talk to it
 
@@ -618,10 +674,11 @@ and the daemon checks the caller per RPC:
 | RPC | root (`sudo cfc`) | installed app or tray | any other program |
 |-----|-------------------|-----------------------|-------------------|
 | `ListRules`, `GetStatus`, `ListEvents`, `StreamConnections` | yes | yes | yes |
-| `ListBlockedPrograms` | yes, every user's programs | its own user's programs | its own user's programs |
+| `ListBlockedPrograms` | yes, every user's programs | its own user's programs, and system services that other machines were refused | the same |
+| `ListInbound` | yes, in full | its own user's programs in full, system services by name, and of another person's programs the uid and the ports | the same |
 | `StreamPrompts` | yes, counts as a UI | yes, counts as a UI | sees its prompts, does **not** count as a UI |
-| `SubmitVerdict`, `DecideBlockedProgram`, `UpsertRule`, `DeleteRule` | yes | yes, no password (an Allow that names no program: after polkit authorization) | refused |
-| `SetPaused` (pause **and** resume), `ApplyRules` (import, replace, bundles) | yes, no password | after polkit authorization | refused |
+| `SubmitVerdict`, `DecideBlockedProgram`, `UpsertRule`, `DeleteRule` | yes | yes, no password (an Allow that names no program, or lets other machines reach more than the user's own program: after polkit authorization) | refused |
+| `SetPaused` (pause **and** resume), `SetInbound` (the switch for incoming connections), `ApplyRules` (import, replace, bundles) | yes, no password | after polkit authorization | refused |
 
 There is no RPC that changes `[default_policy]`: that is root editing
 `daemon.toml` and sending `SIGHUP`.
@@ -640,11 +697,11 @@ for a program under their home directory, any other member of
 user's flow matches a rule.
 
 A non-root uid may hold 32 control connections, 16 `StreamPrompts` or
-`StreamConnections` subscriptions and 2 `ListEvents` calls in flight; all
-non-root uids together may hold 256 connections, 256 subscriptions and 32
-`ListEvents` calls. Past a limit, a subscription or `ListEvents` call gets
-`RESOURCE_EXHAUSTED` and an extra connection is closed at accept. One
-connection carries at most 32 concurrent HTTP/2 streams, and a connection that
+`StreamConnections` subscriptions, 2 `ListEvents` calls and 1 `ListInbound` call
+in flight; all non-root uids together may hold 256 connections, 256
+subscriptions, 32 `ListEvents` and 32 `ListInbound` calls. Past a limit, a
+subscription or such a call gets `RESOURCE_EXHAUSTED` and an extra connection is
+closed at accept. One connection carries at most 32 concurrent HTTP/2 streams, and a connection that
 sends no HTTP/2 preface within 10 s is closed. Root and the daemon's own uid
 take no share, so `sudo cfc` always gets in. A program running as the desktop
 user can still use up that user's share and lock its own app and tray out,
@@ -706,17 +763,20 @@ by a proved group member. `require_group = false` waives that for the app
 and tray only; it never makes anything else writable.
 
 **polkit for whole-firewall changes.** Pause, resume and rule import change
-everything at once, and an Allow rule that names no program (no `exe_path`
-or `exe_sha256`: `allow --protocol tcp`, `allow --dst-port 443`) lets every
-program through wherever it matches, which is a pause for that traffic. So
-even the app and tray need an administrator password for them. The daemon
-asks polkit and your session's polkit agent shows the dialog:
+everything at once, and an Allow rule that names no program (no `exe_path` or
+`exe_sha256`: `allow --protocol tcp`, `allow --dst-port 443`) lets every program
+through wherever it matches, which is a pause for that traffic. The switch for
+incoming connections, and an Allow that lets other machines reach a port, a
+system service or another person's program, concern everybody who uses the
+computer. So even the app and tray need an administrator password for them. The
+daemon asks polkit and your session's polkit agent shows the dialog:
 
 | action | for | default |
 |--------|-----|---------|
 | `org.projectcolony.firewall.pause` | `SetPaused`, pause and resume | `auth_admin`, a password every time |
 | `org.projectcolony.firewall.import-rules` | `ApplyRules` (import, replace, bundles) | `auth_admin_keep`, one password covers a few minutes |
-| `org.projectcolony.firewall.allow-every-program` | `UpsertRule` storing an enabled Allow that names no program, or a prompt answer customized into one | `auth_admin`, a password every time |
+| `org.projectcolony.firewall.allow-every-program` | `UpsertRule` storing an enabled outbound Allow that names no program, or a prompt answer customized into one | `auth_admin`, a password every time |
+| `org.projectcolony.firewall.inbound` | `SetInbound`, and an enabled inbound Allow that names no program or is not limited to the caller's own uid, from `UpsertRule`, a prompt answer or `DecideBlockedProgram` | `auth_admin`, a password every time |
 
 Pause is never kept because the tray's menu is a D-Bus object any program of
 yours can click (`com.canonical.dbusmenu` `Event`): polkit, not the tray,
@@ -731,17 +791,18 @@ one. Only rule import keeps the authorization; the app and tray never send
 
 Without an agent (start one, e.g. `hyprpolkitagent` or `polkit-gnome`) or
 without polkit, the request is refused with that reason and `sudo cfc` still
-works. The daemon waits 120 s for an answer, then cancels the dialog.
-Answering a prompt and editing a rule that names a program, or a Deny,
-never ask. A customized prompt answer that polkit refuses still applies
-once; only its standing rule is not saved. The connection shown gets the
-answer before the dialog opens. The program's other connections wait for the
-password at most `prompt_timeout_secs`, then are refused. Save in a prompt's
-rule editor answers the waiting connection only when the saved rule covers it (same
-program, address inside the destination network, same port, protocol and
-direction). Otherwise the app sends no verdict: the editor turns into a plain
-new rule, a second Save stores it, and the connection waits on its card for
-an explicit answer or the timeout.
+works. The daemon waits 120 s for an answer, then cancels the dialog. Answering
+a prompt and editing a rule that names a program of the caller's own, or a Deny,
+never ask. A customized prompt answer about an outgoing connection that polkit
+refuses still applies once; only its standing rule is not saved. The connection
+shown gets the answer before the dialog opens. An incoming connection waits for
+the password instead, and is refused when it does not come. The program's other
+connections wait for the password at most `prompt_timeout_secs`, then are
+refused. Save in a prompt's rule editor answers the waiting connection only when
+the saved rule covers it (same program, address inside the destination network,
+same port, protocol and direction). Otherwise the app sends no verdict: the
+editor turns into a plain new rule, a second Save stores it, and the connection
+waits on its card for an explicit answer or the timeout.
 
 **What this still trusts.** The check is about the *process*, so code that
 runs inside the installed app is the app:
@@ -791,8 +852,10 @@ runs inside the installed app is the app:
   (`wlrctl` does). It never has the keyboard, but on those compositors, and
   under X11, another client can also draw over it. Synthetic input
   reaches every rule a program-scoped edit can make, not the polkit-guarded
-  ones above: from the app, pause, resume and an Allow for every program ask
-  for a password every time, and the app never imports rules.
+  ones above: from the app, pause, resume, an Allow for every program and the
+  switch for incoming connections ask for a password every time, and the app
+  never imports rules. An Allow that lets other machines reach a program of yours
+  is not guarded by a password.
   The always-rule keys (Shift+A, Shift+D) must be pressed twice on the same
   card and work only on a prompt that arrived while the window had focus, and
   the verdict keys stay disarmed for a second after the window takes focus or
@@ -875,6 +938,12 @@ shown is over, whoever answered it.
 This is prompt-level isolation between sessions, not a privilege boundary:
 any group member's app can still write rules that affect the whole host.
 
+**Prompts about incoming connections** follow the same table: the owner is the
+user whose program the other machine reaches. They go only to a UI that asks for
+them, which an app, a tray or a `cfc prompts` from before 0.12 does not, nor one
+with `--auto-allow` or `--auto-deny`. Nobody is asked about a system service, not
+even root, or about an application started with `cfc applications run`.
+
 ## What hot-reloads and what needs a restart
 
 `sudo systemctl reload colony-firewalld` sends `SIGHUP` to the daemon. Do not
@@ -924,7 +993,8 @@ too, with `rpc="DecideBlockedProgram"` and the entry's id. `DeleteRule` writes
 the client hangs up during a polkit dialog or a write.
 
 **2. journald, for parsed NFQUEUE refusals.** Deny and Reject verdicts
-log the action, its source, the executable, pid, uid and destination:
+log the action, its source, the executable, pid, uid and destination, or for an
+incoming connection the address it came from:
 
 ```sh
 journalctl -u colony-firewalld -g 'connection blocked'
@@ -963,6 +1033,14 @@ disk, an I/O error); the loss is counted and logged:
 ```sh
 journalctl -u colony-firewalld -g 'events were not persisted|event log write failed'
 ```
+
+Of incoming connections, at most 20 refusals and 200 that were let in are
+recorded each second, and counted beyond that. The two limits are separate, so
+somebody who floods the computer with refused connections cannot hide who got in.
+Rows about incoming connections take at most a quarter of the table. A connection
+to a closed port has no row at all, and neither has one that the kernel lets in
+by itself, during a flood or while the daemon is down; for a flood, one row gives
+the number of packets.
 
 Up to about a second of rows still waiting for their batch is lost on a crash,
 a power cut or a stop. Malformed packets, nftables drops, in-kernel refusals
@@ -1067,10 +1145,10 @@ is answering the queue. The shipped snippet is fail-closed for everything
 except new loopback flows, which are allowed while no daemon listens. That
 is the safer default, and also the one that cuts a box off from everything
 it reaches out to, including any network lookup an SSH login needs. The
-opt-in inbound table drops new connections as well while the daemon is down,
-except on the ports that a lasting rule opens by number. The daemon writes
-those into the loaded table, and without the daemon the kernel accepts them
-and nothing records who connected. The full matrix - daemon up or down, table loaded or not, with and
+inbound table drops new connections as well while the daemon is down, except on
+the ports that a lasting rule opens by number. The daemon writes those into the
+loaded table, and without the daemon the kernel accepts them and nothing records
+who connected. The full matrix - daemon up or down, table loaded or not, with and
 without `bypass` - is in
 [troubleshooting](troubleshooting.md#fail-open-vs-fail-closed-matrix).
 Read it before enabling enforcement on a machine you only reach over SSH.
@@ -1078,7 +1156,8 @@ Read it before enabling enforcement on a machine you only reach over SSH.
 `[nfqueue] fail_open` must be `false`; `true` is rejected. Queue overflow
 must drop traffic instead of bypassing policy and refusal auditing.
 The nftables `bypass` keyword governs missing listeners; the shipped snippet
-uses it only on the two loopback queue rules (`oifname "lo"`).
+uses it only on the two loopback queue rules (`oifname "lo"`), and the daemon on
+the incoming ports that a rule opens by number.
 
 ## When something stops working
 

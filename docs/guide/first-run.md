@@ -52,7 +52,8 @@ sudo install -Dm644 packaging/linux/colony-firewall-tray-autostart.desktop \
      /etc/xdg/autostart/colony-firewall-tray.desktop
 
 # polkit actions the daemon asks about when the app or tray pauses,
-# resumes, imports rules or saves an Allow rule that names no program.
+# resumes, imports rules, saves an Allow rule that names no program or lets
+# other machines in beyond your own programs.
 # Without it those requests are refused (see Who can change what in
 # quick-start.md).
 sudo install -Dm644 packaging/linux/org.projectcolony.firewall.policy \
@@ -73,6 +74,15 @@ sudo target/release/cfc man --dir /usr/share/man/man1
 cargo xtask build-ebpf
 sudo install -Dm644 "$(cargo xtask ebpf-path)" \
      /usr/lib/colony-firewall/cfc-ebpf.o
+
+# Only on a computer that never had Colony Firewall: filter incoming
+# connections from the first start. SSH stays open when it is in use, and any
+# other server stops answering until you allow it (see docs/guide/incoming.md).
+# Skip it to keep incoming connections open.
+[ -e /var/lib/colony-firewall ] || {
+     sudo install -d -m750 /var/lib/colony-firewall
+     sudo install -m600 /dev/null /var/lib/colony-firewall/new-install
+}
 
 sudo systemctl daemon-reload
 
@@ -190,9 +200,11 @@ refuses its first answer (`read-only access: ...`), and it only watches from
 then on. The daemon never counts it as a UI, so `no_ui_action` keeps
 applying.
 
-This does not refuse inbound SSH: the ruleset hooks `output` and queues
+The outbound ruleset does not refuse inbound SSH: it hooks `output` and queues
 only new connections (and those a conntrack helper expects), so an inbound
-SSH session's replies are `ct state established` and are never queued.
+SSH session's replies are `ct state established` and are never queued. On a new
+install incoming connections are filtered as well, and SSH keeps a rule of its
+own when it is in use; see [SSH](incoming.md#ssh).
 Outbound lookups the login itself makes (reverse DNS, LDAP or Kerberos from
 `sshd`'s PAM stack) are new flows and are judged like any other; see
 [troubleshooting](troubleshooting.md#testing-over-ssh-without-locking-yourself-out).
@@ -212,16 +224,15 @@ While the inbound unit is enabled, it starts the daemon at boot, and the
 daemon loads the outbound table even when both other units are disabled.
 With the eBPF layer up, pinned in-kernel denials outlive all three units; see
 [troubleshooting](troubleshooting.md#daemon-restarts-and-rule-upgrades).
-Inbound stays opt-in. Its lockout guard reads saved SQLite rules without a
-running daemon; a start it refuses leaves the unit enabled, so it loads at
-the next boot unless you disable it. With inbound
-enabled, ping and other ICMP requests need a rule like any other inbound
-flow, so allow your monitoring hosts:
+The daemon switches the inbound unit on by itself once, at the first start of a
+new install; after that it is switched in the app or with `cfc inbound` (see
+[Incoming connections](incoming.md)). While it is on, ping and other ICMP
+requests need a rule, so allow your monitoring hosts:
 `sudo cfc rules add --direction in --action allow --protocol icmp --src-net <monitor> --name monitoring`.
-The inbound table admits UDP 546 from link-local peers (the DHCPv6 client
-port) without a rule, but not UDP 547: a host that runs a DHCPv6 server or
-relay (dnsmasq, kea) needs an inbound rule for UDP 547 from its link-local
-clients.
+The inbound table admits DHCP answers without a rule (UDP 68, and UDP 546 from
+link-local peers), but not UDP 547 except from the bridges of libvirt, LXC,
+Incus and Waydroid: a host that runs a DHCPv6 server or relay (dnsmasq, kea) for
+other machines needs an inbound rule for UDP 547 from its link-local clients.
 
 This contract covers systemd-managed NetworkManager and systemd-networkd
 after enforcement is enabled. It does not cover networking configured in an
@@ -233,7 +244,7 @@ managers, or a later external ruleset flush. Early unmatched flows use
 including connections a conntrack helper expects (FTP data, SIP media);
 established traffic, and ICMP errors about it, keep the flow's
 authorization.
-With inbound filtering off (the default) a connection a remote peer opens is
+While incoming connections are not filtered, one that a remote peer opens is
 never judged at all, so a program that outbound rules deny still answers on
 any port it listens on.
 Passed or inherited sockets are not reauthorized for each sending executable.
@@ -258,7 +269,8 @@ A hash-pinned rule naming one cannot be decided, so its flows are prompted
 (or take `no_ui_action` with no UI connected), and outside a root-sealed
 path the daemon has confirmed to name the running image, a lasting Allow
 for one cannot be saved. Each of its processes then gets a prompt of its own,
-and an Allow there covers one destination of that process. See
+and an Allow there covers one destination of that process. When another machine
+connects to one, an Allow opens the port and not the program. See
 [hardening](hardening.md#rule-design-principles).
 The complete list of non-goals is in
 [hardening](hardening.md#what-this-firewall-does-not-protect-against).
@@ -278,9 +290,9 @@ cfc status     # "enforcing yes", and it warns on stderr when it is not
 > while no daemon listens. If the daemon is down while the rule is loaded,
 > **all new non-loopback outbound connections drop**. Inbound SSH still
 > connects, but a login that needs the network (LDAP, Kerberos, reverse DNS)
-> can fail. With the opt-in inbound table loaded, new SSH sessions drop while
-> the daemon is down, unless a lasting rule opens the port by its number and
-> the daemon has written it into the table. Read
+> can fail. While incoming connections are filtered, a new SSH session gets in
+> with the daemon down only when a lasting rule opens the port by its number,
+> which is the kind of rule that is stored for SSH. Read
 > [troubleshooting](troubleshooting.md#testing-over-ssh-without-locking-yourself-out) -
 > specifically the dead-man's switch - *before* enabling enforcement
 > remotely.
@@ -402,7 +414,9 @@ that endpoint, including any remote relay it provides. Trusted host root,
 the operating system and kernel vulnerabilities are outside this boundary.
 
 The tree shares the host network namespace. An approved peer may also
-connect in to anything the tree listens on, a listener takes the port from
-the whole host, and `/proc/net` shows the host's sockets and connections.
+connect in to anything the tree listens on, and nobody is asked about it when
+incoming connections are filtered: the manifest decides there too. A listener
+takes the port from the whole host, and `/proc/net` shows the host's sockets and
+connections.
 Nor is the tree resource-isolated: memory, including its tmpfs directories,
 is not capped, and only systemd's default `TasksMax` bounds its processes.
