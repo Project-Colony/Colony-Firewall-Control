@@ -638,11 +638,20 @@ impl Kernel {
         self.queue == Some(inbound_queue(self.first_queue))
     }
 
+    /// The computer as the table has to know it. A VPN that has gone down can
+    /// come back while the daemon does not run, and nobody corrects the table
+    /// then: what it had a part of stays [`Host::shared`].
+    fn host(&mut self, rules: &[Rule]) -> Host {
+        let now = (self.tools.host)();
+        let shared = self.at_the_next_boot(rules, &now).shared;
+        Host { shared, ..now }
+    }
+
     /// Whether `rules` would close something that is open now, by the rules
     /// of the engine, in the table or in the file.
     fn is_closed_by(&mut self, rules: &[Rule]) -> bool {
-        let host = (self.tools.host)();
         let stand = self.engine.snapshot().rules;
+        let host = self.host(&stand);
         let later = self.at_the_next_boot(&stand, &host);
         let next = Sets::of(rules, &host, now_unix_ms());
         closes(&stand, rules, &host)
@@ -657,7 +666,7 @@ impl Kernel {
     /// Writes the file, then the table.
     fn write(&mut self) -> Written {
         let rules = self.rules();
-        let host = (self.tools.host)();
+        let host = self.host(&rules);
         let sets = Sets::of(&rules, &host, now_unix_ms());
         let written = Written {
             file: self.write_file(&rules, &host),
@@ -827,7 +836,7 @@ impl Kernel {
     /// Reads the table, and tells whether it or the file must be written.
     fn look(&mut self) -> (Report, bool) {
         let rules = self.rules();
-        let host = (self.tools.host)();
+        let host = self.host(&rules);
         let sets = Sets::of(&rules, &host, now_unix_ms());
         let later = self.at_the_next_boot(&rules, &host);
         let file = std::fs::read_to_string(&self.tools.file);
@@ -893,7 +902,7 @@ impl Kernel {
     /// file stays as it is.
     fn stop(&mut self) {
         let rules = self.rules();
-        let host = (self.tools.host)();
+        let host = self.host(&rules);
         self.write_file(&rules, &host);
         if self.queue.is_none() {
             return;

@@ -291,7 +291,8 @@ Limiting SSH to the local network works, with three consequences. It does not
 cover a VPN. A return to version 0.11.1 closes SSH. And where a VPN has some of the
 addresses of that network (10.0.0.0/8 on the card and 10.8.0.0/24 behind WireGuard),
 SSH closes for the network while the daemon is down, because the kernel cannot tell
-the two apart. The tab and `cfc status` say so.
+the two apart. The tab and `cfc status` say so, also while the VPN is down: it can come
+back. That ends when the computer is on another network.
 
 ## VPN
 

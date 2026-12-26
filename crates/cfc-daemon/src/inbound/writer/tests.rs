@@ -1086,6 +1086,54 @@ async fn a_shutdown_opens_nothing_to_a_blocked_program_that_shared_the_port() {
     assert!(bench.next_boot_opens(22) && !bench.next_boot_opens(8080));
 }
 
+/// SSH is open to the local network, which a VPN has a part of. The VPN was
+/// down when the daemon stopped, and came back after it: its peers got in by the
+/// table, which nobody corrected.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_table_stays_closed_to_a_vpn_that_is_down() {
+    let bench = Bench::wired(&[allow_port(Tcp, 22, Some("local"))]).await;
+    let office: IpNet = "10.0.0.0/8".parse().unwrap();
+    let opens = |office: IpNet| {
+        let table = match &bench.fake.lock().loaded {
+            Loaded::Long(_, text) | Loaded::Short(_, text) => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        [table, bench.file_text()].map(|text| {
+            let sets = text.lines().filter(|line| line.starts_with("add element"));
+            sets.filter(|set| set.contains(&format!(". {office} ")))
+                .count()
+        })
+    };
+    let is_on = |networks: Vec<IpNet>, shared: Vec<IpNet>| {
+        let mut host = bench.host.lock();
+        (host.networks, host.shared) = (networks, shared);
+    };
+    is_on(vec![office], vec![]);
+    bench.write().await;
+    assert_eq!(opens(office), [1, 1]);
+    is_on(vec![office], vec![office]);
+    bench.write().await;
+    assert_eq!(opens(office), [0, 0]);
+    is_on(vec![office], vec![]);
+    bench.write().await;
+    assert_eq!(opens(office), [0, 0]);
+    // A look finds nothing to repair either.
+    let report = bench.writer().look().await.unwrap();
+    assert!(report.half_open.contains(&(Tcp, 22)) && report.sets.open_from.is_empty());
+    bench.quiet().await;
+    assert_eq!(opens(office), [0, 0]);
+    // In another place, the VPN has nothing to do with it any more.
+    let home: IpNet = "192.168.7.0/24".parse().unwrap();
+    is_on(vec![home], vec![]);
+    bench.write().await;
+    assert_eq!(opens(home), [1, 1]);
+    is_on(vec![office], vec![office]);
+    bench.write().await;
+    is_on(vec![office], vec![]);
+    bench.writer().stop().await;
+    assert_eq!(opens(office), [0, 0]);
+}
+
 /// The file belongs to the rules all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_that_goes_during_a_shutdown_leaves_the_file() {

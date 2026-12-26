@@ -13,9 +13,12 @@
 //! port open after the next boot. Both are kept in the file itself, as
 //! comments, for the start after it.
 //!
-//! Known limits, in the file only: a network that is gone for good stays open to
-//! the rules about the local network until another one appears, and one that a
-//! VPN had a part of stays closed to them as long.
+//! The table takes one thing of it: which networks a VPN had a part of. One that
+//! is down comes back, and maybe after the daemon has stopped.
+//!
+//! Known limits: a network that is gone for good stays open to the rules about
+//! the local network until another one appears, in the file only. One that a VPN
+//! had a part of stays closed to them as long, in the file and in the table.
 
 use super::sets::{Holder, Host, Port, Transport};
 use cfc_core::Rule;
