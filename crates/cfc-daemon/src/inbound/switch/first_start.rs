@@ -18,9 +18,7 @@
 
 use super::*;
 use crate::inbound::writer::{delete_file, replace_file};
-use crate::reachable::{
-    port_rule_name, ssh_left_out, ssh_ports_without_rule, suggested_beside, LossKind,
-};
+use crate::reachable::{port_rule_name, ssh_left_out, suggested_beside};
 use crate::ssh_ports::SshPorts;
 use parking_lot::Mutex;
 use std::io;
@@ -411,7 +409,7 @@ impl Switch {
                 None => Ok(new),
             }
         };
-        let why = match self.switch_on(0, keep, Vec::new()).await {
+        let why = match self.switch_on(0, keep, Agreed::default()).await {
             Ok(_) => return Ok(()),
             Err(why) => why,
         };
@@ -449,10 +447,15 @@ impl Switch {
                 return Err(problems);
             }
             let (new, all) = this.first_rules(&seen.ssh);
-            let lost = match this.store(new.clone(), &[], &seen) {
+            // A port that is left out has a line of its own below.
+            let mut agreed = Agreed {
+                shown: seen.ssh.all().collect(),
+                ..Agreed::default()
+            };
+            let lost = match this.store(new.clone(), &agreed, &seen) {
                 Err(NotOn::Losses(lost)) => {
-                    let known: Vec<String> = lost.iter().map(Loss::id).collect();
-                    this.store(new, &known, &seen).map(|_| known)
+                    agreed.losses = lost.iter().map(Loss::id).collect();
+                    this.store(new, &agreed, &seen).map(|_| agreed.losses)
                 }
                 stored => stored.map(|_| Vec::new()),
             };

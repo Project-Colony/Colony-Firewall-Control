@@ -92,6 +92,11 @@ impl Lists {
         seen
     }
 
+    /// Has the next call read the machine again.
+    pub(super) async fn forget(&self) {
+        *self.last.lock().await = None;
+    }
+
     /// The listeners of `seen` as `viewer` may know them.
     pub(super) fn rows(&self, viewer: Viewer, rules: &RuleSet, seen: &Reachable) -> Vec<Row> {
         let mut rows = Vec::new();

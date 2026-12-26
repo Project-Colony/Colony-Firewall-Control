@@ -295,6 +295,14 @@ fn loss_text(loss: &InboundLoss) -> String {
              OpenVPN or PPTP, the loss has to be accepted",
             output::terminal_safe(&loss.interface)
         )
+    } else if loss.sessions == 0 {
+        format!(
+            "SSH on port {}: it was not in the list above, and no rule lets anybody in. Run the \
+             same command again: the port is in the list then, and stays open. If the loss is \
+             accepted instead, nobody gets in over SSH until a rule opens it: sudo cfc rules add \
+             --name ssh-{0} --direction in --protocol tcp --dst-port {0} --src-net any",
+            loss.port
+        )
     } else {
         // Not --keep: sshd can listen on several ports, and keeping one of
         // them that way is refused.

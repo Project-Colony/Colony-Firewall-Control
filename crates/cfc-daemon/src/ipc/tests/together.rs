@@ -132,6 +132,7 @@ impl Together {
             on: true,
             keep,
             accept_loss,
+            shown_tcp_ports: Vec::new(),
         };
         self.client.set_inbound(on).await.unwrap()
     }

@@ -833,7 +833,10 @@ through `systemctl`, one switch at a time, in this order:
    while nothing listens (the id `ssh-unknown`, no port). The rules are asked about
    the program that listens, so a refusal of another program of root is no loss. An
    Allow that names the program does not count, because the kernel cannot keep a
-   port open for one program when the daemon is gone.
+   port open for one program when the daemon is gone. A port of SSH that no rule
+   opens to anybody is a loss as well when it is not among `shown_tcp_ports`, the
+   ports of the list the caller chose from: a list can be two seconds old. What the
+   daemon keeps of the last reading is dropped after each switch.
    The open connections say more (`ssh_ports.rs`). One that a process of root named
    like an SSH server holds, on a port where something else listens, makes that port
    one of SSH (`xinetd`). When nothing listens there any more, the session has to

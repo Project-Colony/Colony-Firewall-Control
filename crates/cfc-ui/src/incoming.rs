@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::app::PROMPT_ARM_MS;
 use crate::i18n::{t, t_fmt};
-use cfc_client::incoming::{comes_back, filters, is_to_last, keep, proposed};
+use cfc_client::incoming::{comes_back, filters, is_to_last, keep, proposed, shown_tcp_ports};
 pub use cfc_client::incoming::{in_order, is_open_in_part, is_published, is_temporary};
 
 /// Ports named for one program; the others are counted.
@@ -344,6 +344,7 @@ impl Setup {
                 .map(|loss| loss.id.clone())
                 .filter(|id| self.is_accepted(id))
                 .collect(),
+            shown_tcp_ports: shown_tcp_ports(list),
         }
     }
 
@@ -379,6 +380,7 @@ pub fn loss_text(loss: &proto::InboundLoss) -> (String, String) {
             say("in_loss_ssh_unknown"),
             say("in_loss_ssh_unknown_detail"),
         ),
+        _ if loss.sessions == 0 => (say("in_loss_ssh_late"), say("in_loss_ssh_late_detail")),
         _ => (say("in_loss_ssh"), say("in_loss_ssh_detail")),
     }
 }
@@ -877,6 +879,10 @@ pub(crate) mod tests {
         setup.choose("kernel".into(), InboundFrom::Anywhere);
         assert!(setup.is_ready(&list), "the daemon has to say");
         assert!(setup.request(&list).accept_loss.is_empty());
+        assert_eq!(
+            setup.request(&list).shown_tcp_ports,
+            [22, 8000, 8096, 22_000]
+        );
 
         let mut half = list;
         half.incomplete = true;

@@ -739,7 +739,12 @@ async fn whoever_decides_during_the_wait_has_the_last_word() {
             match decision {
                 "delete" => life.files.now.lock().clear(),
                 "off" => switch.off().await.unwrap(),
-                _ => drop(switch.on(0, |_| Ok(vec![ssh()]), vec![]).await.unwrap()),
+                _ => drop(
+                    switch
+                        .on(0, |_| Ok(vec![ssh()]), Agreed::default())
+                        .await
+                        .unwrap(),
+                ),
             }
             assert!(!life.files.now.lock().contains_key(MARKER));
         };
@@ -976,12 +981,18 @@ async fn the_reason_goes_once_somebody_turns_the_switch() {
         if on {
             // Not by one that fails, although it is on for a moment.
             life.world.fault("enable", Fault::Refuses);
-            switch.on(0, |_| Ok(vec![ssh()]), vec![]).await.unwrap_err();
+            switch
+                .on(0, |_| Ok(vec![ssh()]), Agreed::default())
+                .await
+                .unwrap_err();
             let forget = switch.forget_the_reason_once_on();
             let _ = tokio::time::timeout(Duration::from_millis(50), forget).await;
             assert_eq!(life.reason(), reason);
             life.world.unit.lock().faults.clear();
-            switch.on(0, |_| Ok(vec![ssh()]), vec![]).await.unwrap();
+            switch
+                .on(0, |_| Ok(vec![ssh()]), Agreed::default())
+                .await
+                .unwrap();
         } else {
             switch.off().await.unwrap();
         }

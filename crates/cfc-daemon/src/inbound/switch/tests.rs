@@ -466,7 +466,10 @@ impl World {
     /// Keeps `rules` and accepts nothing.
     async fn on(&self, rules: &[Rule]) -> Result<Vec<String>, NotOn> {
         let rules = rules.to_vec();
-        let added = self.switch.on(1000, move |_| Ok(rules), Vec::new()).await?;
+        let added = self
+            .switch
+            .on(1000, move |_| Ok(rules), Agreed::default())
+            .await?;
         Ok(added.into_iter().map(|rule| rule.name).collect())
     }
 
@@ -635,7 +638,6 @@ async fn a_switch_that_is_refused_has_changed_nothing() {
         let wg = allow_port(Udp, 51820, None);
         let lost = losses(world.on(&[local, wg]).await);
         assert_eq!(lost, [("ssh-22".into(), 1), ("tunnel-wg0".into(), 0)]);
-        let accept = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
         let on = |ids: &[&str]| world.switch.on(0, |_| Ok(vec![ssh()]), accept(ids));
         assert_eq!(
             losses(on(&["ssh-22", "tunnel-wg1"]).await.map(|_| vec![])),
@@ -647,7 +649,10 @@ async fn a_switch_that_is_refused_has_changed_nothing() {
 
         // Whoever asks has changed their mind.
         let world = World::with(&[web()], filters).await;
-        let gone = world.switch.on(0, |_| Err("gone".into()), Vec::new()).await;
+        let gone = world
+            .switch
+            .on(0, |_| Err("gone".into()), Agreed::default())
+            .await;
         assert!(matches!(gone, Err(NotOn::Refused(why)) if why == "gone"));
         untouched(&world);
 
@@ -695,8 +700,51 @@ async fn ssh_on_a_port_nobody_is_sure_of_has_to_be_accepted() {
         };
         assert_eq!(losses.iter().map(|l| l.id()).collect::<Vec<_>>(), [id]);
         assert!(world.is_off());
-        let agreed = world.switch.on(0, |_| Ok(vec![]), vec![id.into()]).await;
+        let agreed = world.switch.on(0, |_| Ok(vec![]), accept(&[id])).await;
         assert!(agreed.is_ok() && world.is_on());
+    }
+}
+
+/// The answer of somebody who has seen no list.
+fn accept(ids: &[&str]) -> Agreed {
+    Agreed {
+        losses: ids.iter().map(|id| id.to_string()).collect(),
+        ..Agreed::default()
+    }
+}
+
+/// `cfc inbound; systemctl start sshd; cfc inbound on --yes`: nobody was
+/// connected, so SSH closed to everybody without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_of_ssh_that_nobody_was_shown_is_not_closed_without_a_word() {
+    let mut started = computer();
+    started.sessions.clear();
+    started.tunnels.clear();
+    let world = World::on_computer(&[], false, started).await;
+    let on = |shown: &[u16], kept: Vec<Rule>, losses: &[&str]| {
+        let agreed = Agreed {
+            shown: shown.to_vec(),
+            ..accept(losses)
+        };
+        world.switch.on(0, |_| Ok(kept), agreed)
+    };
+    for shown in [&[][..], &[80, 2222]] {
+        let Err(NotOn::Losses(lost)) = on(shown, vec![web()], &[]).await else {
+            panic!("closed without a word");
+        };
+        let lost: Vec<_> = lost.iter().map(|loss| (loss.id(), loss.sessions)).collect();
+        assert_eq!(lost, [("ssh-22".to_string(), 0)]);
+        assert!(world.is_off() && world.rules().is_empty());
+    }
+    // Shown and left out, accepted, or kept.
+    for (shown, kept, losses) in [
+        (&[22][..], vec![], &[][..]),
+        (&[], vec![], &["ssh-22"]),
+        (&[], vec![ssh()], &[]),
+    ] {
+        on(shown, kept, losses).await.unwrap();
+        assert!(world.is_on());
+        world.switch.off().await.unwrap();
     }
 }
 
@@ -1071,7 +1119,7 @@ async fn a_daemon_that_filters_nothing_has_no_switch() {
             installation: Installation::new(Box::new(Files::default()), true),
         },
     );
-    let refused = switch.on(0, |_| Ok(vec![ssh()]), Vec::new()).await;
+    let refused = switch.on(0, |_| Ok(vec![ssh()]), Agreed::default()).await;
     assert!(matches!(refused, Err(NotOn::Refused(why)) if why.contains("--dry-run")));
 }
 
@@ -1087,7 +1135,8 @@ async fn a_switch_runs_to_its_end_and_alone() {
     };
     // The client hangs up while systemctl runs.
     let switch = world.switch.clone();
-    let first = tokio::spawn(async move { switch.on(0, |_| Ok(vec![ssh()]), Vec::new()).await });
+    let first =
+        tokio::spawn(async move { switch.on(0, |_| Ok(vec![ssh()]), Agreed::default()).await });
     loads(1).await;
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
@@ -1162,7 +1211,7 @@ async fn a_rule_that_goes_before_the_store_is_missed() {
         apply(&engine, &store, Change::Delete(id)).unwrap();
         Ok(vec![web()])
     };
-    let refused = world.switch.on(0, meanwhile, Vec::new()).await;
+    let refused = world.switch.on(0, meanwhile, Agreed::default()).await;
     let Err(NotOn::Losses(losses)) = refused else {
         panic!("{refused:?}");
     };
@@ -1225,7 +1274,11 @@ async fn earlier_answers_go_and_come_back_with_the_switch() {
     assert_eq!(world.rules(), ["block", "button-in-tcp-22", "old", "web"]);
 
     // Somebody blocks the program meanwhile. The old Allow stays away.
-    let world = World::on_computer(&before[1..3], false, seen(Vec::new())).await;
+    let without_ssh = Reachable {
+        ssh: SshPorts::default(),
+        ..seen(Vec::new())
+    };
+    let world = World::on_computer(&before[1..3], false, without_ssh).await;
     let hold = world.hold_the_next_load();
     world.fault("enable", Fault::Refuses);
     let kept = [allow];

@@ -8,7 +8,7 @@ use super::incoming::{programs_named, push_note, Subject};
 use super::list_inbound::{loss_to_pb, Lists};
 use super::*;
 use crate::inbound::switch::first_start::OffReason;
-use crate::inbound::switch::{Facts, NotOn, Switch};
+use crate::inbound::switch::{Agreed, Facts, NotOn, Switch};
 use crate::inbound::table::State;
 use crate::inbound::{Transport, Writer};
 use crate::prompts::compute_binding;
@@ -197,6 +197,9 @@ fn check_request(req: &SetInboundRequest) -> Result<(), &'static str> {
     if !req.on && !(req.keep.is_empty() && req.accept_loss.is_empty()) {
         return Err("`keep` and `accept_loss` are for switching on");
     }
+    if req.shown_tcp_ports.len() > usize::from(u16::MAX) {
+        return Err("`shown_tcp_ports` has more ports than there are");
+    }
     let mut ids = HashSet::new();
     for pb::KeepOpen {
         listener_id, from, ..
@@ -233,7 +236,12 @@ impl FirewallService {
                 .map(|()| Vec::new())
                 .map_err(NotOn::Failed),
         };
+        // Whoever asks next, for a second try as well, gets the computer as it
+        // is after this.
         self.readings.facts.forget().await;
+        self.readings.ssh.forget().await;
+        self.readings.reachable.forget().await;
+        self.inbound.forget().await;
         let mut reply = SetInboundResponse::default();
         match switched {
             Ok(rules) => {
@@ -262,7 +270,12 @@ impl FirewallService {
         let kept = req.keep;
         let keep =
             move |seen: &Reachable| rules_to_keep(&lists, viewer, &engine.snapshot(), &kept, seen);
-        switch.on(peer.uid, keep, req.accept_loss).await
+        let shown = req.shown_tcp_ports.into_iter();
+        let agreed = Agreed {
+            losses: req.accept_loss,
+            shown: shown.filter_map(|port| port.try_into().ok()).collect(),
+        };
+        switch.on(peer.uid, keep, agreed).await
     }
 
     /// `StatusResponse.inbound` for `peer`. `None` from a daemon that filters

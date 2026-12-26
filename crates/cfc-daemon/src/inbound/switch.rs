@@ -22,7 +22,7 @@ use crate::decision::Engine;
 use crate::nfqueue::InboundSide;
 use crate::nft::{self, Failed};
 use crate::prompts::PromptRouter;
-use crate::reachable::{losses, Loss, Machine, Reachable};
+use crate::reachable::{losses, ssh_ports_without_rule, Loss, LossKind, Machine, Reachable};
 use crate::rule_change::{apply, is_replaced_by, Change};
 use crate::storage::RuleStore;
 use crate::systemctl;
@@ -52,6 +52,15 @@ const CHECKED: &str = "/run/colony-firewall/inbound-checked";
 const LINKS: &str = "/etc/systemd/system";
 
 const WRITER_GONE: &str = "the task that writes the kernel rules is gone";
+
+/// What the caller has seen, and agrees to lose.
+#[derive(Debug, Clone, Default)]
+pub struct Agreed {
+    /// The ids of [`Loss`]es.
+    pub losses: Vec<String>,
+    /// The TCP ports of the list the choice was made from.
+    pub shown: Vec<u16>,
+}
 
 /// Why filtering was not switched on.
 #[derive(Debug)]
@@ -191,19 +200,18 @@ impl Switch {
     /// `keep` gets what other machines can reach at this moment and gives the
     /// lasting rules that are to be there first, or the reason to stop. A rule
     /// that is there already is not stored again. `uid` is whom it is for, see
-    /// [`Machine::reachable`], and `accepted` the ids of the [`Loss`]es they
-    /// agree to. Returns the rules that were added.
+    /// [`Machine::reachable`]. Returns the rules that were added.
     ///
     /// Asks for no password: that is for the caller.
     pub async fn on(
         &self,
         uid: u32,
         keep: impl FnOnce(&Reachable) -> Result<Vec<Rule>, String> + Send + 'static,
-        accepted: Vec<String>,
+        agreed: Agreed,
     ) -> Result<Vec<Rule>, NotOn> {
         let this = self.clone();
         let done = self.in_turn(async move {
-            let done = this.switch_on(uid, keep, accepted).await;
+            let done = this.switch_on(uid, keep, agreed).await;
             match &done {
                 Ok(added) => {
                     let rules: Vec<_> = added.iter().map(|r| &r.name).collect();
@@ -291,7 +299,7 @@ impl Switch {
         &self,
         uid: u32,
         keep: impl FnOnce(&Reachable) -> Result<Vec<Rule>, String> + Send + 'static,
-        accepted: Vec<String>,
+        agreed: Agreed,
     ) -> Result<Vec<Rule>, NotOn> {
         // Without these nobody could tell afterwards what to go back to.
         let state = self.look().await.map_err(NotOn::Refused)?.state;
@@ -309,7 +317,7 @@ impl Switch {
                 return Err(NotOn::Refused(seen.problems.join("; ")));
             }
             let kept = keep(&seen).map_err(NotOn::Refused)?;
-            this.store(kept, &accepted, &seen)
+            this.store(kept, &agreed, &seen)
         };
         let stored = blocking(store).await.map_err(NotOn::Refused)??;
         match self.load().await {
@@ -318,11 +326,11 @@ impl Switch {
         }
     }
 
-    /// Stores `kept`, unless something would be lost that is not `accepted`.
+    /// Stores `kept`, unless something would be lost that is not `agreed`.
     fn store(
         &self,
         mut kept: Vec<Rule>,
-        accepted: &[String],
+        agreed: &Agreed,
         seen: &Reachable,
     ) -> Result<Stored, NotOn> {
         let Inner { engine, store, .. } = &*self.0;
@@ -345,7 +353,18 @@ impl Switch {
         after.rules.extend(kept.iter().cloned());
         after.sort_deterministic();
         let mut lost = losses(&after, seen);
-        lost.retain(|loss| !accepted.contains(&loss.id()));
+        // sshd was started after the list was read, and nobody is connected yet.
+        for port in ssh_ports_without_rule(&after, &seen.ssh) {
+            let loss = Loss {
+                kind: LossKind::SshPort(port),
+                sessions: 0,
+            };
+            let is_there = lost.iter().any(|other| other.kind == loss.kind);
+            if !is_there && !agreed.shown.contains(&port) {
+                lost.push(loss);
+            }
+        }
+        lost.retain(|loss| !agreed.losses.contains(&loss.id()));
         if !lost.is_empty() {
             return Err(NotOn::Losses(lost));
         }

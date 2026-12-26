@@ -869,7 +869,13 @@ pub(crate) mod tests {
             kind: proto::InboundLossKind::SshPort as i32,
             ..Default::default()
         };
-        setup.refused_for(vec![ssh, unknown, loss()]);
+        let late = proto::InboundLoss {
+            id: "ssh-64000".into(),
+            port: 64_000,
+            sessions: 0,
+            ..ssh.clone()
+        };
+        setup.refused_for(vec![ssh, late, unknown, loss()]);
         setup.toggle_loss("ssh-65535".into());
         for width in crate::views::rooms() {
             for status in [None, Some(&long), Some(&filtering)] {

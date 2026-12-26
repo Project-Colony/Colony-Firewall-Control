@@ -787,7 +787,8 @@ message InboundLoss {
   uint32 port = 3;
   // INBOUND_LOSS_KIND_TUNNEL.
   string interface = 4;
-  // How many SSH sessions use it now; may be 0 for a tunnel.
+  // How many SSH sessions use it now; may be 0 for a tunnel, and for a port
+  // that is missing in SetInboundRequest.shown_tcp_ports.
   uint32 sessions = 5;
 }
 
@@ -798,6 +799,10 @@ message SetInboundRequest {
   repeated KeepOpen keep = 2;
   // With `on`: InboundLoss.id of each loss the user agrees to.
   repeated string accept_loss = 3;
+  // With `on`: the TCP ports of the list the choice was made from. A port of
+  // SSH that is not here and that no rule lets anybody in on is a loss of its
+  // own: sshd was started since, and nobody has seen that it closes.
+  repeated uint32 shown_tcp_ports = 4;
 }
 message KeepOpen {
   // InboundListener.id.

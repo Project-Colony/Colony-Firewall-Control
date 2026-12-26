@@ -13,7 +13,7 @@ use crate::output::{self, OutputFormat};
 use anyhow::Context;
 use cfc_client::incoming::{
     comes_back, in_order, is_open_in_part, is_published, is_temporary, is_to_last, keep, proposed,
-    refusal_that_wins, refused, Refused,
+    refusal_that_wins, refused, shown_tcp_ports, Refused,
 };
 use cfc_client::{convert, proto, Client, ClientError};
 use proto::{InboundFrom, InboundListener, InboundState, InboundStatus};
@@ -199,6 +199,7 @@ impl Plan {
             on: true,
             keep: kept.map(|l| keep(l, self.from(l))).collect(),
             accept_loss,
+            shown_tcp_ports: shown_tcp_ports(list),
         }
     }
 

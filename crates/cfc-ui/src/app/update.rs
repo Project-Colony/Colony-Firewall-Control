@@ -1065,7 +1065,8 @@ impl App {
             let setup = self.inbound_setup.get_or_insert_default();
             setup.refused_for(done.losses);
             setup.hold(self.now_ms);
-            return panel_to_top();
+            // sshd may have been started since, and is not in the list then.
+            return Task::batch([self.read_inbound(), panel_to_top()]);
         }
         let state = self.inbound().map(|inbound| inbound.state());
         match (on, state) {

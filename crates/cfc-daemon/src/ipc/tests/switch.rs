@@ -104,6 +104,7 @@ fn on(keep: Vec<pb::KeepOpen>, accept: &[&str]) -> SetInboundRequest {
         on: true,
         keep,
         accept_loss: accept.iter().map(|id| id.to_string()).collect(),
+        shown_tcp_ports: Vec::new(),
     }
 }
 
@@ -221,6 +222,44 @@ async fn a_loss_nobody_accepted_is_listed_and_changes_nothing() {
     assert!(reply.rule_ids.is_empty() && rules(&svc).is_empty());
     let both = on(vec![], &["tunnel-wg0", "ssh-22"]);
     let reply = set(&svc, ROOT, both).await.unwrap();
+    assert!(reply.losses.is_empty());
+    assert_eq!(reply.inbound.unwrap().state(), pb::InboundState::On);
+}
+
+/// The list is read, sshd starts, and the switch is turned within the two
+/// seconds in which the daemon gives the same list again.
+#[tokio::test(flavor = "multi_thread")]
+async fn sshd_started_after_the_list_is_named_and_is_in_the_next_one() {
+    let mut now = computer();
+    now.sessions.clear();
+    let mut before = now.clone();
+    before.listeners.remove(0);
+    before.ssh = Default::default();
+    let (svc, _world, machine) = with_machine(polkit_allows, before, false).await;
+    let list = || async {
+        let listed = svc.list_inbound(request(ListInboundRequest {}, OFFICIAL));
+        listed.await.unwrap().into_inner()
+    };
+    let shown = |list: &ListInboundResponse| cfc_client::incoming::shown_tcp_ports(list);
+    let first = list().await;
+    assert_eq!(shown(&first), [80, 443, 8000]);
+    assert!(status(&svc).await.ssh_ports_without_rule.is_empty());
+    machine.0.lock().seen = Some(now);
+    let mut req = on(vec![], &[]);
+    req.shown_tcp_ports = shown(&first);
+    let reply = set(&svc, OFFICIAL, req).await.unwrap();
+    let lost: Vec<_> = reply.losses.iter().map(|l| (l.port, l.sessions)).collect();
+    assert_eq!(lost, [(22, 0)]);
+    let state = reply.inbound.unwrap();
+    assert_eq!(state.state(), pb::InboundState::Off);
+    // Neither the list nor the ports of SSH are those of before.
+    assert_eq!(state.ssh_ports_without_rule, [22]);
+    let second = list().await;
+    assert_eq!(shown(&second), [22, 80, 443, 8000]);
+    // Who has seen it may close it.
+    let mut req = on(vec![], &[]);
+    req.shown_tcp_ports = shown(&second);
+    let reply = set(&svc, OFFICIAL, req).await.unwrap();
     assert!(reply.losses.is_empty());
     assert_eq!(reply.inbound.unwrap().state(), pb::InboundState::On);
 }

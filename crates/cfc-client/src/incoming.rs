@@ -5,6 +5,7 @@
 use crate::{convert, proto};
 use cfc_core::{RuleScope, SrcNet};
 use proto::{InboundFrom, InboundListener, InboundSession, InboundState};
+use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -140,6 +141,14 @@ pub fn keep(listener: &InboundListener, from: InboundFrom) -> proto::KeepOpen {
         from: from as i32,
         ports: listener.ports.clone(),
     }
+}
+
+/// For [`proto::SetInboundRequest`]: what a choice made from `list` has seen.
+pub fn shown_tcp_ports(list: &proto::ListInboundResponse) -> Vec<u32> {
+    let ports = list.listeners.iter().flat_map(|l| &l.ports);
+    let tcp = ports.filter(|port| port.protocol() == proto::Protocol::Tcp);
+    let ports: BTreeSet<u32> = tcp.map(|port| port.port).collect();
+    ports.into_iter().collect()
 }
 
 /// Whether the other end of `session` can connect again once each listener is

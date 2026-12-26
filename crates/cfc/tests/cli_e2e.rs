@@ -2792,6 +2792,17 @@ async fn a_way_in_that_would_close_is_accepted_by_name_only() {
     assert_eq!(v["inbound"]["state"], "off");
     assert_eq!(v["losses"][0]["id"], "ssh-22");
 
+    // sshd was started after the list was read, and the daemon can tell.
+    let shown = [22, 139, 445, 8000, 8001, 8096, 22_000];
+    assert_eq!(asked[0].shown_tcp_ports, shown);
+    let mut late = fake();
+    (late.losses[0].id, late.losses[0].port) = ("ssh-2222".into(), 2222);
+    late.losses[0].sessions = 0;
+    let (_, out) = switch_on("in-loss-late", late, &["--yes"]).await;
+    let (stdout, stderr) = texts(&out);
+    assert!(stdout.contains("Run the same command again"), "{stdout}");
+    assert!(stderr.contains("--accept-loss ssh-2222"), "{stderr}");
+
     // sshd is enabled and does not run: nobody knows its port.
     let mut unknown = fake();
     (unknown.losses[0].id, unknown.losses[0].port) = ("ssh-unknown".into(), 0);

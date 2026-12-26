@@ -696,6 +696,16 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_loss_ssh", "SSH on port {port}: whoever no rule lets in cannot connect again"),
     ("in_loss_ssh_detail", "Connected now: {count}. An open session stays up."),
     (
+        "in_loss_ssh_late",
+        "SSH on port {port}: it was not in the list, and no rule lets anybody in",
+    ),
+    (
+        "in_loss_ssh_late_detail",
+        "SSH was started after the list was read. It is in the new list below and stays open \
+         unless you choose otherwise: switch on again. If you accept the loss instead, nobody \
+         gets in over SSH until a rule opens its port.",
+    ),
+    (
         "in_loss_ssh_unknown",
         "SSH is in use, but its port was not found: the service is enabled, and nothing listens \
          for other machines",

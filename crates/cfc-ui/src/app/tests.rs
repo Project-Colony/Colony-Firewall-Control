@@ -1992,6 +1992,8 @@ fn losses_open_the_panel_again_and_each_is_accepted_by_itself() {
     };
     let _ = app.update(Message::InboundSwitched(true, Ok(refused)));
     assert!(logged(&app, "were not changed"));
+    assert!(app.inbound_reading, "sshd may have been started since");
+    listed(&mut app);
     app.now_ms += PROMPT_ARM_MS;
     assert_eq!(
         app.update(Message::SwitchInboundOn).units(),

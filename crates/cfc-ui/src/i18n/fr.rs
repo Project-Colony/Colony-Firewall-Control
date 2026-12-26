@@ -785,6 +785,18 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("in_loss_ssh_detail", "Connectés en ce moment : {count}. Une session ouverte le reste."),
     (
+        "in_loss_ssh_late",
+        "SSH sur le port {port} : il n'était pas dans la liste, et aucune règle ne laisse entrer \
+         personne",
+    ),
+    (
+        "in_loss_ssh_late_detail",
+        "SSH a démarré après la lecture de la liste. Il figure dans la nouvelle liste, plus bas, \
+         et reste ouvert sauf si vous en décidez autrement : activez le filtrage à nouveau. Si \
+         vous acceptez plutôt la perte, personne ne pourra se connecter par SSH tant qu'aucune \
+         règle n'ouvrira son port.",
+    ),
+    (
         "in_loss_ssh_unknown",
         "SSH est utilisé, mais son port n'a pas été trouvé : le service est activé, et rien \
          n'écoute pour d'autres machines",
