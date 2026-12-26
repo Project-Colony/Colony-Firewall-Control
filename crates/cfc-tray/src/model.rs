@@ -2,7 +2,9 @@
 //! the menu. Everything in this module is I/O-free so it can be unit
 //! tested without a daemon, a D-Bus session, or a clock.
 
-use cfc_client::{proto, ClientError};
+use cfc_client::incoming::{is_by_port, is_inbound};
+use cfc_client::{convert, proto, ClientError};
+use proto::InboundState;
 use std::collections::HashMap;
 use tokio::sync::watch;
 
@@ -37,6 +39,9 @@ pub const MIN_PROMPT_TIMEOUT_MS: i32 = 1_000;
 pub const KEY_DEFAULT: &str = "default";
 pub const KEY_ALLOW_ONCE: &str = "allow-once";
 pub const KEY_ALLOW: &str = "allow";
+/// The two ways to let other machines reach a program.
+pub const KEY_ALLOW_LOCAL: &str = "allow-local";
+pub const KEY_ALLOW_ANYWHERE: &str = "allow-anywhere";
 pub const KEY_DENY: &str = "deny";
 pub const KEY_BLOCK: &str = "block";
 pub const KEY_NOT_NOW: &str = "not-now";
@@ -67,11 +72,30 @@ pub enum DaemonView {
         paused: bool,
         resume_at_unix_ms: i64,
         prompts_pending: u64,
-        /// Programs refused without a rule; 0 from a daemon without the list.
+        /// Programs refused without a rule, on their way out and by other
+        /// machines; 0 from a daemon without the list.
         blocked_programs: u64,
         /// How long "Not now" keeps a program quiet; 0 when it does not.
         quiet_seconds: u32,
+        /// What happens to incoming connections; `None` from a daemon that
+        /// does not say.
+        inbound: Option<proto::InboundStatus>,
     },
+}
+
+impl From<proto::StatusResponse> for DaemonView {
+    fn from(s: proto::StatusResponse) -> Self {
+        let incoming = s.inbound.as_ref().map_or(0, |i| i.blocked);
+        DaemonView::Reachable {
+            enforcing: s.enforcing,
+            paused: s.paused,
+            resume_at_unix_ms: s.resume_at_unix_ms,
+            prompts_pending: s.prompts_pending,
+            blocked_programs: s.blocked_programs + incoming,
+            quiet_seconds: s.quiet_seconds,
+            inbound: s.inbound,
+        }
+    }
 }
 
 /// Which pause control the menu shows.
@@ -95,6 +119,10 @@ pub struct MenuModel {
     /// "N program(s) blocked without a rule"; clicking opens the GUI, which
     /// lists them. `None` when there is none.
     pub blocked_line: Option<String>,
+    /// What is wrong with incoming connections; clicking one opens the GUI on
+    /// the tab about them. There is no switch here: any program of the user
+    /// can click a tray menu over D-Bus.
+    pub incoming_lines: Vec<String>,
     /// Pause / resume controls. `None` while the daemon is unreachable
     /// (there is nothing to pause).
     pub pause: Option<PauseControl>,
@@ -133,6 +161,9 @@ pub fn pause_failed_body(paused: bool, err: &ClientError) -> String {
 /// after an upgrade. After any other failure the tray cannot tell whether the
 /// answer was applied.
 pub fn verdict_failed_body(err: &ClientError) -> String {
+    if let Some(reason) = err.refused_because() {
+        return t_fmt("verdict_refused", &[("reason", &reason)]);
+    }
     match err {
         ClientError::Denied(reason) => t_fmt("verdict_refused", &[("reason", reason)]),
         other => t_fmt("verdict_failed", &[("error", &other.to_string())]),
@@ -231,6 +262,36 @@ pub fn blocked_line(view: &DaemonView) -> Option<String> {
     }
 }
 
+/// What is wrong with incoming connections, a line each. A daemon that does
+/// not say, or could not read the kernel, is no reason for a line: the tab
+/// says "Unknown".
+pub fn incoming_lines(view: &DaemonView) -> Vec<String> {
+    let DaemonView::Reachable {
+        inbound: Some(inbound),
+        ..
+    } = view
+    else {
+        return Vec::new();
+    };
+    let state = match inbound.state() {
+        InboundState::Off if inbound.on_at_boot => Some("status_in_not_filtered"),
+        // The installation left it off, and nothing else in sight says so.
+        InboundState::Off if inbound.off_reason() != proto::InboundOffReason::None => {
+            Some("status_in_left_off")
+        }
+        InboundState::DropsAll => Some("status_in_drops_all"),
+        _ => None,
+    };
+    let filters = matches!(inbound.state(), InboundState::On | InboundState::DropsAll);
+    let closed = inbound.ssh_ports_without_rule.iter().filter(|_| filters);
+    let closed = closed.map(|port| t_fmt("status_in_sshd_no_rule", &[("port", &port.to_string())]));
+    state
+        .into_iter()
+        .map(|key| t(key).to_string())
+        .chain(closed)
+        .collect()
+}
+
 /// Tooltip body: the status line, plus the pending-prompt count when
 /// anything is waiting.
 pub fn tooltip_description(view: &DaemonView, now_unix_ms: i64) -> String {
@@ -252,6 +313,7 @@ pub fn menu_model(view: &DaemonView, now_unix_ms: i64) -> MenuModel {
         status_line: status_line(view, now_unix_ms),
         prompts_line: prompts_line(view),
         blocked_line: blocked_line(view),
+        incoming_lines: incoming_lines(view),
         pause,
     }
 }
@@ -369,6 +431,20 @@ impl Answerable {
     }
 }
 
+/// The buttons of a bubble about an incoming connection. Block comes before
+/// "Not now", and that before "Details": a desktop that draws only three keeps
+/// the first ones. None of them allows a single connection, and "Details", the
+/// click on the bubble itself, only opens the app.
+fn incoming_actions() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (KEY_ALLOW_LOCAL, t("action_allow_local")),
+        (KEY_ALLOW_ANYWHERE, t("action_allow_anywhere")),
+        (KEY_BLOCK, t("action_block_program")),
+        (KEY_NOT_NOW, t("action_not_now")),
+        (KEY_DEFAULT, t("action_details")),
+    ]
+}
+
 /// The buttons of a prompt bubble.
 ///
 /// Verdicts first and short: these are what the user came for, and long
@@ -408,6 +484,17 @@ pub fn prompt_notification(
     now_unix_ms: i64,
     quiet_seconds: u32,
 ) -> PromptNotification {
+    let remaining = ev.deadline_unix_ms.saturating_sub(now_unix_ms);
+    let timeout_ms = remaining.clamp(i64::from(MIN_PROMPT_TIMEOUT_MS), i64::from(i32::MAX)) as i32;
+    if is_inbound(ev) {
+        let (summary, body) = incoming_text(ev, quiet_seconds);
+        return PromptNotification {
+            summary,
+            body: body_markup(&body),
+            timeout_ms,
+            actions: incoming_actions(),
+        };
+    }
     let can = Answerable::of(ev);
     let exe = ev.process.as_ref().map_or("", |p| p.exe.as_str());
     let name = match ev.process.as_ref() {
@@ -451,15 +538,8 @@ pub fn prompt_notification(
     // There from the first connection on, so that an update changes a number
     // and does not move the buttons down under the pointer.
     if can.grouped {
-        let count = ev.waiting_connections.to_string();
         body.push('\n');
-        body.push_str(&match ev.process_count {
-            0 | 1 => t_fmt("notify_waiting", &[("count", &count)]),
-            n => t_fmt(
-                "notify_waiting_processes",
-                &[("count", &count), ("processes", &n.to_string())],
-            ),
-        });
+        body.push_str(&waiting_line(ev));
     }
     let covers = match (can.grouped, can.allow, can.block) {
         (false, true, _) => Some("notify_allow_covers_all"),
@@ -505,14 +585,84 @@ pub fn prompt_notification(
         body.push('\n');
         body.push_str(&t_fmt(key, &[("time", &format_quiet(quiet_seconds))]));
     }
-    let remaining = ev.deadline_unix_ms.saturating_sub(now_unix_ms);
-    let timeout_ms = remaining.clamp(i64::from(MIN_PROMPT_TIMEOUT_MS), i64::from(i32::MAX)) as i32;
     PromptNotification {
         summary,
         body: body_markup(&body),
         timeout_ms,
         actions: prompt_actions(&can),
     }
+}
+
+/// How many connections wait for the answer.
+fn waiting_line(ev: &proto::PromptEvent) -> String {
+    let count = ev.waiting_connections.to_string();
+    match ev.process_count {
+        0 | 1 => t_fmt("notify_waiting", &[("count", &count)]),
+        n => t_fmt(
+            "notify_waiting_processes",
+            &[("count", &count), ("processes", &n.to_string())],
+        ),
+    }
+}
+
+/// Headline and text about an incoming connection: who connects and to which
+/// port, then what each answer would do. Only the number of connections that
+/// wait can change while the bubble is up.
+fn incoming_text(ev: &proto::PromptEvent, quiet_seconds: u32) -> (String, String) {
+    let process = ev.process.as_ref();
+    let named = process.filter(|p| convert::exe_is_rule_scopable(&p.exe));
+    let name = named.map_or_else(
+        || t("notify_unknown_process").to_string(),
+        convert::process_display,
+    );
+    let summary = t_fmt("notify_receives", &[("name", &summary_safe(&name))]);
+
+    let c = ev.connection.clone().unwrap_or_default();
+    let address = if c.src_ip.is_empty() {
+        t("notify_unknown_address").to_string()
+    } else {
+        convert::display_safe(&c.src_ip)
+    };
+    let from = match (c.peer_is_guest, c.peer_is_local) {
+        (true, _) => "notify_from_guest",
+        (false, true) => "notify_from_local",
+        (false, false) => "notify_from_outside",
+    };
+    let port = c.dst_port.to_string();
+    let vars = [
+        ("address", address.as_str()),
+        ("port", &port),
+        ("protocol", convert::protocol_label(c.protocol)),
+    ];
+    let mut lines = vec![t_fmt(from, &vars)];
+    lines.extend(named.map(|p| convert::display_safe(&p.exe)));
+    lines.push(waiting_line(ev));
+    lines.push(t_fmt(
+        match (is_by_port(ev, true), is_by_port(ev, false)) {
+            (_, true) => "notify_in_by_port",
+            (true, false) => "notify_in_allow_by_port",
+            (false, false) => "notify_in_rule",
+        },
+        &vars,
+    ));
+    // Whether the first button lets this peer in, where that is not what
+    // "Wi-Fi or cable" says already.
+    lines.extend(match (c.peer_is_local, c.peer_is_guest) {
+        (false, _) => Some(t("notify_in_outside").to_string()),
+        (true, true) => Some(t("notify_in_guest").to_string()),
+        (true, false) => None,
+    });
+    if ev.binds_to_hash && !is_by_port(ev, true) {
+        lines.push(t("notify_pin_to_binary").to_string());
+    }
+    if !ev.undecided_rule_id.is_empty() {
+        lines.push(t("notify_undecided_program").to_string());
+    }
+    // The daemon keeps it quiet for a minute even with quiet periods switched
+    // off, and until it restarts in any case.
+    let time = format_quiet(quiet_seconds.max(60));
+    lines.push(t_fmt("notify_not_now_in", &[("time", &time)]));
+    (summary, lines.join("\n"))
 }
 
 /// "10 min", or [`format_countdown`]'s form when it is not whole minutes.
@@ -534,6 +684,11 @@ pub enum PromptChoice {
     /// "Allow": this program may use the network, from now on. Persists a
     /// rule scoped to the exe, mirroring [`Self::BlockAlways`].
     AllowAlways,
+    /// Other machines of the local network may reach this program, from now
+    /// on.
+    AllowLocal,
+    /// Any address may, the internet included.
+    AllowAnywhere,
     /// "Deny": refuse this one connection. Ask again next time.
     DenyOnce,
     /// "Block app": deny and persist a rule for this exe.
@@ -551,6 +706,8 @@ pub fn choice_from_key(key: &str) -> Option<PromptChoice> {
     match key {
         KEY_ALLOW => Some(PromptChoice::AllowAlways),
         KEY_ALLOW_ONCE => Some(PromptChoice::AllowOnce),
+        KEY_ALLOW_LOCAL => Some(PromptChoice::AllowLocal),
+        KEY_ALLOW_ANYWHERE => Some(PromptChoice::AllowAnywhere),
         KEY_DENY => Some(PromptChoice::DenyOnce),
         KEY_BLOCK => Some(PromptChoice::BlockAlways),
         KEY_NOT_NOW => Some(PromptChoice::NotNow),
@@ -589,17 +746,105 @@ pub fn reaction(key: &str, addressed: bool, held: bool) -> Reaction {
     }
 }
 
-/// The whole SubmitVerdict request for a choice.
-pub fn verdict_request(prompt_id: &str, choice: PromptChoice, exe: &str) -> proto::VerdictRequest {
-    let (action, duration, persist_scope) = verdict_for(choice, exe);
-    proto::VerdictRequest {
+/// What a prompt asked about, kept until its bubble is answered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// The program's path, which may be empty or a placeholder.
+    pub exe: String,
+    /// `Some` when another machine connects to the program.
+    pub incoming: Option<Incoming>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Incoming {
+    /// The port it asked for, as `8000 tcp`.
+    port: String,
+    peer: String,
+    peer_is_local: bool,
+    /// See [`is_by_port`].
+    allow_by_port: bool,
+    block_by_port: bool,
+}
+
+impl Asked {
+    pub fn by(ev: &proto::PromptEvent) -> Self {
+        let connection = ev.connection.as_ref().filter(|_| is_inbound(ev));
+        Self {
+            exe: ev
+                .process
+                .as_ref()
+                .map_or_else(String::new, |p| p.exe.clone()),
+            incoming: connection.map(|c| Incoming {
+                port: format!("{} {}", c.dst_port, convert::protocol_label(c.protocol)),
+                peer: c.src_ip.clone(),
+                peer_is_local: c.peer_is_local,
+                allow_by_port: is_by_port(ev, true),
+                block_by_port: is_by_port(ev, false),
+            }),
+        }
+    }
+
+    /// What the rule of `choice` is about: the program, or a port.
+    fn name(&self, choice: PromptChoice) -> String {
+        let by_port = self.incoming.as_ref().filter(|incoming| match choice {
+            PromptChoice::AllowLocal | PromptChoice::AllowAnywhere => incoming.allow_by_port,
+            _ => incoming.block_by_port,
+        });
+        match by_port {
+            Some(incoming) => t_fmt("notify_port", &[("port", &incoming.port)]),
+            None => exe_display_name(&self.exe),
+        }
+    }
+}
+
+/// The whole SubmitVerdict request for a choice, or `None` for one that a
+/// prompt about `asked` does not offer. A server that invokes an action it was
+/// never given gets there, and must neither let another machine in nor store
+/// a rule for every program.
+pub fn verdict_request(
+    prompt_id: &str,
+    choice: PromptChoice,
+    asked: &Asked,
+) -> Option<proto::VerdictRequest> {
+    use proto::InboundFrom::{Anywhere, LocalNetwork, Unspecified};
+    let (action, duration, persist_scope, from) = if asked.incoming.is_some() {
+        // The daemon writes the rule: a scope from here would say nothing of
+        // the direction, and that means outgoing.
+        let always = proto::Duration::Always;
+        match choice {
+            PromptChoice::AllowLocal => (proto::Action::Allow, always, None, LocalNetwork),
+            PromptChoice::AllowAnywhere => (proto::Action::Allow, always, None, Anywhere),
+            PromptChoice::BlockAlways => (proto::Action::Deny, always, None, Anywhere),
+            PromptChoice::NotNow => (
+                proto::Action::Deny,
+                proto::Duration::Once,
+                None,
+                Unspecified,
+            ),
+            PromptChoice::AllowOnce | PromptChoice::AllowAlways | PromptChoice::DenyOnce => {
+                return None
+            }
+        }
+    } else {
+        let to_let_in = matches!(
+            choice,
+            PromptChoice::AllowLocal | PromptChoice::AllowAnywhere
+        );
+        if to_let_in || rule_without_scope(choice, &asked.exe) {
+            return None;
+        }
+        let (action, duration, scope) = verdict_for(choice, &asked.exe);
+        (action, duration, scope, Unspecified)
+    };
+    Some(proto::VerdictRequest {
         prompt_id: prompt_id.to_string(),
         action: action as i32,
         duration: duration as i32,
         persist_scope,
         keep_quiet: choice == PromptChoice::NotNow,
+        inbound_from: from as i32,
         ..Default::default()
-    }
+    })
 }
 
 /// The SubmitVerdict triple for a choice.
@@ -633,9 +878,12 @@ pub fn verdict_for(
     match choice {
         PromptChoice::AllowAlways => for_this_exe(proto::Action::Allow),
         PromptChoice::BlockAlways => for_this_exe(proto::Action::Deny),
-        PromptChoice::DenyOnce | PromptChoice::NotNow => {
-            (proto::Action::Deny, proto::Duration::Once, None)
-        }
+        // The last two say who may connect, which is not for an outgoing
+        // connection.
+        PromptChoice::DenyOnce
+        | PromptChoice::NotNow
+        | PromptChoice::AllowLocal
+        | PromptChoice::AllowAnywhere => (proto::Action::Deny, proto::Duration::Once, None),
         PromptChoice::AllowOnce => (proto::Action::Allow, proto::Duration::Once, None),
     }
 }
@@ -651,9 +899,49 @@ pub fn rule_without_scope(choice: PromptChoice, exe: &str) -> bool {
     ) && !cfc_client::convert::exe_is_rule_scopable(exe)
 }
 
-/// Body of the brief confirmation after "Block app always" succeeded.
-pub fn block_confirmation(exe: &str) -> String {
-    t_fmt("confirm_deny_always", &[("name", &exe_display_name(exe))])
+/// Body of the brief confirmation after a choice stored its rule: what the
+/// rule does, what the daemon adds to that, and which other firewalls may still
+/// refuse what was let in. `None` for a choice that stores none.
+///
+/// Worth showing rather than succeeding silently: an Allow grants standing
+/// access, and the user should be told that in the same breath - both so they
+/// know they will not be asked again, and so an accidental click is something
+/// they can see and undo rather than discover months later.
+pub fn confirmation(
+    choice: PromptChoice,
+    asked: &Asked,
+    note: Option<&str>,
+    other_firewalls: &[String],
+) -> Option<String> {
+    let incoming = asked.incoming.as_ref();
+    let key = match (choice, incoming) {
+        (PromptChoice::AllowAlways, None) => "confirm_allow_always",
+        (PromptChoice::BlockAlways, None) => "confirm_deny_always",
+        (PromptChoice::AllowLocal, Some(_)) => "confirm_allow_local",
+        (PromptChoice::AllowAnywhere, Some(_)) => "confirm_allow_anywhere",
+        (PromptChoice::BlockAlways, Some(_)) => "confirm_deny_in",
+        _ => return None,
+    };
+    let mut lines = vec![t_fmt(key, &[("name", &asked.name(choice))])];
+    // It waited for this answer, and the answer is not about it.
+    let outside = incoming.filter(|i| choice == PromptChoice::AllowLocal && !i.peer_is_local);
+    lines.extend(outside.map(|i| {
+        t_fmt(
+            "confirm_still_refused",
+            &[("address", &convert::display_safe(&i.peer))],
+        )
+    }));
+    lines.extend(note.map(str::to_string));
+    let lets_in = matches!(
+        choice,
+        PromptChoice::AllowLocal | PromptChoice::AllowAnywhere
+    );
+    let others = other_firewalls.iter().filter(|_| lets_in);
+    lines.extend(others.map(|name| {
+        let name = convert::display_safe(name);
+        t_fmt("confirm_other_firewall", &[("name", &name)])
+    }));
+    Some(lines.join("\n"))
 }
 
 /// Said when the verdict applied but the standing rule did not get saved.
@@ -662,22 +950,22 @@ pub fn block_confirmation(exe: &str) -> String {
 /// lasting answer and did not get one, so the next connection from this program
 /// will prompt again. Telling them that now is what stops it looking like the
 /// firewall forgot.
-pub fn rule_not_saved(exe: &str, why: Option<&str>) -> String {
-    let name = exe_display_name(exe);
-    match why {
-        Some(w) => t_fmt("rule_not_saved_why", &[("name", &name), ("reason", w)]),
-        None => t_fmt("rule_not_saved", &[("name", &name)]),
-    }
-}
-
-/// Body of the brief confirmation after "Allow" created a rule.
 ///
-/// Worth showing rather than succeeding silently: the button now grants
-/// standing access, and the user should be told that in the same breath - both
-/// so they know they will not be asked again, and so an accidental click is
-/// something they can see and undo rather than discover months later.
-pub fn allow_confirmation(exe: &str) -> String {
-    t_fmt("confirm_allow_always", &[("name", &exe_display_name(exe))])
+/// An incoming connection waits for the rule. Without it nobody was let in, and
+/// "the answer applied" would be wrong.
+pub fn rule_not_saved(choice: PromptChoice, asked: &Asked, why: Option<&str>) -> String {
+    let name = asked.name(choice);
+    let lets_in = matches!(
+        choice,
+        PromptChoice::AllowLocal | PromptChoice::AllowAnywhere
+    );
+    let key = match (lets_in, why.is_some()) {
+        (true, true) => "nobody_let_in_why",
+        (true, false) => "nobody_let_in",
+        (false, true) => "rule_not_saved_why",
+        (false, false) => "rule_not_saved",
+    };
+    t_fmt(key, &[("name", &name), ("reason", why.unwrap_or_default())])
 }
 
 /// The basename, for a message meant to be read at a glance.
@@ -836,7 +1124,12 @@ mod tests {
         // The failure it describes is silent otherwise: the verdict applied, so
         // the connection went through, and the user has no way to know their
         // standing answer did not stick until the next prompt appears.
-        let m = rule_not_saved("/usr/bin/firefox", Some("storage: disk full"));
+        let firefox = Asked {
+            exe: "/usr/bin/firefox".into(),
+            ..Default::default()
+        };
+        let allow = PromptChoice::AllowAlways;
+        let m = rule_not_saved(allow, &firefox, Some("storage: disk full"));
         assert!(m.contains("firefox"), "{m}");
         assert!(m.contains("no lasting rule"), "{m}");
         assert!(m.contains("disk full"), "the cause is worth carrying: {m}");
@@ -846,7 +1139,7 @@ mod tests {
         );
 
         // And it stands on its own when the daemon gave no reason.
-        let bare = rule_not_saved("/usr/bin/firefox", None);
+        let bare = rule_not_saved(allow, &firefox, None);
         assert!(bare.contains("no lasting rule"), "{bare}");
     }
     use super::*;
@@ -866,6 +1159,15 @@ mod tests {
             prompts_pending,
             blocked_programs: 0,
             quiet_seconds: 0,
+            inbound: None,
+        }
+    }
+
+    /// About `exe`, which wants to connect.
+    fn outgoing(exe: &str) -> Asked {
+        Asked {
+            exe: exe.into(),
+            incoming: None,
         }
     }
 
@@ -1105,6 +1407,7 @@ mod tests {
                     prompts_pending: 0,
                     blocked_programs,
                     quiet_seconds: 600,
+                    inbound: None,
                 },
                 0,
             )
@@ -1496,16 +1799,16 @@ mod tests {
     #[test]
     fn only_not_now_asks_for_a_quiet_period() {
         let exe = "/usr/bin/curl";
-        let request = verdict_request("7", PromptChoice::NotNow, exe);
+        let request = verdict_request("7", PromptChoice::NotNow, &outgoing(exe));
         assert_eq!(
             request,
-            proto::VerdictRequest {
+            Some(proto::VerdictRequest {
                 prompt_id: "7".into(),
                 action: proto::Action::Deny as i32,
                 duration: proto::Duration::Once as i32,
                 keep_quiet: true,
                 ..Default::default()
-            }
+            })
         );
         for choice in [
             PromptChoice::AllowOnce,
@@ -1513,7 +1816,7 @@ mod tests {
             PromptChoice::DenyOnce,
             PromptChoice::BlockAlways,
         ] {
-            let request = verdict_request("7", choice, exe);
+            let request = verdict_request("7", choice, &outgoing(exe)).unwrap();
             assert!(!request.keep_quiet, "{choice:?}");
             let (action, duration, scope) = verdict_for(choice, exe);
             assert_eq!(
@@ -1556,7 +1859,8 @@ mod tests {
 
     #[test]
     fn allow_confirmation_names_the_program() {
-        let msg = allow_confirmation("/usr/bin/firefox");
+        let firefox = outgoing("/usr/bin/firefox");
+        let msg = confirmation(PromptChoice::AllowAlways, &firefox, None, &[]).unwrap();
         assert!(msg.contains("firefox"), "{msg}");
         assert!(msg.contains("allow"), "{msg}");
         // The basename, not the whole path: this is read at a glance.
@@ -1592,10 +1896,276 @@ mod tests {
 
     #[test]
     fn block_confirmation_names_the_basename() {
+        let curl = outgoing("/usr/bin/curl");
+        let said = |choice, note| confirmation(choice, &curl, note, &["ufw".into()]);
         assert_eq!(
-            block_confirmation("/usr/bin/curl"),
+            said(PromptChoice::BlockAlways, None).unwrap(),
             "Rule created: deny curl always"
         );
+        assert_eq!(
+            said(PromptChoice::BlockAlways, Some("bound to the file")).unwrap(),
+            "Rule created: deny curl always\nbound to the file"
+        );
+        assert_eq!(said(PromptChoice::NotNow, None), None);
+    }
+
+    // --- incoming connections ------------------------------------------------
+
+    /// A phone on the local network reaches a program of the user's.
+    fn incoming_event() -> proto::PromptEvent {
+        proto::PromptEvent {
+            connection: Some(proto::ConnectionInfo {
+                protocol: proto::Protocol::Tcp as i32,
+                direction: proto::Direction::Inbound as i32,
+                src_ip: "192.168.1.20".into(),
+                src_port: 50_000,
+                dst_ip: "192.168.1.2".into(),
+                dst_port: 22_000,
+                peer_is_local: true,
+                ..Default::default()
+            }),
+            ..prompt_event("/usr/bin/syncthing", "", "", 0)
+        }
+    }
+
+    /// [`incoming_event`] about something that no Allow, or no rule, can name.
+    fn by_port(block_too: bool) -> proto::PromptEvent {
+        proto::PromptEvent {
+            cannot_allow_program: true,
+            cannot_block_program: block_too,
+            ..incoming_event()
+        }
+    }
+
+    #[test]
+    fn a_bubble_about_an_incoming_connection_says_who_and_to_which_port() {
+        let ev = proto::PromptEvent {
+            waiting_connections: 2,
+            ..incoming_event()
+        };
+        let n = super::prompt_notification(&ev, 0, 600);
+        assert_eq!(n.summary, "syncthing is receiving a connection");
+        let mut lines = n.body.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "From 192.168.1.20 (on the local network) to port 22000 (tcp)"
+        );
+        assert_eq!(lines.next().unwrap(), "/usr/bin/syncthing");
+        assert_eq!(lines.next().unwrap(), "Connections waiting: 2");
+        assert!(n.body.contains("everything it runs"), "{}", n.body);
+        assert!(n.body.ends_with("until it restarts, for 10 min at least."));
+        // Even with quiet periods switched off in the daemon.
+        let n = super::prompt_notification(&ev, 0, 0);
+        assert!(n.body.ends_with("for 1 min at least."), "{}", n.body);
+
+        let with = |change: fn(&mut proto::ConnectionInfo)| {
+            let mut ev = incoming_event();
+            change(ev.connection.as_mut().unwrap());
+            prompt_notification(&ev, 0).body
+        };
+        let outside = with(|c| c.peer_is_local = false);
+        assert!(outside.contains("(not on the local network)"), "{outside}");
+        assert!(outside.contains("only \"from anywhere\" lets it in"));
+        let guest = with(|c| c.peer_is_guest = true);
+        assert!(guest.contains("(VM or container)"), "{guest}");
+        assert!(guest.contains("counts as local network"), "{guest}");
+
+        let port = prompt_notification(&by_port(false), 0).body;
+        assert!(port.contains("Allow opens port 22000"), "{port}");
+        let port = prompt_notification(&by_port(true), 0).body;
+        assert!(port.contains("answers are about port 22000"), "{port}");
+    }
+
+    /// Whoever clicks the bubble itself, or a desktop that draws three buttons
+    /// only, must not let anybody in by that.
+    #[test]
+    fn only_the_two_allow_buttons_let_a_machine_in() {
+        for ev in [incoming_event(), by_port(false), by_port(true)] {
+            let n = prompt_notification(&ev, 0);
+            assert_eq!(
+                n.actions,
+                [
+                    (KEY_ALLOW_LOCAL, "Allow local network"),
+                    (KEY_ALLOW_ANYWHERE, "Allow from anywhere"),
+                    (KEY_BLOCK, "Block"),
+                    (KEY_NOT_NOW, "Not now"),
+                    (KEY_DEFAULT, "Details"),
+                ]
+            );
+            let asked = Asked::by(&ev);
+            for key in [
+                KEY_DEFAULT,
+                KEY_CLOSED,
+                KEY_ALLOW,
+                KEY_ALLOW_ONCE,
+                KEY_DENY,
+                KEY_BLOCK,
+                KEY_NOT_NOW,
+                "bogus",
+            ] {
+                let choice = match reaction(key, true, true) {
+                    Reaction::Submit(choice) => choice,
+                    Reaction::OpenApp => {
+                        assert_eq!(key, KEY_DEFAULT);
+                        continue;
+                    }
+                    Reaction::Ignore => continue,
+                };
+                let request = verdict_request("7", choice, &asked);
+                let allows = |r: proto::VerdictRequest| r.action() == proto::Action::Allow;
+                assert!(!request.is_some_and(allows), "{key}");
+            }
+        }
+        // A click that was sent to every program may be about a copy of the
+        // bubble with other labels.
+        for key in [KEY_ALLOW_LOCAL, KEY_ALLOW_ANYWHERE] {
+            assert_eq!(reaction(key, false, true), Reaction::OpenApp);
+            assert_eq!(reaction(key, true, false), Reaction::Ignore);
+        }
+    }
+
+    #[test]
+    fn an_answer_about_an_incoming_connection_says_who_and_leaves_the_rule_to_the_daemon() {
+        use proto::{Action, Duration, InboundFrom};
+        let asked = Asked::by(&incoming_event());
+        for (choice, action, duration, from) in [
+            (
+                PromptChoice::AllowLocal,
+                Action::Allow,
+                Duration::Always,
+                InboundFrom::LocalNetwork,
+            ),
+            (
+                PromptChoice::AllowAnywhere,
+                Action::Allow,
+                Duration::Always,
+                InboundFrom::Anywhere,
+            ),
+            (
+                PromptChoice::BlockAlways,
+                Action::Deny,
+                Duration::Always,
+                InboundFrom::Anywhere,
+            ),
+            (
+                PromptChoice::NotNow,
+                Action::Deny,
+                Duration::Once,
+                InboundFrom::Unspecified,
+            ),
+        ] {
+            assert_eq!(
+                verdict_request("7", choice, &asked),
+                Some(proto::VerdictRequest {
+                    prompt_id: "7".into(),
+                    action: action as i32,
+                    duration: duration as i32,
+                    inbound_from: from as i32,
+                    keep_quiet: choice == PromptChoice::NotNow,
+                    ..Default::default()
+                }),
+                "{choice:?}"
+            );
+        }
+        // Nor do these two exist for a program that wants to connect.
+        for choice in [PromptChoice::AllowLocal, PromptChoice::AllowAnywhere] {
+            let curl = outgoing("/usr/bin/curl");
+            assert_eq!(verdict_request("7", choice, &curl), None);
+        }
+    }
+
+    #[test]
+    fn the_confirmation_names_the_port_when_the_rule_is_about_it() {
+        let said = |ev: &proto::PromptEvent, choice, others: &[String]| {
+            confirmation(choice, &Asked::by(ev), None, others).unwrap()
+        };
+        let (local, block) = (PromptChoice::AllowLocal, PromptChoice::BlockAlways);
+        let program = incoming_event();
+        assert_eq!(
+            said(&program, local, &[]),
+            "Rule created: syncthing can be reached from the local network"
+        );
+        assert_eq!(
+            said(&program, block, &["firewalld".into()]),
+            "Rule created: other machines cannot reach syncthing"
+        );
+        let port = said(&by_port(false), local, &[]);
+        assert!(port.contains("port 22000 tcp can be reached"), "{port}");
+        let refused = said(&by_port(false), block, &[]);
+        assert!(refused.ends_with("cannot reach syncthing"), "{refused}");
+
+        // What was allowed here and is refused all the same.
+        let others = said(&program, local, &["firewalld".into()]);
+        assert!(others.contains("\nfirewalld also filters"), "{others}");
+        let mut stranger = incoming_event();
+        let connection = stranger.connection.as_mut().unwrap();
+        connection.src_ip = "203.0.113.9".into();
+        connection.peer_is_local = false;
+        let outside = said(&stranger, local, &[]);
+        assert!(outside.contains("203.0.113.9 is not on the local network"));
+        let anywhere = said(&stranger, PromptChoice::AllowAnywhere, &[]);
+        assert!(!anywhere.contains("stays refused"), "{anywhere}");
+    }
+
+    /// The daemon refuses what waits when it cannot store the rule.
+    #[test]
+    fn a_rule_that_was_not_saved_let_nobody_in() {
+        let asked = Asked::by(&incoming_event());
+        let why = Some("nothing was allowed: storage: disk full");
+        for choice in [PromptChoice::AllowLocal, PromptChoice::AllowAnywhere] {
+            let said = rule_not_saved(choice, &asked, why);
+            assert!(said.contains("no machine was let in"), "{said}");
+            assert!(!said.contains("the answer applied"), "{said}");
+        }
+        let said = rule_not_saved(PromptChoice::BlockAlways, &asked, why);
+        assert!(said.contains("the answer applied"), "{said}");
+    }
+
+    #[test]
+    fn the_menu_has_a_line_about_incoming_connections_only_when_something_is_wrong() {
+        use proto::InboundOffReason::{None as NoReason, Tunnel};
+        use InboundState::{DropsAll, Off, On, Unknown};
+        let lines = |state: InboundState, on_at_boot, reason: proto::InboundOffReason, ssh| {
+            let status = proto::StatusResponse {
+                blocked_programs: 1,
+                inbound: Some(proto::InboundStatus {
+                    state: state as i32,
+                    on_at_boot,
+                    off_reason: reason as i32,
+                    ssh_ports_without_rule: ssh,
+                    blocked: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let menu = menu_model(&status.into(), 0);
+            // Both lists.
+            let blocked = menu.blocked_line.unwrap();
+            assert!(blocked.starts_with("3 programs blocked"), "{blocked}");
+            menu.incoming_lines
+        };
+        assert_eq!(lines(On, true, NoReason, vec![]), [""; 0]);
+        assert_eq!(lines(Off, false, NoReason, vec![2222]), [""; 0]);
+        assert_eq!(lines(Unknown, true, Tunnel, vec![2222]), [""; 0]);
+        assert_eq!(
+            lines(Off, false, Tunnel, vec![]),
+            ["Incoming connections are not filtered"]
+        );
+        assert_eq!(
+            lines(Off, true, NoReason, vec![]),
+            ["Incoming connections are NOT filtered, although switched on"]
+        );
+        assert_eq!(
+            lines(DropsAll, true, NoReason, vec![2222]),
+            [
+                "Incoming connections: all dropped, except ports a rule opens by number",
+                "sshd listens on port 2222 and no rule lets it in",
+            ]
+        );
+        // A daemon from before the upgrade says nothing, and neither does the
+        // tray.
+        let old = DaemonView::from(proto::StatusResponse::default());
+        assert_eq!(incoming_lines(&old), [""; 0]);
     }
 
     // --- collapse beyond the cap --------------------------------------------
@@ -1759,6 +2329,7 @@ mod tests {
             for exe in ["", cfc_client::convert::UNKNOWN_EXE, "curl"] {
                 for choice in [PromptChoice::AllowAlways, PromptChoice::BlockAlways] {
                     assert!(rule_without_scope(choice, exe), "{choice:?} {exe:?}");
+                    assert_eq!(verdict_request("7", choice, &outgoing(exe)), None);
                 }
                 for choice in [
                     PromptChoice::AllowOnce,

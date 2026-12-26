@@ -28,6 +28,23 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "status_programs_blocked",
         "{count} programs blocked without a rule",
     ),
+    // Incoming connections, when something is wrong
+    (
+        "status_in_not_filtered",
+        "Incoming connections are NOT filtered, although switched on",
+    ),
+    (
+        "status_in_left_off",
+        "Incoming connections are not filtered",
+    ),
+    (
+        "status_in_drops_all",
+        "Incoming connections: all dropped, except ports a rule opens by number",
+    ),
+    (
+        "status_in_sshd_no_rule",
+        "sshd listens on port {port} and no rule lets it in",
+    ),
     (
         "hint_socket_missing",
         "daemon not running? (systemctl status colony-firewalld)",
@@ -106,6 +123,51 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "notify_undecided_program",
         "A rule may apply, but the program could not be fully identified.",
     ),
+    // Prompt bubbles about incoming connections
+    ("action_allow_local", "Allow local network"),
+    ("action_allow_anywhere", "Allow from anywhere"),
+    ("notify_receives", "{name} is receiving a connection"),
+    (
+        "notify_from_local",
+        "From {address} (on the local network) to port {port} ({protocol})",
+    ),
+    (
+        "notify_from_outside",
+        "From {address} (not on the local network) to port {port} ({protocol})",
+    ),
+    (
+        "notify_from_guest",
+        "From {address} (VM or container) to port {port} ({protocol})",
+    ),
+    (
+        "notify_in_rule",
+        "Allow and Block cover all its ports and everything it runs (scripts, games). \"Local \
+         network\" is any Wi-Fi or cable network you join, without VPNs; \"from anywhere\" adds \
+         them and the internet.",
+    ),
+    (
+        "notify_in_allow_by_port",
+        "File not identified: Allow opens port {port} for any program that listens there, with \
+         an administrator password.",
+    ),
+    (
+        "notify_in_by_port",
+        "No rule can name it: the answers are about port {port} and any program that listens \
+         there. Allow asks for an administrator password.",
+    ),
+    (
+        "notify_in_outside",
+        "This address is not on the local network: only \"from anywhere\" lets it in.",
+    ),
+    (
+        "notify_in_guest",
+        "A VM or container counts as local network.",
+    ),
+    (
+        "notify_not_now_in",
+        "Not now blocks it without asking again until it restarts, for {time} at least.",
+    ),
+    ("notify_port", "port {port}"),
     ("notify_verdict_needed", "Colony Firewall: verdict needed"),
     (
         "notify_pending_one",
@@ -129,6 +191,35 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     // Follow-ups
     ("confirm_allow_always", "Rule created: allow {name} always"),
     ("confirm_deny_always", "Rule created: deny {name} always"),
+    (
+        "confirm_allow_local",
+        "Rule created: {name} can be reached from the local network",
+    ),
+    (
+        "confirm_allow_anywhere",
+        "Rule created: {name} can be reached from anywhere",
+    ),
+    (
+        "confirm_deny_in",
+        "Rule created: other machines cannot reach {name}",
+    ),
+    (
+        "confirm_still_refused",
+        "{address} is not on the local network and stays refused.",
+    ),
+    (
+        "confirm_other_firewall",
+        "{name} also filters incoming connections on this computer, after Colony Firewall. What \
+         you allow here must be allowed there too.",
+    ),
+    (
+        "nobody_let_in",
+        "{name}: no rule was saved, so no machine was let in",
+    ),
+    (
+        "nobody_let_in_why",
+        "{name}: no machine was let in ({reason})",
+    ),
     (
         "rule_not_saved",
         "{name}: the answer applied, but no lasting rule was saved",

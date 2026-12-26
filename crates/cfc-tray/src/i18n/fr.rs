@@ -31,6 +31,20 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "status_programs_blocked",
         "{count} programmes bloqués sans règle",
     ),
+    // Incoming connections, when something is wrong
+    (
+        "status_in_not_filtered",
+        "Connexions entrantes NON filtrées, alors que c'est activé",
+    ),
+    ("status_in_left_off", "Connexions entrantes non filtrées"),
+    (
+        "status_in_drops_all",
+        "Connexions entrantes : tout est refusé, sauf les ports ouverts par numéro",
+    ),
+    (
+        "status_in_sshd_no_rule",
+        "sshd écoute sur le port {port} et aucune règle ne le laisse entrer",
+    ),
     (
         "hint_socket_missing",
         "démon arrêté ? (systemctl status colony-firewalld)",
@@ -111,6 +125,52 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "notify_undecided_program",
         "Une règle peut s'appliquer, mais le programme n'a pas pu être entièrement identifié.",
     ),
+    // Prompt bubbles about incoming connections
+    ("action_allow_local", "Autoriser réseau local"),
+    ("action_allow_anywhere", "Autoriser partout"),
+    ("notify_receives", "{name} reçoit une connexion"),
+    (
+        "notify_from_local",
+        "Depuis {address} (sur le réseau local) vers le port {port} ({protocol})",
+    ),
+    (
+        "notify_from_outside",
+        "Depuis {address} (hors du réseau local) vers le port {port} ({protocol})",
+    ),
+    (
+        "notify_from_guest",
+        "Depuis {address} (VM ou conteneur) vers le port {port} ({protocol})",
+    ),
+    (
+        "notify_in_rule",
+        "« Autoriser » et « Bloquer » valent pour tous ses ports et tout ce qu'il exécute \
+         (scripts, jeux). « Réseau local » : tout réseau Wi-Fi ou câblé que vous rejoignez, sans \
+         les VPN ; « partout » les ajoute, avec Internet.",
+    ),
+    (
+        "notify_in_allow_by_port",
+        "Fichier non identifié : « Autoriser » ouvre le port {port} à tout programme qui y \
+         écoute, avec un mot de passe administrateur.",
+    ),
+    (
+        "notify_in_by_port",
+        "Aucune règle ne peut le désigner : les réponses valent pour le port {port} et tout \
+         programme qui y écoute. « Autoriser » demande un mot de passe administrateur.",
+    ),
+    (
+        "notify_in_outside",
+        "Cette adresse est hors du réseau local : seul « partout » l'autorise.",
+    ),
+    (
+        "notify_in_guest",
+        "Une VM ou un conteneur compte comme réseau local.",
+    ),
+    (
+        "notify_not_now_in",
+        "« Pas maintenant » le bloque sans redemander jusqu'à sa relance, et pendant {time} au \
+         moins.",
+    ),
+    ("notify_port", "le port {port}"),
     ("notify_verdict_needed", "Colony Firewall : verdict requis"),
     (
         "notify_pending_one",
@@ -139,6 +199,35 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "confirm_deny_always",
         "Règle créée : toujours refuser {name}",
+    ),
+    (
+        "confirm_allow_local",
+        "Règle créée : {name} est joignable depuis le réseau local",
+    ),
+    (
+        "confirm_allow_anywhere",
+        "Règle créée : {name} est joignable depuis partout",
+    ),
+    (
+        "confirm_deny_in",
+        "Règle créée : les autres machines ne peuvent pas joindre {name}",
+    ),
+    (
+        "confirm_still_refused",
+        "{address} est hors du réseau local et reste refusée.",
+    ),
+    (
+        "confirm_other_firewall",
+        "{name} filtre aussi les connexions entrantes de cet ordinateur, après Colony Firewall. \
+         Ce que vous autorisez ici doit l'être là-bas aussi.",
+    ),
+    (
+        "nobody_let_in",
+        "{name} : aucune règle n'a été enregistrée, aucune machine n'a donc pu entrer",
+    ),
+    (
+        "nobody_let_in_why",
+        "{name} : aucune machine n'a pu entrer ({reason})",
     ),
     (
         "rule_not_saved",

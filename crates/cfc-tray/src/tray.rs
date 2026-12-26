@@ -21,6 +21,8 @@ pub enum Cmd {
     Pause(u32),
     Resume,
     OpenGui,
+    /// The GUI, on its tab about incoming connections.
+    OpenIncoming,
     Quit,
     /// An actionable prompt notification resolved: a button, the body
     /// (the `default` action), or dismissed/expired (`__closed`).
@@ -28,7 +30,7 @@ pub enum Cmd {
         prompt_id: String,
         /// The bubble's [`crate::model::Slot::serial`].
         serial: u64,
-        exe: String,
+        asked: crate::model::Asked,
         answer: crate::answers::Answer,
     },
     /// An actionable prompt notification was shown; `id` is the server id
@@ -147,6 +149,17 @@ impl ksni::Tray for TrayApp {
             );
         }
 
+        for line in m.incoming_lines {
+            items.push(
+                StandardItem {
+                    label: line,
+                    activate: Box::new(|t: &mut Self| t.send(Cmd::OpenIncoming)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
         match m.pause {
             Some(PauseControl::Offer) => items.push(
                 SubMenu {
@@ -254,6 +267,7 @@ mod tests {
                 prompts_pending: 2,
                 blocked_programs: 1,
                 quiet_seconds: 600,
+                inbound: None,
             },
             DaemonView::Reachable {
                 enforcing: true,
@@ -262,6 +276,12 @@ mod tests {
                 prompts_pending: 1,
                 blocked_programs: 3,
                 quiet_seconds: 600,
+                // Two lines: nothing reads the queue, and sshd has no rule.
+                inbound: Some(cfc_client::proto::InboundStatus {
+                    state: cfc_client::proto::InboundState::DropsAll as i32,
+                    ssh_ports_without_rule: vec![2222],
+                    ..Default::default()
+                }),
             },
         ];
         for view in views {
@@ -290,5 +310,40 @@ mod tests {
                 "{english:?}"
             );
         }
+    }
+
+    /// The switch needs room for what would be lost, and any program of the
+    /// user can click here.
+    #[test]
+    fn a_line_about_incoming_connections_opens_their_tab_and_nothing_switches() {
+        let (tx, mut clicks) = mpsc::unbounded_channel();
+        let mut tray = TrayApp {
+            tx,
+            ..app(DaemonView::Reachable {
+                enforcing: true,
+                paused: false,
+                resume_at_unix_ms: 0,
+                prompts_pending: 0,
+                blocked_programs: 0,
+                quiet_seconds: 0,
+                inbound: Some(cfc_client::proto::InboundStatus {
+                    state: cfc_client::proto::InboundState::Off as i32,
+                    on_at_boot: true,
+                    ..Default::default()
+                }),
+            })
+        };
+        let mut sent = Vec::new();
+        for item in tray.menu() {
+            if let MenuItem::Standard(item) = item {
+                if item.enabled {
+                    (item.activate)(&mut tray);
+                    sent.push((item.label, format!("{:?}", clicks.try_recv().unwrap())));
+                }
+            }
+        }
+        let about: Vec<_> = sent.iter().filter(|(l, _)| l.contains("ncoming")).collect();
+        assert_eq!(about.len(), 1, "{sent:?}");
+        assert_eq!(about[0].1, "OpenIncoming");
     }
 }
