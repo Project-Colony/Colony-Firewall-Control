@@ -937,7 +937,7 @@ fn let_in_to_ssh<'a>(
 fn named_by(from: Option<SrcNet>) -> Vec<(IpAddr, bool)> {
     match from {
         None | Some(SrcNet::Any) => STRANGERS.map(|ip| (ip, false)).into(),
-        Some(SrcNet::Local) => STRANGERS.map(|ip| (ip, true)).into(),
+        Some(SrcNet::Local) => vec![(STRANGERS[0], true)],
         // Both ends: a refusal of one part of it has one of them.
         Some(SrcNet::Net(net)) if is_small(&net) => {
             vec![(net.network(), false), (net.broadcast(), false)]
@@ -2154,6 +2154,10 @@ pub(crate) mod tests {
         }
         let (without, _) = closes(&["0.0.0.0/0", "2000::/3"]);
         assert_eq!(without, [22]);
+        // The local network is part of IPv4.
+        let of_local = port_rule("ssh".into(), (Tcp, 22), from("local"));
+        let and_none = set(vec![of_local, refuse("0.0.0.0/0")]);
+        assert_eq!(ssh_ports_without_rule(&and_none, &here.ssh), [22]);
         // Open to all of IPv4, which 0.0.0.0 stands for as little. Nor does the
         // first address of a network stand for all of it.
         for (open, refused) in [

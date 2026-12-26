@@ -986,21 +986,23 @@ impl Rpm {
 
     /// Runs the query with a deadline, killing it if it overruns.
     ///
-    /// One retry on `ETXTBSY`. That errno means someone holds the binary open
-    /// for writing, which for `rpm` means rpm is being upgraded - a transient
-    /// condition where an empty provenance index is a worse answer than waiting
-    /// 50 ms. Found by a test that writes a script and execs it from a
+    /// On `ETXTBSY` it tries again for a second. That errno means someone holds
+    /// the binary open for writing, which for `rpm` means rpm is being upgraded -
+    /// a transient condition where an empty provenance index is a worse answer
+    /// than waiting. Found by a test that writes a script and execs it from a
     /// multi-threaded binary, where another thread's `fork()` briefly inherits
     /// the still-open write fd; the production case is rarer and the remedy is
     /// the same.
     fn run_query(&self) -> anyhow::Result<String> {
-        match self.run_query_once() {
-            Err(e) if errno_of(&e) == Some(libc::ETXTBSY) => {
-                std::thread::sleep(Duration::from_millis(50));
-                self.run_query_once()
+        for _ in 0..20 {
+            match self.run_query_once() {
+                Err(e) if errno_of(&e) == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => return other,
             }
-            other => other,
         }
+        self.run_query_once()
     }
 
     fn run_query_once(&self) -> anyhow::Result<String> {
@@ -1797,9 +1799,9 @@ mod tests {
 
         let rpm = Rpm::with_program(db, prog);
         let handle = std::thread::spawn(move || {
-            // Still open for writing when the first attempt runs; released well
-            // inside the 50 ms the retry waits.
-            std::thread::sleep(Duration::from_millis(20));
+            // Still open for writing at the first attempts, and longer than one
+            // wait: a busy computer can hold this thread up as well.
+            std::thread::sleep(Duration::from_millis(120));
             drop(f);
         });
         let out = rpm.run_query();
