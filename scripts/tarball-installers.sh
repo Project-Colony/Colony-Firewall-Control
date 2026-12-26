@@ -21,6 +21,7 @@ PLATFORM=linux-x86_64
     jq -er --arg p "${PLATFORM}" '.platforms[$p]
         | "install -m 0755 \(.binaries | join(" ")) \(.installPath)/", .postInstall[]' "${MANIFEST}"
     printf 'echo "Installed. Enable enforcement as described under First run in first-run.md."\n'
+    printf 'echo "After an upgrade, restart the daemon: systemctl restart colony-firewalld"\n'
 } >"${STAGE}/install.sh"
 
 {

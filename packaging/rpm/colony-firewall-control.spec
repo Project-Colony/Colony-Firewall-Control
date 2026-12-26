@@ -49,7 +49,8 @@ Recommends:     libxkbcommon
 Recommends:     libwayland-client
 Suggests:       libnotify
 # The app and tray ask for an administrator password through polkit before
-# they pause, resume or import rules; without it only sudo cfc can.
+# they pause, resume, import rules or let other machines in; without it only
+# sudo cfc can.
 Recommends:     polkit
 
 %description

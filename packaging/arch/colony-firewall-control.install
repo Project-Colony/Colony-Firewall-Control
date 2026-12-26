@@ -34,8 +34,9 @@ EOF
 }
 
 post_upgrade() {
-    # Refresh active units only; inbound remains opt-in. ExecReload applies
-    # the new snippet atomically and removes old Fast Allow acceptance.
+    # Refresh active units only: an upgrade switches inbound filtering neither
+    # on nor off. ExecReload applies the new snippet atomically and removes old
+    # Fast Allow acceptance.
     systemctl daemon-reload
     # Recreate native network-manager dependencies for enabled nft units. Never
     # reenable the daemon: its Also= would enable an nft unit the admin
@@ -76,7 +77,7 @@ pre_remove() {
     # package on a host where the inbound chain had been enabled left
     # 'table inet colony_firewall_inbound' loaded with nothing left to manage
     # it - on a machine reached over the network, exactly the lockout that
-    # keeping inbound in its own opt-in unit was meant to avoid. The tarball
+    # keeping inbound in its own unit was meant to avoid. The tarball
     # manifest (packaging/tarball-manifest.json) has always taken both down;
     # this is the pacman side catching up.
     systemctl disable --now \

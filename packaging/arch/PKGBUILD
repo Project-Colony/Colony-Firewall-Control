@@ -38,7 +38,7 @@ optdepends=(
     'libbpf: mandatory interface filters for application confinement'
     'libnotify: desktop notifications on new prompts'
     'libx11: run the GUI in X11/XWayland sessions'
-    'polkit: administrator prompt when the app or tray pauses filtering or imports rules'
+    'polkit: administrator prompt when the app or tray pauses filtering, imports rules or lets other machines in'
 )
 backup=('etc/colony-firewall/daemon.toml')
 install=colony-firewall-control.install
@@ -95,7 +95,7 @@ package() {
         "$pkgdir/usr/lib/systemd/system/colony-firewalld.service"
     install -Dm644 packaging/systemd/colony-firewall-nft.service \
         "$pkgdir/usr/lib/systemd/system/colony-firewall-nft.service"
-    # Inbound is a separate unit, and stays disabled until someone enables it:
+    # Inbound is a separate unit, which `cfc inbound on` or the app enables:
     # switching it on can strand a machine reached over the network, so it must
     # never be something an upgrade does to them.
     install -Dm644 packaging/systemd/colony-firewall-nft-inbound.service \
@@ -117,7 +117,7 @@ package() {
         "$pkgdir/usr/share/colony-firewall/nftables-inbound.conf"
 
     # The lockout pre-flight, run as that unit's ExecStartPre. 0755: systemd
-    # execs it directly.
+    # execs it directly. It needs coreutils and the daemon binary, no more.
     install -Dm755 scripts/inbound-lockout-guard.sh \
         "$pkgdir/usr/lib/colony-firewall/inbound-lockout-guard.sh"
 

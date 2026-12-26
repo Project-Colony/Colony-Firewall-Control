@@ -29,7 +29,7 @@ optdepends=(
     'libbpf: mandatory interface filters for application confinement'
     'libnotify: desktop notifications on new prompts'
     'libx11: run the GUI in X11/XWayland sessions'
-    'polkit: administrator prompt when the app or tray pauses filtering or imports rules'
+    'polkit: administrator prompt when the app or tray pauses filtering, imports rules or lets other machines in'
 )
 provides=('colony-firewall-control')
 conflicts=('colony-firewall-control')
@@ -91,9 +91,9 @@ package() {
         "$pkgdir/usr/lib/systemd/system/colony-firewalld.service"
     install -Dm644 packaging/systemd/colony-firewall-nft.service \
         "$pkgdir/usr/lib/systemd/system/colony-firewall-nft.service"
-    # Inbound: shipped, never enabled. Turning it on can strand a machine that
-    # is only reachable over the network, so it must stay something a person
-    # chooses rather than something an install does to them.
+    # Inbound is a separate unit, which `cfc inbound on` or the app enables:
+    # switching it on can strand a machine reached over the network, so it must
+    # never be something an upgrade does to them.
     install -Dm644 packaging/systemd/colony-firewall-nft-inbound.service \
         "$pkgdir/usr/lib/systemd/system/colony-firewall-nft-inbound.service"
 
@@ -112,8 +112,8 @@ package() {
     install -Dm644 packaging/systemd/nftables-inbound.conf \
         "$pkgdir/usr/share/colony-firewall/nftables-inbound.conf"
 
-    # The lockout pre-flight, run as the inbound unit's ExecStartPre. 0755:
-    # systemd execs it directly.
+    # The lockout pre-flight, run as that unit's ExecStartPre. 0755: systemd
+    # execs it directly. It needs coreutils and the daemon binary, no more.
     install -Dm755 scripts/inbound-lockout-guard.sh \
         "$pkgdir/usr/lib/colony-firewall/inbound-lockout-guard.sh"
 
