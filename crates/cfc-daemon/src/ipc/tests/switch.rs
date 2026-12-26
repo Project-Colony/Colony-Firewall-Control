@@ -244,6 +244,13 @@ async fn sshd_started_after_the_list_is_named_and_is_in_the_next_one() {
     let first = list().await;
     assert_eq!(shown(&first), [80, 443, 8000]);
     assert!(status(&svc).await.ssh_ports_without_rule.is_empty());
+    let closes = async |rule: Rule| {
+        has(&svc, &rule);
+        let id = rule.id.to_string();
+        let reply = svc.delete_rule(request(DeleteRuleRequest { id }, ROOT));
+        reply.await.unwrap().into_inner().note
+    };
+    assert_eq!(closes(ssh_rule(22)).await, "", "no sshd yet");
     machine.0.lock().seen = Some(now);
     let mut req = on(vec![], &[]);
     req.shown_tcp_ports = shown(&first);
@@ -252,8 +259,9 @@ async fn sshd_started_after_the_list_is_named_and_is_in_the_next_one() {
     assert_eq!(lost, [(22, 0)]);
     let state = reply.inbound.unwrap();
     assert_eq!(state.state(), pb::InboundState::Off);
-    // Neither the list nor the ports of SSH are those of before.
+    // Nothing the daemon keeps for a while is from before.
     assert_eq!(state.ssh_ports_without_rule, [22]);
+    assert_eq!(closes(ssh_rule(22)).await, LEFT_OUT);
     let second = list().await;
     assert_eq!(shown(&second), [22, 80, 443, 8000]);
     // Who has seen it may close it.
