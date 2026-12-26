@@ -286,6 +286,7 @@ impl World {
             let (unit, kernel, checked) = (unit.clone(), kernel.clone(), checked.clone());
             let (file, store, fate) = (bench.file(), store.clone(), fate.clone());
             move |args: &[&str]| {
+                assert!(systemctl::is_known(args), "{args:?}");
                 let verb = args[0];
                 // Reading changes nothing, and what follows has a step.
                 let changes = !["is-enabled", "show"].contains(&verb);

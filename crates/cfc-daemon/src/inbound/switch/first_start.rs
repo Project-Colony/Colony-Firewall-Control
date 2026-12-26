@@ -250,11 +250,11 @@ pub(super) fn monotonic() -> Duration {
 /// Asks when the boot was over, in microseconds; 0 while it is not. Not
 /// `is-system-running --wait`, which never returns when systemd is executed
 /// again meanwhile.
-pub(super) const FINISHED: [&str; 4] = ["show", "--value", "-p", "FinishTimestampMonotonic"];
+pub(super) const FINISHED: [&str; 3] = ["show", "--value", "--property=FinishTimestampMonotonic"];
 
 /// Asks what systemd is doing. `stopping` from the moment a reboot is queued:
 /// it then refuses to load any unit.
-pub(super) const SYSTEM_STATE: [&str; 4] = ["show", "--value", "-p", "SystemState"];
+pub(super) const SYSTEM_STATE: [&str; 3] = ["show", "--value", "--property=SystemState"];
 
 /// The answer to [`FINISHED`]. `None` while the computer is starting.
 fn finished_at(answer: anyhow::Result<systemctl::Answer>) -> Result<Option<Duration>, String> {

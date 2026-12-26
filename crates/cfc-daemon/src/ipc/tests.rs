@@ -1220,6 +1220,13 @@ fn missing_group_resolves_to_none_without_panicking() {
     assert!(matches!(resolve_group_gid("bad\0name"), Ok(None) | Err(_)));
 }
 
+/// By the policy, for a group that only systemd could still know.
+#[test]
+fn a_group_lookup_that_selinux_ends_finds_none() {
+    assert_eq!(gid_of(Err(nix::errno::Errno::EACCES)), Ok(None));
+    assert!(gid_of(Err(nix::errno::Errno::EIO)).is_err());
+}
+
 #[test]
 fn root_group_resolves_on_linux() {
     // "root" exists on every Linux system this daemon targets; proves

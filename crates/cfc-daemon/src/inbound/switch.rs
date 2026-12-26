@@ -38,7 +38,7 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-const UNIT: &str = "colony-firewall-nft-inbound.service";
+pub(crate) const UNIT: &str = "colony-firewall-nft-inbound.service";
 
 /// The file the unit loads, unless the administrator gave it another one.
 const RULES_FILE: &str = "/usr/share/colony-firewall/nftables-inbound.conf";

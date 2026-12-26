@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use cfc_daemon::inbound::switch::first_start;
 use cfc_daemon::{
     config, decision, dns, ebpf, inbound, ipc, maintenance, nfqueue, prompts, sd_notify, stats,
-    storage,
+    storage, systemctl,
 };
 
 /// How long `main` waits for the tokio runtime -- in particular its
@@ -65,6 +65,12 @@ struct Args {
     /// colony-firewall-nft-inbound.service runs first.
     #[arg(long)]
     check_inbound: bool,
+
+    /// Not for people. Runs one of the daemon's own commands for systemctl(1),
+    /// a word each time this is given. Under the SELinux policy the daemon may
+    /// not talk to systemd, and starts this file again for it.
+    #[arg(long, hide = true, value_name = "WORD")]
+    systemctl: Vec<String>,
 }
 
 /// Owns the runtime explicitly instead of using `#[tokio::main]`.
@@ -78,6 +84,9 @@ struct Args {
 /// hard ceiling on that: whatever the worker is doing, the process exits.
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if !args.systemctl.is_empty() {
+        std::process::exit(systemctl::stand_in(&args.systemctl));
+    }
     if args.check_inbound {
         std::process::exit(inbound::guard::run(&args.config));
     }
@@ -438,5 +447,14 @@ mod tests {
             args.config.to_str(),
             Some("\"${CFC_CONFIG:-/etc/colony-firewall/daemon.toml}\"")
         );
+    }
+
+    /// Each word on its own, or clap would take `--` and what follows it.
+    #[test]
+    fn the_words_for_systemctl_arrive_as_they_were_sent() {
+        let words = ["show", "--property=Triggers", "--", "--host=x"];
+        let sent = words.map(|word| format!("--systemctl={word}"));
+        let all = ["colony-firewalld".to_string()].into_iter().chain(sent);
+        assert_eq!(Args::try_parse_from(all).unwrap().systemctl, words);
     }
 }

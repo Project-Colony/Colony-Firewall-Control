@@ -1,4 +1,4 @@
-policy_module(colony_firewall, 0.5.0)
+policy_module(colony_firewall, 0.6.0)
 
 ########################################
 #
@@ -27,8 +27,9 @@ policy_module(colony_firewall, 0.5.0)
 #   * runs nft(8) at start, to flush a legacy Fast Allow set, once a minute, to
 #     ask whether the filtering tables are loaded, and to write the chain that
 #     judges new inbound connections;
-#   * runs systemctl(1), to look for the units of SSH and to load, unload,
-#     enable and disable the unit that filters inbound connections;
+#   * has systemctl(1) look for the units of SSH, and load, unload, enable and
+#     disable the unit that filters inbound connections. That runs in a second
+#     domain, colony_firewall_systemctl_t;
 #   * serves a unix socket under /run/colony-firewall to the CLI, tray and GUI,
 #     and checks that a non-root client is the installed app or tray: it stats
 #     the client's image and every executable file it mapped, and asks
@@ -46,7 +47,13 @@ policy_module(colony_firewall, 0.5.0)
 
 type colony_firewalld_t;
 type colony_firewalld_exec_t;
-init_daemon_domain(colony_firewalld_t, colony_firewalld_exec_t)
+# Not init_daemon_domain, nor auth_use_nsswitch further down. Both let the
+# domain connect to systemd, which enables a unit for every process of root and
+# asks SELinux nothing about it. A daemon in the hands of an attacker would have
+# any program started as root, outside of this domain. The daemon that filters
+# must have no connectto on init_t, and no send_msg over D-Bus either: the
+# second domain below has the connection.
+init_domain(colony_firewalld_t, colony_firewalld_exec_t)
 # The unit has NoNewPrivileges=, and the kernel then changes the domain only
 # with this right. Denied, the daemon stays in init_t, may not open its
 # database, and restarts for ever behind an outbound table that drops
@@ -111,11 +118,10 @@ allow colony_firewalld_t self:capability2 { bpf perfmon };
 # other machines, since any of that person's processes could hold the socket.
 allow colony_firewalld_t self:cap_userns sys_ptrace;
 
-allow colony_firewalld_t self:process { getsched signal_perms };
+# getattr: the daemon looks whether it is in this domain, see systemctl below.
+allow colony_firewalld_t self:process { getattr getsched signal_perms };
 allow colony_firewalld_t self:fifo_file rw_fifo_file_perms;
-# connectto: the guard of the inbound unit is the same program and asks the
-# daemon for its rules.
-allow colony_firewalld_t self:unix_stream_socket { create_stream_socket_perms connectto };
+allow colony_firewalld_t self:unix_stream_socket create_stream_socket_perms;
 allow colony_firewalld_t self:unix_dgram_socket create_socket_perms;
 
 ########################################
@@ -264,11 +270,20 @@ optional_policy(`
 # The inbound switch
 #
 # `cfc inbound on` and the app have the daemon drive
-# colony-firewall-nft-inbound.service. systemctl runs in this domain and talks
-# to systemd over /run/systemd/private; systemd loads the table and writes the
-# links in /etc itself, in its own domain. Only the units of this package can
-# be started, stopped, enabled and disabled. Enabling one ends in a reload of
-# systemd, which is a permission on init_t and not on a unit.
+# colony-firewall-nft-inbound.service with systemctl, which talks to systemd
+# over /run/systemd/private; systemd loads the table and writes the links in
+# /etc itself, in its own domain.
+#
+# Whoever has that connection can have any program started as root (see the top
+# of this file), so systemctl gets a domain of its own. The daemon enters it by
+# starting its own executable again, which takes no other command than those the
+# daemon has (`is_known` in systemctl.rs) and then becomes systemctl. The domain
+# may do nothing but talk to systemd, it reads no file that the daemon can
+# write, and the daemon may kill it, not trace it.
+#
+# Only the units of this package can be started, stopped, enabled and disabled
+# there. Enabling one ends in a reload of systemd, which is a permission on
+# init_t and not on a unit.
 #
 # A denial costs the switch, which then puts back what it has changed and says
 # why, and the list of what other machines can reach: it asks systemd for the
@@ -278,32 +293,45 @@ optional_policy(`
 # It also asks what a waiting socket would start (cockpit.socket on a Fedora
 # server), which systemd checks against the label of that unit. Without an
 # answer the socket counts as SSH on an unknown port, and a new installation
-# never filters. So it may look at every unit, and at nothing more.
+# never filters. So it may ask about every unit, and change none of them.
 #
 # The classes are required by name: they belong to systemd and not to the
 # kernel.
 #
 ########################################
 
-systemd_exec_systemctl(colony_firewalld_t)
-init_stream_connect(colony_firewalld_t)
+type colony_firewall_systemctl_t;
+domain_type(colony_firewall_systemctl_t)
+domain_entry_file(colony_firewall_systemctl_t, colony_firewalld_exec_t)
+role system_r types colony_firewall_systemctl_t;
+domtrans_pattern(colony_firewalld_t, colony_firewalld_exec_t, colony_firewall_systemctl_t)
+# As for the daemon itself: NoNewPrivileges= is inherited.
+allow colony_firewalld_t colony_firewall_systemctl_t:process2 nnp_transition;
+# One that does not answer within 20 seconds.
+allow colony_firewalld_t colony_firewall_systemctl_t:process sigkill;
+
+# The queue of the daemon, which the kernel closes in the new domain.
+dontaudit colony_firewall_systemctl_t colony_firewalld_t:netlink_netfilter_socket { read write };
+
+systemd_exec_systemctl(colony_firewall_systemctl_t)
+init_stream_connect(colony_firewall_systemctl_t)
 
 gen_require(`
 	type init_t;
 	class system { reload status };
 	class service { start stop status reload enable disable };
 ')
-allow colony_firewalld_t init_t:system { reload status };
-allow colony_firewalld_t colony_firewall_unit_file_t:service { start stop status reload enable disable };
+allow colony_firewall_systemctl_t init_t:system { reload status };
+allow colony_firewall_systemctl_t colony_firewall_unit_file_t:service { start stop status reload enable disable };
 optional_policy(`
 	gen_require(`
 		attribute systemd_unit_file_type;
 	')
-	allow colony_firewalld_t systemd_unit_file_type:service status;
+	allow colony_firewall_systemctl_t systemd_unit_file_type:service status;
 ')
 
-# After `systemctl enable`, syncfs(2) on /etc/systemd/system: the links are
-# lost in a power cut otherwise. It takes an open folder.
+# The daemon itself, after `systemctl enable`: syncfs(2) on /etc/systemd/system,
+# or the links are lost in a power cut. It takes an open folder.
 optional_policy(`
 	gen_require(`
 		type systemd_unit_file_t;
@@ -476,8 +504,18 @@ libs_search_lib(colony_firewalld_t)
 # CheckAuthorization on org.freedesktop.PolicyKit1. Denied, pause, resume and
 # rule import from the app or tray fail with "system D-Bus is unreachable" or
 # "polkit check failed"; sudo cfc still works.
+#
+# Polkit and the bus, and nobody else there. dbus_system_bus_client would add
+# every service that runs without a confined domain, and one of those may start
+# anything when root asks for it.
 optional_policy(`
-	dbus_system_bus_client(colony_firewalld_t)
+	gen_require(`
+		type system_dbusd_t, system_dbusd_var_run_t;
+		class dbus send_msg;
+	')
+	stream_connect_pattern(colony_firewalld_t, system_dbusd_var_run_t, system_dbusd_var_run_t, system_dbusd_t)
+	allow colony_firewalld_t system_dbusd_t:dbus send_msg;
+	allow system_dbusd_t colony_firewalld_t:dbus send_msg;
 
 	optional_policy(`
 		policykit_dbus_chat(colony_firewalld_t)
@@ -532,12 +570,44 @@ allow colony_firewalld_t var_run_t:file { getattr open read };
 
 logging_send_syslog_msg(colony_firewalld_t)
 init_dontaudit_use_fds(colony_firewalld_t)
+# The output of the daemon goes to the journal over a socket that systemd has
+# opened. Not connectto, see the top of this file.
+gen_require(`
+	type init_t;
+')
+allow colony_firewalld_t init_t:unix_stream_socket { append getattr ioctl read write };
 # Type=notify: READY=1 is sent only once the queue and the socket are bound, so
 # without this the unit never reaches active and systemd restarts it forever.
+# /run/systemd/private, the way to enable a unit, is a socket with the same
+# label. What keeps the daemon out of that one is connectto.
 init_dgram_send(colony_firewalld_t)
+gen_require(`
+	type init_var_run_t;
+')
+write_sock_files_pattern(colony_firewalld_t, init_var_run_t, init_var_run_t)
 miscfiles_read_localization(colony_firewalld_t)
-auth_use_nsswitch(colony_firewalld_t)
 userdom_dontaudit_search_user_home_dirs(colony_firewalld_t)
+
+# The gid of the group that may open the control socket, from /etc/group or from
+# sssd. nsswitch.conf has the lookup go on to systemd, which stays out of reach
+# and would have nothing to add.
+gen_require(`
+	type passwd_file_t;
+')
+allow colony_firewalld_t passwd_file_t:file read_file_perms;
+optional_policy(`
+	sssd_read_public_files(colony_firewalld_t)
+	sssd_stream_connect(colony_firewalld_t)
+')
+optional_policy(`
+	gen_require(`
+		type systemd_userdbd_runtime_t;
+	')
+	dontaudit colony_firewalld_t systemd_userdbd_runtime_t:dir list_dir_perms;
+')
+
+# The names of peers in a prompt, with `[dns] reverse_lookups = true`.
+sysnet_dns_name_resolve(colony_firewalld_t)
 
 ########################################
 #

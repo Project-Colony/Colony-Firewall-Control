@@ -1737,9 +1737,15 @@ fn event_query_from_pb(req: &ListEventsRequest) -> Result<(u32, u32, EventFilter
 /// not exist (the common "sysusers fragment not installed" case), `Err` for
 /// a genuine lookup failure. Never panics.
 fn resolve_group_gid(name: &str) -> Result<Option<u32>, String> {
-    match nix::unistd::Group::from_name(name) {
+    gid_of(nix::unistd::Group::from_name(name))
+}
+
+fn gid_of(found: nix::Result<Option<nix::unistd::Group>>) -> Result<Option<u32>, String> {
+    match found {
         Ok(Some(g)) => Ok(Some(g.gid.as_raw())),
-        Ok(None) => Ok(None),
+        // A name that /etc/group does not have is looked up with systemd next,
+        // and the SELinux policy keeps the daemon away from that.
+        Ok(None) | Err(nix::errno::Errno::EACCES) => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }

@@ -94,14 +94,15 @@ Requires(postun): policycoreutils
 %description selinux
 SELinux policy module for Colony Firewall Control.
 
-Confines the daemon to what it actually needs: netlink_netfilter and raw
+Confines the daemon. It keeps netlink_netfilter and raw
 sockets, bpf() and perf_event_open(), the bpffs pin directory, other domains'
 /proc entries for attribution, read access to program images for hashing
 (executables, /opt, /var/lib, /tmp, mounted disks and home directories), a
 read-only rpm query for package provenance,
 running nft(8) to probe the tables, write the inbound chain and flush the
 legacy Fast Allow set,
-and running systemctl(1) to switch this package's own inbound unit.
+and, in a domain of its own, systemctl(1) to switch this package's inbound
+unit. The daemon itself cannot connect to systemd.
 CAP_SYS_ADMIN is deliberately not granted; that it is
 unnecessary is covered by a test rather than assumed.
 
