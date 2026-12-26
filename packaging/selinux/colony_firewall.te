@@ -111,7 +111,7 @@ allow colony_firewalld_t self:capability2 { bpf perfmon };
 # other machines, since any of that person's processes could hold the socket.
 allow colony_firewalld_t self:cap_userns sys_ptrace;
 
-allow colony_firewalld_t self:process { getsched setsched signal_perms };
+allow colony_firewalld_t self:process { getsched signal_perms };
 allow colony_firewalld_t self:fifo_file rw_fifo_file_perms;
 # connectto: the guard of the inbound unit is the same program and asks the
 # daemon for its rules.
@@ -132,7 +132,6 @@ allow colony_firewalld_t self:unix_dgram_socket create_socket_perms;
 
 allow colony_firewalld_t self:netlink_netfilter_socket create_socket_perms;
 allow colony_firewalld_t self:rawip_socket create_socket_perms;
-allow colony_firewalld_t self:netlink_socket create_socket_perms;
 
 # sock_diag, the fallback attribution source when the eBPF layer is not up.
 allow colony_firewalld_t self:netlink_tcpdiag_socket { create_socket_perms nlmsg_read };
@@ -162,7 +161,8 @@ corenet_all_recvfrom_unlabeled(colony_firewalld_t)
 ########################################
 
 allow colony_firewalld_t self:bpf { map_create map_read map_write prog_load prog_run };
-allow colony_firewalld_t self:perf_event { open read write cpu kernel tracepoint };
+# write: before Linux 5.15 a program is attached to its event with an ioctl.
+allow colony_firewalld_t self:perf_event { open write cpu kernel tracepoint };
 
 # BTF and the tracepoint format files: how struct offsets and the exec record
 # layout are resolved at load time, since Rust/aya has no CO-RE relocations.
@@ -226,7 +226,7 @@ optional_policy(`
 	# directory and then denied every actual pin into it - a degrade the
 	# daemon reports as quietly as any other.
 	allow colony_firewalld_t bpf_t:dir manage_dir_perms;
-	allow colony_firewalld_t bpf_t:file { manage_file_perms map };
+	allow colony_firewalld_t bpf_t:file manage_file_perms;
 	allow colony_firewalld_t bpf_t:filesystem getattr;
 ')
 
