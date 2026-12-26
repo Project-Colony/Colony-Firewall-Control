@@ -214,10 +214,14 @@ impl Machine for System {
 /// either. Cheap, and asks nobody but the kernel: at boot there is none.
 pub fn is_connected() -> io::Result<bool> {
     let connections = sock_diag::connections()?;
-    Ok(connections.iter().any(|connection| {
-        let peer = connection.remote.0.to_canonical();
-        !peer.is_loopback() && !local_net::is_own(peer)
-    }))
+    Ok(connections
+        .iter()
+        .any(|c| is_from_elsewhere(c, local_net::is_own)))
+}
+
+fn is_from_elsewhere(connection: &LocalSocket, is_own: impl Fn(IpAddr) -> bool) -> bool {
+    let peer = connection.remote.0.to_canonical();
+    !peer.is_loopback() && !is_own(peer)
 }
 
 /// Runs `work` as a packet thread would run it: files are read within a
@@ -288,7 +292,7 @@ fn read(uid: u32) -> Reachable {
         .collect();
     if !tunnels.is_empty() {
         for (session, local) in &mut sessions {
-            if ssh.ports.contains(&session.port) {
+            if ssh.has(session.port) {
                 // An error is a session whose route is gone. Its tunnel is
                 // listed all the same.
                 session.tunnel = local_net::tunnel_of(*local, session.peer.0).ok().flatten();
@@ -382,7 +386,7 @@ fn sessions(
         .filter_map(|connection| {
             let (local, port) = (connection.local.0.to_canonical(), connection.local.1);
             let (peer, peer_port) = (connection.remote.0.to_canonical(), connection.remote.1);
-            if peer.is_loopback() || is_own(peer) {
+            if !is_from_elsewhere(connection, &is_own) {
                 return None;
             }
             let opened_to = sockets.iter().position(|open| {
@@ -437,8 +441,8 @@ fn let_in<'a>(
     })
 }
 
-/// sshd as the kernel's rules know it when the daemon cannot look for the
-/// program: a socket of root.
+/// A socket of root whose program nobody could tell. Every rule about a
+/// program of root may be about it.
 fn some_root_program() -> Process {
     Process {
         uid: Some(0),
@@ -446,12 +450,46 @@ fn some_root_program() -> Process {
     }
 }
 
-/// Whether `rules` open this UDP port to everyone, for as long as they are
-/// there.
-fn opens_to_everyone(rules: &RuleSet, port: u16) -> bool {
+/// Whether `rules` let `call` in to SSH on its port. Asked about the programs
+/// that listen there: a refusal of another program of root says nothing.
+fn lets_in_to_ssh(
+    rules: &RuleSet,
+    ssh: &SshPorts,
+    call: &Connection,
+    considered: impl Fn(&Rule) -> bool,
+) -> bool {
+    match ssh.programs.get(&call.dst_port) {
+        Some(programs) => let_in(rules, call, programs, considered),
+        None => let_in(rules, call, [&some_root_program()], considered),
+    }
+}
+
+/// Whether `rules` let `call` in to `listener`.
+fn lets_in_to(
+    rules: &RuleSet,
+    listener: &Listener,
+    call: &Connection,
+    considered: impl Fn(&Rule) -> bool,
+) -> bool {
+    // Known to be no program, so no rule about one is open.
+    let kernel = listener.kind == Kind::Kernel;
+    let_in(rules, call, &listener.programs, |rule| {
+        considered(rule) && !(kernel && rule.scope.names_program())
+    })
+}
+
+/// Whether `rules` open `port` to everyone, for as long as they are there,
+/// whoever listens on it.
+fn opens_to_everyone(rules: &RuleSet, seen: &Reachable, port: Port) -> bool {
+    let on_port = |listener: &&Listener| listener.ports.contains(&port);
+    let behind: Vec<&Listener> = seen.listeners.iter().filter(on_port).collect();
     STRANGERS.iter().all(|stranger| {
-        let call = next_call((Protocol::Udp, port), *stranger, false);
-        let_in(rules, &call, [&some_root_program()], is_lasting)
+        let call = next_call(port, *stranger, false);
+        if behind.is_empty() {
+            return let_in(rules, &call, [&some_root_program()], is_lasting);
+        }
+        let mut behind = behind.iter();
+        behind.all(|listener| lets_in_to(rules, listener, &call, is_lasting))
     })
 }
 
@@ -473,11 +511,7 @@ pub fn allowed_from(
     let admits = |peer: IpAddr, is_local: bool| {
         ports.iter().all(|port| {
             let call = next_call(*port, peer, is_local);
-            // Known to be no program, so no rule about one is open.
-            let kernel = listener.kind == Kind::Kernel;
-            let_in(rules, &call, &listener.programs, |rule| {
-                !kernel || !rule.scope.names_program()
-            })
+            lets_in_to(rules, listener, &call, |_| true)
         })
     };
     if ports.is_empty() {
@@ -504,6 +538,9 @@ pub enum LossKind {
     /// Somebody is connected to SSH on this port, and the rules would not let
     /// them in again.
     SshPort(u16),
+    /// SSH is in use, and nothing was seen that listens for it: a server that
+    /// is stopped at this moment, or on loopback only.
+    SshNotFound,
     /// SSH may be reached through this tunnel, and no rule is known to open
     /// the port that carries it.
     Tunnel(String),
@@ -524,6 +561,7 @@ impl Loss {
     pub fn id(&self) -> String {
         match &self.kind {
             LossKind::SshPort(port) => format!("ssh-{port}"),
+            LossKind::SshNotFound => "ssh-unknown".into(),
             LossKind::Tunnel(name) => format!("tunnel-{name}"),
         }
     }
@@ -537,26 +575,36 @@ impl Loss {
 pub fn losses(rules: &RuleSet, seen: &Reachable) -> Vec<Loss> {
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let mut losses = Vec::new();
-    for port in &seen.ssh.ports {
-        let on_port = seen.sessions.iter().filter(|s| s.port == *port);
+    for port in seen.ssh.all() {
+        let on_port = seen.sessions.iter().filter(|s| s.port == port);
         let lost = on_port.filter(|session| {
-            let port = (Protocol::Tcp, *port);
+            let port = (Protocol::Tcp, port);
             let call = next_call(port, session.peer.0, session.peer_is_local);
-            !let_in(rules, &call, [&some_root_program()], is_lasting)
+            !lets_in_to_ssh(rules, &seen.ssh, &call, is_lasting)
         });
         let lost = count(lost.count());
         if lost > 0 {
             losses.push(Loss {
-                kind: LossKind::SshPort(*port),
+                kind: LossKind::SshPort(port),
                 sessions: lost,
             });
         }
+    }
+    if seen.ssh.unknown && seen.ssh.suspected.is_empty() {
+        losses.push(Loss {
+            kind: LossKind::SshNotFound,
+            sessions: 0,
+        });
     }
     if seen.ssh.ports.is_empty() && !seen.ssh.unknown {
         return losses;
     }
     for Tunnel { name, ports } in &seen.tunnels {
-        if !ports.is_empty() && ports.iter().all(|port| opens_to_everyone(rules, *port)) {
+        if !ports.is_empty()
+            && ports
+                .iter()
+                .all(|port| opens_to_everyone(rules, seen, (Protocol::Udp, *port)))
+        {
             continue;
         }
         let through = |s: &&Session| s.tunnel.as_ref() == Some(name);
@@ -576,16 +624,14 @@ pub fn ssh_ports_without_rule(rules: &RuleSet, ssh: &SshPorts) -> Vec<u16> {
         Some(SrcNet::Local) => vec![(Ipv4Addr::new(169, 254, 0, 1).into(), true)],
         Some(SrcNet::Net(net)) => vec![(net.addr(), false)],
     };
-    let has_rule = |port: &u16| {
+    let has_rule = |port: u16| {
         let allows = rules.rules.iter().filter(|r| r.action == Action::Allow);
         allows.flat_map(peers).any(|(peer, is_local)| {
-            let call = next_call((Protocol::Tcp, *port), peer, is_local);
-            let_in(rules, &call, [&some_root_program()], |_| true)
+            let call = next_call((Protocol::Tcp, port), peer, is_local);
+            lets_in_to_ssh(rules, ssh, &call, |_| true)
         })
     };
-    let mut ports: Vec<u16> = ssh.ports.iter().copied().collect();
-    ports.retain(|port| !has_rule(port));
-    ports
+    ssh.all().filter(|port| !has_rule(*port)).collect()
 }
 
 /// What to tell the user about one of them.
@@ -665,7 +711,7 @@ pub(crate) mod tests {
             listeners,
             ssh: SshPorts {
                 ports: [22].into(),
-                unknown: false,
+                ..Default::default()
             },
             networks: vec![
                 "192.168.1.0/24".parse().unwrap(),
@@ -821,6 +867,9 @@ pub(crate) mod tests {
             connection(("192.168.1.10", 22), ("192.168.1.10", 5004)),
         ];
         let own = |ip: IpAddr| ip == "192.168.1.10".parse::<IpAddr>().unwrap();
+        let elsewhere = connections.iter().map(|c| is_from_elsewhere(c, own));
+        let expected = [true, true, true, true, true, false, false];
+        assert_eq!(elsewhere.collect::<Vec<_>>(), expected);
         let found = sessions(&connections, &sockets, &holders, own);
         let found: Vec<_> = found
             .iter()
@@ -853,7 +902,9 @@ pub(crate) mod tests {
 
         let rules = suggested_rules(&SshPorts {
             ports: [22, 2222].into(),
+            suspected: [2200].into(),
             unknown: true,
+            ..Default::default()
         });
         let summary: Vec<_> = rules
             .iter()
@@ -996,6 +1047,87 @@ pub(crate) mod tests {
         assert_eq!(ids(vec![ssh(None), block], &here), none);
     }
 
+    /// `sshd -p 2222` started by hand, or one whose file was replaced. Whoever
+    /// is connected to it has to come back too. And a server that is enabled
+    /// and silent is no reason to say that nothing is lost.
+    #[test]
+    fn a_port_that_only_looks_like_ssh_is_a_way_in_too() {
+        let mut here = seen(vec![]);
+        here.ssh = SshPorts {
+            suspected: [2222].into(),
+            unknown: true,
+            ..Default::default()
+        };
+        let ids = |rules: Vec<Rule>, seen: &Reachable| -> Vec<(String, u32)> {
+            let found = losses(&set(rules), seen);
+            found.iter().map(|l| (l.id(), l.sessions)).collect()
+        };
+        assert!(ids(vec![], &here).is_empty(), "nobody is connected");
+        here.sessions = vec![session(STRANGER, 2222, 0), session(LAN, 80, 0)];
+        assert_eq!(
+            ids(suggested_rules(&here.ssh), &here),
+            [("ssh-2222".into(), 1)]
+        );
+        let open = port_rule("x".into(), (Tcp, 2222), None);
+        assert!(ids(vec![open.clone()], &here).is_empty());
+        let web = listener(Kind::Programs, 0, "/usr/bin/sshd", &[(Tcp, 2222)]);
+        assert_eq!(here.suggested(&web), None, "nobody vouches for it");
+        assert_eq!(ssh_ports_without_rule(&set(vec![]), &here.ssh), [2222]);
+        assert!(ssh_ports_without_rule(&set(vec![open]), &here.ssh).is_empty());
+
+        here.ssh.suspected.clear();
+        assert_eq!(ids(vec![], &here), [("ssh-unknown".into(), 0)]);
+    }
+
+    /// A refusal somebody wrote about another program of root. The daemon
+    /// finds out that sshd is not that program, and so does this.
+    #[test]
+    fn a_refusal_of_another_program_of_root_takes_no_way_in() {
+        let refuse = |exe: &str| {
+            rule(Action::Deny, |scope| {
+                scope.exe_path = Some(exe.into());
+                scope.uid = Some(0);
+            })
+        };
+        let of_root = |exe: &str| Process {
+            uid: Some(0),
+            ..program(exe)
+        };
+        let mut here = seen(vec![
+            listener(Kind::Kernel, 0, "", &[(Udp, 51820)]),
+            listener(Kind::Programs, 0, "/usr/lib/ipsec/charon", &[(Udp, 500)]),
+        ]);
+        here.listeners[1].programs[0].uid = Some(0);
+        here.sessions = vec![session(STRANGER, 22, 0)];
+        here.tunnels = [("wg0", 51820), ("IPsec", 500), ("tun0", 1195)]
+            .map(|(name, port)| Tunnel {
+                name: name.into(),
+                ports: vec![port],
+            })
+            .into();
+        let udp = |port| port_rule("x".into(), (Udp, port), None);
+        let ssh = port_rule("ssh".into(), (Tcp, 22), None);
+        let open = [ssh, udp(51820), udp(500), udp(1195)];
+        let lost = |refused: &str, seen: &Reachable| -> Vec<String> {
+            let rules = set([&open[..], &[refuse(refused)]].concat());
+            let without = ssh_ports_without_rule(&rules, &seen.ssh);
+            let lost = losses(&rules, seen);
+            assert_eq!(without == [22], lost.iter().any(|l| l.id() == "ssh-22"));
+            lost.iter().map(Loss::id).collect()
+        };
+        // Nobody could tell which program listens: it may be the refused one.
+        assert_eq!(lost("/usr/bin/cupsd", &here), ["ssh-22", "tunnel-tun0"]);
+        here.ssh.programs = [(22, vec![of_root("/usr/bin/sshd")])].into();
+        assert_eq!(lost("/usr/bin/cupsd", &here), ["tunnel-tun0"]);
+        assert_eq!(lost("/usr/bin/sshd", &here), ["ssh-22", "tunnel-tun0"]);
+        let of_charon = lost("/usr/lib/ipsec/charon", &here);
+        assert_eq!(of_charon, ["tunnel-IPsec", "tunnel-tun0"]);
+        // One of two programs that share the port can take the next call.
+        let both = [of_root("/usr/bin/sshd"), of_root("/usr/bin/cupsd")];
+        here.ssh.programs = [(22, both.into())].into();
+        assert_eq!(lost("/usr/bin/cupsd", &here), ["ssh-22", "tunnel-tun0"]);
+    }
+
     #[test]
     fn a_tunnel_is_a_way_in_until_a_rule_opens_the_port_that_carries_it() {
         let tunnel = |name: &str, ports: &[u16]| Tunnel {
@@ -1037,10 +1169,10 @@ pub(crate) mod tests {
         assert_eq!(ids(suggested_rules(&here.ssh), &here), lost(&counted));
         // In use on a port nobody found, and not in use at all.
         here.ssh = SshPorts {
-            ports: Default::default(),
             unknown: true,
+            ..Default::default()
         };
-        assert_eq!(ids(vec![], &here).len(), 3);
+        assert_eq!(ids(vec![], &here).len(), 4);
         here.ssh.unknown = false;
         assert!(ids(vec![], &here).is_empty());
     }
@@ -1049,7 +1181,7 @@ pub(crate) mod tests {
     fn a_port_of_ssh_nobody_can_use_is_named() {
         let ssh = SshPorts {
             ports: [22, 2222].into(),
-            unknown: false,
+            ..Default::default()
         };
         let without = |rules: Vec<Rule>| ssh_ports_without_rule(&set(rules), &ssh);
         let open = |port, net| port_rule("ssh".into(), (Tcp, port), net);

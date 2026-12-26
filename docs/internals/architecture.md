@@ -808,7 +808,10 @@ through `systemctl`, one switch at a time, in this order:
 1. Read what listens, the open connections and the VPN interfaces. Stop when
    something cannot be read, when a program the caller wants to keep is gone,
    or when a way into the machine would close that the caller has not accepted
-   (`losses` in `reachable.rs`).
+   (`losses` in `reachable.rs`). A port held by something of root that is only
+   called like an SSH server counts too, and so does an SSH unit that is enabled
+   while nothing listens (the id `ssh-unknown`, port 0). The rules are asked about
+   the program that listens, so a refusal of another program of root is no loss.
 2. Store the rules that keep things open, in one transaction with that check.
 3. Write `/run/colony-firewall/inbound-checked` for the unit's guard and delete
    `inbound-open.nft`, which would hide what the shipped file says.
@@ -844,11 +847,12 @@ a minute. It waits 2 s for them. After that the state is unknown.
 `colony-firewalld --check-inbound` (`inbound/guard.rs`) runs before the unit
 loads its table, through `scripts/inbound-lockout-guard.sh`. It uses the same
 `losses` with the rules of the database, opened read-only, and exits with 3 when
-somebody who is connected over SSH could not come back. The script refuses the
-load on 3 and on nothing else. NetworkManager and systemd-networkd require the
-unit, so a refusal for any other reason would cost the machine its network at
-boot. At that point nobody is connected, and neither the configuration nor the
-database is opened.
+somebody who is connected over SSH could not come back. When nobody would be cut
+off, but SSH is in use on a port that nobody can vouch for, it exits with 1 and
+says so in the journal. The script refuses the load on 3 and on nothing else.
+NetworkManager and systemd-networkd require the unit, so a refusal for any other
+reason would cost the machine its network at boot. At that point nobody is
+connected, and neither the configuration nor the database is opened.
 
 ### The first start after an installation
 

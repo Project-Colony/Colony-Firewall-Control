@@ -626,6 +626,31 @@ async fn a_switch_that_is_refused_has_changed_nothing() {
     }
 }
 
+/// Somebody is connected to an sshd that nobody vouches for, or sshd is
+/// enabled and was not seen at all. Neither may close without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn ssh_on_a_port_nobody_is_sure_of_has_to_be_accepted() {
+    let mut by_hand = computer();
+    by_hand.ssh = SshPorts {
+        suspected: [2222].into(),
+        unknown: true,
+        ..Default::default()
+    };
+    by_hand.sessions = vec![session("203.0.113.9", 2222, 0)];
+    let mut silent = by_hand.clone();
+    silent.ssh.suspected.clear();
+    for (seen, id) in [(by_hand, "ssh-2222"), (silent, "ssh-unknown")] {
+        let world = World::on_computer(&[], false, seen).await;
+        let Err(NotOn::Losses(losses)) = world.on(&[]).await else {
+            panic!("{id} is lost");
+        };
+        assert_eq!(losses.iter().map(|l| l.id()).collect::<Vec<_>>(), [id]);
+        assert!(world.is_off());
+        let agreed = world.switch.on(0, |_| Ok(vec![]), vec![id.into()]).await;
+        assert!(agreed.is_ok() && world.is_on());
+    }
+}
+
 /// One way for a step after the store to fail.
 pub(super) struct Break {
     pub(super) what: &'static str,

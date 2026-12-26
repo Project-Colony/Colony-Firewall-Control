@@ -1,6 +1,7 @@
 //! `scripts/inbound-lockout-guard.sh`, which keeps the inbound rules out when
 //! they would cut somebody off, and for no other reason. The check it runs is
-//! tested where it is written; here a stand-in gives its answers.
+//! tested where it is written; here a stand-in gives its answers. With the real
+//! daemon and an open session it runs in `scripts/armed-e2e.sh`.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};

@@ -31,8 +31,16 @@ const LIMIT: Duration = Duration::from_secs(8);
 /// Runs the check and returns the exit code. `config` is the file of the
 /// daemon, which names the database.
 pub fn run(config: &Path) -> i32 {
+    run_on(is_connected, System, config)
+}
+
+fn run_on(
+    is_connected: impl FnOnce() -> io::Result<bool> + Send + 'static,
+    machine: impl Machine + 'static,
+    config: &Path,
+) -> i32 {
     let config = config.to_path_buf();
-    verdict(LIMIT, move || check(is_connected(), &System, &config))
+    verdict(LIMIT, move || check(is_connected(), &machine, &config))
 }
 
 /// The exit code for what `check` finds, which is also said on standard error.
@@ -75,18 +83,19 @@ fn check(
         return Ok(Vec::new());
     }
     let seen = machine.reachable(0);
-    let over_ssh = seen
-        .sessions
-        .iter()
-        .any(|s| seen.ssh.ports.contains(&s.port));
+    let over_ssh = seen.sessions.iter().any(|s| seen.ssh.has(s.port));
     let mut lost = Vec::new();
     if over_ssh {
         lost = losses(&stored_rules(config)?, &seen);
         // Nobody is cut off from a tunnel that carries no session.
         lost.retain(|loss| loss.sessions > 0);
     }
-    if lost.is_empty() && !seen.problems.is_empty() {
-        return Err(seen.problems.join("; "));
+    let mut unsure = seen.problems;
+    if seen.ssh.unknown {
+        unsure.push("SSH is in use, and nobody can say for sure on which port".into());
+    }
+    if lost.is_empty() && !unsure.is_empty() {
+        return Err(unsure.join("; "));
     }
     Ok(lost)
 }
@@ -112,6 +121,8 @@ fn refusal(lost: &[Loss]) -> String {
     for Loss { kind, sessions } in lost {
         text += &match kind {
             LossKind::SshPort(port) => format!("  {sessions} on port {port}\n"),
+            // It has no session, so it is not among them.
+            LossKind::SshNotFound => continue,
             LossKind::Tunnel(name) => {
                 format!("  {sessions} through {name}, and no rule opens the port that carries it\n")
             }
@@ -298,6 +309,47 @@ mod tests {
         assert_eq!(disk.check(seen.clone()), Ok(vec![("tunnel-wg0".into(), 1)]));
         let wg = port_rule("wg".into(), (Protocol::Udp, 51820), None);
         assert_eq!(Disk::with(&[ssh(None), wg]).check(seen), Ok(vec![]));
+    }
+
+    /// An sshd started by hand, or in a container on the network of the host.
+    /// Whoever is connected to it would not come back either. When nothing is
+    /// lost, the journal says that something is not known.
+    #[test]
+    fn ssh_on_a_port_nobody_vouches_for_does_not_pass_in_silence() {
+        let disk = Disk::with(&[ssh(None)]);
+        let mut seen = in_use();
+        seen.ssh.suspected = [2222].into();
+        seen.ssh.unknown = true;
+        let unsure = |found: Result<Vec<(String, u32)>, String>| {
+            assert!(found.unwrap_err().contains("on which port"));
+        };
+        unsure(disk.check(seen.clone()));
+        seen.sessions.push(session("203.0.113.9", 2222, 0));
+        assert_eq!(disk.check(seen.clone()), Ok(vec![("ssh-2222".into(), 1)]));
+        // Nobody knows any port, and somebody is connected to something.
+        seen.ssh.ports.clear();
+        seen.ssh.suspected.clear();
+        unsure(disk.check(seen));
+    }
+
+    /// From an open session to the exit code the script goes by.
+    #[test]
+    fn a_session_nobody_lets_in_again_ends_in_the_code_for_a_loss() {
+        let run = |connected: bool, rules: &[Rule]| {
+            let machine = Computer(connected.then(in_use));
+            run_on(move || Ok(connected), machine, &Disk::with(rules).config())
+        };
+        assert_eq!(run(true, &[]), 3);
+        assert_eq!(run(true, &[ssh(None)]), 0);
+        assert_eq!(run(false, &[]), 0);
+        let broken = Disk::new();
+        std::fs::write(broken.config(), "[storage\n").unwrap();
+        let run = run_on(|| Ok(true), Computer(Some(in_use())), &broken.config());
+        assert_eq!(run, 1);
+        // The script does not wait for longer than ten seconds.
+        let script = include_str!("../../../../scripts/inbound-lockout-guard.sh");
+        assert!(script.contains("timeout -k 1 10 ") && LIMIT.as_secs() < 10);
+        assert!(script.contains("[ \"$code\" = 3 ] && exit 1"));
     }
 
     /// The daemon has never run, so it has no rule.

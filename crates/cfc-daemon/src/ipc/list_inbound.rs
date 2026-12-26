@@ -233,7 +233,7 @@ impl Lists {
 
     fn answer(&self, viewer: Viewer, rules: RuleSet, seen: &Reachable) -> ListInboundResponse {
         let rows = self.rows(viewer, &rules, seen);
-        let is_ssh = |s: &crate::reachable::Session| seen.ssh.ports.contains(&s.port);
+        let is_ssh = |s: &crate::reachable::Session| seen.ssh.has(s.port);
         let (ssh, others): (Vec<_>, Vec<_>) = seen.sessions.iter().partition(|s| is_ssh(s));
         let sessions = ssh.into_iter().chain(others).take(MAX_SESSIONS);
         let listener_of = |session: &crate::reachable::Session| {
@@ -284,6 +284,8 @@ fn from_to_pb(from: Option<SrcNet>) -> pb::InboundFrom {
 pub(super) fn loss_to_pb(loss: &crate::reachable::Loss) -> pb::InboundLoss {
     let (kind, port, interface) = match &loss.kind {
         LossKind::SshPort(port) => (pb::InboundLossKind::SshPort, *port, String::new()),
+        // No port has this number.
+        LossKind::SshNotFound => (pb::InboundLossKind::SshPort, 0, String::new()),
         LossKind::Tunnel(name) => (pb::InboundLossKind::Tunnel, 0, name.clone()),
     };
     pb::InboundLoss {

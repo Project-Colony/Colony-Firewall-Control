@@ -485,7 +485,7 @@ fn reason_for(lost: &[Loss]) -> OffReason {
         .iter()
         .filter_map(|loss| match &loss.kind {
             LossKind::Tunnel(name) => Some(name.as_str()),
-            LossKind::SshPort(_) => None,
+            LossKind::SshPort(_) | LossKind::SshNotFound => None,
         })
         .collect();
     if tunnels.is_empty() {

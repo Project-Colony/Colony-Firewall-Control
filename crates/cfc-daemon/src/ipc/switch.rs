@@ -279,11 +279,11 @@ impl FirewallService {
                 status.closed_ports_refused = report.counters.closed_ports;
                 status.over_budget_refused = report.counters.over_budget;
                 status.accepted_unrecorded = report.counters.open_excess;
-                let closes = |port: &&u16| {
-                    !without_rule.contains(port) && !report.sets.opens(Transport::Tcp, **port)
+                let closes = |port: &u16| {
+                    !without_rule.contains(port) && !report.sets.opens(Transport::Tcp, *port)
                 };
-                let unprotected = ssh.ports.iter().filter(closes);
-                status.ssh_ports_unprotected = unprotected.map(|port| (*port).into()).collect();
+                let unprotected = ssh.all().filter(closes);
+                status.ssh_ports_unprotected = unprotected.map(u32::from).collect();
             }
         }
         // Loaded without the daemon, whose reason goes within a minute.

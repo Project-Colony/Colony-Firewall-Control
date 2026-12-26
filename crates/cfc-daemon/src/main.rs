@@ -419,3 +419,24 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
     outcome
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With an option it does not know, the daemon would end with 2, and the
+    /// script takes everything but 3 for "nothing is lost".
+    #[test]
+    fn the_guard_of_the_inbound_unit_asks_for_what_this_program_can_do() {
+        let script = include_str!("../../../scripts/inbound-lockout-guard.sh");
+        let (_, command) = script.split_once(" /usr/bin/colony-firewalld ").unwrap();
+        let (command, _) = command.split_once("\ncode=$?").unwrap();
+        let words = command.split_whitespace().filter(|word| *word != "\\");
+        let args = Args::try_parse_from(["colony-firewalld"].into_iter().chain(words)).unwrap();
+        assert!(args.check_inbound && !args.dry_run);
+        assert_eq!(
+            args.config.to_str(),
+            Some("\"${CFC_CONFIG:-/etc/colony-firewall/daemon.toml}\"")
+        );
+    }
+}

@@ -211,6 +211,13 @@ async fn a_loss_nobody_accepted_is_listed_and_changes_nothing() {
         .map(|l| (&*l.id, l.port, l.sessions))
         .collect();
     assert_eq!(losses, [("ssh-22", 22, 1)]);
+    let not_found = crate::reachable::Loss {
+        kind: crate::reachable::LossKind::SshNotFound,
+        sessions: 0,
+    };
+    let not_found = crate::ipc::list_inbound::loss_to_pb(&not_found);
+    assert_eq!(not_found.kind(), pb::InboundLossKind::SshPort);
+    assert_eq!((&*not_found.id, not_found.port), ("ssh-unknown", 0));
     assert_eq!(reply.inbound.unwrap().state(), pb::InboundState::Off);
     assert!(reply.rule_ids.is_empty() && rules(&svc).is_empty());
     let both = on(vec![], &["tunnel-wg0", "ssh-22"]);
@@ -316,7 +323,8 @@ async fn a_client_that_hangs_up_leaves_a_whole_switch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_status_is_what_the_kernel_says_now() {
     let mut machine = computer();
-    machine.ssh.ports = [22, 2222, 2200].into();
+    machine.ssh.ports = [22, 2222].into();
+    machine.ssh.suspected = [2200].into();
     let (svc, world) = with(polkit_allows, machine, true).await;
     let ssh = |port, from: Option<&str>, uid| {
         rule(Action::Allow, |scope| {

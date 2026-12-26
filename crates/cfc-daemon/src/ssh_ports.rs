@@ -14,12 +14,18 @@ use crate::process_resolve::DELETED_SUFFIX;
 use crate::receivers::{real_uid, Scan, Unit};
 use crate::systemctl::{self, Answer};
 use anyhow::Context as _;
-use cfc_core::Protocol;
-use std::collections::BTreeSet;
+use cfc_core::{Process, Protocol};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tracing::warn;
+
+/// How long the programs on the ports may take to be named. Not measured. One
+/// that is left without a name counts as any program of root.
+const NAMING_BUDGET: Duration = Duration::from_secs(2);
 
 /// The names of the units that start an SSH server on the distributions we
 /// know, for a service, a socket and the templates of both. Exact: `ssh*`
@@ -34,9 +40,26 @@ const SERVERS: [&str; 3] = ["sshd", "dropbear", "tinysshd"];
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SshPorts {
     pub ports: BTreeSet<u16>,
-    /// SSH is in use on a port that could not be told, in addition to `ports`
-    /// or without any of them.
+    /// Where root runs something with the name of a server that nobody can
+    /// vouch for. Whoever is connected there would be cut off all the same.
+    /// Never proposed: it would open the port to everybody.
+    pub suspected: BTreeSet<u16>,
+    /// SSH is in use on a port that could not be told: one of `suspected`, or
+    /// one that nobody has seen when there is none.
     pub unknown: bool,
+    /// The programs that listen on these ports, for the rules that name one.
+    pub programs: BTreeMap<u16, Vec<Process>>,
+}
+
+impl SshPorts {
+    /// Every port, vouched for or not.
+    pub fn all(&self) -> impl Iterator<Item = u16> + '_ {
+        self.ports.union(&self.suspected).copied()
+    }
+
+    pub fn has(&self, port: u16) -> bool {
+        self.ports.contains(&port) || self.suspected.contains(&port)
+    }
 }
 
 /// Looks at this machine. Runs systemctl and reads every process, so it is
@@ -68,7 +91,24 @@ pub(crate) fn find_in(scan: &Scan) -> anyhow::Result<SshPorts> {
             is_waiting: scan.is_waiting(s),
         })
         .collect();
-    ssh_ports(&units, &listeners, starts_ssh)
+    let mut found = ssh_ports(&units, &listeners, starts_ssh)?;
+    let deadline = Instant::now() + NAMING_BUDGET;
+    for socket in &scan.sockets {
+        let port = socket.local.1;
+        let listens = socket.protocol == Protocol::Tcp && is_way_in(socket.info.uid, socket.local);
+        if let Some(cookie) = socket.info.cookie.filter(|_| listens && found.has(port)) {
+            let (receiver, _) = scan.describe(cookie, socket.info.uid, deadline);
+            let programs = found.programs.entry(port).or_default();
+            programs.extend(receiver.programs());
+        }
+    }
+    Ok(found)
+}
+
+/// Whether other machines reach a listener of `uid` at `local`, and it can be
+/// SSH: only root's can.
+fn is_way_in(uid: u32, local: (IpAddr, u16)) -> bool {
+    uid == 0 && !local.0.to_canonical().is_loopback()
 }
 
 /// A TCP listener and what `ssh_ports` needs to know about it.
@@ -96,7 +136,8 @@ struct Server {
 /// Only a socket of root counts. Any user can run a program called `sshd` on
 /// a port of his choice, and that port would be opened to everybody. What
 /// root runs under that name without fitting either test may be the real
-/// server, from a container or a folder of its own: in use, port unknown.
+/// server, from a container or a folder of its own: in use, port only
+/// suspected.
 ///
 /// `starts_ssh` tells whether the service behind a socket unit is a server.
 /// It is asked only about sockets that wait for their first connection.
@@ -107,8 +148,8 @@ fn ssh_ports(
 ) -> anyhow::Result<SshPorts> {
     let mut found = SshPorts::default();
     for listener in listeners {
-        let (ip, port) = listener.local;
-        if listener.uid != 0 || ip.to_canonical().is_loopback() {
+        let port = listener.local.1;
+        if !is_way_in(listener.uid, listener.local) {
             continue;
         }
         let unit = listener.unit.as_ref();
@@ -121,6 +162,7 @@ fn ssh_ports(
         if !in_session && (in_unit || by_server) {
             found.ports.insert(port);
         } else if !listener.servers.is_empty() || listener.is_waiting && starts_ssh(unit)? {
+            found.suspected.insert(port);
             found.unknown = true;
         }
     }
@@ -154,10 +196,19 @@ fn starts_ssh(unit: Option<&Unit>) -> anyhow::Result<bool> {
     let Some(socket) = unit.filter(|u| u.system && u.name.ends_with(".socket")) else {
         return Ok(true);
     };
-    let (_, triggers, _) = systemctl(&["show", "--property=Triggers", "--", &socket.name])?;
-    let service = started_by(&socket.name, &triggers);
-    let (_, command, _) = systemctl(&["show", "--property=ExecStart", "--", &service])?;
-    Ok(names_server(&command))
+    let ask = |property: &str, unit: &str| -> anyhow::Result<String> {
+        let (code, answer, errors) = systemctl(&["show", property, "--", unit])?;
+        if code != Some(0) {
+            warn!(
+                "systemctl does not say what {} starts, so it counts as SSH: {}",
+                socket.name,
+                errors.lines().next().unwrap_or("no reason given")
+            );
+        }
+        Ok(answer)
+    };
+    let service = started_by(&socket.name, &ask("--property=Triggers", &socket.name)?);
+    Ok(names_server(&ask("--property=ExecStart", &service)?))
 }
 
 /// The service that `socket` starts, from the answer of `systemctl show`.
@@ -287,14 +338,19 @@ mod tests {
         }
     }
 
+    /// The ports, and whether one is unknown.
     fn ports(units: &[&str], listeners: &[Listener]) -> (Vec<u16>, bool) {
+        let found = search(units, listeners);
+        (found.ports.into_iter().collect(), found.unknown)
+    }
+
+    fn search(units: &[&str], listeners: &[Listener]) -> SshPorts {
         let units: Vec<String> = units.iter().map(|u| u.to_string()).collect();
         // What systemctl would say of the service behind a socket.
-        let found = ssh_ports(&units, listeners, |unit| {
+        ssh_ports(&units, listeners, |unit| {
             Ok(unit.is_none_or(|u| u.name == "remote.socket"))
         })
-        .unwrap();
-        (found.ports.into_iter().collect(), found.unknown)
+        .unwrap()
     }
 
     const SERVICE: Option<(&str, bool)> = Some(("sshd.service", true));
@@ -447,6 +503,26 @@ mod tests {
         assert_eq!(ports(&enabled, &[odd, known]), (vec![22], true));
     }
 
+    /// Somebody can be connected there now. Not on the port of a server that
+    /// is not there.
+    #[test]
+    fn a_port_nobody_vouches_for_is_kept_apart() {
+        let by_hand = |servers| listener(0, "[::]:2222", Some(("session-3.scope", false)), servers);
+        let known = || listener(0, "0.0.0.0:22", SERVICE, &[SEALED]);
+        for odd in [
+            by_hand(&[SEALED]),
+            by_hand(&[LOOSE]),
+            waiting("0.0.0.0:2222", "remote.socket"),
+        ] {
+            let found = search(&[], &[known(), odd]);
+            assert_eq!(found.suspected, [2222].into());
+            assert_eq!(found.all().collect::<Vec<_>>(), [22, 2222]);
+            assert!(found.unknown && found.has(22) && found.has(2222) && !found.has(23));
+        }
+        let silent = search(&["sshd.service"], &[]);
+        assert!(silent.unknown && silent.all().next().is_none());
+    }
+
     #[test]
     fn only_enabled_units_with_the_known_names_count() {
         let listed = "\
@@ -541,5 +617,6 @@ broken
     fn the_port_of_a_real_sshd_is_found() {
         let found = find().unwrap();
         assert!(found.ports.contains(&22) && !found.unknown, "{found:?}");
+        assert!(found.programs[&22].iter().all(Process::exe_is_known));
     }
 }

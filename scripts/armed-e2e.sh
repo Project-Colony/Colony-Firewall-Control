@@ -23,6 +23,7 @@ LO_PORT=8083         # 127.0.0.1 inside FW, last step only
 FW_IP=10.200.0.1
 OPEN_PORT=8090       # served in FW, inbound allow rule that stays
 CLOSED_PORT=8091     # served in FW, inbound allow rule that is removed
+SSH_PORT=2222        # served in FW by a program called sshd, no rule
 INBOUND_QUEUE=3324
 STATE=/var/lib/colony-firewall
 W="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cfc-e2e.XXXXXX")"
@@ -278,6 +279,41 @@ in_fw nft -f "${W}/state/inbound-open.nft"
 expect_inbound judge 0 "[${OPEN_PORT}]"
 expect_knock "${OPEN_PORT}" 200
 expect_knock "${CLOSED_PORT}" 28
+
+say "Inbound: the guard of the unit sees who is connected over SSH"
+# Python under the name of an SSH server is one that nobody vouches for, and
+# whoever is connected to it still counts. The script runs as shipped, with the
+# daemon of this checkout.
+sudo install -m 0755 "$(readlink -f "$(command -v python3)")" "${W}/sshd"
+in_fw "${W}/sshd" -m http.server "${SSH_PORT}" --bind "${FW_IP}" \
+    --directory "${W}/www" >"${W}/http-${SSH_PORT}.log" 2>&1 &
+sed "s|/usr/bin/colony-firewalld|${DAEMON}|" "${ROOT}/scripts/inbound-lockout-guard.sh" \
+    >"${W}/guard.sh"
+# Prints the exit code of the script. What it says goes to a file.
+guard() {
+    local rc=0
+    in_fw env CFC_CONFIG="${W}/daemon.toml" sh "${W}/guard.sh" 2>"${W}/guard.log" || rc=$?
+    echo "${rc}"
+}
+in_fw nft delete table inet colony_firewall_inbound
+[[ "$(guard)" == 0 ]] || fail "the guard refuses while nobody is connected"
+[[ ! -s "${W}/guard.log" ]] || fail "the guard has something to say while nobody is connected"
+in_srv python3 -c '
+import socket, sys, time
+while True:
+    try:
+        session = socket.create_connection((sys.argv[1], int(sys.argv[2])))
+        break
+    except OSError:
+        time.sleep(0.2)
+time.sleep(600)
+' "${FW_IP}" "${SSH_PORT}" &
+for _ in $(seq 1 50); do
+    [[ -n "$(in_fw ss -Hnt state established "sport = :${SSH_PORT}")" ]] && break
+    sleep 0.2
+done
+[[ "$(guard)" == 1 ]] || fail "the guard lets a table load that shuts an SSH session out"
+grep -q "1 on port ${SSH_PORT}" "${W}/guard.log" || fail "the guard does not name the session"
 
 say "No daemon: a new loopback flow still passes (bypass on lo only)"
 in_fw ip link set lo up
