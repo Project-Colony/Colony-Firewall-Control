@@ -12,16 +12,14 @@
 use crate::official::sealed_identity;
 use crate::process_resolve::DELETED_SUFFIX;
 use crate::receivers::{real_uid, Scan, Unit};
+use crate::systemctl::{self, Answer};
 use anyhow::Context as _;
 use cfc_core::Protocol;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::read_to_string;
 use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
 
 /// The names of the units that start an SSH server on the distributions we
 /// know, for a service, a socket and the templates of both. Exact: `ssh*`
@@ -30,9 +28,6 @@ const UNITS: [&str; 4] = ["ssh", "sshd", "dropbear", "tinyssh"];
 
 /// The file names of the servers.
 const SERVERS: [&str; 3] = ["sshd", "dropbear", "tinysshd"];
-
-const SYSTEMCTL: &str = "/usr/bin/systemctl";
-const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Where SSH listens. It is not in use when no port is known and none is
 /// missing.
@@ -226,24 +221,9 @@ fn enabled_units() -> anyhow::Result<Vec<String>> {
     parse_unit_files(code, &stdout, &stderr)
 }
 
-/// The exit code of systemctl, its output and its errors.
-fn systemctl(args: &[&str]) -> anyhow::Result<(Option<i32>, String, String)> {
-    let mut child = Command::new(SYSTEMCTL)
-        .args(["--no-ask-password", "--no-pager", "--no-legend", "--plain"])
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("running {SYSTEMCTL}"))?;
-    let status = crate::provenance::wait_with_deadline(&mut child, SYSTEMCTL_TIMEOUT)
-        .context("waiting for systemctl")?
-        .with_context(|| format!("systemctl did not answer within {SYSTEMCTL_TIMEOUT:?}"))?;
-    // Read after the wait: a few lines fit in a pipe.
-    let stdout = read_to_string(child.stdout.take().context("no output")?)?;
-    let stderr = read_to_string(child.stderr.take().context("no error output")?)?;
-    Ok((status.code(), stdout, stderr))
+fn systemctl(args: &[&str]) -> anyhow::Result<Answer> {
+    let plain = ["--no-pager", "--no-legend", "--plain"];
+    systemctl::run(&[&plain[..], args].concat())
 }
 
 /// The enabled units in the answer of `systemctl list-unit-files`, whose
@@ -273,6 +253,8 @@ fn parse_unit_files(code: Option<i32>, stdout: &str, stderr: &str) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
 
     const SEALED: Server = Server {
         uid: 0,
