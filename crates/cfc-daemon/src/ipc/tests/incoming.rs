@@ -1009,6 +1009,14 @@ async fn a_blocked_port_says_which_rule_still_opens_it() {
             s.uid = Some(0);
         }),
     );
+    // Another program, and the same one of another user.
+    for (name, exe, uid) in [("cups", "9", 0), ("mine", "7", 1000)] {
+        let other = precise(name, &|s| {
+            s.exe_path = Some(format!("/home/u/bin/{exe}").into());
+            s.uid = Some(uid);
+        });
+        has(&svc, &other);
+    }
     let id = entry(&svc, system_service("smbd"), (Tcp, 445), false);
     let reply = decide_from(&svc, OFFICIAL, &id, pb::Action::Deny, Anywhere).await;
     let mut said: Vec<String> = reply
@@ -1079,7 +1087,10 @@ async fn an_open_password_dialog_hides_no_entry_from_the_others() {
 #[tokio::test]
 async fn a_click_on_a_stranger_does_not_close_the_port_for_the_others() {
     use pb::Action::{Allow, Deny};
-    let sshd = || system_service("sshd");
+    let sshd = || Process {
+        exe_confirmed: true,
+        ..system_service("sshd")
+    };
     let stranger = |svc: &FirewallService| {
         let mut knock = call(STRANGER, Tcp, 22, Some(0));
         knock.src_local = false;
@@ -1110,6 +1121,12 @@ async fn a_click_on_a_stranger_does_not_close_the_port_for_the_others() {
         from_the_lan(&|scope| scope.protocol = Some(Tcp)),
         from_the_lan(&|scope| scope.uid = Some(0)),
         rule(Action::Allow, |scope| scope.src_net = Some(SrcNet::Local)),
+        // For the program itself.
+        rule(Action::Allow, |scope| {
+            scope.exe_path = Some(sshd().exe);
+            scope.uid = Some(0);
+            scope.src_net = Some(SrcNet::Local);
+        }),
     ] {
         let svc = service_with(true, polkit_allows);
         has(&svc, &lets_in);

@@ -73,6 +73,12 @@ impl Subject {
         }
     }
 
+    /// Whether `rule` can be about what listens on the port: it names no
+    /// program and no user, or these, or nobody could tell them.
+    fn can_be_about(&self, rule: &Rule) -> bool {
+        rule.scope.matches_process(&self.process) || rule.scope.undecidable_for(&self.process)
+    }
+
     /// The rule of a button. `from`: an `InboundFrom`.
     pub(super) fn answer(
         self,
@@ -143,13 +149,8 @@ impl Subject {
     pub(super) fn supersedes(&self, rules: &[Rule], new: &Rule) -> Result<Superseded, String> {
         let refuses = new.action != Action::Allow;
         if refuses && !new.scope.names_program() {
-            // With or without a port of its own. One for a user counts when
-            // that user can be behind the port.
-            let owner = self.process.uid;
-            let shut_out = |rule: &Rule| {
-                loses_to(rule, new)
-                    && (rule.scope.uid.is_none() || owner.is_none() || rule.scope.uid == owner)
-            };
+            // With or without a port of its own.
+            let shut_out = |rule: &Rule| loses_to(rule, new) && self.can_be_about(rule);
             if let Some((rule, _)) = allows_on(rules, &[self.port], shut_out).first() {
                 let port = port_text(&self.port);
                 return Err(format!(
@@ -200,10 +201,12 @@ impl Subject {
     }
 }
 
-/// Whether `refusal` wins over `allow` wherever both match, when they are both
-/// about a program or both not: the precedence of [`cfc_core::RuleSet::lookup`].
+/// Whether `refusal` wins over `allow` by its rank wherever both match, see
+/// [`cfc_core::RuleSet::lookup`]. A refusal that names a program also wins over
+/// an Allow that names none, whatever their ranks. That one does not count
+/// here: it is about more than this program.
 fn loses_to(allow: &Rule, refusal: &Rule) -> bool {
-    allow.scope.names_program() == refusal.scope.names_program()
+    (allow.scope.names_program() || !refusal.scope.names_program())
         && allow.scope.specificity() <= refusal.scope.specificity()
 }
 
@@ -506,7 +509,9 @@ impl FirewallService {
                 dst_port: Some(port),
                 ..cfc_core::RuleScope::any()
             };
-            let wins = |rule: &Rule| rule.scope.specificity() > refusal.specificity();
+            let wins = |rule: &Rule| {
+                rule.scope.specificity() > refusal.specificity() && subject.can_be_about(rule)
+            };
             let rules = self.engine.snapshot().rules;
             let port = port_text(&subject.port);
             for (rule, _) in allows_on(&rules, &[subject.port], wins) {
