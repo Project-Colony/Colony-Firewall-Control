@@ -105,18 +105,24 @@ pub fn proposed(listener: &InboundListener, rules: &[proto::RuleInfo]) -> Inboun
 
 /// Whether [`proposed`] is worth a rule although as many get in already. They do
 /// for now only: SSH would close when a rule ends, or with the daemon. Not where
-/// a lasting rule lets somebody in as well: "from my office, and from anywhere
-/// for an hour" would become "from anywhere".
+/// a lasting rule lets in fewer, whether it names the port or sshd: "from my
+/// office, and from anywhere for an hour" would become "from anywhere".
 pub fn is_to_last(listener: &InboundListener, rules: &[proto::RuleInfo]) -> bool {
-    let stays = |rule: &proto::RuleInfo| {
+    let is_narrower = |rule: &proto::RuleInfo| {
         let scope = opens(rule, listener).filter(|_| rule.duration() == proto::Duration::Always);
-        scope.is_some_and(|scope| scope.exe_path.is_empty() && scope.exe_sha256.is_empty())
+        let from = scope.map(|scope| match scope.src_net.parse() {
+            _ if scope.src_net.is_empty() => InboundFrom::Anywhere,
+            Ok(SrcNet::Any) => InboundFrom::Anywhere,
+            Ok(SrcNet::Local) => InboundFrom::LocalNetwork,
+            Ok(SrcNet::Net(_)) | Err(_) => InboundFrom::Unspecified,
+        });
+        from.is_some_and(|from| (from as i32) < listener.allowed_from)
     };
     // SSH, and not `.local` names: nobody is locked out without those.
     listener.allowed_for_now
         && listener.suggested() == InboundFrom::Anywhere
         && !is_published(listener)
-        && !rules.iter().any(stays)
+        && !rules.iter().any(is_narrower)
 }
 
 /// Whether Docker publishes the port of `listener`. Connections from other
@@ -402,7 +408,7 @@ mod tests {
 
     /// SSH was open for an hour, and nothing said that it would close then.
     #[test]
-    fn a_way_in_that_is_open_for_now_is_kept_unless_a_rule_stays() {
+    fn a_way_in_that_is_open_for_now_is_kept_unless_a_lasting_rule_is_narrower() {
         let open = |duration: proto::Duration, edit| proto::RuleInfo {
             duration: duration as i32,
             ..rule(proto::Action::Allow, edit)
@@ -418,11 +424,22 @@ mod tests {
             proposed(&ssh, std::slice::from_ref(&hour)),
             InboundFrom::Anywhere
         );
-        let office = open(Always, |s| {
-            tcp(s, 22);
-            s.src_net = "203.0.113.0/24".into();
-        });
-        assert!(!is_to_last(&ssh, &[hour.clone(), office]));
+        // Whom the lasting one lets in, by the port or by the name of sshd.
+        let offices: [fn(&mut proto::RuleScope); 2] = [|s| tcp(s, 22), of_sshd];
+        for office in offices {
+            for (net, is_kept) in [("203.0.113.0/24", false), ("local", false), ("any", true)] {
+                let mut lasting = open(Always, office);
+                lasting.scope.as_mut().unwrap().src_net = net.into();
+                let rules = [hour.clone(), lasting];
+                assert_eq!(is_to_last(&ssh, &rules), is_kept, "{net}");
+            }
+        }
+        // For the local network, by the name of sshd: as many, for good.
+        let mut local = open(Always, of_sshd);
+        local.scope.as_mut().unwrap().src_net = "local".into();
+        ssh.allowed_from = InboundFrom::LocalNetwork as i32;
+        assert!(is_to_last(&ssh, std::slice::from_ref(&local)));
+        ssh.allowed_from = InboundFrom::Anywhere as i32;
         let other = open(Always, |s| tcp(s, 80));
         assert!(is_to_last(&ssh, &[hour.clone(), other]));
         // A program whose rule ends, or `.local` names: somebody wanted that.
