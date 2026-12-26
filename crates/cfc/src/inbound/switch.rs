@@ -12,8 +12,8 @@ use crate::error::{CliError, CliResult};
 use crate::output::{self, OutputFormat};
 use anyhow::Context;
 use cfc_client::incoming::{
-    in_order, is_open_in_part, is_published, is_temporary, is_to_last, keep, let_in_again,
-    proposed, refusal_that_wins, refused, Refused,
+    comes_back, in_order, is_open_in_part, is_published, is_temporary, is_to_last, keep, proposed,
+    refusal_that_wins, refused, Refused,
 };
 use cfc_client::{convert, proto, Client, ClientError};
 use proto::{InboundFrom, InboundListener, InboundState, InboundStatus};
@@ -279,11 +279,7 @@ impl Plan {
         let lost: Vec<_> = list
             .sessions
             .iter()
-            .filter(|session| {
-                let mut listeners = listeners.iter();
-                let listener = listeners.find(|l| l.id == session.listener_id);
-                !listener.is_some_and(|l| let_in_again(session, l, self.from(l), rules))
-            })
+            .filter(|session| !comes_back(session, &list.listeners, |l| self.from(l), rules))
             .collect();
         if !lost.is_empty() {
             println!("connected now, stays connected, but could not connect again:");

@@ -2741,6 +2741,28 @@ async fn what_a_rule_has_decided_is_not_proposed_again() {
     assert!(lost.contains("203.0.113.9 -> :22"), "{stdout}");
 }
 
+// The guide has the administrator move sshd with their session open on 22. They
+// read that they could not connect again, with the new port open to everybody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_on_the_port_that_sshd_has_left_comes_back_on_the_new_one() {
+    for (args, is_lost) in [
+        (&["--yes"][..], false),
+        (&["--yes", "--keep", "2222=local"], true),
+    ] {
+        let mut fake = with_inbound();
+        let list = fake.listening.as_mut().unwrap();
+        let ssh = list.listeners.iter_mut().find(|l| l.id == "ssh").unwrap();
+        ssh.ports[0].port = 2222;
+        list.sessions.retain(|session| session.listener_id == "ssh");
+        list.sessions[0].listener_id.clear();
+        let (_, out) = switch_on("in-moved", fake, args).await;
+        let (stdout, _) = texts(&out);
+        assert!(stdout.contains("2222 tcp: open to"), "{stdout}");
+        let said = stdout.contains("could not connect again");
+        assert_eq!(said, is_lost, "{stdout}");
+    }
+}
+
 // `--yes` is for the list. This can lock somebody out for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_way_in_that_would_close_is_accepted_by_name_only() {

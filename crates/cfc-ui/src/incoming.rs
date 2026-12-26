@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::app::PROMPT_ARM_MS;
 use crate::i18n::{t, t_fmt};
-use cfc_client::incoming::{filters, is_to_last, keep, let_in_again, proposed};
+use cfc_client::incoming::{comes_back, filters, is_to_last, keep, proposed};
 pub use cfc_client::incoming::{in_order, is_open_in_part, is_published, is_temporary};
 
 /// Ports named for one program; the others are counted.
@@ -330,12 +330,7 @@ impl Setup {
         list: &proto::ListInboundResponse,
         rules: &[proto::RuleInfo],
     ) -> bool {
-        let mut listeners = list.listeners.iter();
-        let Some(listener) = listeners.find(|l| l.id == session.listener_id) else {
-            // Nothing listens there any more.
-            return false;
-        };
-        let_in_again(session, listener, self.choice(listener), rules)
+        comes_back(session, &list.listeners, |l| self.choice(l), rules)
     }
 }
 
@@ -883,9 +878,21 @@ pub(crate) mod tests {
         for other in others {
             assert!(!setup.comes_back(ssh, &list, &rule(other)));
         }
-        let mut gone = ssh.clone();
-        gone.listener_id.clear();
-        assert!(!setup.comes_back(&gone, &list, &[]));
+        // sshd was on 22 when they connected, and is on 2222 now.
+        let mut moved = list.clone();
+        moved.listeners[6].ports[0].port = 2222;
+        moved.sessions[0].listener_id.clear();
+        let gone = &moved.sessions[0];
+        assert!(!setup.comes_back(gone, &moved, &[]));
+        assert!(!setup.comes_back(gone, &moved, &rule(|_| {})), "about 22");
+        let about_2222 = rule(|r| r.scope.as_mut().unwrap().dst_port = 2222);
+        assert!(setup.comes_back(gone, &moved, &about_2222));
+        setup.choose("ssh".into(), InboundFrom::Anywhere);
+        assert!(setup.comes_back(gone, &moved, &[]));
+        // Another program that is open to them is no SSH.
+        moved.listeners.pop();
+        setup.choose("jellyfin".into(), InboundFrom::Anywhere);
+        assert!(!setup.comes_back(&moved.sessions[0], &moved, &[]));
     }
 
     #[test]

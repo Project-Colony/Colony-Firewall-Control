@@ -142,9 +142,34 @@ pub fn keep(listener: &InboundListener, from: InboundFrom) -> proto::KeepOpen {
     }
 }
 
-/// Whether the other end of `session`, which is connected to `listener`, can
-/// connect again once `listener` is open to `from` besides what `rules` say.
-pub fn let_in_again(
+/// Whether the other end of `session` can connect again once each listener is
+/// open to whom `from` says, besides what `rules` say.
+pub fn comes_back(
+    session: &InboundSession,
+    listeners: &[InboundListener],
+    from: impl Fn(&InboundListener) -> InboundFrom,
+    rules: &[proto::RuleInfo],
+) -> bool {
+    listeners.iter().any(|listener| {
+        let mut next = session.clone();
+        if session.listener_id.is_empty() {
+            // One of SSH, whose server has moved: it can come back on any port
+            // the server has now.
+            let moved = listener.ports.first();
+            let moved = moved.filter(|_| listener.suggested() == InboundFrom::Anywhere);
+            let Some(port) = moved else {
+                return false;
+            };
+            next.port = port.port;
+        } else if session.listener_id != listener.id {
+            return false;
+        }
+        let_in_again(&next, listener, from(listener), rules)
+    })
+}
+
+/// The same for one that is connected to `listener`.
+fn let_in_again(
     session: &InboundSession,
     listener: &InboundListener,
     from: InboundFrom,
