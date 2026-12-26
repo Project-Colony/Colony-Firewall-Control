@@ -97,7 +97,8 @@ sudo usermod -aG colony-firewall "$USER"
 
 On RHEL, Rocky, AlmaLinux or Fedora, where SELinux is enforcing, also load
 the policy module from [packaging/selinux](../internals/selinux.md)
-before the first start. It confines the daemon to what it needs. Without it the
+before the first start. It confines the daemon, within
+[limits](../internals/selinux.md#what-an-attacker-in-the-daemon-can-do). Without it the
 daemon works, and runs unconfined.
 
 Then enable the daemon and enforcement as described in [First run](#first-run).

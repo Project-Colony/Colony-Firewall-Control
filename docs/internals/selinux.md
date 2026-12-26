@@ -50,21 +50,28 @@ tells you which kind of trouble you are in.
 |---|---|
 | `nnp_transition` from `init_t` | **everything.** The unit has `NoNewPrivileges=`, and without this right the daemon stays in `init_t`. It may not open its database there and restarts every 2 seconds, behind an outbound table that drops new connections. A permissive `colony_firewalld_t` does not help, because the denial is about `init_t` |
 | netlink_netfilter, raw sockets | **everything.** The daemon exits before `READY=1`, and the ruleset is fail-closed (except new loopback flows), so the machine loses non-loopback outbound network |
-| unix socket under `/run` | the CLI, tray and GUI cannot reach the daemon; filtering continues, unattended |
+| unix socket under `/run` | the daemon does not start when it may not create the socket. When only a client may not connect, the CLI, tray and GUI cannot reach the daemon; filtering continues, unattended |
+| `passwd_file_t`, `sssd_t` | the daemon does not find the group of the socket and leaves it to root. `sudo cfc` works, the app and the tray do not. A group that only winbind or systemd knows has the same result |
 | `bpf`, `perf_event`, tracefs, cgroup | the ring-0 layer. Attribution falls back to `sock_diag` + `/proc`, and flows lose the host names observed in DNS answers (only `[dns] reverse_lookups = true` still names them). Logged once, then filtering continues |
 | bpffs (`/sys/fs/bpf`) | in-kernel denials no longer survive the daemon being killed. Silent apart from `enforcement=process` in the startup line |
 | `/proc` of other domains | process attribution. Connections resolve to "unknown" |
 | `cap_userns sys_ptrace` | the same for a program in a user namespace of its own: Flatpak, `bwrap`, the sandbox of a browser, a rootless container. While one runs, other machines reach no listening program of the same person either, since any process of that person could hold the socket |
-| program images: every exec type (`bin_t`, `chronyd_exec_t`, `NetworkManager_exec_t`...), `usr_t` (`/opt`), `tmp_t`, `user_tmp_t`, `user_home_t`, `home_bin_t`, with the gnome module `data_home_t`, `cache_home_t`, `gconf_home_t`, with `flatpak-selinux` `flatpak_home_t`, and `var_lib_t`, `mnt_t`, `unlabeled_t` (a disk formatted without labels), `dosfs_t` (NTFS, exFAT, FAT) | attribution opens `/proc/<pid>/exe` and hashes the file, and SELinux checks that open against the image's own label. Denied, the flow resolves to `exe=<unknown>`, no exe rule matches it, and a root daemon falls to `no_ui_action`. `user_home_t` is the default label of most files in a home directory, so this is read access to home content, not only to binaries. Some places [stay denied](#programs-that-stay-unknown) |
+| program images: every exec type (`bin_t`, `chronyd_exec_t`, `NetworkManager_exec_t`...), `usr_t` (`/opt`), `tmp_t`, `user_tmp_t`, `user_home_t`, `home_bin_t`, with the gnome module `data_home_t`, `cache_home_t`, `gconf_home_t`, with `flatpak-selinux` `flatpak_home_t`, and `var_lib_t`, `mnt_t`, `unlabeled_t` (a disk formatted without labels), `dosfs_t` (NTFS, exFAT, FAT) | attribution opens `/proc/<pid>/exe` and hashes the file, and SELinux checks that open against the image's own label. Denied, the flow resolves to `exe=<unknown>`, no exe rule matches it, and a root daemon falls to `no_ui_action`. `user_home_t` is the default label of most files in a home directory, so this is read access to home content, not only to binaries. `var_lib_t` is the default label of `/var/lib`: the data of every service without a policy of its own has it, keys and tokens included, and the daemon can read those too. Some places [stay denied](#programs-that-stay-unknown) |
 | `var_run_t` files (confined-tree manifests under `/run/colony-firewall-apps`) | every flow of a `cfc applications run` tree is refused, approved peers included |
 | `rpm_exec_t`, `rpm_var_lib_t` | provenance. No prompt names a package, and the journal has a warning. rpm also tries to open its database for writing, which the policy and the sandbox of the unit refuse. It reads all the same |
-| `systemctl`, the socket of systemd, `service` permissions on `colony_firewall_unit_file_t`, `reload` on `init_t` | the switch for incoming connections (`cfc inbound on` and `off`). It puts back what it has changed and gives the reason. The list of what other machines can reach is incomplete as well, since it asks systemd for the units of SSH. Filtering that is on stays on |
+| `colony_firewall_systemctl_t`, the [second domain](#what-an-attacker-in-the-daemon-can-do): `systemctl`, the socket of systemd, `service` permissions on `colony_firewall_unit_file_t`, `reload` on `init_t` | the switch for incoming connections (`cfc inbound on` and `off`). It puts back what it has changed and gives the reason. The list of what other machines can reach is incomplete as well, since it asks systemd for the units of SSH. Filtering that is on stays on |
 | `service status` on every unit (`systemd_unit_file_type`) | the daemon cannot ask what a waiting socket such as `cockpit.socket` starts, so it takes it for SSH on an unknown port. A new installation is then never filtered (`inbound-off-reason` says `SSH_PORT_UNKNOWN`), and `cfc inbound on` names a loss that is none when somebody is connected to it. The journal says "systemctl does not say what ... starts" |
 | `cgroup_t` directories, `netlink_route_socket` | the daemon does not know which unit holds a listening socket, with the same result as the row above, nor which networks are local: "local network" then lets nobody in, and `cfc inbound on` refuses because the interfaces cannot be read |
 | `iptables_t` reading `colony_firewall_var_lib_t` | the unit cannot load `inbound-open.nft`. After a boot in which the daemon does not start, SSH is closed even though a rule opens it |
 
-Only the first three are fatal. Everything else is a narrower feature set and one
-log line, which is the same contract the daemon keeps everywhere else.
+The first two are fatal, and so is the third where the daemon may not create its
+socket. Everything else is a narrower feature set and one log line, which is the same
+contract the daemon keeps everywhere else.
+
+The daemon creates files in `/var/lib/colony-firewall`, `/run/colony-firewall` and
+`/sys/fs/bpf`, and nowhere else. A database or a socket at another path needs a folder
+with the label of the first or the second (`semanage fcontext`, as below, with
+`colony_firewall_var_lib_t` or `colony_firewall_runtime_t`).
 
 ## Programs that stay unknown
 
@@ -73,17 +80,21 @@ The daemon may not read a program in one of these places:
 | place | label |
 |---|---|
 | `~/.config`, which holds the tokens and the profiles of browsers | `config_home_t` |
-| `/srv` | `var_t` |
+| `/root` | `admin_home_t`; `/root/bin` is `bin_t`, and a program there has its name |
+| `/srv`, `/var/cache`, `/var/local` | `var_t` |
 | a new folder below `/`, such as `/games` | `default_t` |
 | a FUSE mount, an AppImage for example | `fusefs_t` |
 | the storage of containers, for a container on the network of the host | `container_file_t`, `container_ro_file_t` |
+
+The list is not complete. The label decides (`ls -Z`), and a folder that belongs to
+some service has one of its own, `~/public_html` and `/var/spool` for example.
 
 Such a program is `<unknown>` in every prompt and in the log. "Allow once" works,
 and so does a rule about an address or a port. A rule that names the program never
 applies, and other machines reach it by a rule about the port only. The journal of
 `colony-firewalld` names each one once: `"/srv/app/server" may not be read`. The
-audit log stays empty, because a program that listens would write a denial four times
-a second. `sudo semodule -DB` shows them.
+audit log stays empty for the places in the table, because a program that listens would
+write a denial four times a second. `sudo semodule -DB` shows them.
 
 For a folder of your own, the label of `/opt` settles it:
 
@@ -94,6 +105,33 @@ sudo restorecon -RF /srv/app
 
 Every confined service may read files with that label. An AppImage stays unknown on
 every distribution, with or without SELinux: its mount admits its owner only.
+
+## What an attacker in the daemon can do
+
+The daemon runs as root and reads what other machines send. Whoever takes it over is
+still in its domain, and some ways from there to the rest of the system are closed:
+
+- The daemon cannot connect to systemd, neither at `/run/systemd/private` nor over
+  D-Bus. systemd enables a unit for any process of root and does not ask SELinux about
+  it (seen with systemd 262), so a connection would be enough to have any program
+  started as root, outside of the domain. For the switch of the inbound unit the daemon
+  starts `/usr/bin/colony-firewalld` once more. That process runs in
+  `colony_firewall_systemctl_t`, accepts only the commands the daemon has, and becomes
+  `systemctl`.
+- On D-Bus it reaches polkit, and otherwise only what the policy of the system opens to
+  every process, such as systemd-resolved.
+- It creates no file in `/run` or `/var/lib` itself. One in `/run/tmpfiles.d` would be
+  carried out as root at the next installation of a package.
+
+The first two are why the module uses neither `init_daemon_domain` nor
+`auth_use_nsswitch` nor `dbus_system_bus_client`.
+
+What stays possible is what the daemon is there for: deciding about every connection,
+switching the inbound filter, changing the tables of nftables, forging packets with
+`CAP_NET_RAW`, and reading every file with a label from the table above, whatever its
+mode. With `CAP_BPF` and `CAP_PERFMON` a BPF program can also read the memory of the
+kernel, and so the keys and passwords that other programs hold. The policy does not
+protect those.
 
 ## What is deliberately not here
 
@@ -127,7 +165,9 @@ the dontaudit rules off, a second machine as the peer and login sessions in
 `unconfined_t`, the package went through Step 3 below. It also went through upgrades
 from 0.11.1 and back, the removal, a power cut in the middle of the switch, firewalld,
 WireGuard, rootless Podman, Flatpak and a full relabel. The only denials left were
-those that Step 3 calls expected. The eBPF object was put in by hand, as Step 3 says.
+those that Step 3 calls expected. A program in the domain and the sandbox of the daemon
+then tried the closed ways of [the section above](#what-an-attacker-in-the-daemon-can-do),
+and each was refused. The eBPF object was put in by hand, as Step 3 says.
 
 Of the graphical clients, the tray and its question window were used, on X11. The tabs
 of the app and a Wayland session were not.
@@ -136,9 +176,9 @@ of the app and a Wayland session were not.
 builds the module against the `selinux-policy-devel` of Rocky 9 and of Fedora, which
 proves that the syntax is right and that every type and interface it names exists
 there. It then links the module into `selinux-policy-targeted` with `semodule -n`
-(built, not loaded) and asks `sesearch` for the rights this page names: the change
-into the domain, the labels a program may have, the rpm database, user namespaces and
-the inbound switch. That finds a right that is gone, not one that nobody thought of.
+(built, not loaded) and asks `sesearch` for one or more rights of every row in the
+table above, and for rights that would lead out of the domain. That finds a right that
+is gone and one that is too much. It does not find one that nobody thought of.
 
 A person with a confined SELinux user (`staff_u`, `user_u`) was not tried either. The
 module lets `unconfined_t` connect to the daemon and nobody else.
@@ -195,16 +235,17 @@ ls -Z /usr/bin/colony-firewalld    # must say colony_firewalld_exec_t
 If it says `bin_t`, the domain transition never happens, the daemon runs
 unconfined, and every test below passes while testing nothing.
 
-Do not start the daemon yet. The type exists since the installation, so its domain
-can be made permissive now:
+Do not start the daemon yet. The types exist since the installation, so the domains of
+the daemon and of its `systemctl` can be made permissive now:
 
 ```sh
 sudo semanage permissive -a colony_firewalld_t
+sudo semanage permissive -a colony_firewall_systemctl_t
 ```
 
-One domain, not the machine (`setenforce 0` would also stop *collecting*
+Two domains, not the machine (`setenforce 0` would also stop *collecting*
 useful evidence, since other domains' behaviour changes too). Permissive for
-`colony_firewalld_t` means every rule this module is missing shows up as an
+these two means every rule this module is missing shows up as an
 AVC in the audit log **without being enforced** - observed, not suffered.
 
 Why that ordering matters here more than for most policies, in the module's
@@ -215,7 +256,7 @@ no daemon listens, a daemon that does not come up takes the machine's
 non-loopback outbound network with it. Running the first pass
 permissive converts that outage into a log line.
 
-It does so for denials about `colony_firewalld_t` only. `init_t` stays enforcing,
+It does so for denials about those two domains only. `init_t` stays enforcing,
 and starts the daemon: see Step 2.
 
 Dontaudit rules hide denials, and this module carries some
@@ -264,14 +305,19 @@ chance to be needed.
 | control socket, unconfined client | `cfc status` and `cfc rules list` as a normal logged-in user in the `colony-firewall` group (not root, not sudo) | connection refused/denied; AVC with the client's domain (`unconfined_t`) and `colony_firewall_runtime_t` |
 | official clients | run the installed `colony-firewall` GUI as a group member, then delete a rule from it; then run `cfc rules remove <id>` without sudo, which must be refused with "read-only access" | the GUI's change is refused with a reason naming a stat or "unix_diag"; AVCs with `getattr` on `bin_t`/`lib_t`/`usr_t` or on `netlink_tcpdiag_socket` |
 | polkit over D-Bus | press Pause in the GUI: your polkit agent must show "Authentication is required to pause or resume the firewall"; cancel it, then press Pause again and authenticate | "system D-Bus is unreachable" or "polkit check failed" instead of the dialog; AVCs on `system_dbusd_t` (`unix_stream_socket connectto`, `dbus send_msg`) or `policykit_t` |
-| the inbound switch | from the console: `sudo cfc inbound on`, `sudo cfc inbound on` again, `sudo cfc inbound off`, `sudo cfc inbound on`, then `sudo systemctl mask colony-firewalld` and reboot. A connection to a port that a rule opens by number must still get in, and `systemctl --failed` must be empty | the command fails with a line from `systemctl`, or after the reboot the port is closed; `USER_AVC` on `init_t` or `colony_firewall_unit_file_t`, AVC on `systemd_systemctl_exec_t`, `init_var_run_t` or, from `iptables_t`, on `colony_firewall_var_lib_t` |
+| the inbound switch | from the console: `sudo cfc inbound on`, `sudo cfc inbound on` again, `sudo cfc inbound off`, `sudo cfc inbound on`, then `sudo systemctl mask colony-firewalld` and reboot. A connection to a port that a rule opens by number must still get in, and `systemctl --failed` must be empty | the command fails with a line from `systemctl`, or after the reboot the port is closed; `USER_AVC` on `init_t` or `colony_firewall_unit_file_t`, AVC on `colony_firewall_systemctl_t`, `systemd_systemctl_exec_t`, `init_var_run_t` or, from `iptables_t`, on `colony_firewall_var_lib_t` |
 | the first start | on a VM that never had the package, with `cockpit.socket` enabled and nobody connected to it, install it, `sudo systemctl enable --now colony-firewalld`, and wait until a minute after the end of the boot (`systemd-analyze` says how long that took). `sudo cfc inbound` must say that incoming connections are filtered, and `/var/lib/colony-firewall/new-install` must be gone | the daemon does not start, with an AVC on `var_lib_t`: `%post` made the folder and its `restorecon` did not label it. Or `inbound-off-reason` there says `FAILED` with a line from `systemctl`, or `SSH_PORT_UNKNOWN` with a `USER_AVC` for `status` on the label of a unit |
 | sqlite WAL in /var/lib | answer any prompt with a persistent choice (**a**, then `3`=always), then `ls /var/lib/colony-firewall/` - `rules.db-wal` must exist while the daemon runs. Again with `sudo sqlite3 /var/lib/colony-firewall/rules.db` open since before the daemon started: `rules.db-shm` exists then, and the daemon must start | `durable storage requires WAL` in the journal, and an AVC with class `file` permission `map` on `colony_firewall_var_lib_t` |
-| the guard of the inbound unit | connected over SSH, with the daemon running, inbound filtering off and no rule for SSH: `sudo systemctl start colony-firewall-nft-inbound` must fail and name the session | the unit starts, and its journal says `asking the daemon` with an error; AVC with `connectto` on `colony_firewalld_t` |
+| the guard of the inbound unit | connected over SSH, with the daemon running, inbound filtering off and no rule for SSH: `sudo systemctl start colony-firewall-nft-inbound` must fail and name the session | the unit starts, and its journal says `asking the daemon` with an error. The guard runs as `unconfined_service_t` on Fedora 45, so a denial about `colony_firewalld_t` does not explain it |
 
 An AVC for `getattr`, `open` or `read` on a label under [Programs that stay
 unknown](#programs-that-stay-unknown) is expected, and that program shows
 `exe=<unknown>`. For another label, report it with the program's path.
+
+With the dontaudit rules off, each start of `systemctl` by the daemon writes some more,
+which cost nothing: `siginh`, `rlimitinh` and `noatsecure` between
+`colony_firewalld_t` and `colony_firewall_systemctl_t`, `net_admin` and `sys_ptrace`
+from `systemctl`, and `read write` on the `netlink_netfilter_socket` of the daemon.
 
 Let the daemon run for at least a few minutes of normal use - browse
 something, let NTP and DNS happen, `sudo dnf check-update` for the provenance
@@ -302,6 +348,7 @@ Only after a clean permissive pass:
 
 ```sh
 sudo semanage permissive -d colony_firewalld_t
+sudo semanage permissive -d colony_firewall_systemctl_t
 sudo systemctl restart colony-firewalld
 ```
 

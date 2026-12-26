@@ -828,7 +828,9 @@ of these is said.
 `colony-firewall-nft-inbound.service` is the only owner of the table: enabled
 means that the next boot filters, a loaded table that this one does. The daemon
 keeps no setting of its own. `SetInbound` (`inbound/switch.rs`) drives the unit
-through `systemctl`, one switch at a time, in this order:
+through `systemctl`, one switch at a time, in the order below. Under the SELinux
+policy the daemon may not talk to systemd. It starts its own file again there, which
+runs `systemctl` in another domain (`systemctl.rs`).
 
 1. Read what listens, the open connections and the VPN interfaces. Stop when
    something cannot be read, when a program the caller wants to keep is gone,
