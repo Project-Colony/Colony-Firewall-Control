@@ -18,11 +18,9 @@
 use super::*;
 use crate::inbound::writer::{delete_file, replace_file};
 use crate::reachable::{
-    port_rule_name, ssh_left_out, ssh_ports_without_lasting_rule, ssh_ports_without_rule,
-    suggested_rules, LossKind,
+    port_rule_name, ssh_left_out, ssh_ports_without_rule, suggested_beside, LossKind,
 };
 use crate::ssh_ports::SshPorts;
-use cfc_core::Protocol;
 use parking_lot::Mutex;
 use std::io;
 use std::time::Duration;
@@ -479,17 +477,12 @@ impl Switch {
     /// start has come to.
     fn first_rules(&self, ssh: &SshPorts) -> (Vec<Rule>, RuleSet) {
         let mut rules = self.0.engine.snapshot();
-        let mut new = suggested_rules(ssh);
-        // "From the office" must not become "from anywhere".
-        let closed = ssh_ports_without_lasting_rule(&rules, ssh);
+        let mut new = suggested_beside(&rules, ssh);
         let is_there = |new: &Rule| {
             let port = new.scope.protocol.zip(new.scope.dst_port);
             let names = [Some(new.name.clone()), port.map(port_rule_name)];
             let mut old = rules.rules.iter();
-            let is_open = |(protocol, port)| {
-                protocol == Protocol::Tcp && ssh.ports.contains(&port) && !closed.contains(&port)
-            };
-            old.any(|old| names.contains(&Some(old.name.clone()))) || port.is_some_and(is_open)
+            old.any(|old| names.contains(&Some(old.name.clone())))
         };
         new.retain(|new| !is_there(new));
         rules.rules.extend(new.iter().cloned());

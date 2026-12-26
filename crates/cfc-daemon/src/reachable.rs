@@ -811,59 +811,55 @@ fn lets_in_from_afar(
     seen: &Reachable,
     considered: impl Fn(&Rule) -> bool,
 ) -> bool {
-    let is_near = |rule: &Rule| match rule.scope.src_net {
+    let is_near = |from: Option<SrcNet>| match from {
         Some(SrcNet::Local) => true,
         Some(SrcNet::Net(net)) => seen.networks.iter().any(|local| local.contains(&net)),
         _ => false,
     };
-    seen.ssh.all().any(|port| {
-        lets_somebody_in(rules, &seen.ssh, port, |rule| {
-            considered(rule) && !(rule.action == Action::Allow && is_near(rule))
-        })
+    let mut ports = seen.ssh.all();
+    ports.any(|port| let_in_to_ssh(rules, &seen.ssh, port, &considered).any(|from| !is_near(from)))
+}
+
+/// Whom the Allows that `considered` keeps let in to SSH on `port`, each by
+/// itself: the source each of them names.
+fn let_in_to_ssh<'a>(
+    rules: &'a RuleSet,
+    ssh: &'a SshPorts,
+    port: u16,
+    considered: impl Fn(&Rule) -> bool + 'a,
+) -> impl Iterator<Item = Option<SrcNet>> + 'a {
+    let is_inbound = |rule: &&Rule| rule.scope.direction == Some(Direction::Inbound);
+    let allows = rules.rules.iter().filter(is_inbound);
+    let allows = allows.filter(|rule| rule.action == Action::Allow);
+    allows.filter_map(move |allow| {
+        let alone =
+            |rule: &Rule| considered(rule) && (rule.action != Action::Allow || rule.id == allow.id);
+        let from = allow.scope.src_net;
+        let gets_in = named_by(from).into_iter().any(|(peer, is_local)| {
+            let call = next_call((Protocol::Tcp, port), peer, is_local);
+            lets_in_to_ssh(rules, ssh, &call, alone)
+        });
+        gets_in.then_some(from)
     })
 }
 
-/// Whether the rules `considered` keeps let in to SSH on `port` whom one of
-/// the Allows among them names.
-fn lets_somebody_in(
-    rules: &RuleSet,
-    ssh: &SshPorts,
-    port: u16,
-    considered: impl Fn(&Rule) -> bool,
-) -> bool {
-    let named = |rule: &Rule| match rule.scope.src_net {
-        None | Some(SrcNet::Any) => STRANGERS.map(|ip| (ip, false)).to_vec(),
+/// Addresses that a rule with the source `from` is about, and whether they are
+/// on the local network.
+fn named_by(from: Option<SrcNet>) -> Vec<(IpAddr, bool)> {
+    match from {
+        None | Some(SrcNet::Any) => STRANGERS.map(|ip| (ip, false)).into(),
         Some(SrcNet::Local) => vec![(Ipv4Addr::new(169, 254, 0, 1).into(), true)],
         Some(SrcNet::Net(net)) => vec![(net.addr(), false)],
-    };
-    let allows = rules.rules.iter().filter(|r| r.action == Action::Allow);
-    let allows = allows.filter(|rule| considered(rule));
-    allows.flat_map(named).any(|(peer, is_local)| {
-        let call = next_call((Protocol::Tcp, port), peer, is_local);
-        lets_in_to_ssh(rules, ssh, &call, &considered)
-    })
+    }
 }
 
 /// The ports of `ssh` that no rule lets anybody in on. One that is open to a
 /// network or to the local network only has a rule: somebody chose that. Not
 /// where there is no local network, and nobody gets in by that choice.
 pub fn ssh_ports_without_rule(rules: &RuleSet, ssh: &SshPorts) -> Vec<u16> {
-    without_rule(rules, ssh, |_| true)
-}
-
-/// The same, where one that ends, or that needs the daemon, is no rule.
-pub fn ssh_ports_without_lasting_rule(rules: &RuleSet, ssh: &SshPorts) -> Vec<u16> {
-    without_rule(rules, ssh, is_lasting)
-}
-
-fn without_rule(rules: &RuleSet, ssh: &SshPorts, counts: impl Fn(&Rule) -> bool) -> Vec<u16> {
-    let is_for_somebody = |rule: &Rule| {
-        rule.action != Action::Allow
-            || !(ssh.nobody_near && rule.scope.src_net == Some(SrcNet::Local))
-    };
-    let considered = |rule: &Rule| counts(rule) && is_for_somebody(rule);
+    let is_somebody = |from| !(ssh.nobody_near && from == Some(SrcNet::Local));
     ssh.all()
-        .filter(|port| !lets_somebody_in(rules, ssh, *port, considered))
+        .filter(|port| !let_in_to_ssh(rules, ssh, *port, |_| true).any(is_somebody))
         .collect()
 }
 
@@ -871,8 +867,7 @@ fn without_rule(rules: &RuleSet, ssh: &SshPorts, counts: impl Fn(&Rule) -> bool)
 /// closes, one clause for each. `filters`: whether anybody is refused now, or
 /// only when the filtering is on again.
 ///
-/// A rule that ends counts: this is about the next connection, and
-/// [`ssh_ports_without_lasting_rule`] about later ones.
+/// A rule that ends counts: this is about the next connection.
 pub fn closed_by_change(
     before: &RuleSet,
     after: &RuleSet,
@@ -964,6 +959,43 @@ pub fn suggested_rules(ssh: &SshPorts) -> Vec<Rule> {
         .map(|port| port_rule(ssh_rule_name(*port), (Protocol::Tcp, *port), None));
     let names = port_rule(MDNS_RULE.into(), MDNS, Some(SrcNet::Local));
     ssh.chain([names]).collect()
+}
+
+/// [`suggested_rules`] for a computer that has `rules` already and nobody to
+/// ask. A port of SSH that a lasting rule opens to somebody gets none, and one
+/// that another rule opens gets it for the same addresses: "from the office"
+/// must not become "from anywhere".
+pub fn suggested_beside(rules: &RuleSet, ssh: &SshPorts) -> Vec<Rule> {
+    let beside = |new: Rule| {
+        let port = new.scope.dst_port.filter(|port| ssh.ports.contains(port));
+        let Some(port) = port.filter(|_| new.scope.protocol == Some(Protocol::Tcp)) else {
+            return vec![new];
+        };
+        if let_in_to_ssh(rules, ssh, port, is_lasting).next().is_some() {
+            return Vec::new();
+        }
+        // A rule that names sshd, before one that ends.
+        let stays = |rule: &Rule| rule.action != Action::Allow || rule.duration == Duration::Always;
+        let mut from: Vec<_> = let_in_to_ssh(rules, ssh, port, stays).collect();
+        if from.is_empty() {
+            from.extend(let_in_to_ssh(rules, ssh, port, |_| true));
+        }
+        if from.is_empty()
+            || from
+                .iter()
+                .any(|from| matches!(from, None | Some(SrcNet::Any)))
+        {
+            return vec![new];
+        }
+        let mut rules: Vec<Rule> = Vec::new();
+        for from in from {
+            if !rules.iter().any(|rule| rule.scope.src_net == from) {
+                rules.push(port_rule(new.name.clone(), (Protocol::Tcp, port), from));
+            }
+        }
+        rules
+    };
+    suggested_rules(ssh).into_iter().flat_map(beside).collect()
 }
 
 #[cfg(test)]

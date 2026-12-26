@@ -294,6 +294,95 @@ async fn a_unit_enabled_before_the_first_start_gets_the_rules_too() {
     assert!(life.world.is_on() && life.after_a_crash().has(MARKER));
 }
 
+/// A script has stored "SSH from the office" before the first start: by the
+/// name of sshd, or for an hour. The rule beside it was for everybody, for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn ssh_is_opened_to_nobody_whom_the_rules_leave_out() {
+    use crate::reachable::tests::{program, rule};
+    const OFFICE: &str = "203.0.113.0/24";
+    const HOME: &str = "198.51.100.7/32";
+    let of = |exe: &str, from: &str| {
+        rule(Action::Allow, |scope| {
+            scope.exe_path = Some(exe.into());
+            scope.uid = Some(0);
+            scope.src_net = Some(from.parse().unwrap());
+        })
+    };
+    let of_sshd = |from| of("/usr/bin/sshd", from);
+    let for_an_hour = |from: Option<&str>| Rule {
+        duration: cfc_core::Duration::Seconds(3600),
+        ..allow_port(Tcp, 22, from)
+    };
+    // The rules, whether nobody is on the local network, and whom the new ones
+    // let in to SSH.
+    let cases: [(Vec<Rule>, bool, &[&str]); 9] = [
+        (vec![of_sshd(OFFICE)], false, &[OFFICE]),
+        (vec![for_an_hour(Some(OFFICE))], false, &[OFFICE]),
+        (vec![of_sshd(OFFICE), for_an_hour(None)], false, &[OFFICE]),
+        (
+            vec![of_sshd(OFFICE), of_sshd(HOME), of_sshd(OFFICE)],
+            false,
+            &[OFFICE, HOME],
+        ),
+        (
+            vec![of_sshd("any"), for_an_hour(Some(HOME))],
+            false,
+            &["any"],
+        ),
+        (vec![of_sshd("local")], false, &["local"]),
+        // The first address of the larger network gets in to SSH as well.
+        (
+            vec![of_sshd("203.0.0.0/24"), of("/usr/bin/x", "203.0.0.0/8")],
+            false,
+            &["203.0.0.0/24"],
+        ),
+        // Written as the guide has it: that one is enough.
+        (vec![allow_port(Tcp, 22, Some("any"))], false, &[]),
+        // Nobody gets in, and that is for the user to change.
+        (vec![allow_port(Tcp, 22, Some("local"))], true, &[]),
+    ];
+    for (rules, nobody_near, expected) in cases {
+        for enabled in [false, true] {
+            let left = Left {
+                rules: rules.clone(),
+                loaded: if enabled {
+                    Loaded::Shipped(Q)
+                } else {
+                    Loaded::Missing
+                },
+                enabled,
+                enabled_on_disk: enabled,
+                ..Left::new()
+            };
+            let mut seen = computer();
+            seen.sessions.clear();
+            seen.ssh.nobody_near = nobody_near;
+            let sshd = cfc_core::Process {
+                uid: Some(0),
+                ..program("/usr/bin/sshd")
+            };
+            seen.ssh.programs = [(22, vec![sshd])].into();
+            let life = Life::new(&left, seen, Fate::default()).await;
+            life.run().await;
+            let stored = life.world.engine().snapshot().rules;
+            let new = stored.iter().filter(|rule| rule.name == KEPT[1]);
+            let from = new.map(|rule| {
+                rule.scope
+                    .src_net
+                    .map_or("any".into(), |net| net.to_string())
+            });
+            let mut from: Vec<String> = from.collect();
+            from.sort_by_key(|from| expected.iter().position(|expected| expected == from));
+            assert_eq!(from, expected, "{rules:?}");
+            assert_eq!(life.world.is_on(), enabled || !nobody_near);
+            if life.world.is_off() {
+                let why = "sshd listens on port 22 and no rule lets it in";
+                assert_eq!(life.reason(), Some(OffReason::Failed(why.into())));
+            }
+        }
+    }
+}
+
 /// Everything that leaves filtering off, with the reason the user reads. The
 /// computer is as it was, and the next start does not try again.
 #[tokio::test(flavor = "multi_thread")]
