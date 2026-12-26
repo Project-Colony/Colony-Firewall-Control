@@ -421,8 +421,10 @@ impl App {
                 Task::none()
             }
             Message::ToggleRuleEnabled(id) => {
-                let confirmed = self.pending_enable.take().is_some_and(|(pending, at)| {
-                    pending == id && self.now_ms.saturating_sub(at) <= CONFIRM_MS
+                // Not from the last tick, which can be two seconds old.
+                self.now_ms = now_ms();
+                let pending = self.pending_enable.take().filter(|(pending, at)| {
+                    *pending == id && self.now_ms.saturating_sub(*at) <= CONFIRM_MS
                 });
                 let Some(rule) = self.rules.iter_mut().find(|r| r.id == id) else {
                     return Task::none();
@@ -430,12 +432,24 @@ impl App {
                 let updated = toggled_rule(rule);
                 // The rows move when the list is read again, and a click meant
                 // for another rule must not let other machines in.
-                if RuleEditor::from_existing(&updated).lets_a_machine_in() && !confirmed {
-                    let summary = saved_rule_summary(&updated);
-                    let line = t_fmt("log_in_confirm_enable", &[("summary", &summary)]);
-                    self.log.info(line, self.now_ms);
-                    self.pending_enable = Some((id, self.now_ms));
-                    return Task::none();
+                if RuleEditor::from_existing(&updated).lets_a_machine_in() {
+                    match pending {
+                        Some((_, armed_at)) if self.now_ms >= armed_at => {}
+                        // The second click of a double click: the button has
+                        // not moved, and nobody has read what it asks.
+                        Some(early) => {
+                            self.pending_enable = Some(early);
+                            return Task::none();
+                        }
+                        None => {
+                            let summary = saved_rule_summary(&updated);
+                            let line = t_fmt("log_in_confirm_enable", &[("summary", &summary)]);
+                            self.log.info(line, self.now_ms);
+                            let armed_at = self.now_ms.saturating_add(PROMPT_ARM_MS);
+                            self.pending_enable = Some((id, armed_at));
+                            return Task::none();
+                        }
+                    }
                 }
                 // Optimistic: the row flips now, the next RulesLoaded (or
                 // the RuleToggled result) re-reads the daemon's truth.

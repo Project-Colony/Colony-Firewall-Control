@@ -1637,11 +1637,22 @@ fn a_rule_that_lets_other_machines_in_is_switched_on_with_two_clicks() {
         &app,
         "click again to let other machines in: allow in * -> *:22"
     ));
+    // The handler reads the clock itself, so the first click moves back.
+    let earlier = |app: &mut App, ms| app.pending_enable.as_mut().unwrap().1 -= ms;
+    // The second click of a double click, whatever the last tick said.
+    app.now_ms += 10 * PROMPT_ARM_MS;
+    for _ in 0..2 {
+        assert_eq!(app.update(toggle("opens")).units(), 0, "too early");
+    }
+    earlier(&mut app, PROMPT_ARM_MS - 200);
+    assert_eq!(app.update(toggle("opens")).units(), 0, "still too early");
     // Another click in between, or a slow one, starts over.
     assert_eq!(app.update(toggle("refuses")).units(), 1);
     assert_eq!(app.update(toggle("opens")).units(), 0);
-    app.now_ms += CONFIRM_MS + 1;
+    earlier(&mut app, PROMPT_ARM_MS + CONFIRM_MS + 1);
     assert_eq!(app.update(toggle("opens")).units(), 0);
+    assert!(!app.rules[0].enabled);
+    earlier(&mut app, PROMPT_ARM_MS);
     assert_eq!(app.update(toggle("opens")).units(), 1);
     assert!(app.rules[0].enabled);
 }

@@ -110,7 +110,8 @@ pub struct App {
     pub saves_sent: u64,
     /// Rule id whose Delete button is armed, plus when it was armed.
     pub pending_delete: Option<(String, i64)>,
-    /// The same for a rule that lets other machines in once it is on.
+    /// A rule that lets other machines in once it is on, and since when the
+    /// second click counts.
     pub pending_enable: Option<(String, i64)>,
     pub live_filter: String,
     pub live_verdict: VerdictFilter,
@@ -1197,8 +1198,11 @@ impl App {
             subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Message::StatusTick));
             // Countdown cadence, only while there is something to count down: a
             // prompt's deadline, or the second before the buttons of the
-            // blocked programs, or of the switch, are armed.
-            if !self.prompts.is_empty() || matches!(self.tab, Tab::Blocked | Tab::Incoming) {
+            // blocked programs, of the switch, or of a rule are armed.
+            if !self.prompts.is_empty()
+                || self.pending_enable.is_some()
+                || matches!(self.tab, Tab::Blocked | Tab::Incoming)
+            {
                 subs.push(
                     iced::time::every(Duration::from_millis(DEADLINE_TICK_MS))
                         .map(|_| Message::DeadlineTick),

@@ -306,6 +306,10 @@ fn rule_row<'a>(
             ("rules_off", iced::widget::button::secondary)
         };
     let toggle_label = t(toggle_label);
+    // Pale for a moment before it takes the second click, which a double
+    // click is not.
+    let too_early = pending_enable.is_some_and(|(id, at)| *id == r.id && now_ms < *at);
+    let toggle = Message::ToggleRuleEnabled(r.id.clone());
 
     // Two-step delete: the first click arms this row, a second click
     // within CONFIRM_MS actually removes the rule.
@@ -319,7 +323,7 @@ fn rule_row<'a>(
     row![
         button(ui_text(toggle_label).size(sz(11)))
             .padding([2, 6])
-            .on_press(Message::ToggleRuleEnabled(r.id.clone()))
+            .on_press_maybe((!too_early).then_some(toggle))
             .style(toggle_style)
             .width(theme::scaled(40.0)),
         ui_text(format::action_label(r.action))
@@ -758,6 +762,30 @@ fn selected<T: Copy + PartialEq>(choices: &[Choice<T>], value: T) -> Option<Choi
 pub(crate) mod tests {
     use super::*;
     use crate::views::prompts::tests::inbound_event;
+
+    /// The button that asks "on?" stands where "off" was: the second click of
+    /// a double click let other machines in.
+    #[test]
+    fn a_rule_that_asks_for_a_second_click_is_pale_at_first() {
+        let rule = proto::RuleInfo {
+            id: "r".into(),
+            ..Default::default()
+        };
+        let pending = ("r".to_string(), 5_000);
+        let toggles = |now_ms| {
+            let row = rule_row(&rule, None, Some(&pending), now_ms);
+            assert!(
+                crate::views::texts(rule_row(&rule, None, Some(&pending), now_ms))
+                    .starts_with("on?")
+            );
+            crate::views::clicks(row, 760.0)
+                .iter()
+                .any(|m| matches!(m, Message::ToggleRuleEnabled(_)))
+        };
+        assert!(!toggles(4_999));
+        assert!(toggles(5_000));
+        assert!(toggles(5_000 + CONFIRM_MS));
+    }
 
     #[test]
     fn a_value_the_list_does_not_offer_is_not_shown_as_another() {
