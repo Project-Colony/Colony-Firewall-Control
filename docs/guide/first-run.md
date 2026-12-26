@@ -97,7 +97,8 @@ sudo usermod -aG colony-firewall "$USER"
 
 On RHEL, Rocky, AlmaLinux or Fedora, where SELinux is enforcing, also load
 the policy module from [packaging/selinux](../internals/selinux.md)
-before the first start: without it the daemon cannot bind NFQUEUE.
+before the first start. It confines the daemon to what it needs. Without it the
+daemon works, and runs unconfined.
 
 Then enable the daemon and enforcement as described in [First run](#first-run).
 
@@ -146,10 +147,11 @@ sudo cfc rules bootstrap-defaults   # same as: cfc rules bundle add system
 rules and the logs, but only root, or the installed Colony Firewall app and
 tray, can change the firewall.)
 
-This installs twelve allow rules - systemd-resolved DNS (:53),
+This installs fourteen allow rules - systemd-resolved DNS (:53),
 systemd-timesyncd and chronyd NTP (:123/udp), the DHCP clients (dhcpcd,
-NetworkManager and systemd-networkd, :67 and :547/udp), pacman and paru
-HTTPS mirrors (:443/tcp), and the SSH client (:22/tcp) - and is
+NetworkManager and systemd-networkd, :67 and :547/udp), pacman, paru and dnf
+HTTPS mirrors (:443/tcp), the SSH client (:22/tcp), and what avahi-daemon
+answers for `.local` names (:5353/udp) - and is
 idempotent (rules it installed are skipped, as are identical same-named
 rules seeded before 0.7.0, which `bundle remove` also removes; a different rule with one of its names stops it
 before anything changes; `--dry-run` previews). **Do not skip this step.** No profile allows unmatched remote flows

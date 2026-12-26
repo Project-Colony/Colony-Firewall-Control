@@ -64,7 +64,17 @@ before the daemon. Failed daemon initialization leaves filtering installed;
 a failed nft load blocks the daemon and the enabled NetworkManager or
 systemd-networkd requirements. This covers those managers' startup after
 enforcement is enabled, not initramfs networking or already configured
-interfaces. Later external ruleset flushes also need operator coordination.
+interfaces.
+
+`nft flush ruleset` removes both tables, and everything gets in and out from then on.
+`nftables.service` of Fedora runs it when it is stopped, restarted or reloaded. `cfc
+status` says so within a minute, and the journal of `colony-firewalld` has a warning.
+This brings them back, the second one only where incoming connections are filtered:
+
+```sh
+sudo systemctl reload colony-firewall-nft
+sudo systemctl reload colony-firewall-nft-inbound
+```
 
 Each start of the inbound unit runs a guard first,
 `colony-firewalld --check-inbound`, which reads the open SSH sessions and the
@@ -461,6 +471,9 @@ Work down this list:
    ```sh
    sudo cfc rules add --name mdns --direction in --protocol udp --dst-port 5353 --src-net local
    ```
+
+   avahi-daemon needs a rule for what it sends as well, or other machines do not
+   find this one. `sudo cfc rules bootstrap-defaults` adds it.
 
 6. `cfc inbound` says that the daemon asks about no incoming connection, with the
    reason, for instance that another program has taken the second queue (see

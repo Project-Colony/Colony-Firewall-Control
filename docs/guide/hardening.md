@@ -73,7 +73,7 @@ enforcement**, whatever the profile.
 
 `bootstrap-defaults` is intended to bridge exactly that gap: it seeds
 the DHCP clients (dhcpcd / NetworkManager / systemd-networkd), the
-resolved stub, NTP, package managers and ssh.
+resolved stub, NTP, package managers, ssh and the answers of avahi-daemon.
 
 ## What to allow first
 

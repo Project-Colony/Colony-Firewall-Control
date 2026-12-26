@@ -307,8 +307,15 @@ address, is closed. IPsec without an interface of its own is not noticed there.
 Before you change the port of SSH on a computer you reach over the network:
 
 1. Add the rule for the new port.
-2. Change the port and restart `sshd`.
-3. Open a second connection, on the new port, before you close the first one.
+2. On Fedora, RHEL, Rocky or AlmaLinux, let `sshd` have the port. Without this
+   `sshd` does not start again after step 3, and only open connections are left:
+
+   ```sh
+   sudo semanage port -a -t ssh_port_t -p tcp 2222    # package policycoreutils-python-utils
+   ```
+
+3. Change the port and restart `sshd`.
+4. Open a second connection, on the new port, before you close the first one.
 
 Do the same after `sudo cfc inbound on`. The connection you are in survives the
 switch, so if the second one does not work, `sudo cfc inbound off` still does.
@@ -320,7 +327,10 @@ The unit checks SSH again each time it starts, at boot too. It refuses to start
 only when somebody is connected over SSH and no lasting rule would let them in
 again, or the rules do not open the VPN or the relay they came through. A session
 on a port that `sshd` has left since counts as well: some port that it listens on
-now has to let that address in.
+now has to let that address in. When it cannot read the rules, because the
+configuration is broken or another program has locked the database, it loads the table
+all the same and its journal says so: a unit that fails at boot would take the network
+with it. `sudo cfc inbound on` refuses in that case, so prefer it to `systemctl start`.
 
 Limiting SSH to the local network works, with three consequences. It does not
 cover a VPN. A return to version 0.11.1 closes SSH. And where a VPN has some of the
