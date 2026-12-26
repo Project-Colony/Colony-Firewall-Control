@@ -668,10 +668,10 @@ fn a_line_that_comes_or_goes_around_the_lists_disarms_their_buttons() {
         .push(PromptCard::new(prompt("p", "/usr/bin/curl"), 0));
     let moved = |app: &mut App, message| {
         app.prompts[0].armed_at_ms = 0;
-        app.blocked_armed_at_ms = 0;
+        app.buttons_armed_at_ms = 0;
         let _ = app.update(message);
         let card = !app.prompts[0].armed(app.now_ms);
-        assert_eq!(card, app.now_ms < app.blocked_armed_at_ms);
+        assert_eq!(card, app.now_ms < app.buttons_armed_at_ms);
         card
     };
     assert!(!moved(&mut app, Message::DeadlineTick));
@@ -1333,26 +1333,26 @@ fn blocked_programs_keep_their_rows_and_disarm_when_they_move() {
     };
     load(&mut app, &["a", "b"]);
     assert!(
-        app.now_ms < app.blocked_armed_at_ms,
+        app.now_ms < app.buttons_armed_at_ms,
         "the rows just appeared"
     );
     assert_eq!(app.status.as_ref().unwrap().blocked_programs, 2);
 
-    app.blocked_armed_at_ms = 0;
+    app.buttons_armed_at_ms = 0;
     load(&mut app, &["c", "b", "a"]);
     assert_eq!(blocked_ids(&app), ["a", "b", "c"], "new ones go below");
-    assert_eq!(app.blocked_armed_at_ms, 0, "no row moved");
+    assert_eq!(app.buttons_armed_at_ms, 0, "no row moved");
 
     load(&mut app, &["c", "b"]);
     assert_eq!(blocked_ids(&app), ["b", "c"]);
-    assert!(app.now_ms < app.blocked_armed_at_ms, "both rows moved up");
+    assert!(app.now_ms < app.buttons_armed_at_ms, "both rows moved up");
 
     // With the list scrolled to its end, the rows above the last one move
     // down when it goes.
-    app.blocked_armed_at_ms = 0;
+    app.buttons_armed_at_ms = 0;
     load(&mut app, &["b"]);
     assert_eq!(blocked_ids(&app), ["b"]);
-    assert!(app.now_ms < app.blocked_armed_at_ms, "the last row is gone");
+    assert!(app.now_ms < app.buttons_armed_at_ms, "the last row is gone");
 }
 
 #[test]
@@ -1632,9 +1632,9 @@ fn a_row_that_grows_or_comes_above_another_disarms_the_list() {
     let (mut app, _) = App::new(Startup::default());
     app.status = Some(grouping_status());
     let load = |app: &mut App, programs: Vec<proto::BlockedProgram>| {
-        app.blocked_armed_at_ms = 0;
+        app.buttons_armed_at_ms = 0;
         let _ = app.update(Message::BlockedLoaded(Ok(programs)));
-        app.now_ms < app.blocked_armed_at_ms
+        app.now_ms < app.buttons_armed_at_ms
     };
     assert!(load(&mut app, vec![service("s"), incoming("i")]));
     assert_eq!(blocked_ids(&app), ["i", "s"], "the user's own come first");
@@ -1950,4 +1950,15 @@ fn the_tray_can_open_the_app_on_the_incoming_tab() {
     }));
     assert_eq!(app.update(connected).units(), 1, "reads what listens");
     assert_eq!(app.tab, Tab::Incoming);
+}
+
+/// A banner that comes above the panel pushes its buttons down.
+#[test]
+fn a_line_around_the_panel_holds_the_switch() {
+    let mut app = app_before_switching_on();
+    let _ = app.update(Message::RuleDeleted(Err("busy".into())));
+    app.now_ms += PROMPT_ARM_MS - 100;
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 0);
+    app.now_ms += 100;
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 1);
 }

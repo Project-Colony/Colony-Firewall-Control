@@ -878,7 +878,7 @@ impl App {
             }
             Message::SwitchInboundOn => {
                 let list = self.inbound_list.clone();
-                let can = self.can_switch_inbound() && self.inbound_list_error.is_none();
+                let can = self.switches_are_armed() && self.inbound_list_error.is_none();
                 let request = self
                     .open_inbound_setup()
                     .zip(list.filter(|_| can))
@@ -900,7 +900,7 @@ impl App {
             }
             Message::SwitchInboundOff => {
                 let confirmed = self.inbound_confirm_off.is_some_and(|at| self.now_ms >= at);
-                if !confirmed || !self.can_switch_inbound() {
+                if !confirmed || !self.switches_are_armed() {
                     return Task::none();
                 }
                 self.inbound_confirm_off = None;
@@ -1016,6 +1016,11 @@ impl App {
             list_inbound(self.socket_path.clone()),
             Message::InboundListed,
         )
+    }
+
+    /// Whether a click may switch anything: the buttons have stood still.
+    fn switches_are_armed(&self) -> bool {
+        self.can_switch_inbound() && self.now_ms >= self.buttons_armed_at_ms
     }
 
     /// Whether the daemon has the switch, knows its state, and is not busy

@@ -35,6 +35,8 @@ pub struct Args<'a> {
     /// "Switch off" was clicked and waits for its confirmation: since when the
     /// button that confirms it may be clicked.
     pub confirm_off: Option<i64>,
+    /// False for a moment after something above moved the buttons.
+    pub armed: bool,
     /// The daemon is switching, or waits for the password.
     pub switching: bool,
     pub rules: &'a [proto::RuleInfo],
@@ -144,7 +146,7 @@ fn state<'a>(args: &Args<'a>) -> Element<'a, Message> {
     let switch = if let Some(armed_at) = args.confirm_off {
         // Where "Switch off" was, there is Cancel: the second click of a
         // double click changes nothing.
-        let ready = usable && args.now_ms >= armed_at;
+        let ready = usable && args.armed && args.now_ms >= armed_at;
         let off = Message::SwitchInboundOff;
         let cancel = Message::AskSwitchInboundOff(false);
         row![
@@ -330,6 +332,7 @@ fn panel<'a>(args: &Args<'a>, setup: &Setup) -> Element<'a, Message> {
     } else {
         "in_confirm"
     });
+    let switch_on = Message::SwitchInboundOn;
     let buttons = row![
         button(ui_text(t("editor_cancel")).size(sz(12)))
             .padding([4, 10])
@@ -337,7 +340,7 @@ fn panel<'a>(args: &Args<'a>, setup: &Setup) -> Element<'a, Message> {
             .style(button::secondary),
         button(ui_text(confirm).size(sz(12)))
             .padding([4, 12])
-            .on_press_maybe((ready && usable && !held).then_some(Message::SwitchInboundOn))
+            .on_press_maybe((ready && usable && args.armed && !held).then_some(switch_on))
             .style(button::primary),
     ]
     .spacing(8);
@@ -490,6 +493,7 @@ pub(crate) mod tests {
             reading: false,
             setup: None,
             confirm_off: None,
+            armed: true,
             switching: false,
             rules: &[],
             now_ms: 10_000,
@@ -534,6 +538,8 @@ pub(crate) mod tests {
         assert_eq!(ask, ["AskSwitchInboundOff(false)", "ReadInbound"]);
         args.confirm_off = Some(10_000);
         assert_eq!(sent(&args)[0], "SwitchInboundOff");
+        args.armed = false;
+        assert_eq!(sent(&args)[0], "AskSwitchInboundOff(false)", "it moved");
     }
 
     #[test]
@@ -560,6 +566,12 @@ pub(crate) mod tests {
         args.list_error = Some("busy");
         assert!(!sent(&args).contains(&"SwitchInboundOn".to_string()));
         args.list_error = None;
+        args.armed = false;
+        assert!(
+            !sent(&args).contains(&"SwitchInboundOn".to_string()),
+            "it moved"
+        );
+        args.armed = true;
         let unknown = proto::InboundStatus::default();
         args.status = Some(&unknown);
         assert!(!sent(&args).contains(&"SwitchInboundOn".to_string()));

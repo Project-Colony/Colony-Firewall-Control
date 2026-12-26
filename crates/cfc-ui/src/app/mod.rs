@@ -122,9 +122,10 @@ pub struct App {
     /// The programs the daemon refused without a rule, in the order their
     /// rows are shown; `None` until the list of the open tab has arrived.
     pub blocked: Option<Vec<proto::BlockedProgram>>,
-    /// Wall clock before which that list's buttons stay disabled: its rows
-    /// just appeared or moved. See [`App::show_blocked`].
-    pub blocked_armed_at_ms: i64,
+    /// Wall clock before which the buttons of that list, and those that
+    /// switch the filtering of incoming connections, stay disabled: they just
+    /// appeared or moved. See [`App::show_blocked`].
+    pub buttons_armed_at_ms: i64,
     /// Entries whose Allow or Block is on its way to the daemon.
     pub blocked_deciding: HashSet<String>,
     /// What listens for other machines, and when that was read: once when the
@@ -484,7 +485,7 @@ impl App {
             live_new: 0,
             session: SessionStats::default(),
             blocked: None,
-            blocked_armed_at_ms: 0,
+            buttons_armed_at_ms: 0,
             blocked_deciding: HashSet::new(),
             inbound_list: None,
             inbound_list_error: None,
@@ -792,8 +793,9 @@ impl App {
         }
     }
 
-    /// Disables, for [`PROMPT_ARM_MS`], every button that answers a prompt or
-    /// decides a blocked program: they moved, or are about to.
+    /// Disables, for [`PROMPT_ARM_MS`], every button that answers a prompt,
+    /// decides a blocked program or switches the filtering of incoming
+    /// connections: they moved, or are about to.
     pub fn disarm_buttons(&mut self) {
         // From now, not from the last tick, which can be two seconds old.
         self.now_ms = now_ms();
@@ -801,7 +803,7 @@ impl App {
         for card in &mut self.prompts {
             card.armed_at_ms = card.armed_at_ms.max(armed_at);
         }
-        self.blocked_armed_at_ms = self.blocked_armed_at_ms.max(armed_at);
+        self.buttons_armed_at_ms = self.buttons_armed_at_ms.max(armed_at);
     }
 
     /// The text of the banners above the tab's content and of the status log
@@ -918,7 +920,7 @@ impl App {
             Tab::Blocked => views::blocked::view(views::blocked::ListArgs {
                 programs: self.blocked.as_deref(),
                 deciding: &self.blocked_deciding,
-                armed: self.now_ms >= self.blocked_armed_at_ms,
+                armed: self.now_ms >= self.buttons_armed_at_ms,
                 icons: &self.icons,
             }),
             Tab::Incoming => views::incoming::view(&views::incoming::Args {
@@ -930,6 +932,7 @@ impl App {
                 reading: self.inbound_reading,
                 setup: self.inbound_setup.as_ref().filter(|_| self.connected()),
                 confirm_off: self.inbound_confirm_off,
+                armed: self.now_ms >= self.buttons_armed_at_ms,
                 switching: self.inbound_switching,
                 rules: &self.rules,
                 now_ms: self.now_ms,
