@@ -186,6 +186,9 @@ pub struct Setup {
     /// The ids of those that get a lasting rule in place of one that lets as
     /// many in for now only. SSH from the start, the others by a click.
     for_good: HashSet<String>,
+    /// The ports of a row that came after the choice for it, by its id. They get
+    /// no rule: the kernel may have handed them out for a moment.
+    late: HashMap<String, Vec<proto::ListeningPort>>,
     /// What the daemon refused to switch on for.
     pub losses: Vec<proto::InboundLoss>,
     accepted: HashSet<String>,
@@ -210,7 +213,8 @@ impl Setup {
     /// with its row. A new row starts with what the daemon proposes, and
     /// nothing else is ever proposed: not even that where a rule says already
     /// who may connect, or "SSH from my office" would become "from anywhere".
-    /// But a rule that will not stay gets one beside it that does.
+    /// But a rule that will not stay gets one beside it that does, as long as it
+    /// lets in as many as when that was chosen.
     pub fn follow(
         &mut self,
         before: &[InboundListener],
@@ -219,26 +223,41 @@ impl Setup {
     ) {
         let chosen = |new: &InboundListener| {
             let mut old = before.iter().filter(|old| same_row(old, new));
-            old.find_map(|old| Some((*self.keep.get(&old.id)?, self.for_good.contains(&old.id))))
+            old.find(|old| self.keep.contains_key(&old.id))
+        };
+        let stays = |new: &InboundListener| match chosen(new) {
+            Some(old) if old.allowed_from == new.allowed_from => self.for_good.contains(&old.id),
+            _ => is_to_last(new, rules),
         };
         let for_good: HashSet<_> = now
             .iter()
-            .filter(|new| new.allowed_for_now)
-            .filter(|new| chosen(new).map_or_else(|| is_to_last(new, rules), |(_, stays)| stays))
+            .filter(|new| new.allowed_for_now && stays(new))
             .map(|new| new.id.clone())
             .collect();
         let keep: HashMap<_, _> = now
             .iter()
             .map(|new| {
-                let from = chosen(new).map(|(from, _)| from);
+                let from = chosen(new).map(|old| self.keep[&old.id]);
                 let from = from.unwrap_or_else(|| proposed(new, rules));
                 (new.id.clone(), from)
             })
             .collect();
+        let late = now.iter().filter_map(|new| {
+            let old = chosen(new)?;
+            let was_there = |port| old.ports.contains(port) && !self.is_late(old, port);
+            let late = new.ports.iter().filter(|port| !was_there(port));
+            Some((new.id.clone(), late.copied().collect()))
+        });
+        self.late = late.collect();
         // sshd was started meanwhile, for example.
         self.changed |= keep != self.keep || for_good != self.for_good;
         self.keep = keep;
         self.for_good = for_good;
+    }
+
+    fn is_late(&self, listener: &InboundListener, port: &proto::ListeningPort) -> bool {
+        let late = self.late.get(&listener.id);
+        late.is_some_and(|late| late.contains(port))
     }
 
     /// Who may reach `listener` once it is on. Not less than the rules say
@@ -255,6 +274,7 @@ impl Setup {
 
     pub fn choose(&mut self, id: String, from: InboundFrom) {
         self.changed = true;
+        self.late.remove(&id);
         self.keep.insert(id, from);
     }
 
@@ -265,6 +285,7 @@ impl Setup {
 
     pub fn toggle_for_good(&mut self, id: String) {
         self.changed = true;
+        self.late.remove(&id);
         if !self.for_good.remove(&id) {
             self.for_good.insert(id);
         }
@@ -311,7 +332,11 @@ impl Setup {
                 .listeners
                 .iter()
                 .filter(more)
-                .map(|l| keep(l, self.choice(l)))
+                .map(|l| {
+                    let mut kept = keep(l, self.choice(l));
+                    kept.ports.retain(|port| !self.is_late(l, port));
+                    kept
+                })
                 .collect(),
             accept_loss: self
                 .losses
@@ -774,6 +799,53 @@ pub(crate) mod tests {
             ],
             "sshd stays closed, as chosen"
         );
+    }
+
+    /// A DNS server asks from another port each time. The choice for 53 opened
+    /// the new one as well, for good and for any program that gets it later.
+    /// And "for good" was said of the local network, not of everybody.
+    #[test]
+    fn a_choice_opens_no_more_than_was_there_when_it_was_made() {
+        use proto::Protocol::{Tcp, Udp};
+        let anywhere = InboundFrom::Anywhere;
+        let ports = vec![port(Udp, 53, false), port(Udp, 41_000, true)];
+        let mut dns = listener("dns", System, "/usr/bin/dnsmasq", ports);
+        dns.by_port = true;
+        let mut web = listener("web", System, "/usr/bin/nginx", vec![port(Tcp, 80, false)]);
+        web.by_port = true;
+        web.allowed_from = InboundFrom::LocalNetwork as i32;
+        web.allowed_for_now = true;
+        let mut lists = [(); 3].map(|()| proto::ListInboundResponse {
+            listeners: vec![dns.clone(), web.clone()],
+            ..Default::default()
+        });
+        lists[1].listeners[0].ports[1].port = 45_678;
+        lists[1].listeners[1].allowed_from = anywhere as i32;
+        lists[2].listeners[0].ports[1].port = 50_001;
+        let opened = |setup: &Setup, list| -> Vec<_> {
+            let request = setup.request(list);
+            let ports = |k: &proto::KeepOpen| k.ports.iter().map(|p| p.port).collect::<Vec<_>>();
+            let kept = request.keep.iter();
+            kept.map(|k| (k.from(), ports(k))).collect()
+        };
+        let mut setup = setup(&lists[0]);
+        setup.choose("dns".into(), anywhere);
+        setup.toggle_for_good("web".into());
+        let expected = [
+            (anywhere, vec![53, 41_000]),
+            (InboundFrom::LocalNetwork, vec![80]),
+        ];
+        assert_eq!(opened(&setup, &lists[0]), expected);
+        setup.follow(&lists[0].listeners, &lists[1].listeners, &[]);
+        assert_eq!(opened(&setup, &lists[1]), [(anywhere, vec![53])]);
+        setup.follow(&lists[1].listeners, &lists[2].listeners, &[]);
+        assert_eq!(opened(&setup, &lists[2]), [(anywhere, vec![53])]);
+        // Read once more without a change, and the port is as new as before.
+        setup.follow(&lists[2].listeners, &lists[2].listeners, &[]);
+        assert_eq!(opened(&setup, &lists[2]), [(anywhere, vec![53])]);
+        // Chosen anew, with the port on screen.
+        setup.choose("dns".into(), anywhere);
+        assert_eq!(opened(&setup, &lists[2]), [(anywhere, vec![53, 50_001])]);
     }
 
     #[test]

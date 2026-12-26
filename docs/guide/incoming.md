@@ -91,8 +91,9 @@ The app shows each of these with a button to accept it. In a terminal,
 not accept it.
 
 A service can open and close UDP ports between the list and the password. Only the
-ports that were listed get a rule. When one of its other ports has changed, the
-switch is refused and asks you to look at the list again.
+ports that were listed when you chose get a rule, also when the app has read the list
+again since. When one of its other ports has changed, the switch is refused and asks
+you to look at the list again.
 
 A switch that fails says why and puts back what was there. The rules it had added
 go too, unless the kernel or the next boot may filter after all: they can be the
