@@ -847,7 +847,10 @@ through `systemctl`, one switch at a time, in this order:
    one of SSH (`xinetd`). When nothing listens there any more, the session has to
    come back on a port that sshd has now. One from this computer to its own sshd,
    held by a program that other machines can reach, makes that program a way in like
-   a VPN (sslh). IPsec stays a loss whatever the rules open, since ESP has no port.
+   a VPN (sslh). A UDP port of the temporary range does not count there: cloudflared
+   calls out from one. IPsec stays a loss whatever the rules open, since ESP has no port.
+   A VPN is no way in either when nobody with an address of the networks behind it gets
+   in to SSH. Those are the networks of its interface and of the routes into it.
 2. Store the rules that keep things open, in one transaction with that check. The
    caller sends the ports it has shown, and a UDP port of the temporary range gets a
    rule only when it is among them.

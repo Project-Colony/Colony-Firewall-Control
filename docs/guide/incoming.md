@@ -64,7 +64,10 @@ and a server without `sshd` in its name, such as Teleport, never is. Do the same
 a relay such as sslh, haproxy or stunnel that takes SSH on a port of its own, 443 for
 example, and passes it on to `sshd`: it is noticed while somebody is connected
 through it, when it runs as a service of the system. One that a person has started,
-rootless containers included, is not.
+rootless containers included, is not. Nor is one that only has UDP ports from the
+range of temporary ports (`net.ipv4.ip_local_port_range`), except 41641 and 51820, the
+usual ones of Tailscale and WireGuard. `cloudflared` is such a program. It opens the
+connection from here, so SSH through it needs no rule for incoming connections.
 
 `--keep` takes a port, the name or the path of a program, or a service, as
 `cfc inbound` lists them. `=local` and `=anywhere` say who may connect. Without

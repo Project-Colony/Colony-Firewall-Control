@@ -30,6 +30,11 @@ pub type Port = (Protocol, u16);
 /// The port of `.local` names, multicast DNS.
 const MDNS: Port = (Protocol::Udp, 5353);
 
+/// The UDP ports of Tailscale and of WireGuard. The kernel hands them out too,
+/// but a relay that has one is taken for a program that carries such a VPN by
+/// itself.
+const VPN_DEFAULTS: [u16; 2] = [41641, 51820];
+
 /// How long the programs of one pass may take to be named. Not measured. A
 /// program that is left without a name is listed by its ports.
 const NAMING_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
@@ -173,7 +178,7 @@ impl Reachable {
     /// A UDP port the kernel handed out: probably a client's, and gone soon.
     /// Not that of `.local` names, whatever the range: programs ask for it.
     pub fn is_temporary(&self, port: Port) -> bool {
-        port.0 == Protocol::Udp && port != MDNS && self.temporary.contains(&port.1)
+        is_handed_out(port, &self.temporary)
     }
 
     /// Whom to propose for `listener` before filtering is switched on: SSH for
@@ -212,6 +217,10 @@ impl Reachable {
         };
         port_rule(name, port, (from != SrcNet::Any).then_some(from))
     }
+}
+
+fn is_handed_out(port: Port, temporary: &RangeInclusive<u16>) -> bool {
+    port.0 == Protocol::Udp && port != MDNS && temporary.contains(&port.1)
 }
 
 /// Reads this computer; a stub in the tests. Both may block for seconds.
@@ -314,7 +323,8 @@ fn read(uid: u32) -> Reachable {
         Vec::new()
     });
     let in_use: HashSet<u16> = sessions.iter().map(|(session, _)| session.port).collect();
-    let relays = relays(callers(&scan, &within, &ssh), &sockets, &in_use, &ssh);
+    let callers = callers(&scan, &within, &ssh);
+    let relays = relays(callers, &sockets, &in_use, &ssh, &temporary);
     let tunnels = tunnels(interfaces, local_net::wireguard_port, &sockets, relays);
     if !tunnels.is_empty() {
         for (session, local) in &mut sessions {
@@ -447,7 +457,9 @@ fn callers<'a>(
 /// The services that pass SSH on from a port of their own, such as sslh,
 /// haproxy or stunnel. `callers`: see [`callers`]. One that other machines
 /// cannot reach is somebody's client, and so is a program of a person: any user
-/// can connect to sshd from here, and would keep the filter off.
+/// can connect to sshd from here, and would keep the filter off. A UDP port in
+/// the range `temporary` is a client's as well: cloudflared calls out from one,
+/// and the answers get in without a rule.
 ///
 /// `in_use`: the TCP ports that another machine is connected to. SSH comes by
 /// one of those, and the statistics page of haproxy need not be open for it.
@@ -456,6 +468,7 @@ fn relays(
     sockets: &[Open],
     in_use: &HashSet<u16>,
     ssh: &SshPorts,
+    temporary: &RangeInclusive<u16>,
 ) -> Vec<Tunnel> {
     // Of one that was upgraded and not restarted, either can say "(deleted)".
     let file = |exe: PathBuf| policy_exe_path(exe, true);
@@ -468,7 +481,8 @@ fn relays(
         for Open { port, receiver, .. } in sockets {
             // A jump over this computer: sshd calls itself.
             let is_ssh = port.0 == Protocol::Tcp && ssh.has(port.1);
-            let is_service = !is_person(receiver.uid);
+            let is_client = is_handed_out(*port, temporary) && !VPN_DEFAULTS.contains(&port.1);
+            let is_service = !is_person(receiver.uid) && !is_client;
             let is_its = || receiver.programs().into_iter().any(|p| file(p.exe) == exe);
             if is_service && !is_ssh && !ports.contains(port) && is_its() {
                 ports.push(*port);
@@ -1873,7 +1887,7 @@ pub(crate) mod tests {
             "/home/u/watch",
         ];
         let callers = callers.map(PathBuf::from);
-        here.tunnels = relays(callers, &sockets, &[443].into(), &here.ssh);
+        here.tunnels = relays(callers, &sockets, &[443].into(), &here.ssh, &here.temporary);
         let sslh = Tunnel {
             name: "sslh".into(),
             ports: vec![(Tcp, 443)],
@@ -1886,7 +1900,7 @@ pub(crate) mod tests {
         for uid in [61184, 65519, 65534] {
             let sockets = [open(any, (Tcp, 443), uid, one("/usr/bin/sslh"))];
             let callers = [PathBuf::from("/usr/bin/sslh")];
-            let found = relays(callers, &sockets, &[443].into(), &here.ssh);
+            let found = relays(callers, &sockets, &[443].into(), &here.ssh, &here.temporary);
             assert_eq!(found.len(), 1, "{uid}");
         }
         let lost = |rules: Vec<Rule>| -> Vec<_> {
@@ -1904,6 +1918,33 @@ pub(crate) mod tests {
         assert!(!here.has_logins());
     }
 
+    /// cloudflared has no port that others come in by: it calls out over QUIC.
+    /// The one it called from was named as the way to SSH, and opening it to
+    /// everybody was the advice.
+    #[test]
+    fn a_relay_that_only_calls_out_is_no_way_in() {
+        let mut here = seen(vec![]);
+        let exe = "/usr/bin/cloudflared";
+        for (port, is_way_in) in [
+            ((Udp, 48211), false),
+            // It listens there, or asked for that port.
+            ((Tcp, 48211), true),
+            ((Udp, 443), true),
+            // Tailscale and WireGuard inside a program of a service.
+            ((Udp, 41641), true),
+            ((Udp, 51820), true),
+        ] {
+            for uid in [0, 990, 61184] {
+                let sockets = [open("::", port, uid, one(exe))];
+                let callers = [PathBuf::from(exe)];
+                let in_use = HashSet::new();
+                here.tunnels = relays(callers, &sockets, &in_use, &here.ssh, &here.temporary);
+                let lost = losses(&set(suggested_rules(&here.ssh)), &here);
+                assert_eq!(lost.len(), usize::from(is_way_in), "{port:?} of {uid}");
+            }
+        }
+    }
+
     /// haproxy passes SSH on from 443, and has a page about itself on 8404. That
     /// one had to be open to everybody before the switch took SSH for safe.
     #[test]
@@ -1914,7 +1955,13 @@ pub(crate) mod tests {
             // Its processes run a file that an upgrade has replaced.
             let callers = [PathBuf::from("/usr/bin/haproxy (deleted)")];
             let in_use = in_use.iter().copied().collect();
-            let found = relays(callers, &sockets, &in_use, &SshPorts::default());
+            let found = relays(
+                callers,
+                &sockets,
+                &in_use,
+                &SshPorts::default(),
+                &(32768..=60999),
+            );
             assert_eq!((found.len(), &*found[0].name), (1, "haproxy"));
             found[0].ports.clone()
         };
@@ -2115,7 +2162,7 @@ pub(crate) mod tests {
         assert_eq!(callers, std::slice::from_ref(&me));
         let runs_me = Who::Programs(vec![program(me.to_str().unwrap())]);
         let sockets = [&sshd, &relay].map(|s| open("0.0.0.0", (Tcp, port(s)), 0, runs_me.clone()));
-        let found = relays(callers, &sockets, &HashSet::new(), &ssh);
+        let found = relays(callers, &sockets, &HashSet::new(), &ssh, &(32768..=60999));
         assert_eq!(found.len(), 1);
         assert_eq!(
             (&*found[0].ports, found[0].passed_on),
