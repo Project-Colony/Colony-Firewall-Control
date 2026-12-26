@@ -615,6 +615,10 @@ pub(crate) mod tests {
         let mut args = args(Some(&on), &list);
         let both = ["OpenInboundSetup", "AskSwitchInboundOff(true)"];
         assert_eq!(sent(&args)[..2], both);
+        // It filters already: the first button must not offer to switch it on.
+        let said = crate::views::texts(view(&args));
+        assert!(said.contains("Allow more..."), "{said}");
+        assert!(!said.contains("Switch on..."), "{said}");
         args.confirm_off = Some(10_001);
         let ask = sent(&args);
         assert_eq!(ask, ["AskSwitchInboundOff(false)", "ReadInbound"]);
