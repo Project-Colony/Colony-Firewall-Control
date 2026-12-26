@@ -13,7 +13,7 @@ use super::*;
 use crate::prompts::compute_binding;
 use crate::question::is_person;
 use crate::reachable::{
-    allowed_for_good, allowed_from, losses, suggested_rules, Kind, Listener, LossKind, Machine,
+    allowed_for_good, allowed_from, losses, suggested_beside, Kind, Listener, LossKind, Machine,
     Port, Reachable,
 };
 use cfc_core::{RuleSet, SrcNet};
@@ -278,8 +278,11 @@ impl Lists {
                 listener_id: listener_of(session),
             })
             .collect();
+        // With what a client proposes: beside a rule for one network, nothing.
+        let mut proposed = suggested_beside(&rules, &seen.ssh);
+        proposed.retain(|new| !matches!(new.scope.src_net, Some(SrcNet::Net(_))));
         let mut kept = rules;
-        kept.rules.extend(suggested_rules(&seen.ssh));
+        kept.rules.extend(proposed);
         kept.sort_deterministic();
         ListInboundResponse {
             sessions,

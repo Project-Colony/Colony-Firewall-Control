@@ -313,6 +313,36 @@ async fn the_list_says_what_would_be_lost_with_what_it_proposes() {
     let losses = list(&svc, READER).await.losses;
     let ids: Vec<_> = losses.iter().map(|l| (l.id.as_str(), l.port)).collect();
     assert_eq!(ids, [("ssh-22", 22), ("tunnel-wg0", 0)]);
+
+    // SSH from anywhere was assumed beside a rule for an office, where nobody
+    // proposes it: `cfc inbound` named no loss, and the switch refused for two.
+    // The same for a rule that needs the daemon.
+    let of_office = |port: Option<u16>, exe: Option<&str>| {
+        rule(Action::Allow, |scope| {
+            scope.protocol = port.map(|_| Tcp);
+            scope.dst_port = port;
+            scope.exe_path = exe.map(Into::into);
+            scope.uid = exe.map(|_| 0);
+            scope.src_net = Some("198.51.100.0/24".parse().unwrap());
+        })
+    };
+    let wireguard = rule(Action::Allow, |scope| {
+        scope.protocol = Some(Udp);
+        scope.dst_port = Some(51820);
+    });
+    let by_name = of_office(None, Some("/usr/bin/sshd"));
+    for (office, lost) in [(of_office(Some(22), None), 1), (by_name, 2)] {
+        let mut svc = service(true);
+        let mut seen = desktop();
+        seen.tunnels[0].networks = vec!["10.8.0.0/24".parse().unwrap()];
+        seen.sessions.push(session("198.51.100.7", 22, 0));
+        on_machine(&mut svc, seen);
+        has(&svc, &office);
+        has(&svc, &wireguard);
+        let losses = list(&svc, READER).await.losses;
+        let ids: Vec<_> = losses.iter().map(|l| (&*l.id, l.sessions)).collect();
+        assert_eq!(ids, [("ssh-22", lost), ("tunnel-wg0", 0)], "{office:?}");
+    }
 }
 
 #[tokio::test]

@@ -1079,7 +1079,7 @@ fn ssh_rule_name(port: u16) -> String {
 
 /// The rules behind [`Reachable::suggested`], named by their purpose. The same
 /// on every machine with these SSH ports.
-pub fn suggested_rules(ssh: &SshPorts) -> Vec<Rule> {
+fn suggested_rules(ssh: &SshPorts) -> Vec<Rule> {
     let ssh = ssh
         .ports
         .iter()
