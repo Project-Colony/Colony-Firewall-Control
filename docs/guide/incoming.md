@@ -122,8 +122,8 @@ folders, an AppImage), the two Allow answers open the port instead, for any
 program that listens there, and ask for an administrator password.
 
 No key of the app lets another machine in, since the other machine chooses when
-the card appears: `D` is "Not now", and `Shift+D` pressed twice blocks. In `sudo
-cfc prompts` it takes two keys, `a` and then who may connect, and a terminal:
+the card appears: `D` is "Not now", and `Shift+D` pressed twice blocks. In
+`sudo cfc prompts` it takes two keys, `a` and then who may connect, and a terminal:
 answers that come from a pipe are for outgoing connections only. In a
 notification, a click on the bubble itself opens the app. A question nobody
 answers ends in a refusal, whatever `timeout_action` says. It can come back
