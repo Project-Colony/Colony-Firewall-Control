@@ -47,6 +47,7 @@ tells you which kind of trouble you are in.
 | `rpm_exec_t`, `rpm_var_lib_t` | provenance. Every binary reports `Unpackaged` |
 | `systemctl`, the socket of systemd, `service` permissions on `colony_firewall_unit_file_t`, `reload` on `init_t` | the switch for incoming connections (`cfc inbound on` and `off`). It puts back what it has changed and gives the reason. The list of what other machines can reach is incomplete as well, since it asks systemd for the units of SSH. Filtering that is on stays on |
 | `service status` on every unit (`systemd_unit_file_type`) | the daemon cannot ask what a waiting socket such as `cockpit.socket` starts, so it takes it for SSH on an unknown port. A new installation is then never filtered (`inbound-off-reason` says `SSH_PORT_UNKNOWN`), and `cfc inbound on` names a loss that is none when somebody is connected to it. The journal says "systemctl does not say what ... starts" |
+| `cgroup_t` directories, `netlink_route_socket` | the daemon does not know which unit holds a listening socket, with the same result as the row above, nor which networks are local: "local network" then lets nobody in, and `cfc inbound on` refuses because the interfaces cannot be read |
 | `iptables_t` reading `colony_firewall_var_lib_t` | the unit cannot load `inbound-open.nft`. After a boot in which the daemon does not start, SSH is closed even though a rule opens it |
 
 Only the first two are fatal. Everything else is a narrower feature set and one

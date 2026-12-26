@@ -121,6 +121,11 @@ allow colony_firewalld_t self:netlink_socket create_socket_perms;
 # sock_diag, the fallback attribution source when the eBPF layer is not up.
 allow colony_firewalld_t self:netlink_tcpdiag_socket { create_socket_perms nlmsg_read };
 
+# The addresses and routes of this computer: whether a peer is on the local
+# network, and which VPN carries an SSH session. Denied, nobody is local and
+# `cfc inbound on` refuses to switch.
+allow colony_firewalld_t self:netlink_route_socket { create_socket_perms nlmsg_read };
+
 kernel_read_network_state(colony_firewalld_t)
 corenet_all_recvfrom_unlabeled(colony_firewalld_t)
 
@@ -173,6 +178,17 @@ optional_policy(`
 fs_search_cgroup_dirs(colony_firewalld_t)
 fs_read_cgroup_files(colony_firewalld_t)
 fs_getattr_cgroup(colony_firewalld_t)
+
+# The unit that holds a listening socket is found by the inode of its cgroup, by
+# a walk of the whole tree. Without it a socket that waits for its service, such
+# as cockpit.socket, counts as SSH on an unknown port, and a new installation
+# never filters incoming connections.
+optional_policy(`
+	gen_require(`
+		type cgroup_t;
+	')
+	allow colony_firewalld_t cgroup_t:dir list_dir_perms;
+')
 
 # bpffs. This is what makes a deny survive `kill -9` on the daemon, so a denial
 # here is the difference between enforcement that outlives the process and
