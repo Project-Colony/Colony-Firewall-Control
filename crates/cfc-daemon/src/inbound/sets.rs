@@ -20,7 +20,7 @@ pub enum Transport {
 }
 
 impl Transport {
-    fn protocol(self) -> Protocol {
+    pub(super) fn protocol(self) -> Protocol {
         match self {
             Self::Tcp => Protocol::Tcp,
             Self::Udp => Protocol::Udp,
@@ -61,10 +61,29 @@ pub struct Host {
     /// [`crate::sock_diag::listeners`]. `None` when it could not be read:
     /// then every refusal counts.
     pub sockets: Option<Vec<LocalSocket>>,
+    /// Ports root held when they were last held by anybody. Empty for the
+    /// computer as it is now: see [`super::remembered`].
+    pub left_by_root: BTreeSet<Port>,
     /// `net.ipv4.ip_unprivileged_port_start`: only root opens a port below.
     pub unprivileged_from: u16,
     /// `net.ipv4.ip_local_port_range`, for the text of the table.
     pub ephemeral: (u16, u16),
+}
+
+impl Host {
+    /// The ports with a socket that takes packets from anyone, each with the
+    /// uid of the socket.
+    pub(super) fn listening(&self) -> impl Iterator<Item = (Port, u32)> + '_ {
+        let open = self.sockets.iter().flatten().filter(|s| s.is_open());
+        open.filter_map(|s| {
+            let transport = match s.protocol {
+                Protocol::Tcp => Transport::Tcp,
+                Protocol::Udp => Transport::Udp,
+                _ => return None,
+            };
+            Some(((transport, s.local.1), s.info.uid))
+        })
+    }
 }
 
 impl Sets {
@@ -192,8 +211,9 @@ fn is_harmless(refusal: &Rule, (transport, port): Port, host: &Host) -> bool {
     let mut on_port = sockets
         .iter()
         .filter(|s| s.protocol == transport.protocol() && s.local.1 == port);
-    let of_root =
-        port < host.unprivileged_from || on_port.clone().any(|s| s.is_open() && s.info.uid == 0);
+    let of_root = port < host.unprivileged_from
+        || on_port.clone().any(|s| s.is_open() && s.info.uid == 0)
+        || on_port.clone().next().is_none() && host.left_by_root.contains(&(transport, port));
     uid != 0 && of_root && !on_port.any(|s| s.info.uid == uid)
 }
 
@@ -237,6 +257,7 @@ mod tests {
             sockets: Some(vec![socket(Tcp, 22, 0)]),
             unprivileged_from: 1024,
             ephemeral: (32768, 60999),
+            ..Host::default()
         }
     }
 
@@ -314,6 +335,27 @@ mod tests {
                 "{rule:?}"
             );
         }
+    }
+
+    /// sshd on a high port has stopped before the daemon. "Block" for some
+    /// program of a user says nothing about its port until such a program is
+    /// there.
+    #[test]
+    fn a_port_root_has_left_is_still_roots() {
+        let rules = [allow_port(Tcp, 2222, None), block(1000)];
+        let opens = |left_by_root: &[Port], held: Vec<LocalSocket>| {
+            let host = Host {
+                sockets: Some(held),
+                left_by_root: ports(left_by_root),
+                ..host()
+            };
+            !Sets::of(&rules, &host, 0).open.is_empty()
+        };
+        assert!(!opens(&[], vec![]));
+        assert!(opens(&[(Tcp, 2222)], vec![]));
+        assert!(!opens(&[(Udp, 2222)], vec![]));
+        assert!(!opens(&[(Tcp, 2222)], vec![socket(Tcp, 2222, 1000)]));
+        assert!(!opens(&[(Tcp, 2222)], vec![socket(Tcp, 2222, 1001)]));
     }
 
     /// SSH set to "local network" stays reachable from there when the daemon
@@ -583,6 +625,7 @@ mod tests {
                     .map(|s| s.into_iter().map(|(t, p, uid)| socket(t, p, uid)).collect()),
                 unprivileged_from,
                 ephemeral: (32768, 60999),
+                ..Host::default()
             })
     }
 

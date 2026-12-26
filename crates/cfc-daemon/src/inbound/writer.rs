@@ -11,6 +11,7 @@
 //! [`Writer::queue_failed`] says where inbound packets can go: a chain that
 //! sends them to a queue nobody reads would shut the machine off.
 
+use super::remembered::Remembered;
 use super::sets::{Host, Sets};
 use super::table::{is_listed, Counters, State, Table, SETS};
 use super::{inbound_queue, text, TABLE};
@@ -38,6 +39,11 @@ const OPEN_FILE: &str = "/var/lib/colony-firewall/inbound-open.nft";
 
 /// How often the table and the file are compared with what they should be.
 const LOOK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// When to look after a start besides, counted from it. The networks and the
+/// servers come up one after the other then, and a table without them would
+/// close SSH if the daemon died in its first minute. Not measured.
+const FIRST_LOOKS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
 
 /// Changes that arrive together share a write. Each write also gives the
 /// flood limits a fresh burst, so there must not be many.
@@ -157,6 +163,7 @@ fn spawn_with(
         queue: None,
         pending: None,
         written_for: None,
+        remembered: None,
         filed: None,
         loaded: None,
         kernel_filter: false,
@@ -324,8 +331,9 @@ impl Drop for Paused {
 
 async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>, writer: Writer) {
     let mut changes = kernel.engine.changes();
-    let mut look = tokio::time::interval(kernel.tools.look_every);
-    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let started = Instant::now();
+    let mut first_looks = kernel.tools.first_looks.clone().into_iter();
+    let mut next_look = started;
     let mut recent = VecDeque::with_capacity(WRITES_PER_SECOND);
     let mut next_arrival = Instant::now();
     // The file belongs to the rules this daemon starts with.
@@ -410,7 +418,13 @@ async fn run(mut kernel: Kernel, mut requests: mpsc::UnboundedReceiver<Request>,
                 next_arrival = Instant::now() + ARRIVAL_PAUSE;
                 must_write = true;
             }
-            _ = look.tick() => look_now = true,
+            () = tokio::time::sleep_until(next_look) => {
+                next_look = match first_looks.next() {
+                    Some(after) => started + after,
+                    None => Instant::now() + kernel.tools.look_every,
+                };
+                look_now = true;
+            }
             () = tokio::time::sleep_until(next_write), if must_write && !paused => {
                 must_write = false;
                 if recent.len() == WRITES_PER_SECOND {
@@ -459,6 +473,7 @@ struct Tools {
     nft: Box<Nft>,
     host: Box<dyn Fn() -> Host + Send>,
     file: PathBuf,
+    first_looks: Vec<Duration>,
     look_every: Duration,
 }
 
@@ -471,6 +486,7 @@ impl Tools {
             nft: Box::new(crate::nft::run),
             host: Box::new(this_host),
             file: OPEN_FILE.into(),
+            first_looks: FIRST_LOOKS.to_vec(),
             look_every: LOOK_INTERVAL,
         }
     }
@@ -493,6 +509,7 @@ fn this_host() -> Host {
         // The default of the kernel.
         ephemeral: crate::local_net::port_setting()
             .map_or((32768, 60999), |ports| (*ports.start(), *ports.end())),
+        ..Host::default()
     }
 }
 
@@ -526,8 +543,11 @@ struct Kernel {
     pending: Option<Vec<Rule>>,
     /// The [`inbound_part`] of the rules last written.
     written_for: Option<Vec<Rule>>,
-    /// What the file and the table open, as far as this task wrote them.
-    filed: Option<Sets>,
+    /// For the file. `None` until the file of the last run is read.
+    remembered: Option<Remembered>,
+    /// The [`inbound_part`] of the rules in the file, when that is known.
+    filed: Option<Vec<Rule>>,
+    /// What the table opens, as far as this task wrote it.
     loaded: Option<Sets>,
     kernel_filter: bool,
     /// The counter of that name at the last look.
@@ -556,16 +576,18 @@ impl Kernel {
 
     /// Whether `rules` would close something that is open now, by the rules
     /// of the engine, in the table or in the file.
-    fn is_closed_by(&self, rules: &[Rule]) -> bool {
+    fn is_closed_by(&mut self, rules: &[Rule]) -> bool {
         let host = (self.tools.host)();
-        let now = now_unix_ms();
-        let next = Sets::of(rules, &host, now);
-        let by_the_rules = Sets::of(&self.engine.snapshot().rules, &host, now);
-        by_the_rules.closes(&next)
-            || [&self.filed, &self.loaded]
-                .into_iter()
-                .flatten()
-                .any(|open| open.closes(&next))
+        let stand = self.engine.snapshot().rules;
+        let later = self.at_the_next_boot(&stand, &host);
+        let next = Sets::of(rules, &host, now_unix_ms());
+        closes(&stand, rules, &host)
+            || closes(&stand, rules, &later)
+            || self.loaded.as_ref().is_some_and(|open| open.closes(&next))
+            || self
+                .filed
+                .as_ref()
+                .is_some_and(|filed| closes(filed, rules, &later))
     }
 
     /// Writes the file, then the table.
@@ -574,7 +596,7 @@ impl Kernel {
         let host = (self.tools.host)();
         let sets = Sets::of(&rules, &host, now_unix_ms());
         let written = Written {
-            file: self.write_file(&sets),
+            file: self.write_file(&rules, &host),
             kernel: self.write_table(&sets, &host),
         };
         self.written_for = Some(inbound_part(&rules));
@@ -582,14 +604,51 @@ impl Kernel {
         written
     }
 
-    fn write_file(&mut self, sets: &Sets) -> FileWrite {
+    /// The computer as the file has to know it, now that it looks like `host`.
+    fn at_the_next_boot(&mut self, rules: &[Rule], host: &Host) -> Host {
+        let last_run = || std::fs::read_to_string(&self.tools.file).unwrap_or_default();
+        let remembered = self
+            .remembered
+            .get_or_insert_with(|| Remembered::read(&last_run()));
+        remembered.update(host, rules);
+        remembered.complete(host)
+    }
+
+    /// The file for these rules, once [`Self::at_the_next_boot`] has said what
+    /// `host` is.
+    fn file_text(&self, rules: &[Rule], host: &Host) -> String {
+        let sets = Sets::of(rules, host, now_unix_ms());
+        let remembered = self.remembered.as_ref().map(Remembered::to_text);
+        text::short(self.first_queue, &sets) + &remembered.unwrap_or_default()
+    }
+
+    /// Whether `file`, which an earlier run left, is what `rules` give on the
+    /// computer as it was then.
+    fn is_made_from(&self, file: &str, rules: &[Rule], host: &Host) -> bool {
+        let then = Remembered::read(file);
+        let host = Host {
+            sockets: Some(Vec::new()),
+            ..then.complete(host)
+        };
+        let sets = Sets::of(rules, &host, now_unix_ms());
+        file == text::short(self.first_queue, &sets) + &then.to_text()
+    }
+
+    fn write_file(&mut self, rules: &[Rule], host: &Host) -> FileWrite {
         let path = self.tools.file.clone();
-        let text = text::short(self.first_queue, sets);
-        let is_current = std::fs::read_to_string(&path).is_ok_and(|old| old == text);
-        if !is_current {
+        let host = self.at_the_next_boot(rules, host);
+        let text = self.file_text(rules, &host);
+        let old = std::fs::read_to_string(&path).ok();
+        if old.as_deref() != Some(text.as_str()) {
             if let Err(error) = replace_file(&path, &text) {
-                let opens_too_much = self.filed.as_ref().is_none_or(|old| old.closes(sets));
-                if !opens_too_much && path.exists() {
+                // Only the rules can say that the old file opens too much. A
+                // network that is not there any more must not cost the file,
+                // and SSH with it.
+                let may_stay = match &self.filed {
+                    Some(filed) => path.exists() && !closes(filed, rules, &host),
+                    None => old.is_some_and(|old| self.is_made_from(&old, rules, &host)),
+                };
+                if may_stay {
                     return FileWrite::Kept(error.to_string());
                 }
                 // The old file would open the port again at the next boot.
@@ -603,7 +662,7 @@ impl Kernel {
                 }
             }
         }
-        self.filed = Some(sets.clone());
+        self.filed = Some(inbound_part(rules));
         FileWrite::Written
     }
 
@@ -697,10 +756,12 @@ impl Kernel {
 
     /// Reads the table, and tells whether it or the file must be written.
     fn look(&mut self) -> (Report, bool) {
+        let rules = self.rules();
         let host = (self.tools.host)();
-        let sets = Sets::of(&self.rules(), &host, now_unix_ms());
+        let sets = Sets::of(&rules, &host, now_unix_ms());
+        let later = self.at_the_next_boot(&rules, &host);
         let file = std::fs::read_to_string(&self.tools.file);
-        let mut differs = !file.is_ok_and(|file| file == text::short(self.first_queue, &sets));
+        let mut differs = !file.is_ok_and(|file| file == self.file_text(&rules, &later));
         let mut report = Report {
             at: std::time::Instant::now(),
             state: State::Off,
@@ -756,13 +817,17 @@ impl Kernel {
     }
 
     /// One text for the first queue, and no other work after it. The file as
-    /// well: a [`Paused`] has deleted it, and the next boot needs it.
+    /// well: a [`Paused`] has deleted it, and the next boot needs it. When the
+    /// computer shuts down, sshd and the network have stopped by now, and the
+    /// file stays as it is.
     fn stop(&mut self) {
-        let sets = Sets::of(&self.rules(), &(self.tools.host)(), now_unix_ms());
-        self.write_file(&sets);
+        let rules = self.rules();
+        let host = (self.tools.host)();
+        self.write_file(&rules, &host);
         if self.queue.is_none() {
             return;
         }
+        let sets = Sets::of(&rules, &host, now_unix_ms());
         match self.load(&text::short(self.first_queue, &sets)) {
             Ok(()) => debug!("new inbound connections go to the first queue again"),
             // Inbound filtering is off.
@@ -809,6 +874,12 @@ impl Kernel {
             }
         }
     }
+}
+
+/// Whether `next` closes something that `rules` open on the same computer.
+fn closes(rules: &[Rule], next: &[Rule], host: &Host) -> bool {
+    let now = now_unix_ms();
+    Sets::of(rules, host, now).closes(&Sets::of(next, host, now))
 }
 
 /// By how much a counter of the kernel grew. Nothing at the first look, which

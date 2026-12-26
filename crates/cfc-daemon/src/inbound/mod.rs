@@ -9,10 +9,13 @@
 //!
 //! - [`sets`] computes those ports from the rules.
 //! - [`text`] makes the texts for `nft -f -`.
+//! - [`remembered`] is what the file for the next boot keeps of a computer
+//!   that shuts down.
 //! - [`table`] reads the table back.
 //! - [`writer`] is the one task that writes, and [`crate::rule_change`] the
 //!   one way to change a rule, which goes through it.
 
+mod remembered;
 pub mod sets;
 pub mod table;
 pub mod text;

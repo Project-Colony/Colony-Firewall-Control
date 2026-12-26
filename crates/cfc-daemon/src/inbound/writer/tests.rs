@@ -183,6 +183,17 @@ impl Bench {
 
     /// The writer of a daemon that has these already.
     fn over(engine: &Engine, store: &RuleStore, loaded: Loaded, look_every: Duration) -> Self {
+        Self::prepared(engine, store, loaded, look_every, |_, _| {})
+    }
+
+    /// The same, after `prepare` has had a look at the computer.
+    fn prepared(
+        engine: &Engine,
+        store: &RuleStore,
+        loaded: Loaded,
+        look_every: Duration,
+        prepare: impl FnOnce(&mut Tools, &mut Host),
+    ) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let fake = Arc::new(Mutex::new(Fake {
             loaded,
@@ -200,6 +211,7 @@ impl Bench {
             sockets: Some(vec![socket(Tcp, 22, 0)]),
             unprivileged_from: 1024,
             ephemeral: (32768, 60999),
+            ..Host::default()
         }));
         let file = folder.path().join("inbound-open.nft");
         let nft = {
@@ -217,15 +229,17 @@ impl Bench {
                 fake.lock().run(args, input, seen)
             }
         };
-        let tools = Tools {
+        let mut tools = Tools {
             nft: Box::new(nft),
             host: Box::new({
                 let host = host.clone();
                 move || host.lock().clone()
             }),
             file,
+            first_looks: Vec::new(),
             look_every,
         };
+        prepare(&mut tools, &mut host.lock());
         let (sink, events) = EventSink::channel(8);
         let task = spawn_with(engine, Q, sink, tools);
         Self {
@@ -764,7 +778,11 @@ async fn without_a_chain_to_write_to_a_removal_goes_on() {
 /// Makes every new file impossible while the old one can be deleted: what a
 /// full disk does.
 pub(crate) fn fill_the_disk(bench: &Bench) {
-    let in_the_way = bench.folder.path().join("inbound-open.nft.tmp");
+    fill_the_disk_beside(&bench.file());
+}
+
+fn fill_the_disk_beside(file: &Path) {
+    let in_the_way = file.with_extension("nft.tmp");
     std::fs::create_dir(&in_the_way).unwrap();
     std::fs::write(in_the_way.join("full"), "").unwrap();
 }
@@ -892,6 +910,150 @@ async fn a_clean_stop_leaves_the_first_queue_to_an_older_daemon() {
     let ssh = bench.engine.snapshot().rules[0].id;
     let error = bench.change(Change::Delete(ssh)).await.unwrap_err();
     assert!(format!("{error:#}").contains("is gone"), "{error:#}");
+}
+
+/// SSH from the local network, sshd on a high port as well, and one click on
+/// "Block".
+fn ways_in() -> [Rule; 3] {
+    let everyone = allow_port(Tcp, 2222, None);
+    [allow_port(Tcp, 22, Some("local")), everyone, block()]
+}
+
+fn sshd_on_2222() -> Vec<crate::sock_diag::LocalSocket> {
+    vec![socket(Tcp, 22, 0), socket(Tcp, 2222, 0)]
+}
+
+/// Whether the file lets SSH in on both ports when the daemon does not start.
+fn opens_the_ways_in(file: &str) -> bool {
+    file.contains("open4 { tcp . 22 . 192.168.1.0/24 }") && opens(file, 2222)
+}
+
+/// systemd stops sshd and the network before the daemon, one after the other,
+/// and a look can come in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_leaves_the_file_as_it_was() {
+    let (_, engine, store) = daemon(&ways_in());
+    let bench = Bench::prepared(&engine, &store, Loaded::Shipped(Q), NEVER, |_, host| {
+        host.sockets = Some(sshd_on_2222());
+        // The bridge of the containers goes last.
+        host.networks.push("172.17.0.0/16".parse().unwrap());
+    });
+    bench.writer().queue_bound();
+    bench.write().await;
+    let running = bench.file_text();
+    assert!(running.contains("tcp . 22 . 192.168.1.0/24") && opens(&running, 2222));
+    bench.host.lock().sockets = Some(vec![]);
+    bench.host.lock().networks.remove(0);
+    bench.writer().look().await.unwrap();
+    bench.write().await;
+    // The table follows: the daemon is there, and it judges.
+    assert!(!bench.kernel_opens(2222));
+    bench.host.lock().networks.clear();
+    bench.writer().stop().await;
+    assert_eq!(bench.file_text(), running);
+}
+
+/// The file belongs to the rules all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_that_goes_during_a_shutdown_leaves_the_file() {
+    let rules = ways_in();
+    let bench = Bench::wired(&rules).await;
+    bench.host.lock().sockets = Some(sshd_on_2222());
+    bench.write().await;
+    assert!(opens_the_ways_in(&bench.file_text()));
+    bench.host.lock().sockets = Some(vec![]);
+    bench.host.lock().networks.clear();
+    bench.change(Change::Delete(rules[0].id)).await.unwrap();
+    bench.writer().stop().await;
+    let file = bench.file_text();
+    let to_networks = "add element inet colony_firewall_inbound open4";
+    assert!(opens(&file, 2222) && !file.contains(to_networks), "{file}");
+}
+
+/// The daemon starts before the network and before sshd. When it cannot start
+/// the next time either, the file of the last run is what lets anybody in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_before_the_network_keeps_the_file_of_the_last_run() {
+    let rules = ways_in();
+    let (_, engine, store) = daemon(&rules);
+    let last_run = Bench::prepared(&engine, &store, Loaded::Missing, NEVER, |_, host| {
+        host.sockets = Some(sshd_on_2222());
+    });
+    last_run.write().await;
+    let file = last_run.file_text();
+    assert!(opens_the_ways_in(&file));
+
+    let start = |rules: &[Rule], networks: Vec<IpNet>, full: bool| {
+        let (_, engine, store) = daemon(rules);
+        let file = file.clone();
+        Bench::prepared(
+            &engine,
+            &store,
+            Loaded::Missing,
+            NEVER,
+            move |tools, host| {
+                std::fs::write(&tools.file, file).unwrap();
+                host.sockets = Some(vec![]);
+                host.networks = networks;
+                if full {
+                    fill_the_disk_beside(&tools.file);
+                }
+            },
+        )
+    };
+    let elsewhere: Vec<IpNet> = vec!["10.7.0.0/16".parse().unwrap()];
+    for full in [false, true] {
+        let bench = start(&rules, vec![], full);
+        assert_eq!(bench.write().await.file, FileWrite::Written);
+        bench.writer().stop().await;
+        assert_eq!(bench.file_text(), file, "nothing to write: {full}");
+    }
+    // In another place.
+    let bench = start(&rules, elsewhere.clone(), false);
+    bench.write().await;
+    let moved = bench.file_text();
+    assert!(moved.contains("tcp . 22 . 10.7.0.0/16") && opens(&moved, 2222));
+    assert!(!moved.contains("192.168.1.0"));
+    // The same on a full disk, where a deleted file makes no room: port 2222
+    // is not worth losing for a network.
+    let bench = start(&rules, elsewhere, true);
+    assert!(matches!(bench.write().await.file, FileWrite::Kept(_)));
+    assert_eq!(bench.file_text(), file);
+    // A rule that is gone is another matter.
+    let bench = start(&rules[..1], vec![], true);
+    assert!(matches!(bench.write().await.file, FileWrite::Missing(_)));
+    assert!(!bench.file().exists());
+}
+
+/// The same while it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_that_changes_on_a_full_disk_leaves_the_old_file() {
+    let bench = Bench::wired(&[ssh(), allow_port(Tcp, 8080, Some("local"))]).await;
+    fill_the_disk(&bench);
+    let before = bench.file_text();
+    bench.host.lock().networks = vec!["10.7.0.0/16".parse().unwrap()];
+    assert!(matches!(bench.write().await.file, FileWrite::Kept(_)));
+    assert_eq!(bench.file_text(), before);
+}
+
+/// Without waiting for the minute.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_is_followed_by_looks_soon_after() {
+    let (_, engine, store) = daemon(&ways_in()[..1]);
+    let soon = Duration::from_millis(300);
+    let bench = Bench::prepared(&engine, &store, Loaded::Shipped(Q), NEVER, |tools, host| {
+        tools.first_looks = vec![soon, 2 * soon];
+        host.networks.clear();
+    });
+    bench.writer().queue_bound();
+    let in_the_kernel = |bench: &Bench| match &bench.fake.lock().loaded {
+        Loaded::Long(N, text) => text.contains("tcp . 22 . 192.168.1.0/24"),
+        _ => false,
+    };
+    bench.write().await;
+    assert!(!in_the_kernel(&bench));
+    bench.host.lock().networks = vec!["192.168.1.0/24".parse().unwrap()];
+    bench.wait_for("the network", in_the_kernel).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
