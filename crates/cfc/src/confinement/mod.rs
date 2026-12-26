@@ -178,7 +178,22 @@ fn check_runtime(runtime: &Path, command: &[String]) -> Result<()> {
         "runtime must name its absolute canonical directory"
     );
     sealed_directory(runtime)?;
+    open_to_everybody(runtime)?;
     runtime_tree(runtime, command, 0)
+}
+
+/// The application gets a uid of its own before bwrap opens the runtime, and
+/// what bwrap says then is not shown.
+fn open_to_everybody(runtime: &Path) -> Result<()> {
+    for dir in runtime.ancestors() {
+        ensure!(
+            fs::symlink_metadata(dir)?.mode() & 0o001 != 0,
+            "the application could not enter {}, because it runs as a user of its own: \
+             put the runtime where every user may go, below /opt for example",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// The runtime's content: `owner`'s sealed directories and regular files,
@@ -753,6 +768,25 @@ mod tests {
     }
 
     // The walk itself, on a real tree owned by the test user instead of root.
+    /// /var/lib/colony-firewall, for example, is for root alone.
+    #[test]
+    fn a_runtime_in_a_private_folder_is_refused_with_the_reason() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("cfc-runtime-{}", uuid::Uuid::new_v4()));
+        let runtime = root.join("runtimes/example");
+        fs::create_dir_all(&runtime).unwrap();
+        let with_mode = |mode| {
+            fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+            open_to_everybody(&runtime)
+        };
+        let open = with_mode(0o755);
+        let private = with_mode(0o750);
+        fs::remove_dir_all(&root).unwrap();
+        open.unwrap();
+        let why = private.unwrap_err().to_string();
+        assert!(why.contains(&*root.to_string_lossy()), "{why}");
+    }
+
     #[test]
     fn runtime_tree_walk_accepts_only_a_sealed_tree_with_empty_mount_points() {
         use std::os::unix::fs::PermissionsExt;

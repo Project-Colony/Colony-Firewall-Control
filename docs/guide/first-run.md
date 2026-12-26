@@ -392,12 +392,14 @@ Prepare an administrator-owned runtime containing the executable and all its
 dependencies as regular files and directories. Every entry must be owned by
 root and must not be writable by another account. Symlinks, special files and
 nested mounts are rejected. The runtime must contain empty `dev`, `proc`,
-`sys`, `tmp`, `run` and `home` directories. For a statically linked program:
+`sys`, `tmp`, `run` and `home` directories. The application runs as a user of its
+own, so every folder above the runtime must be one that all users may enter, which
+`/var/lib/colony-firewall` is not. For a statically linked program:
 
 ```sh
-sudo install -d -m755 /var/lib/colony-firewall/runtimes/example/{app,dev,proc,sys,tmp,run,home}
-sudo install -m755 /path/to/static-program /var/lib/colony-firewall/runtimes/example/app/program
-sudo cfc applications run --runtime /var/lib/colony-firewall/runtimes/example -- /app/program
+sudo install -d -m755 /opt/cfc-runtimes/example/{app,dev,proc,sys,tmp,run,home}
+sudo install -m755 /path/to/static-program /opt/cfc-runtimes/example/app/program
+sudo cfc applications run --runtime /opt/cfc-runtimes/example -- /app/program
 ```
 
 Covering mounts must use a supported local filesystem: ext2/3/4, XFS, Btrfs,
