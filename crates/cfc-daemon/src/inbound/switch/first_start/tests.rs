@@ -492,34 +492,36 @@ async fn half_a_switch_is_completed_or_ended() {
     assert_eq!(life.reason(), Some(OffReason::Tunnel("wg0".into())));
 }
 
-/// A rule with one of the names, or one that a button stored for the port, is
-/// somebody's decision.
+/// A rule with one of the names, or with that of a button's for the port, is
+/// somebody's decision, whatever they have made of it since.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_that_is_there_is_not_stored_again() {
-    let from_the_lan = Rule {
-        name: KEPT[1].into(),
-        ..allow_port(Tcp, 22, Some("192.168.1.0/24"))
-    };
     let names_blocked = Rule {
         name: "button-in-udp-5353".into(),
         action: Action::Deny,
         ..allow_port(Udp, 5353, None)
     };
-    let left = Left {
-        rules: vec![from_the_lan, names_blocked, web()],
-        ..Left::new()
-    };
-    let mut seen = computer();
-    seen.sessions.clear();
-    let life = Life::new(&left, seen, Fate::default()).await;
-    life.run().await;
-    assert!(life.world.is_on());
-    let ids = |mut rules: Vec<Rule>| {
-        rules.sort_by_key(|rule| rule.id);
-        rules.into_iter().map(|rule| rule.id).collect::<Vec<_>>()
-    };
-    let after = life.world.engine().snapshot().rules;
-    assert_eq!(ids(after), ids(left.rules));
+    for name in [KEPT[1], "button-in-tcp-22"] {
+        let from_the_lan = Rule {
+            name: name.into(),
+            ..allow_port(Tcp, 22, Some("192.168.1.0/24"))
+        };
+        let left = Left {
+            rules: vec![from_the_lan, names_blocked.clone(), web()],
+            ..Left::new()
+        };
+        let mut seen = computer();
+        seen.sessions.clear();
+        let life = Life::new(&left, seen, Fate::default()).await;
+        life.run().await;
+        assert!(life.world.is_on());
+        let ids = |mut rules: Vec<Rule>| {
+            rules.sort_by_key(|rule| rule.id);
+            rules.into_iter().map(|rule| rule.id).collect::<Vec<_>>()
+        };
+        let after = life.world.engine().snapshot().rules;
+        assert_eq!(ids(after), ids(left.rules));
+    }
 }
 
 /// The package says that deleting the marker keeps everything open, and the

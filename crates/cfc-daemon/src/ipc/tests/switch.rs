@@ -483,19 +483,6 @@ async fn the_reply_says_that_sshd_has_no_rule_any_more() {
     };
     let reply = svc.apply_rules(request(import, ROOT)).await.unwrap();
     assert_eq!(reply.into_inner().note, LEFT_OUT);
-
-    // "Block" for the port, from the list of what was refused.
-    // The button had let somebody else in.
-    let mut button = ssh_rule(22);
-    button.name = "button-in-tcp-22".into();
-    button.scope.src_net = Some("203.0.113.0/24".parse().unwrap());
-    let sshd = crate::blocked::tests::service("sshd");
-    let id = incoming::entry(&svc, sshd, (Tcp, 22), true);
-    has(&svc, &button);
-    let deny = pb::Action::Deny;
-    let reply = incoming::decide_from(&svc, ROOT, &id, deny, Anywhere).await;
-    let note = reply.unwrap().note;
-    assert!(note.contains(LEFT_OUT), "{note}");
 }
 
 /// Nobody walks through /proc for a rule about outgoing connections, and a

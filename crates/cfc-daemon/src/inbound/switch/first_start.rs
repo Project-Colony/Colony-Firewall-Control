@@ -15,7 +15,9 @@
 
 use super::*;
 use crate::inbound::writer::{delete_file, replace_file};
-use crate::reachable::{ssh_left_out, ssh_ports_without_rule, suggested_rules, LossKind};
+use crate::reachable::{
+    port_rule_name, ssh_left_out, ssh_ports_without_rule, suggested_rules, LossKind,
+};
 use crate::ssh_ports::SshPorts;
 use parking_lot::Mutex;
 use std::io;
@@ -415,9 +417,11 @@ impl Switch {
         let mut rules = self.0.engine.snapshot().rules;
         let mut new = suggested_rules(ssh);
         let is_there = |new: &Rule| {
+            let port = new.scope.protocol.zip(new.scope.dst_port);
+            let names = [Some(new.name.clone()), port.map(port_rule_name)];
             rules
                 .iter()
-                .any(|old| old.name == new.name || is_replaced_by(old, new))
+                .any(|old| names.contains(&Some(old.name.clone())))
         };
         new.retain(|new| !is_there(new));
         rules.extend(new.iter().cloned());

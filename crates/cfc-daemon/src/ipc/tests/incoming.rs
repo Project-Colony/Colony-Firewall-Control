@@ -1009,8 +1009,6 @@ async fn a_blocked_port_says_which_rule_still_opens_it() {
             s.uid = Some(0);
         }),
     );
-    // The refusal wins over this one, on this port.
-    has(&svc, &precise("lan", &|_| {}));
     let id = entry(&svc, system_service("smbd"), (Tcp, 445), false);
     let reply = decide_from(&svc, OFFICIAL, &id, pb::Action::Deny, Anywhere).await;
     let mut said: Vec<String> = reply
@@ -1023,7 +1021,6 @@ async fn a_blocked_port_says_which_rule_still_opens_it() {
     assert_eq!(
         said,
         [
-            "the rule \"lan\" lets nobody reach tcp/445 any more",
             "the rule \"office\" still lets some machines reach tcp/445",
             "the rule \"samba\" still lets some machines reach tcp/445"
         ]
@@ -1083,6 +1080,13 @@ async fn an_open_password_dialog_hides_no_entry_from_the_others() {
 async fn a_click_on_a_stranger_does_not_close_the_port_for_the_others() {
     use pb::Action::{Allow, Deny};
     let sshd = || system_service("sshd");
+    let stranger = |svc: &FirewallService| {
+        let mut knock = call(STRANGER, Tcp, 22, Some(0));
+        knock.src_local = false;
+        svc.router.blocked().file(unasked(sshd(), knock, false));
+        let listed = svc.router.blocked().list(Viewer::All, &svc.engine, true);
+        listed[0].clone()
+    };
     let local = |name: &str| Rule {
         name: name.into(),
         ..rule(Action::Allow, |scope| {
@@ -1091,23 +1095,38 @@ async fn a_click_on_a_stranger_does_not_close_the_port_for_the_others() {
             scope.src_net = Some(SrcNet::Local);
         })
     };
-    // An administrator's, and one a button has stored.
-    for name in ["ssh", "button-in-tcp-22"] {
+    let from_the_lan = |change: &dyn Fn(&mut RuleScope)| {
+        rule(Action::Allow, |scope| {
+            scope.src_net = Some("192.168.1.0/24".parse().unwrap());
+            change(scope);
+        })
+    };
+    for lets_in in [
+        // An administrator's, and one a button has stored.
+        local("ssh"),
+        local("button-in-tcp-22"),
+        // For every port, or for whatever root runs.
+        from_the_lan(&|_| {}),
+        from_the_lan(&|scope| scope.protocol = Some(Tcp)),
+        from_the_lan(&|scope| scope.uid = Some(0)),
+        rule(Action::Allow, |scope| scope.src_net = Some(SrcNet::Local)),
+    ] {
         let svc = service_with(true, polkit_allows);
-        has(&svc, &local(name));
-        let mut knock = call(STRANGER, Tcp, 22, Some(0));
-        knock.src_local = false;
-        svc.router.blocked().file(unasked(sshd(), knock, false));
-        let listed = svc.router.blocked().list(Viewer::All, &svc.engine, true);
-        assert_eq!(listed[0].reason(), pb::BlockedReason::OutsideRule);
-        let id = listed[0].id.clone();
+        has(&svc, &lets_in);
+        let listed = stranger(&svc);
+        let name = lets_in.name.as_str();
+        // The list says so only of a rule about the port.
+        if lets_in.scope.dst_port.is_some() {
+            assert_eq!(listed.reason(), pb::BlockedReason::OutsideRule);
+        }
+        let id = listed.id;
         let status = decide_from(&svc, OFFICIAL, &id, Deny, Anywhere).await;
         let status = status.unwrap_err();
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
         let named = format!("the rule \"{name}\" lets some machines reach tcp/22");
         assert!(status.message().contains(&named), "{status:?}");
         assert!(still_listed(&svc, &id));
-        assert_eq!(names(&rules(&svc)), [(name, true)]);
+        assert_eq!(rules(&svc), std::slice::from_ref(&lets_in));
         assert!(gets_in(&svc, LAN, &sshd(), 22));
         // To let them in as well is another matter.
         decide_from(&svc, OFFICIAL, &id, Allow, Anywhere)
@@ -1115,6 +1134,42 @@ async fn a_click_on_a_stranger_does_not_close_the_port_for_the_others() {
             .unwrap();
         assert!(gets_in(&svc, STRANGER, &sshd(), 22));
     }
+
+    // The button's rule was edited, to one network or to another port, and has
+    // kept its name. It is stronger than the refusal, or not about it.
+    let edited = |change: &dyn Fn(&mut RuleScope)| Rule {
+        name: "button-in-tcp-22".into(),
+        ..from_the_lan(&|scope| {
+            scope.protocol = Some(Tcp);
+            scope.dst_port = Some(22);
+            change(scope);
+        })
+    };
+    let other_port = edited(&|scope| {
+        scope.src_net = None;
+        scope.dst_port = Some(2222);
+    });
+    for (lets_in, port) in [(edited(&|_| {}), 22), (other_port, 2222)] {
+        let svc = service_with(true, polkit_must_not_be_asked);
+        has(&svc, &lets_in);
+        let id = stranger(&svc).id;
+        let reply = decide_from(&svc, OFFICIAL, &id, Deny, Anywhere).await;
+        let note = reply.unwrap().note;
+        assert_eq!(note.contains("still lets some"), port == 22, "{note}");
+        let stored = rules(&svc);
+        assert!(stored.contains(&lets_in), "{stored:?}");
+        assert!(gets_in(&svc, LAN, &sshd(), port));
+        assert!(!gets_in(&svc, STRANGER, &sshd(), 22));
+    }
+
+    // One for the programs of a user who does not hold the port says nothing.
+    let svc = service_with(true, polkit_must_not_be_asked);
+    has(&svc, &from_the_lan(&|scope| scope.uid = Some(1000)));
+    let id = stranger(&svc).id;
+    decide_from(&svc, OFFICIAL, &id, Deny, Anywhere)
+        .await
+        .unwrap();
+
     // A rule that is off lets nobody in, so there is nothing to lose.
     let svc = service_with(true, polkit_must_not_be_asked);
     let off = Rule {

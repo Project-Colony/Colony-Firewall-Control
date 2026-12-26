@@ -139,20 +139,23 @@ impl Subject {
     ///
     /// The error says why `new` must not be stored: a refusal that ends would
     /// have to switch off a rule that does not, or one of a whole port would
-    /// shut out the machines somebody has let in on it.
+    /// shut out the machines that some rule lets in on it.
     pub(super) fn supersedes(&self, rules: &[Rule], new: &Rule) -> Result<Superseded, String> {
         let refuses = new.action != Action::Allow;
         if refuses && !new.scope.names_program() {
-            let by_number = |rule: &Rule| {
-                let scope = &rule.scope;
-                scope.dst_port.is_some() && !scope.names_owner() && loses_to(rule, new)
+            // With or without a port of its own. One for a user counts when
+            // that user can be behind the port.
+            let owner = self.process.uid;
+            let shut_out = |rule: &Rule| {
+                loses_to(rule, new)
+                    && (rule.scope.uid.is_none() || owner.is_none() || rule.scope.uid == owner)
             };
-            if let Some((rule, _)) = allows_on(rules, &[self.port], by_number).first() {
+            if let Some((rule, _)) = allows_on(rules, &[self.port], shut_out).first() {
                 let port = port_text(&self.port);
                 return Err(format!(
                     "the rule \"{}\" lets some machines reach {port}, and all others are refused \
                      already. To block the port would shut those machines out too; if that is \
-                     what you want, switch the rule off",
+                     what you want, switch the rule off, or write a rule that refuses the port",
                     rule.name
                 ));
             }
@@ -170,8 +173,9 @@ impl Subject {
                 && same_owner
                 && (scope.exe_path == new.scope.exe_path
                     || scope.exe_sha256.is_some() && scope.exe_sha256 == self.process.sha256);
-            let by_button =
-                self.nameable != Nameable::Always && rule.name == port_name && !scope.names_owner();
+            let by_button = self.nameable == Nameable::Refused
+                && rule.name == port_name
+                && !scope.names_owner();
             let lets_in = rule.enabled && rule.action == Action::Allow;
             let must_go = refuses && lets_in && (replaced || of_program || by_button);
             if outlives(rule, new) {
@@ -487,31 +491,29 @@ impl FirewallService {
 
     /// Adds to `note` the rules that still open, by number, a port this
     /// blocked program listens on now. Without that the app would say that
-    /// nobody can reach it beside an open port. After a refusal of the port
-    /// itself, also the rules that do not open it any more.
+    /// nobody can reach it beside an open port.
     ///
     /// Looking takes seconds at worst, so it comes last: nothing may still
     /// wait for the answer.
     pub(super) async fn add_what_stays_open(&self, subject: &Subject, note: &mut String) {
         let mut parts = Vec::new();
         if subject.nameable == Nameable::Never {
-            // The refusal is about the port itself. It loses to an Allow that
-            // asks for more, and wins over one for every port.
+            // The refusal is about the port itself, and loses to an Allow that
+            // asks for more.
             let (protocol, port) = subject.port;
             let refusal = cfc_core::RuleScope {
                 protocol: Some(protocol),
                 dst_port: Some(port),
                 ..cfc_core::RuleScope::any()
             };
+            let wins = |rule: &Rule| rule.scope.specificity() > refusal.specificity();
             let rules = self.engine.snapshot().rules;
             let port = port_text(&subject.port);
-            for (rule, _) in allows_on(&rules, &[subject.port], |_| true) {
-                let name = &rule.name;
-                parts.push(if rule.scope.specificity() > refusal.specificity() {
-                    format!("the rule \"{name}\" still lets some machines reach {port}")
-                } else {
-                    format!("the rule \"{name}\" lets nobody reach {port} any more")
-                });
+            for (rule, _) in allows_on(&rules, &[subject.port], wins) {
+                parts.push(format!(
+                    "the rule \"{}\" still lets some machines reach {port}",
+                    rule.name
+                ));
             }
         } else {
             let machine = self.inbound.machine.clone();
