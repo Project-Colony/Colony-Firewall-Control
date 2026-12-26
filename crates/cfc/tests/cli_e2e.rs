@@ -2406,6 +2406,34 @@ async fn without_a_terminal_and_without_yes_nothing_is_switched_on() {
     }
 }
 
+// `sudo cfc inbound on > plan.txt` waited on a blank terminal, and a "y" typed
+// to get out of it switched the filter on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_asked_when_the_question_would_go_to_a_file() {
+    let fake = with_inbound();
+    let switches = fake.switches.clone();
+    let path = socket_path("in-redirected");
+    let server = serve(path.clone(), fake).await;
+    let sock = path.to_string_lossy().into_owned();
+    let out = tokio::task::spawn_blocking(move || {
+        let (mut terminal, theirs) = new_terminal();
+        std::io::Write::write_all(&mut terminal, b"y\ny\n").unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_cfc"))
+            .args(["--socket", &sock, "inbound", "on"])
+            .stdin(theirs)
+            .output()
+            .unwrap()
+    });
+    let out = out.await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_file(&path);
+    let (stdout, stderr) = texts(&out);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("nobody to ask"), "{stderr}");
+    assert!(switches.lock().unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_keeps_what_the_daemon_proposes_and_what_the_user_names_and_nothing_else() {
     use pb::InboundFrom::{Anywhere, LocalNetwork};
@@ -2624,8 +2652,8 @@ async fn off_needs_no_question_and_reports_what_the_kernel_does() {
     assert_eq!(v["inbound"]["state"], "off");
 }
 
-/// Runs `cfc` with a terminal as its input, types `keys` and returns its output.
-fn on_a_terminal(args: &[&str], keys: &str, ssh: bool) -> std::process::Output {
+/// Both ends of a new terminal: ours, and the one for `cfc`.
+fn new_terminal() -> (std::fs::File, std::os::fd::OwnedFd) {
     use std::os::fd::{FromRawFd, OwnedFd};
     let (mut ours, mut theirs) = (-1, -1);
     // SAFETY: openpty fills in both descriptors; the name, the mode and the
@@ -2641,22 +2669,100 @@ fn on_a_terminal(args: &[&str], keys: &str, ssh: bool) -> std::process::Output {
     };
     assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
     // SAFETY: both were just opened and belong to nobody else.
-    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
-    let mut terminal = std::fs::File::from(ours);
-    std::io::Write::write_all(&mut terminal, keys.as_bytes()).unwrap();
+    unsafe {
+        (
+            OwnedFd::from_raw_fd(ours).into(),
+            OwnedFd::from_raw_fd(theirs),
+        )
+    }
+}
+
+/// Runs `cfc` on a terminal, for what it reads and what it prints, and types
+/// the second text of each pair once the first is on the screen. The output
+/// has the screen as its stdout.
+fn on_a_terminal(args: &[&str], typed: &[(&str, &str)], ssh: bool) -> std::process::Output {
+    use std::io::{Read, Write};
+    let (mut terminal, theirs) = new_terminal();
     let mut cfc = std::process::Command::new(env!("CARGO_BIN_EXE_cfc"));
     if ssh {
         cfc.env("SSH_CONNECTION", "203.0.113.9 50000 192.0.2.1 22");
     }
-    let out = cfc.args(args).stdin(theirs).output().expect("running cfc");
-    drop(terminal);
-    out
+    let mut child = cfc
+        .args(args)
+        .stdin(theirs.try_clone().unwrap())
+        .stdout(theirs)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("running cfc");
+    // The last copy of its end: reading fails once cfc is gone.
+    drop(cfc);
+    let killer = child.id() as i32;
+    let (done, ended) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        if ended.recv_timeout(Duration::from_secs(20)).is_err() {
+            // SAFETY: the child has not been waited for yet.
+            unsafe { libc::kill(killer, libc::SIGKILL) };
+        }
+    });
+    let (mut screen, mut read_up_to) = (Vec::new(), 0);
+    let mut typed = typed.iter().peekable();
+    let mut bytes = [0; 4096];
+    while let Ok(n @ 1..) = terminal.read(&mut bytes) {
+        screen.extend_from_slice(&bytes[..n]);
+        let new = String::from_utf8_lossy(&screen[read_up_to..]).into_owned();
+        if let Some((_, keys)) = typed.next_if(|(wait_for, _)| new.contains(wait_for)) {
+            read_up_to = screen.len();
+            terminal.write_all(keys.as_bytes()).unwrap();
+        }
+    }
+    let _ = done.send(());
+    watchdog.join().unwrap();
+    let mut stderr = Vec::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    screen.retain(|byte| *byte != b'\r');
+    assert!(
+        typed.next().is_none(),
+        "{}",
+        String::from_utf8_lossy(&screen)
+    );
+    std::process::Output {
+        status,
+        stdout: screen,
+        stderr,
+    }
+}
+
+/// `cfc prompts --count 1` on a terminal, against `fake`.
+async fn answer_on_a_terminal(
+    tag: &str,
+    fake: FakeDaemon,
+    typed: &'static [(&'static str, &'static str)],
+) -> (Vec<Verdict>, std::process::Output) {
+    let path = socket_path(tag);
+    let verdicts = fake.verdicts.clone();
+    let server = serve(path.clone(), fake).await;
+    let sock = path.to_string_lossy().into_owned();
+    let out = tokio::task::spawn_blocking(move || {
+        let args = ["--socket", &sock, "prompts", "--count", "1"];
+        on_a_terminal(&args, typed, false)
+    });
+    let out = out.await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_file(&path);
+    let got = verdicts.lock().unwrap().clone();
+    (got, out)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_a_terminal_only_a_yes_switches_on() {
     async fn answered(
-        keys: &'static str,
+        typed: &'static [(&'static str, &'static str)],
         ssh: bool,
     ) -> (Vec<pb::SetInboundRequest>, std::process::Output) {
         let fake = FakeDaemon {
@@ -2668,7 +2774,7 @@ async fn on_a_terminal_only_a_yes_switches_on() {
         let server = serve(path.clone(), fake).await;
         let sock = path.to_string_lossy().into_owned();
         let out = tokio::task::spawn_blocking(move || {
-            on_a_terminal(&["--socket", &sock, "inbound", "on"], keys, ssh)
+            on_a_terminal(&["--socket", &sock, "inbound", "on"], typed, ssh)
         });
         let out = out.await.unwrap();
         server.abort();
@@ -2677,7 +2783,10 @@ async fn on_a_terminal_only_a_yes_switches_on() {
         (asked, out)
     }
 
-    for no in ["n\n", "\n", "yep\n"] {
+    const LIST: &str = "Switch on? [y/N]";
+    const LOSS: &str = "Switch on anyway? [y/N]";
+    let no: [&[_]; 3] = [&[(LIST, "n\n")], &[(LIST, "\n")], &[(LIST, "yep\n")]];
+    for no in no {
         let (asked, out) = answered(no, false).await;
         let (stdout, stderr) = texts(&out);
         assert_eq!(out.status.code(), Some(1), "{no:?}: {stderr}");
@@ -2686,11 +2795,11 @@ async fn on_a_terminal_only_a_yes_switches_on() {
         assert!(stdout.contains("/usr/bin/syncthing, uid 1000"), "{stdout}");
     }
     // Yes to the list, no to the loss.
-    let (asked, out) = answered("y\nn\n", false).await;
+    let (asked, out) = answered(&[(LIST, "y\n"), (LOSS, "n\n")], false).await;
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(asked.len(), 1);
     // Yes to both.
-    let (asked, out) = answered("y\nyes\n", true).await;
+    let (asked, out) = answered(&[(LIST, "y\n"), (LOSS, "yes\n")], true).await;
     let (stdout, stderr) = texts(&out);
     assert!(out.status.success(), "{stderr}");
     assert_eq!(asked.len(), 2);
@@ -2722,45 +2831,59 @@ async fn a_question_about_an_incoming_connection_says_who_and_takes_who_may_conn
         incoming: Some(incoming(local)),
         ..with_inbound()
     };
-    for (keys, action, lasts, from) in [
+    const WHO: &str = "let in: [1]";
+    const REFUSE: &str = "refuse: [1]";
+    type Typed = &'static [(&'static str, &'static str)];
+    let cases: [(Typed, _, _, _); 7] = [
         (
-            "a\n1\n",
+            &[(ANSWER, "a"), (WHO, "1")],
             Action::Allow,
             Lasts::Once,
             InboundFrom::Unspecified,
         ),
         (
-            "a\n2\n",
+            &[(ANSWER, "a"), (WHO, "2")],
             Action::Allow,
             Lasts::Always,
             InboundFrom::LocalNetwork,
         ),
         (
-            "a\n3\n",
+            &[(ANSWER, "a"), (WHO, "3")],
             Action::Allow,
             Lasts::Always,
             InboundFrom::Anywhere,
         ),
         (
-            "d\n1\n",
+            &[(ANSWER, "d"), (REFUSE, "1")],
             Action::Deny,
             Lasts::Once,
             InboundFrom::Unspecified,
         ),
-        ("d\n3\n", Action::Deny, Lasts::Always, InboundFrom::Anywhere),
         (
-            "r\n3\n",
+            &[(ANSWER, "d"), (REFUSE, "3")],
+            Action::Deny,
+            Lasts::Always,
+            InboundFrom::Anywhere,
+        ),
+        (
+            &[(ANSWER, "r"), (REFUSE, "3")],
             Action::Reject,
             Lasts::Always,
             InboundFrom::Anywhere,
         ),
-        ("b\n", Action::Deny, Lasts::Once, InboundFrom::Unspecified),
-    ] {
+        (
+            &[(ANSWER, "b")],
+            Action::Deny,
+            Lasts::Once,
+            InboundFrom::Unspecified,
+        ),
+    ];
+    for (typed, action, lasts, from) in cases {
         let fake = asked(true);
         let subscriptions = fake.subscriptions.clone();
-        let (got, out) = run_prompts("in-prompt", fake, &["--count", "1"], Some(keys)).await;
+        let (got, out) = answer_on_a_terminal("in-prompt", fake, typed).await;
         let (stdout, stderr) = texts(&out);
-        assert!(out.status.success(), "{keys:?}: {stderr}");
+        assert!(out.status.success(), "{typed:?}: {stderr}");
         assert!(subscriptions.lock().unwrap()[0].inbound);
         for line in [
             "prompt 42: curl is receiving a connection",
@@ -2769,26 +2892,68 @@ async fn a_question_about_an_incoming_connection_says_who_and_takes_who_may_conn
         ] {
             assert!(stdout.contains(line), "{line:?} in:\n{stdout}");
         }
-        assert_eq!(got.len(), 1, "{keys:?}: {got:?}");
-        assert_eq!(got[0].action, action as i32, "{keys:?}");
-        assert_eq!(got[0].duration, lasts as i32, "{keys:?}");
-        assert_eq!(got[0].inbound_from, from, "{keys:?}");
-        assert_eq!(got[0].keep_quiet, keys == "b\n");
+        assert_eq!(got.len(), 1, "{typed:?}: {got:?}");
+        assert_eq!(got[0].action, action as i32, "{typed:?}");
+        assert_eq!(got[0].duration, lasts as i32, "{typed:?}");
+        assert_eq!(got[0].inbound_from, from, "{typed:?}");
+        assert_eq!(got[0].keep_quiet, typed[0].1 == "b");
         // A scope from here would say nothing of the direction, and that means
         // outgoing.
-        assert!(got[0].scope.is_none(), "{keys:?}");
+        assert!(got[0].scope.is_none(), "{typed:?}");
     }
 
-    let (_, out) = run_prompts(
-        "in-outside",
-        asked(false),
-        &["--count", "1"],
-        Some("a\n2\n"),
-    )
-    .await;
+    let typed = &[(ANSWER, "a"), (WHO, "2")];
+    let (_, out) = answer_on_a_terminal("in-outside", asked(false), typed).await;
     let (stdout, _) = texts(&out);
     assert!(stdout.contains("(not on the local network)"), "{stdout}");
     assert!(stdout.contains("so it stays refused"), "{stdout}");
+}
+
+/// The first question of `cfc prompts`.
+const ANSWER: &str = "answer: [a]llow";
+
+// "a", "3", "2" allowed a program to connect out, always. In a file or a pipe
+// of such answers the first two let every address in, and the other machine
+// chooses when its question comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answers_from_a_pipe_never_let_another_machine_in() {
+    let stranger = pb::PromptEvent {
+        prompt_id: "in".into(),
+        connection: Some(incoming(false)),
+        deadline_unix_ms: chrono::Utc::now().timestamp_millis() + 60_000,
+        waiting_connections: 1,
+        ..Default::default()
+    };
+    // One that is sent all the same, between two outgoing ones.
+    let fake = FakeDaemon {
+        after_first_prompt: vec![stranger],
+        prompts: 2,
+        ..with_inbound()
+    };
+    let subscriptions = fake.subscriptions.clone();
+    let keys = Some("a\n3\n2\na\n3\n2\n");
+    let (got, out) = run_prompts("in-pipe", fake, &["--count", "2"], keys).await;
+    let (stdout, stderr) = texts(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(!subscriptions.lock().unwrap()[0].inbound);
+    let answered: Vec<_> = got.iter().map(|v| v.prompt_id.as_str()).collect();
+    assert_eq!(answered, ["42", "43"], "{stdout}");
+    for verdict in &got {
+        assert_eq!(verdict.inbound_from, pb::InboundFrom::Unspecified);
+        assert_eq!(verdict.scope.as_ref().unwrap().exe_path, "/usr/bin/curl");
+    }
+    assert!(stdout.contains("not asked about here"), "{stdout}");
+}
+
+// The daemon holds a connection open for whoever says they can answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watcher_is_not_somebody_to_ask_about_incoming_connections() {
+    let fake = with_inbound();
+    let subscriptions = fake.subscriptions.clone();
+    let args = &["--json", "--count", "1"];
+    let (_, out) = run_prompts("in-watch", fake, args, None).await;
+    assert!(out.status.success());
+    assert!(!subscriptions.lock().unwrap()[0].inbound);
 }
 
 // "allow -> 42" was printed whenever the answer reached the daemon, and here
@@ -2800,7 +2965,8 @@ async fn an_allow_whose_rule_was_not_stored_is_not_called_an_allow() {
         rule_persist_fails: true,
         ..with_inbound()
     };
-    let (_, out) = run_prompts("in-unsaved", fake, &["--count", "1"], Some("a\n2\n")).await;
+    let typed = &[(ANSWER, "a"), ("let in: [1]", "2")];
+    let (_, out) = answer_on_a_terminal("in-unsaved", fake, typed).await;
     let (stdout, stderr) = texts(&out);
     assert!(stderr.contains("disk full"), "{stderr}");
     assert!(!stdout.contains("allow -> 42"), "{stdout}");
@@ -2815,7 +2981,8 @@ async fn a_prompt_whose_answer_was_refused_with_a_reason_is_asked_again() {
         verdict_error: Some((None, tonic::Code::FailedPrecondition, reason)),
         ..with_inbound()
     };
-    let (got, out) = run_prompts("in-again", fake, &["--count", "1"], Some("d\n3\ns\n")).await;
+    let typed = &[(ANSWER, "d"), ("refuse: [1]", "3"), (ANSWER, "s")];
+    let (got, out) = answer_on_a_terminal("in-again", fake, typed).await;
     let (stdout, stderr) = texts(&out);
     assert!(out.status.success(), "{stderr}");
     assert_eq!(got.len(), 1);

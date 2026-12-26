@@ -365,7 +365,9 @@ fn is_service(process: &proto::ProcessInfo, name: &str) -> bool {
 }
 
 pub(super) async fn on(client: &mut Client, args: OnArgs, format: OutputFormat) -> CliResult {
-    let can_ask = !format.is_json() && std::io::stdin().is_terminal();
+    // The list and the questions go to stdout: in a file nobody reads them.
+    let can_ask =
+        !format.is_json() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if !args.yes && !can_ask {
         return Err(CliError::usage(
             "nothing was changed: there is nobody to ask here. Read what `cfc inbound` lists, \

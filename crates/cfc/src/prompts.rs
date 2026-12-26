@@ -494,6 +494,13 @@ impl Signals {
 }
 
 impl Term {
+    /// Whether somebody reads the question before the answer. Lines from a
+    /// pipe or a file were written before: "a", "3" allowed a program to
+    /// connect out, always, and would let every address in here.
+    fn has_a_reader(&self) -> bool {
+        !self.line_mode && self.countdown
+    }
+
     fn open() -> anyhow::Result<Self> {
         let raw = RawMode::enable().context("switching the terminal to raw mode")?;
         Ok(Self {
@@ -698,6 +705,9 @@ pub async fn run(
         None
     };
     let mut signals = Signals::install()?;
+    // Only a person lets another machine in, and the daemon holds a connection
+    // open for whoever says so. One that only watches would keep it waiting.
+    let asks_incoming = term.as_ref().is_some_and(Term::has_a_reader);
 
     if !format.is_json() {
         match auto {
@@ -715,6 +725,9 @@ pub async fn run(
             ),
             None => println!("watching prompts (no --auto-* given: prompts will time out)"),
         }
+        if interactive && !asks_incoming && status.inbound.is_some() {
+            println!("incoming connections are not asked about here: that takes a terminal");
+        }
     }
 
     let mut prompts = Prompts {
@@ -723,8 +736,7 @@ pub async fn run(
             proto::SubscribeRequest {
                 updates: true,
                 unattended: auto.is_some(),
-                // Only a person lets another machine in.
-                inbound: auto.is_none(),
+                inbound: asks_incoming,
             },
         ),
         open: VecDeque::new(),
@@ -749,8 +761,9 @@ pub async fn run(
         // may be reading in the app right now. An unattended answer is for
         // the connections opened while it runs.
         // Never one that lets another machine in, which was not asked for.
-        let not_ours = is_inbound(&ev) || left_alone(&ev, started_unix_ms, prompt_timeout_ms);
-        if auto.is_some() && not_ours {
+        let not_ours = is_inbound(&ev) && !asks_incoming
+            || auto.is_some() && left_alone(&ev, started_unix_ms, prompt_timeout_ms);
+        if not_ours {
             if !format.is_json() && ev.state() == proto::PromptState::Open {
                 println!(
                     "  left alone: prompt {} {}",

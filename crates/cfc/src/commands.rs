@@ -116,15 +116,17 @@ enum Command {
     /// second of a prompt that follows a "b" or a prompt that ended by
     /// itself: keys are ignored then, because they may have been meant for
     /// the one before. When stdin is a pipe there is no raw mode, so answers
-    /// are read a line at a time and must be confirmed with Enter.
+    /// are read a line at a time and must be confirmed with Enter. They are
+    /// for outgoing connections only: incoming ones are asked about on a
+    /// terminal, for the keys and for the screen.
     ///
     /// With --json no questions are asked: prompts are printed as NDJSON and
     /// only --auto-allow / --auto-deny answer them. Without those, a line
     /// with "event":"updated" repeats a prompt that more connections joined,
     /// and one with "event":"resolved" says a prompt is over.
     ///
-    /// --auto-allow and --auto-deny never answer about an incoming connection
-    /// and are not asked: with nobody else to ask, it is refused.
+    /// --auto-allow, --auto-deny and --json never answer about an incoming
+    /// connection and are not asked: with nobody else to ask, it is refused.
     Prompts(prompts::PromptArgs),
     /// List the programs refused without a rule, and settle one.
     ///
