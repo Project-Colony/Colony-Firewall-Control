@@ -198,6 +198,11 @@ fn banner(color: Color, alpha: f32) -> container::Style {
     }
 }
 
+/// Full-width strip for what is as it should be.
+pub fn banner_ok(_theme: &Theme) -> container::Style {
+    banner(Palette::SUCCESS(), 0.14)
+}
+
 /// Full-width warning strip - "the daemon is running but not enforcing".
 pub fn banner_warn(_theme: &Theme) -> container::Style {
     banner(Palette::WARNING(), 0.18)
@@ -412,6 +417,7 @@ pub(crate) mod tests {
                     c(badge_warn(&theme)),
                     c(badge_err(&theme)),
                     c(panel(&theme)),
+                    c(banner_ok(&theme)),
                     c(banner_warn(&theme)),
                     c(banner_err(&theme)),
                     c(row_denied(&theme)),

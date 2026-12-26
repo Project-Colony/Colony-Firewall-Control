@@ -1392,7 +1392,7 @@ fn a_blocked_program_is_decided_once() {
 fn the_blocked_programs_are_only_there_with_a_daemon_that_lists_them() {
     let once = keyboard::Modifiers::empty();
     let (mut app, _) = App::new(Startup::default());
-    let _ = app.handle_key(key("5", once));
+    let _ = app.handle_key(key("6", once));
     assert_eq!(app.tab, Tab::Prompts, "no status yet");
     let handshake = |status| {
         Message::HandshakeDone(Ok(HandshakeData {
@@ -1402,11 +1402,14 @@ fn the_blocked_programs_are_only_there_with_a_daemon_that_lists_them() {
     };
     let _ = app.update(handshake(proto::StatusResponse::default()));
     let _ = app.handle_key(key("5", once));
-    assert_eq!(app.tab, Tab::Prompts);
+    assert_eq!(app.tab, Tab::Incoming, "the digits follow the sidebar");
 
     let _ = app.update(handshake(grouping_status()));
     assert_eq!(app.handle_key(key("5", once)).units(), 1, "reads the list");
     assert_eq!(app.tab, Tab::Blocked);
+    let _ = app.handle_key(key("6", once));
+    assert_eq!(app.tab, Tab::Incoming);
+    let _ = app.handle_key(key("5", once));
     assert_eq!(
         app.update(Message::StatusTick).units(),
         2,
@@ -1708,4 +1711,243 @@ fn the_badge_counts_what_was_refused_both_ways() {
     assert_eq!(shown(&app), Some(5));
     app.status = Some(proto::StatusResponse::default());
     assert_eq!(shown(&app), None, "a daemon without the list");
+}
+
+/// An app connected to a daemon that says `inbound` about incoming
+/// connections, with the tab open and its list read.
+fn app_on_the_incoming_tab(inbound: proto::InboundStatus) -> App {
+    let (mut app, _) = App::new(Startup::default());
+    let mut status = grouping_status();
+    status.inbound = Some(inbound);
+    let _ = app.update(Message::HandshakeDone(Ok(HandshakeData {
+        status,
+        rules: Vec::new(),
+    })));
+    let read = app.update(Message::TabSelected(Tab::Incoming));
+    assert_eq!(read.units(), 1);
+    listed(&mut app);
+    app
+}
+
+fn listed(app: &mut App) {
+    let list = crate::incoming::tests::list();
+    let _ = app.update(Message::InboundListed(Ok(list)));
+}
+
+fn off() -> proto::InboundStatus {
+    proto::InboundStatus {
+        state: proto::InboundState::Off as i32,
+        can_ask: true,
+        ..Default::default()
+    }
+}
+
+/// The panel open, its list read and its second over.
+fn app_before_switching_on() -> App {
+    let mut app = app_on_the_incoming_tab(off());
+    assert_eq!(app.update(Message::OpenInboundSetup).units(), 1);
+    listed(&mut app);
+    app.now_ms += PROMPT_ARM_MS;
+    app
+}
+
+fn switched(state: proto::InboundState) -> proto::SetInboundResponse {
+    proto::SetInboundResponse {
+        inbound: Some(proto::InboundStatus {
+            state: state as i32,
+            on_at_boot: state == proto::InboundState::On,
+            can_ask: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_list_of_listeners_is_read_once_and_never_twice_at_a_time() {
+    let mut app = app_on_the_incoming_tab(off());
+    // No tick reads it again under the pointer: the status alone.
+    for _ in 1..RULES_REFRESH_EVERY_TICKS {
+        assert_eq!(app.update(Message::StatusTick).units(), 1);
+    }
+    assert_eq!(app.update(Message::ReadInbound).units(), 1);
+    assert_eq!(app.update(Message::ReadInbound).units(), 0, "on its way");
+    // The panel starts from a list of its own, this one here.
+    assert_eq!(app.update(Message::OpenInboundSetup).units(), 0);
+    assert!(app.inbound_list.is_none());
+    listed(&mut app);
+    assert!(app.inbound_list.is_some());
+
+    // Nobody to ask about it.
+    let mut old = app_on_the_incoming_tab(off());
+    let _ = old.update(Message::StatusLoaded(Ok(grouping_status())));
+    assert_eq!(old.update(Message::ReadInbound).units(), 0);
+    assert_eq!(old.update(Message::OpenInboundSetup).units(), 0);
+    assert!(old.inbound_setup.is_none());
+}
+
+/// A click meant for "Switch on..." or for a row that was there before.
+#[test]
+fn the_panel_takes_nothing_until_its_rows_have_stood_for_a_second() {
+    let mut app = app_on_the_incoming_tab(off());
+    let _ = app.update(Message::OpenInboundSetup);
+    app.now_ms += 10 * PROMPT_ARM_MS;
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 0, "no list");
+    listed(&mut app);
+    let keep = || Message::KeepInboundOpen("jellyfin".into(), proto::InboundFrom::Anywhere);
+    let kept = |app: &App| {
+        let (list, _) = app.inbound_list.as_ref().unwrap();
+        let request = app.inbound_setup.as_ref().unwrap().request(list);
+        request.keep.iter().any(|k| k.listener_id == "jellyfin")
+    };
+    let _ = app.update(keep());
+    assert!(!kept(&app));
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 0);
+    app.now_ms += PROMPT_ARM_MS;
+    let _ = app.update(keep());
+    assert!(kept(&app));
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 1);
+
+    // On its way, maybe behind a password dialog: everything waits.
+    assert!(logged(&app, "administrator authorization"));
+    let before = app.inbound_setup.clone().unwrap();
+    for message in [
+        Message::SwitchInboundOn,
+        Message::CloseInboundSetup,
+        Message::ReadInbound,
+        Message::AskSwitchInboundOff(true),
+        Message::KeepInboundOpen("ssh".into(), proto::InboundFrom::Unspecified),
+    ] {
+        let sent = app.update(message.clone()).units();
+        assert_eq!(sent, usize::from(matches!(message, Message::ReadInbound)));
+    }
+    let escape = named(keyboard::key::Named::Escape, keyboard::Modifiers::empty());
+    let _ = app.handle_key(escape);
+    let after = app.inbound_setup.as_ref().expect("still open");
+    let (list, _) = app.inbound_list.as_ref().unwrap();
+    assert_eq!(after.request(list), before.request(list));
+    assert!(app.inbound_confirm_off.is_none());
+}
+
+/// The daemon said nothing was switched, and the app that everything was.
+#[test]
+fn what_the_switch_did_is_what_the_kernel_says() {
+    use proto::InboundState::{DropsAll, Off, On, Unknown};
+    for (state, says) in [
+        (On, "are now blocked unless a rule allows them"),
+        (Off, "incoming connections: Not filtered"),
+        (DropsAll, "incoming connections: All dropped"),
+        (Unknown, "incoming connections: Unknown"),
+    ] {
+        let mut app = app_before_switching_on();
+        assert_eq!(app.update(Message::SwitchInboundOn).units(), 1);
+        let done = Message::InboundSwitched(true, Ok(switched(state)));
+        assert_eq!(app.update(done).units(), 2, "the rules and the list");
+        assert!(logged(&app, says), "{state:?}");
+        assert_eq!(app.inbound().unwrap().state(), state);
+        assert!(app.inbound_setup.is_none() && !app.inbound_switching);
+    }
+    let mut app = app_on_the_incoming_tab(crate::incoming::tests::on());
+    let _ = app.update(Message::SwitchInboundOff);
+    assert!(!app.inbound_switching, "nobody asked for it");
+    let _ = app.update(Message::AskSwitchInboundOff(true));
+    assert_eq!(app.update(Message::SwitchInboundOff).units(), 0, "too soon");
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(app.update(Message::SwitchInboundOff).units(), 1);
+    let _ = app.update(Message::InboundSwitched(false, Ok(switched(Off))));
+    assert!(logged(&app, "no longer filtered"));
+}
+
+#[test]
+fn a_switch_that_failed_keeps_the_choices_and_says_why() {
+    let mut app = app_before_switching_on();
+    let anywhere = proto::InboundFrom::Anywhere;
+    let _ = app.update(Message::KeepInboundOpen("jellyfin".into(), anywhere));
+    let _ = app.update(Message::SwitchInboundOn);
+    let why = "a program of the list is gone";
+    let failed = Message::InboundSwitched(true, Err(why.into()));
+    assert!(app.update(failed).units() > 1, "the list is read again");
+    assert!(app.inbound_reading && !app.inbound_switching);
+    assert!(logged(&app, why));
+    listed(&mut app);
+    let setup = app.inbound_setup.as_ref().unwrap();
+    assert_eq!(setup.error.as_deref(), Some(why));
+    let (list, _) = app.inbound_list.as_ref().unwrap();
+    let kept = setup.request(list).keep;
+    let mut kept = kept.iter().map(|k| (k.listener_id.as_str(), k.from()));
+    assert!(kept.any(|kept| kept == ("jellyfin", anywhere)));
+    // Reading it again failed: with the old list nothing is sent.
+    let _ = app.update(Message::ReadInbound);
+    let _ = app.update(Message::InboundListed(Err("busy".into())));
+    app.now_ms += 10 * PROMPT_ARM_MS;
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 0);
+}
+
+#[test]
+fn losses_open_the_panel_again_and_each_is_accepted_by_itself() {
+    let mut app = app_before_switching_on();
+    let _ = app.update(Message::SwitchInboundOn);
+    let refused = proto::SetInboundResponse {
+        losses: vec![views::incoming::tests::loss()],
+        ..switched(proto::InboundState::Off)
+    };
+    let _ = app.update(Message::InboundSwitched(true, Ok(refused)));
+    assert!(logged(&app, "were not changed"));
+    app.now_ms += PROMPT_ARM_MS;
+    assert_eq!(
+        app.update(Message::SwitchInboundOn).units(),
+        0,
+        "asked again"
+    );
+    let _ = app.update(Message::AcceptInboundLoss("tunnel-wg0".into()));
+    assert_eq!(app.update(Message::SwitchInboundOn).units(), 1);
+}
+
+/// The whole way over a socket, and with a daemon that has no such switch.
+#[test]
+fn the_switch_sends_what_was_chosen_and_an_older_daemon_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cfc.sock");
+    let daemon = crate::prompt_window::tests::daemon::Daemon::default();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let app = app_before_switching_on();
+    let (list, _) = app.inbound_list.as_ref().unwrap();
+    let request = app.inbound_setup.as_ref().unwrap().request(list);
+    runtime.block_on(async {
+        daemon.serve(&socket);
+        let old = list_inbound(socket.clone()).await.unwrap_err();
+        assert!(old.contains("older than this app"), "{old}");
+        let old = set_inbound(socket.clone(), request.clone()).await;
+        assert!(old.unwrap_err().contains("older than this app"));
+        {
+            let mut state = daemon.0.lock().unwrap();
+            state.listening = Some(list.clone());
+            state.switch_answers = vec![
+                Ok(switched(proto::InboundState::On)),
+                Err(tonic::Status::failed_precondition("nft\nfailed")),
+            ];
+        }
+        assert_eq!(list_inbound(socket.clone()).await.unwrap(), *list);
+        let done = set_inbound(socket.clone(), request.clone()).await.unwrap();
+        assert_eq!(done, switched(proto::InboundState::On));
+        let failed = set_inbound(socket, request.clone()).await.unwrap_err();
+        assert_eq!(failed, "nft\\nfailed", "the reason alone, on one line");
+    });
+    assert_eq!(daemon.0.lock().unwrap().switched[1], request);
+}
+
+#[test]
+fn the_tray_can_open_the_app_on_the_incoming_tab() {
+    let (mut app, _) = App::new(Startup {
+        tab: Tab::Incoming,
+        ..Startup::default()
+    });
+    let mut status = grouping_status();
+    status.inbound = Some(off());
+    let connected = Message::HandshakeDone(Ok(HandshakeData {
+        status,
+        rules: Vec::new(),
+    }));
+    assert_eq!(app.update(connected).units(), 1, "reads what listens");
+    assert_eq!(app.tab, Tab::Incoming);
 }

@@ -58,6 +58,7 @@ pub fn view<'a>(
         nav_entry(&typo, t("tab_stats"), Tab::Stats, tab, 0),
     ]
     .extend(blocked.map(|count| nav_entry(&typo, t("tab_blocked"), Tab::Blocked, tab, count)))
+    .push(nav_entry(&typo, t("tab_incoming"), Tab::Incoming, tab, 0))
     .spacing(2);
 
     // Not the kit's `nav_hint`, the faintest text of each theme: with a prompt
@@ -111,8 +112,9 @@ fn nav_entry<'a>(
     }
     button(
         row![
-            ui_text(name).size(typo.sz(13)),
-            Space::new().width(Length::Fill),
+            // It wraps before it takes the room of the count, which a long name
+            // in OpenDyslexic did.
+            ui_text(name).size(typo.sz(13)).width(Length::Fill),
             container(ui_text(badge.to_string()).size(typo.sz(11)))
                 .padding([1, 7])
                 .style(if this == Tab::Prompts {
@@ -128,4 +130,19 @@ fn nav_entry<'a>(
     .width(Length::Fill)
     .style(widgets::selection_style(selected))
     .into()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Every name and hint is whole, beside a count of three digits. Called
+    /// for every language, font and text size.
+    pub(crate) fn check_names(case: &str) {
+        let width = SIDEBAR_WIDTH * colony_ui::font_scale();
+        for blocked in [None, Some(120)] {
+            let sidebar = view(Tab::Incoming, 120, blocked, false);
+            crate::views::check_texts(sidebar, width, case);
+        }
+    }
 }

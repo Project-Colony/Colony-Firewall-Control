@@ -98,6 +98,12 @@ impl From<tonic::Status> for ClientError {
 }
 
 impl ClientError {
+    /// True when the daemon does not know the call: it is older than this
+    /// client.
+    pub fn is_unimplemented(&self) -> bool {
+        matches!(self, ClientError::Rpc(status) if status.code() == tonic::Code::Unimplemented)
+    }
+
     /// True when the daemon could not be reached at all, as opposed to the
     /// daemon answering with an error. Callers use this to distinguish
     /// "not running / no access" from "your request was bad".

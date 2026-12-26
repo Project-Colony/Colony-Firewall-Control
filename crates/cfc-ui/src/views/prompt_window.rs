@@ -416,9 +416,10 @@ fn what_answers_do(args: &Args<'_>) -> String {
 /// Otherwise what a rule covers, then what "local network" is, or that this
 /// address is not on it.
 fn what_inbound_answers_do(ev: &proto::PromptEvent) -> String {
-    let Some(covers) = prompts::what_a_rule_covers(ev) else {
-        return prompts::missing_answer(ev, true).unwrap_or_default();
-    };
+    if let Some(by_port) = prompts::missing_answer(ev, true) {
+        return by_port;
+    }
+    let covers = t("card_note_in");
     let network = prompts::only_anywhere(ev).unwrap_or_else(|| t("card_note_in_local"));
     let pinned = ev.binds_to_hash.then(|| t("card_note_in_pinned"));
     let said: Vec<&str> = [covers, network].into_iter().chain(pinned).collect();

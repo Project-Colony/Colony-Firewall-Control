@@ -19,6 +19,7 @@ use tracing::info;
 use crate::editor::{saved_rule_line, RuleEditor, Source};
 use crate::i18n::{t, t_fmt};
 use crate::icons::{self, Icons};
+use crate::incoming::Setup;
 use crate::preferences::{Config, Language};
 use crate::session_stats::SessionStats;
 use crate::status_log::{LogEntry, StatusLog};
@@ -69,6 +70,8 @@ pub struct Startup {
     /// Sealed, and the installed `/usr/bin/colony-firewall`: the copy the
     /// daemon takes changes from.
     pub official: bool,
+    /// The tab to open on.
+    pub tab: Tab,
 }
 
 pub struct App {
@@ -124,6 +127,20 @@ pub struct App {
     pub blocked_armed_at_ms: i64,
     /// Entries whose Allow or Block is on its way to the daemon.
     pub blocked_deciding: HashSet<String>,
+    /// What listens for other machines, and when that was read: once when the
+    /// tab or the panel opens, never under the pointer.
+    pub inbound_list: Option<(proto::ListInboundResponse, i64)>,
+    /// Why the last reading failed.
+    pub inbound_list_error: Option<String>,
+    /// A reading is on its way. The daemon takes one at a time from each user.
+    pub inbound_reading: bool,
+    /// The panel before switching the filtering of incoming connections on.
+    pub inbound_setup: Option<Setup>,
+    /// "Switch off" waits for its confirmation: since when that can be given.
+    pub inbound_confirm_off: Option<i64>,
+    /// The switch is on its way, possibly waiting on the password dialog. The
+    /// panel and the buttons stay inert.
+    pub inbound_switching: bool,
     /// The icons of the programs on the cards and in that list.
     pub icons: Icons,
     /// Consecutive `StatusLoaded(Err)` since the last success.
@@ -273,6 +290,9 @@ pub enum Tab {
     /// Programs refused without a rule. Only with a daemon that keeps the
     /// list (see [`App::groups_prompts`]).
     Blocked,
+    /// The switch for incoming connections, and what they can reach. Always
+    /// there: with an older daemon it says that nobody knows.
+    Incoming,
 }
 
 #[derive(Debug, Clone)]
@@ -376,6 +396,21 @@ pub enum Message {
     },
     /// The entry's id, and the lines that say what was stored.
     BlockedDecided(String, Result<Vec<String>, String>),
+    /// Read what listens again.
+    ReadInbound,
+    InboundListed(Result<proto::ListInboundResponse, String>),
+    OpenInboundSetup,
+    CloseInboundSetup,
+    /// Who may reach the listener with this id once the filtering is on.
+    KeepInboundOpen(String, proto::InboundFrom),
+    /// Accepts the loss with this id, or no longer.
+    AcceptInboundLoss(String),
+    SwitchInboundOn,
+    /// Asks whether to switch off, or drops the question.
+    AskSwitchInboundOff(bool),
+    SwitchInboundOff,
+    /// What became of switching on (`true`) or off.
+    InboundSwitched(bool, Result<proto::SetInboundResponse, String>),
     /// The icon found for the program at this path, if any.
     IconLoaded(String, Option<iced::widget::image::Handle>),
     /// Sent by the app name in the sidebar and by the page's Close button.
@@ -427,7 +462,7 @@ impl App {
             prefs_category: 0,
             prefs_expanded: HashSet::new(),
             theme_toast: false,
-            tab: Tab::Prompts,
+            tab: startup.tab,
             daemon: DaemonState::Connecting,
             rules: Vec::new(),
             live: VecDeque::with_capacity(LIVE_CAP),
@@ -451,6 +486,12 @@ impl App {
             blocked: None,
             blocked_armed_at_ms: 0,
             blocked_deciding: HashSet::new(),
+            inbound_list: None,
+            inbound_list_error: None,
+            inbound_reading: false,
+            inbound_setup: None,
+            inbound_confirm_off: None,
+            inbound_switching: false,
             icons: Icons::default(),
             status_failures: 0,
             status_ticks: 0,
@@ -500,6 +541,27 @@ impl App {
         if self.tab == Tab::Blocked && !self.groups_prompts() {
             self.tab = Tab::Rules;
         }
+        // Nor such a switch.
+        if self.inbound().is_none() && !self.inbound_switching {
+            self.inbound_setup = None;
+            self.inbound_confirm_off = None;
+        }
+    }
+
+    /// What the daemon says about incoming connections; `None` with one that
+    /// predates the question.
+    fn inbound(&self) -> Option<&proto::InboundStatus> {
+        self.status.as_ref()?.inbound.as_ref()
+    }
+
+    /// The tabs in the order of the sidebar, which the digits follow.
+    fn tabs(&self) -> Vec<Tab> {
+        let blocked = self.groups_prompts().then_some(Tab::Blocked);
+        [Tab::Prompts, Tab::Rules, Tab::Live, Tab::Stats]
+            .into_iter()
+            .chain(blocked)
+            .chain([Tab::Incoming])
+            .collect()
     }
 
     /// Shows the list the daemon sent. It comes sorted by last refusal, which
@@ -859,6 +921,19 @@ impl App {
                 armed: self.now_ms >= self.blocked_armed_at_ms,
                 icons: &self.icons,
             }),
+            Tab::Incoming => views::incoming::view(&views::incoming::Args {
+                connected: self.connected(),
+                status: self.inbound(),
+                paused,
+                list: self.inbound_list.as_ref(),
+                list_error: self.inbound_list_error.as_deref(),
+                reading: self.inbound_reading,
+                setup: self.inbound_setup.as_ref().filter(|_| self.connected()),
+                confirm_off: self.inbound_confirm_off,
+                switching: self.inbound_switching,
+                rules: &self.rules,
+                now_ms: self.now_ms,
+            }),
         };
 
         let body_card = container(body)
@@ -1057,11 +1132,13 @@ impl App {
             Tab::Live => "title_live",
             Tab::Stats => "tab_stats",
             Tab::Blocked => "tab_blocked",
+            Tab::Incoming => "tab_incoming",
         });
 
         let inner = row![
-            ui_text(title_text).size(sz(18)),
-            Space::new().width(Length::Fill),
+            // It wraps before it takes the room of Pause, which a long title
+            // did in the largest text.
+            ui_text(title_text).size(sz(18)).width(Length::Fill),
             enforcing_badge,
             badge,
             pause_btn,
@@ -1115,8 +1192,8 @@ impl App {
             subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Message::StatusTick));
             // Countdown cadence, only while there is something to count down: a
             // prompt's deadline, or the second before the buttons of the
-            // blocked programs are armed.
-            if !self.prompts.is_empty() || self.tab == Tab::Blocked {
+            // blocked programs, or of the switch, are armed.
+            if !self.prompts.is_empty() || matches!(self.tab, Tab::Blocked | Tab::Incoming) {
                 subs.push(
                     iced::time::every(Duration::from_millis(DEADLINE_TICK_MS))
                         .map(|_| Message::DeadlineTick),
@@ -1273,6 +1350,36 @@ fn reason(error: ClientError) -> String {
         }
         error => error.to_string(),
     }
+}
+
+/// [`reason`] for a call that a daemon before 0.12 does not have.
+fn inbound_reason(error: ClientError) -> String {
+    if error.is_unimplemented() {
+        t("in_old_daemon").to_string()
+    } else {
+        reason(error)
+    }
+}
+
+/// Reading what listens may take the daemon longer than an ordinary call
+/// waits: it asks systemd about the SSH units, and looks for each program.
+async fn list_inbound(path: PathBuf) -> Result<proto::ListInboundResponse, String> {
+    let mut client = Client::connect_interactive(&path)
+        .await
+        .map_err(|e| e.to_string())?;
+    client.list_inbound().await.map_err(inbound_reason)
+}
+
+/// Switches the filtering on or off. The daemon asks polkit first, so this may
+/// wait on a password dialog.
+async fn set_inbound(
+    path: PathBuf,
+    request: proto::SetInboundRequest,
+) -> Result<proto::SetInboundResponse, String> {
+    let mut client = Client::connect_interactive(&path)
+        .await
+        .map_err(|e| e.to_string())?;
+    client.set_inbound(request).await.map_err(inbound_reason)
 }
 
 /// Stores a lasting rule for one blocked program. `saved` is the line that

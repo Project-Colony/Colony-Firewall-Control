@@ -1,4 +1,5 @@
 pub mod blocked;
+pub mod incoming;
 pub mod live;
 pub mod preferences;
 pub mod prompt_window;
@@ -163,7 +164,8 @@ pub(crate) fn check_texts<Message>(
     shaped(&tree, &mut sizes);
     assert!(!sizes.is_empty(), "{case}: no text");
     assert_eq!(sizes.len(), texts.found.len(), "{case}");
-    for ((text, place, around), size) in texts.found.iter().zip(sizes) {
+    let drawn = texts.found.iter().zip(sizes);
+    for ((text, place, around), size) in drawn.filter(|((text, ..), _)| !text.is_empty()) {
         let own = size.width <= place.width + 1.0 && size.height <= place.height + 1.0;
         assert!(
             own,

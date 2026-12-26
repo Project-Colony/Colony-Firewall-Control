@@ -5,10 +5,10 @@ use iced::{keyboard, Task};
 use tracing::info;
 
 use super::{
-    asks_for_admin, decide_blocked, delete_rule, fetch_blocked, fetch_rules, fetch_status, now_ms,
-    prompt_label, raise_window, set_paused, should_raise, submit_verdict, upsert_rule, App,
-    DaemonState, KeyPress, Message, PromptCard, Tab, CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS,
-    RULES_REFRESH_EVERY_TICKS, STATUS_FAILURES_BEFORE_DEAD,
+    asks_for_admin, decide_blocked, delete_rule, fetch_blocked, fetch_rules, fetch_status,
+    list_inbound, now_ms, prompt_label, raise_window, set_inbound, set_paused, should_raise,
+    submit_verdict, upsert_rule, App, DaemonState, KeyPress, Message, PromptCard, Tab, CONFIRM_MS,
+    LIVE_CAP, PROMPT_ARM_MS, RULES_REFRESH_EVERY_TICKS, STATUS_FAILURES_BEFORE_DEAD,
 };
 use crate::editor::{
     build_rule_from_editor, prompt_answer, saved_rule_summary, scope_covers_prompt, toggled_rule,
@@ -16,6 +16,7 @@ use crate::editor::{
 };
 use crate::format;
 use crate::i18n::{t, t_fmt};
+use crate::incoming::{self, Setup};
 use crate::views::{self, blocked::Section, prompts::PromptAction};
 use colony_ui::preferences::Change;
 
@@ -54,6 +55,11 @@ impl App {
                     self.blocked = None;
                     return self.fetch_blocked_task();
                 }
+                self.inbound_confirm_off = None;
+                if tab == Tab::Incoming && self.inbound_setup.is_none() {
+                    self.inbound_list = None;
+                    return self.read_inbound();
+                }
                 Task::none()
             }
             Message::Reconnect => {
@@ -72,6 +78,10 @@ impl App {
                 self.stream_trouble = false;
                 self.log.prune(self.now_ms);
                 info!("connected to daemon");
+                if self.tab == Tab::Incoming || self.inbound_setup.is_some() {
+                    // The ids of the list ended with the last daemon.
+                    return self.read_inbound();
+                }
                 Task::none()
             }
             Message::HandshakeDone(Err(e)) => {
@@ -815,6 +825,109 @@ impl App {
                     self.fetch_blocked_task(),
                 ])
             }
+            Message::ReadInbound => self.read_inbound(),
+            Message::InboundListed(result) => {
+                self.now_ms = now_ms();
+                self.inbound_reading = false;
+                match result {
+                    Ok(list) => {
+                        let before = self.inbound_list.take();
+                        let before = before.map(|(list, _)| list.listeners).unwrap_or_default();
+                        if let Some(setup) = &mut self.inbound_setup {
+                            setup.follow(&before, &list.listeners, &self.rules);
+                            setup.hold(self.now_ms);
+                        }
+                        self.inbound_list_error = None;
+                        self.inbound_list = Some((list, self.now_ms));
+                    }
+                    Err(e) => self.inbound_list_error = Some(e),
+                }
+                Task::none()
+            }
+            Message::OpenInboundSetup => {
+                if !self.can_switch_inbound() {
+                    return Task::none();
+                }
+                self.now_ms = now_ms();
+                self.inbound_confirm_off = None;
+                let mut setup = Setup::default();
+                setup.hold(self.now_ms);
+                self.inbound_setup = Some(setup);
+                // The choices start from what listens now.
+                self.inbound_list = None;
+                self.read_inbound()
+            }
+            Message::CloseInboundSetup => {
+                if self.inbound_switching {
+                    return Task::none();
+                }
+                self.inbound_setup = None;
+                Task::none()
+            }
+            Message::KeepInboundOpen(id, from) => {
+                if let Some(setup) = self.open_inbound_setup() {
+                    setup.choose(id, from);
+                }
+                Task::none()
+            }
+            Message::AcceptInboundLoss(id) => {
+                if let Some(setup) = self.open_inbound_setup() {
+                    setup.toggle_loss(id);
+                }
+                Task::none()
+            }
+            Message::SwitchInboundOn => {
+                let list = self.inbound_list.clone();
+                let can = self.can_switch_inbound() && self.inbound_list_error.is_none();
+                let request = self
+                    .open_inbound_setup()
+                    .zip(list.filter(|_| can))
+                    .filter(|(setup, (list, _))| setup.is_ready(list))
+                    .map(|(setup, (list, _))| {
+                        setup.error = None;
+                        setup.request(&list)
+                    });
+                match request {
+                    Some(request) => self.switch_inbound(request),
+                    None => Task::none(),
+                }
+            }
+            Message::AskSwitchInboundOff(ask) => {
+                let ask = ask && self.can_switch_inbound();
+                self.now_ms = now_ms();
+                self.inbound_confirm_off = ask.then(|| self.now_ms.saturating_add(PROMPT_ARM_MS));
+                Task::none()
+            }
+            Message::SwitchInboundOff => {
+                let confirmed = self.inbound_confirm_off.is_some_and(|at| self.now_ms >= at);
+                if !confirmed || !self.can_switch_inbound() {
+                    return Task::none();
+                }
+                self.inbound_confirm_off = None;
+                self.switch_inbound(proto::SetInboundRequest::default())
+            }
+            Message::InboundSwitched(on, result) => {
+                self.now_ms = now_ms();
+                self.inbound_switching = false;
+                match result {
+                    Ok(done) => {
+                        self.read_only = None;
+                        self.inbound_switched(on, done)
+                    }
+                    Err(e) => {
+                        self.note_denial(&e);
+                        let line = t_fmt("log_in_failed", &[("error", &e)]);
+                        self.log.error(line, self.now_ms);
+                        let Some(setup) = self.inbound_setup.as_mut().filter(|_| on) else {
+                            return Task::none();
+                        };
+                        // The choices stay. What listens may have changed, which
+                        // is one of the reasons.
+                        setup.error = Some(e);
+                        Task::batch([self.read_inbound(), panel_to_top()])
+                    }
+                }
+            }
             Message::TogglePreferences => {
                 self.prefs_open = !self.prefs_open;
                 self.prefs_category = 0;
@@ -890,6 +1003,81 @@ impl App {
                 Task::perform(fetch_rules(socket), Message::RulesLoaded)
             }
         }
+    }
+
+    /// Reads what listens, unless a reading is on its way: the daemon refuses
+    /// a second one of the same user.
+    fn read_inbound(&mut self) -> Task<Message> {
+        if self.inbound_reading || self.inbound().is_none() || !self.connected() {
+            return Task::none();
+        }
+        self.inbound_reading = true;
+        Task::perform(
+            list_inbound(self.socket_path.clone()),
+            Message::InboundListed,
+        )
+    }
+
+    /// Whether the daemon has the switch, knows its state, and is not busy
+    /// with it.
+    fn can_switch_inbound(&self) -> bool {
+        let buttons = incoming::buttons(self.connected(), self.inbound());
+        buttons.usable && !self.inbound_switching
+    }
+
+    /// The panel, when something in it may be changed: not while the daemon
+    /// switches, nor just after its rows came.
+    fn open_inbound_setup(&mut self) -> Option<&mut Setup> {
+        let held = self.inbound_switching || self.inbound_reading;
+        let now = self.now_ms;
+        let setup = self.inbound_setup.as_mut().filter(|_| !held);
+        setup.filter(|setup| now >= setup.armed_at_ms)
+    }
+
+    fn switch_inbound(&mut self, request: proto::SetInboundRequest) -> Task<Message> {
+        self.inbound_switching = true;
+        self.log.info(t("log_waiting_for_admin"), self.now_ms);
+        let on = request.on;
+        Task::perform(
+            set_inbound(self.socket_path.clone(), request),
+            move |result| Message::InboundSwitched(on, result),
+        )
+    }
+
+    /// Says what the kernel does now, whatever was asked.
+    fn inbound_switched(&mut self, on: bool, done: proto::SetInboundResponse) -> Task<Message> {
+        if let (Some(status), Some(inbound)) = (&mut self.status, done.inbound) {
+            status.inbound = Some(inbound);
+        }
+        if !done.losses.is_empty() {
+            self.log.warn(t("log_in_losses"), self.now_ms);
+            let setup = self.inbound_setup.get_or_insert_default();
+            setup.refused_for(done.losses);
+            setup.hold(self.now_ms);
+            return panel_to_top();
+        }
+        let state = self.inbound().map(|inbound| inbound.state());
+        match (on, state) {
+            (true, Some(proto::InboundState::On)) => {
+                self.log.info(t("log_in_on"), self.now_ms);
+                for line in self.other_firewalls() {
+                    self.log.warn(line, self.now_ms);
+                }
+            }
+            (false, Some(proto::InboundState::Off)) => {
+                self.log.info(t("log_in_off"), self.now_ms);
+            }
+            _ => {
+                let said = incoming::headline(self.connected(), self.inbound());
+                let line = t_fmt("log_in_state", &[("state", said.title)]);
+                self.log.warn(line, self.now_ms);
+            }
+        }
+        if on {
+            self.inbound_setup = None;
+        }
+        let rules = Task::perform(fetch_rules(self.socket_path.clone()), Message::RulesLoaded);
+        Task::batch([rules, self.read_inbound()])
     }
 
     /// Said after an Allow about an incoming connection: another firewall may
@@ -979,6 +1167,13 @@ impl App {
         }
 
         match kp.key {
+            keyboard::Key::Named(Named::Escape)
+                if self.tab == Tab::Incoming
+                    && (self.inbound_setup.is_some() || self.inbound_confirm_off.is_some()) =>
+            {
+                self.inbound_confirm_off = None;
+                self.update(Message::CloseInboundSetup)
+            }
             keyboard::Key::Named(Named::Escape) => {
                 // Nothing to close: clear whatever is nagging in the footer.
                 self.pending_delete = None;
@@ -1002,11 +1197,16 @@ impl App {
                     return self.answer_key_target(choice, confirming);
                 }
                 match letter.as_str() {
-                    "1" => self.update(Message::TabSelected(Tab::Prompts)),
-                    "2" => self.update(Message::TabSelected(Tab::Rules)),
-                    "3" => self.update(Message::TabSelected(Tab::Live)),
-                    "4" => self.update(Message::TabSelected(Tab::Stats)),
-                    "5" if self.groups_prompts() => self.update(Message::TabSelected(Tab::Blocked)),
+                    "1" | "2" | "3" | "4" | "5" | "6" => {
+                        let place = usize::from(letter.as_bytes()[0] - b'1');
+                        match self.tabs().get(place) {
+                            Some(tab) => self.update(Message::TabSelected(*tab)),
+                            None => {
+                                self.hold_keys();
+                                Task::none()
+                            }
+                        }
+                    }
                     _ => {
                         self.hold_keys();
                         Task::none()
@@ -1145,6 +1345,13 @@ impl App {
             keep_quiet: verdict.keep_quiet,
         })
     }
+}
+
+/// What there is to say about a try to switch on stands at the top of the
+/// panel, and the button that sent it below every row.
+fn panel_to_top() -> Task<Message> {
+    use iced::widget::{operation::snap_to, scrollable::RelativeOffset};
+    snap_to(views::incoming::scrolled(), RelativeOffset::START)
 }
 
 /// The answer a verdict key gives: for the shown connection alone, for the

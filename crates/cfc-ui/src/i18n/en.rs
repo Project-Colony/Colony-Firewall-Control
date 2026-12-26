@@ -8,9 +8,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("tab_live", "Live"),
     ("tab_stats", "Stats"),
     ("tab_blocked", "Blocked programs"),
+    ("tab_incoming", "Incoming connections"),
     ("nav_views", "Views"),
-    ("hint_switch_tab", "1-4  switch tab"),
-    ("hint_switch_tab_blocked", "1-5  switch tab"),
+    ("hint_switch_tab", "1-5  switch tab"),
+    ("hint_switch_tab_blocked", "1-6  switch tab"),
     ("hint_keys_title", "Keys answer the top prompt:"),
     ("hint_allow_once", "A  allow once"),
     ("hint_block_once", "D  block for now"),
@@ -92,6 +93,15 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("log_in_keys_cannot_allow", "no key lets another machine in: use the buttons on the card"),
     ("log_in_keys_cannot_save", "no key lets another machine in: click Save"),
     ("log_in_confirm_enable", "click again to let other machines in: {summary}"),
+    ("log_in_on", "incoming connections are now blocked unless a rule allows them"),
+    ("log_in_off", "incoming connections are no longer filtered"),
+    ("log_in_failed", "the switch for incoming connections failed: {error}"),
+    (
+        "log_in_losses",
+        "incoming connections were not changed: read what you would lose in the tab \"Incoming \
+         connections\"",
+    ),
+    ("log_in_state", "incoming connections: {state}"),
     ("log_enforcement_paused", "enforcement paused - {resume}"),
     ("log_enforcement_resumed", "enforcement resumed"),
     ("log_pause_failed", "pause failed: {error}"),
@@ -319,6 +329,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "No rule can name this program, so there is no lasting answer for it here.",
     ),
     (
+        "prompt_in_covers",
+        "Allow and Block cover all its ports and everything it runs (scripts, games).",
+    ),
+    (
         "prompt_in_allow_by_port",
         "File not identified: Allow opens port {port} for any program that listens there, with \
          an administrator password.",
@@ -471,6 +485,148 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("blocked_port", "port {port}"),
     ("receiver_other_user", "A program of another user (uid {uid})"),
     ("receiver_none", "No program found (WireGuard, for example, runs in the kernel)"),
+    ("in_on_title", "Blocked unless a rule allows them"),
+    (
+        "in_on_text",
+        "Colony Firewall asks about a program of yours the first time another machine connects \
+         to it.",
+    ),
+    (
+        "in_cannot_ask",
+        "The daemon asks about nothing, and only rules about a port let a connection in. \
+         Reason: {reason}.",
+    ),
+    ("in_off_title", "Not filtered"),
+    (
+        "in_off_text",
+        "Other machines can reach every program that listens here, unless another firewall \
+         stops them.",
+    ),
+    ("in_not_loaded_title", "Switched on, but NOT filtered"),
+    (
+        "in_not_loaded_text",
+        "The kernel has no rules loaded for incoming connections, so everything gets in. Switch \
+         it on again.",
+    ),
+    ("in_until_boot_title", "Blocked, but only until the next boot"),
+    ("in_until_boot_text", "The kernel's rules are loaded, but the saved setting is off."),
+    ("in_drops_title", "All dropped, except ports a rule opens by number"),
+    (
+        "in_drops_text",
+        "The daemon does not read the queue, so your other rules let nothing in. Restart it: \
+         sudo systemctl restart colony-firewalld",
+    ),
+    ("in_unknown_title", "Unknown"),
+    (
+        "in_unknown_text",
+        "The daemon could not read the kernel's rules, so this page cannot say whether incoming \
+         connections are filtered.",
+    ),
+    (
+        "in_old_daemon",
+        "The daemon that is running is older than this app and cannot say. Restart it: sudo \
+         systemctl restart colony-firewalld",
+    ),
+    ("in_not_connected", "Not connected to the daemon."),
+    (
+        "in_paused",
+        "Paused: nobody is asked, and connections that no rule allows are still refused.",
+    ),
+    ("off_ssh_unknown", "Left off at the installation: SSH is in use and its port was not found."),
+    (
+        "off_tunnel",
+        "Left off at the installation: SSH may be reached through {interface}, and no rule \
+         opens the port of that VPN.",
+    ),
+    ("off_failed", "Left off at the installation: {error}"),
+    (
+        "off_boot",
+        "Left off at the installation: the computer had not finished starting after 5 minutes.",
+    ),
+    ("incoming_sshd_no_rule", "sshd listens on port {port} and no rule lets it in"),
+    (
+        "incoming_ssh_unprotected",
+        "SSH on port {port} closes if Colony Firewall stops, because of another rule",
+    ),
+    ("in_switch_on", "Switch on..."),
+    ("in_switch_off", "Switch off"),
+    (
+        "in_off_confirm",
+        "Every program that listens here can then be reached by other machines, unless another \
+         firewall stops them. An administrator password is asked.",
+    ),
+    ("in_listening_title", "What listens here"),
+    ("in_read_at", "Read at {time}"),
+    ("in_read_again", "Read again"),
+    ("in_read_failed", "The list could not be read: {error}"),
+    ("in_row_ports", "Ports"),
+    ("in_none", "No program listens for other machines."),
+    ("incoming_temporary", "Other UDP ports, possibly temporary"),
+    ("in_allowed_local", "Allowed: local network"),
+    ("in_allowed_anywhere", "Allowed: anywhere"),
+    ("in_allowed_partly", "Allowed: in part"),
+    ("in_sessions_title", "Connected from another machine now"),
+    ("in_session", "{peer} to {program}, port {port}"),
+    ("in_session_lost", "It stays connected, but could not connect again."),
+    ("in_sessions_more", "and {count} more"),
+    ("in_open_title", "Open without a rule"),
+    ("in_open_intro", "No rule can close these:"),
+    (
+        "in_open_answers",
+        "Answers from the network to this computer's own questions (printers, screens), for 6 \
+         to 30 seconds",
+    ),
+    ("in_open_dhcp", "DHCP answers, which give this computer its address"),
+    (
+        "in_open_guests",
+        "DNS and DHCP for the virtual machines and containers of this computer: libvirt, LXC, \
+         Incus, Waydroid, and Podman for DNS only",
+    ),
+    ("incoming_closed_ports", "{n} connections to closed ports refused by the kernel, not listed"),
+    (
+        "in_docker",
+        "Ports published by Docker, or by Podman run as root, are not filtered by Colony \
+         Firewall. Containers run without root are: they appear as rootlessport or pasta, and \
+         one rule covers them all.",
+    ),
+    ("in_setup_title", "Before switching on"),
+    (
+        "in_setup_intro",
+        "These programs can be reached from other machines. Choose which ones stay open. The \
+         others are blocked until you allow them.",
+    ),
+    ("in_choice_closed", "Blocked"),
+    ("in_choice_local", "Local network"),
+    ("in_choice_anywhere", "Anywhere"),
+    ("in_already", "Already allowed by a rule"),
+    ("in_partly", "A rule already lets in some addresses, or some of its ports"),
+    ("in_by_port", "The rule is about the port: any program that listens there can be reached."),
+    ("incoming_ssh_local_note", "A return to version 0.11.1 closes SSH with this choice."),
+    (
+        "in_incomplete",
+        "The list could not be read in full, so filtering cannot be switched on from here.",
+    ),
+    ("in_password", "An administrator password is asked once, for the switch and these rules."),
+    ("in_confirm", "Switch on"),
+    ("in_confirm_loss", "Switch on anyway"),
+    ("in_switching", "Switching..."),
+    ("in_losses_title", "What you would lose"),
+    (
+        "in_losses_intro",
+        "Nothing was changed. These ways in would close. Accept each of them, or keep its port \
+         open below.",
+    ),
+    ("in_accept", "Accept"),
+    ("in_accepted", "Accepted"),
+    ("in_loss_ssh", "SSH on port {port}: whoever no rule lets in cannot connect again"),
+    ("in_loss_ssh_detail", "Connected now: {count}. An open session stays up."),
+    ("in_loss_tunnel", "SSH through {interface} may be lost: no rule opens the port of that VPN"),
+    (
+        "in_loss_tunnel_detail",
+        "An open session stays up. It is lost when the VPN is silent for two minutes, or when \
+         the other machine changes address or port. A rule for the UDP port of the VPN avoids \
+         it.",
+    ),
     ("blocked_allow", "Allow"),
     ("blocked_block", "Block"),
     // Rule editor

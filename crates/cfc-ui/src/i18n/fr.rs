@@ -8,9 +8,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("tab_live", "En direct"),
     ("tab_stats", "Statistiques"),
     ("tab_blocked", "Programmes bloqués"),
+    ("tab_incoming", "Connexions entrantes"),
     ("nav_views", "Vues"),
-    ("hint_switch_tab", "1-4  changer d'onglet"),
-    ("hint_switch_tab_blocked", "1-5  changer d'onglet"),
+    ("hint_switch_tab", "1-5  changer d'onglet"),
+    ("hint_switch_tab_blocked", "1-6  changer d'onglet"),
     ("hint_keys_title", "Touches pour la demande du haut :"),
     ("hint_allow_once", "A  autoriser une fois"),
     ("hint_block_once", "D  bloquer pour l'instant"),
@@ -105,6 +106,18 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "log_in_confirm_enable",
         "cliquez à nouveau pour laisser entrer d'autres machines : {summary}",
     ),
+    (
+        "log_in_on",
+        "les connexions entrantes sont maintenant bloquées sauf si une règle les autorise",
+    ),
+    ("log_in_off", "les connexions entrantes ne sont plus filtrées"),
+    ("log_in_failed", "échec de l'interrupteur des connexions entrantes : {error}"),
+    (
+        "log_in_losses",
+        "rien n'a changé pour les connexions entrantes : l'onglet « Connexions entrantes » dit \
+         ce que vous perdriez",
+    ),
+    ("log_in_state", "connexions entrantes : {state}"),
     ("log_enforcement_paused", "filtrage en pause : {resume}"),
     ("log_enforcement_resumed", "filtrage repris"),
     ("log_pause_failed", "échec de la pause : {error}"),
@@ -359,6 +372,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          ici.",
     ),
     (
+        "prompt_in_covers",
+        "Autoriser et Bloquer valent pour tous ses ports et tout ce qu'il exécute (scripts, \
+         jeux).",
+    ),
+    (
         "prompt_in_allow_by_port",
         "Fichier non identifié : Autoriser ouvre le port {port} à tout programme qui y écoute, \
          avec un mot de passe administrateur.",
@@ -429,10 +447,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
          « Pas maintenant » refuse cette destination pendant {time}.",
     ),
     ("card_note_in", "Vaut pour tous ses ports et ce qu'il exécute (scripts, jeux)."),
-    ("card_note_in_local", "« Réseau local » : Wi-Fi ou câble, sans les VPN."),
+    ("card_note_in_local", "« Réseau local » : Wi-Fi ou câble, sans les VPN."),
     (
         "card_note_in_outside",
-        "Cette adresse est hors du réseau local : seul « partout » l'autorise.",
+        "Cette adresse est hors du réseau local : seul « partout » l'autorise.",
     ),
     ("card_note_in_pinned", "Autoriser est lié à ce fichier."),
     (
@@ -536,6 +554,169 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("blocked_port", "le port {port}"),
     ("receiver_other_user", "Programme d'un autre utilisateur (uid {uid})"),
     ("receiver_none", "Aucun programme trouvé (WireGuard, par exemple, est dans le noyau)"),
+    ("in_on_title", "Bloquées sauf si une règle les autorise"),
+    (
+        "in_on_text",
+        "Colony Firewall pose la question la première fois qu'une autre machine se connecte à \
+         l'un de vos programmes.",
+    ),
+    (
+        "in_cannot_ask",
+        "Le démon ne pose aucune question, et seules les règles sur un port laissent entrer une \
+         connexion. Raison : {reason}.",
+    ),
+    ("in_off_title", "Non filtrées"),
+    (
+        "in_off_text",
+        "Les autres machines peuvent joindre tout programme à l'écoute ici, sauf si un autre \
+         pare-feu les arrête.",
+    ),
+    ("in_not_loaded_title", "Activé, mais NON filtrées"),
+    (
+        "in_not_loaded_text",
+        "Le noyau n'a aucune règle chargée pour les connexions entrantes : tout entre. Activez \
+         à nouveau.",
+    ),
+    ("in_until_boot_title", "Bloquées, mais seulement jusqu'au prochain démarrage"),
+    (
+        "in_until_boot_text",
+        "Les règles sont chargées dans le noyau, mais le réglage enregistré est désactivé.",
+    ),
+    ("in_drops_title", "Tout est refusé, sauf les ports qu'une règle ouvre par leur numéro"),
+    (
+        "in_drops_text",
+        "Le démon ne lit pas la file : vos autres règles ne laissent rien entrer. Redémarrez-le \
+         : sudo systemctl restart colony-firewalld",
+    ),
+    ("in_unknown_title", "Inconnu"),
+    (
+        "in_unknown_text",
+        "Le démon n'a pas pu lire les règles du noyau : cette page ne peut pas dire si les \
+         connexions entrantes sont filtrées.",
+    ),
+    (
+        "in_old_daemon",
+        "Le démon en cours d'exécution est plus ancien que cette application et ne peut pas le \
+         dire. Redémarrez-le : sudo systemctl restart colony-firewalld",
+    ),
+    ("in_not_connected", "Non connecté au démon."),
+    (
+        "in_paused",
+        "En pause : aucune question n'est posée, et les connexions qu'aucune règle n'autorise \
+         restent refusées.",
+    ),
+    (
+        "off_ssh_unknown",
+        "Laissé désactivé à l'installation : SSH est utilisé et son port n'a pas été trouvé.",
+    ),
+    (
+        "off_tunnel",
+        "Laissé désactivé à l'installation : SSH passe peut-être par {interface}, et aucune \
+         règle n'ouvre le port de ce VPN.",
+    ),
+    ("off_failed", "Laissé désactivé à l'installation : {error}"),
+    (
+        "off_boot",
+        "Laissé désactivé à l'installation : l'ordinateur n'avait pas fini de démarrer après 5 \
+         minutes.",
+    ),
+    ("incoming_sshd_no_rule", "sshd écoute sur le port {port} et aucune règle ne le laisse entrer"),
+    (
+        "incoming_ssh_unprotected",
+        "SSH sur le port {port} se ferme si Colony Firewall s'arrête, à cause d'une autre règle",
+    ),
+    ("in_switch_on", "Activer..."),
+    ("in_switch_off", "Désactiver"),
+    (
+        "in_off_confirm",
+        "Les autres machines pourront joindre tout programme à l'écoute ici, sauf si un autre \
+         pare-feu les arrête. Un mot de passe administrateur est demandé.",
+    ),
+    ("in_listening_title", "Ce qui écoute ici"),
+    ("in_read_at", "Lu à {time}"),
+    ("in_read_again", "Relire"),
+    ("in_read_failed", "La liste n'a pas pu être lue : {error}"),
+    ("in_row_ports", "Ports"),
+    ("in_none", "Aucun programme n'écoute pour d'autres machines."),
+    ("incoming_temporary", "Autres ports UDP, peut-être temporaires"),
+    ("in_allowed_local", "Autorisé : réseau local"),
+    ("in_allowed_anywhere", "Autorisé : partout"),
+    ("in_allowed_partly", "Autorisé : en partie"),
+    ("in_sessions_title", "Connectés depuis une autre machine en ce moment"),
+    ("in_session", "{peer} vers {program}, port {port}"),
+    ("in_session_lost", "La connexion reste ouverte, mais ne pourrait pas être rétablie."),
+    ("in_sessions_more", "et {count} autres"),
+    ("in_open_title", "Ouvert sans règle"),
+    ("in_open_intro", "Aucune règle ne peut les fermer :"),
+    (
+        "in_open_answers",
+        "Les réponses du réseau aux questions de cet ordinateur (imprimantes, écrans), pendant \
+         6 à 30 secondes",
+    ),
+    ("in_open_dhcp", "Les réponses DHCP, qui donnent son adresse à cet ordinateur"),
+    (
+        "in_open_guests",
+        "Le DNS et le DHCP pour les machines virtuelles et les conteneurs de cet ordinateur : \
+         libvirt, LXC, Incus, Waydroid, et Podman pour le DNS seulement",
+    ),
+    (
+        "incoming_closed_ports",
+        "{n} connexions vers des ports fermés refusées par le noyau, non listées",
+    ),
+    (
+        "in_docker",
+        "Les ports publiés par Docker, ou par Podman lancé en root, ne sont pas filtrés par \
+         Colony Firewall. Ceux des conteneurs lancés sans root le sont : ils apparaissent sous \
+         le nom rootlessport ou pasta, et une seule règle les couvre tous.",
+    ),
+    ("in_setup_title", "Avant d'activer"),
+    (
+        "in_setup_intro",
+        "Ces programmes sont joignables depuis d'autres machines. Choisissez ceux qui le \
+         restent. Les autres sont bloqués jusqu'à ce que vous les autorisiez.",
+    ),
+    ("in_choice_closed", "Bloqué"),
+    ("in_choice_local", "Réseau local"),
+    ("in_choice_anywhere", "Partout"),
+    ("in_already", "Déjà autorisé par une règle"),
+    ("in_partly", "Une règle laisse déjà entrer certaines adresses, ou certains de ses ports"),
+    ("in_by_port", "La règle porte sur le port : tout programme qui y écoute est joignable."),
+    ("incoming_ssh_local_note", "Un retour à la version 0.11.1 ferme SSH avec ce choix."),
+    (
+        "in_incomplete",
+        "La liste n'a pas pu être lue en entier : le filtrage ne peut pas être activé d'ici.",
+    ),
+    (
+        "in_password",
+        "Un mot de passe administrateur est demandé une fois, pour l'activation et ces règles.",
+    ),
+    ("in_confirm", "Activer"),
+    ("in_confirm_loss", "Activer quand même"),
+    ("in_switching", "Activation..."),
+    ("in_losses_title", "Ce que vous perdriez"),
+    (
+        "in_losses_intro",
+        "Rien n'a changé. Ces accès se fermeraient. Acceptez chacun d'eux, ou gardez son port \
+         ouvert plus bas.",
+    ),
+    ("in_accept", "Accepter"),
+    ("in_accepted", "Accepté"),
+    (
+        "in_loss_ssh",
+        "SSH sur le port {port} : ceux qu'aucune règle ne laisse entrer ne pourront plus se \
+         reconnecter",
+    ),
+    ("in_loss_ssh_detail", "Connectés en ce moment : {count}. Une session ouverte le reste."),
+    (
+        "in_loss_tunnel",
+        "SSH par {interface} peut être perdu : aucune règle n'ouvre le port de ce VPN",
+    ),
+    (
+        "in_loss_tunnel_detail",
+        "Une session ouverte le reste. Elle est perdue quand le VPN se tait pendant deux \
+         minutes, ou quand l'autre machine change d'adresse ou de port. Une règle pour le port \
+         UDP du VPN l'évite.",
+    ),
     ("blocked_allow", "Autoriser"),
     ("blocked_block", "Bloquer"),
     // Rule editor

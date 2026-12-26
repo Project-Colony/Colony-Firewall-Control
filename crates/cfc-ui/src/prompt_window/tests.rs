@@ -864,6 +864,11 @@ pub(crate) mod daemon {
         /// Why it stores no rule.
         pub persist_error: String,
         pub decided: Vec<proto::DecideBlockedProgramRequest>,
+        /// What listens; `None` as before 0.12.
+        pub listening: Option<proto::ListInboundResponse>,
+        pub switched: Vec<proto::SetInboundRequest>,
+        /// What it answers to those, in turn. As before 0.12 with none left.
+        pub switch_answers: Vec<Result<proto::SetInboundResponse, Status>>,
         client: Option<UnboundedSender<Result<proto::PromptEvent, Status>>>,
     }
 
@@ -1008,14 +1013,21 @@ pub(crate) mod daemon {
             &self,
             _: Request<proto::ListInboundRequest>,
         ) -> Result<Response<proto::ListInboundResponse>, Status> {
-            unreachable!()
+            let listening = self.0.lock().unwrap().listening.clone();
+            let listening = listening.ok_or_else(|| Status::unimplemented(""))?;
+            Ok(Response::new(listening))
         }
 
         async fn set_inbound(
             &self,
-            _: Request<proto::SetInboundRequest>,
+            request: Request<proto::SetInboundRequest>,
         ) -> Result<Response<proto::SetInboundResponse>, Status> {
-            unreachable!()
+            let mut state = self.0.lock().unwrap();
+            state.switched.push(request.into_inner());
+            if state.switch_answers.is_empty() {
+                return Err(Status::unimplemented(""));
+            }
+            state.switch_answers.remove(0).map(Response::new)
         }
     }
 }
@@ -1168,6 +1180,8 @@ fn every_card_fits_in_every_language_font_and_text_size() {
                     crate::views::prompts::tests::check_incoming_cards(&case);
                     crate::views::rules::tests::check_incoming_forms(&case);
                     crate::views::blocked::tests::check_incoming_rows(&case);
+                    crate::views::incoming::tests::check_tab(&case);
+                    crate::views::sidebar::tests::check_names(&case);
                     crate::views::stats::tests::check_policy(&case);
                     crate::views::preferences::tests::check_unanswered(&case);
                 }

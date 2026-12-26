@@ -729,10 +729,10 @@ pub fn missing_answer(ev: &proto::PromptEvent, grouped: bool) -> Option<String> 
     Some(t(key).to_string())
 }
 
-/// What the lasting answers about an incoming connection cover, for a program
-/// that a rule can name.
-pub fn what_a_rule_covers(ev: &proto::PromptEvent) -> Option<&'static str> {
-    (is_inbound(ev) && missing_answer(ev, true).is_none()).then(|| t("card_note_in"))
+/// Whether the lasting answers about an incoming connection are about the
+/// program: all its ports, and every script it runs.
+pub fn covers_the_program(ev: &proto::PromptEvent) -> bool {
+    is_inbound(ev) && missing_answer(ev, true).is_none()
 }
 
 /// Said on a card whose peer the first Allow button does not let in.
@@ -762,6 +762,8 @@ pub fn action_title(choice: PromptAction, ev: &proto::PromptEvent) -> &'static s
         PromptAction::AllowLocal => "prompt_action_allow_local",
         PromptAction::AllowAnywhere => "prompt_action_allow_anywhere",
         PromptAction::BlockProgram if is_by_port(choice, ev) => "prompt_action_block_port",
+        // As the prompt window and the D key call it.
+        PromptAction::BlockForNow { .. } if is_inbound(ev) => "card_not_now",
         PromptAction::AllowProgram => "prompt_action_allow_program",
         PromptAction::BlockProgram => "prompt_action_block_program",
         PromptAction::BlockOnce | PromptAction::BlockForNow { .. } => "prompt_action_block_once",
@@ -916,7 +918,8 @@ fn prompt_card<'a>(
         .map(|why| ui_text(why).size(sz(10)).color(Palette::ERROR()).into());
     let undecided = undecided_warning(ev, rules)
         .map(|warning| ui_text(warning).size(sz(11)).color(Palette::ERROR()).into());
-    let about_the_rule = [what_a_rule_covers(ev), only_anywhere(ev)]
+    let covers = covers_the_program(ev).then(|| t("prompt_in_covers"));
+    let about_the_rule = [covers, only_anywhere(ev)]
         .into_iter()
         .flatten()
         .map(|line| ui_text(line).size(sz(11)).into());
@@ -2160,7 +2163,7 @@ pub(crate) mod tests {
             )
         );
         assert_eq!(missing_answer(&ev, true), None);
-        assert!(what_a_rule_covers(&ev).is_some() && only_anywhere(&ev).is_none());
+        assert!(covers_the_program(&ev) && only_anywhere(&ev).is_none());
         assert!(only_anywhere(&from_outside()).is_some());
 
         // The file is not known well enough for an Allow: a port opens, for
@@ -2175,7 +2178,7 @@ pub(crate) mod tests {
             says(PromptAction::BlockProgram, &unsure).0,
             "Block this program"
         );
-        assert_eq!(what_a_rule_covers(&unsure), None);
+        assert!(!covers_the_program(&unsure));
         let why = missing_answer(&unsure, true).unwrap();
         assert!(why.contains("Allow opens port 22000"), "{why}");
         // Nor can a refusal.
