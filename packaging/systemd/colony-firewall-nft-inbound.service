@@ -56,13 +56,14 @@ ExecStartPre=/usr/lib/colony-firewall/inbound-lockout-guard.sh
 # The second file holds the ports that stay open without the daemon. It
 # belongs on top of the first, at a reload too. While the daemon switches the
 # filtering on, it is not there, and an error of nft about that would look like
-# a fault in the journal.
-ExecStart=/usr/bin/nft -f /usr/share/colony-firewall/nftables-inbound.conf
-ExecStartPost=-/bin/sh -c 'test ! -e /var/lib/colony-firewall/inbound-open.nft || exec /usr/bin/nft -f /var/lib/colony-firewall/inbound-open.nft'
-ExecReload=/usr/bin/nft -f /usr/share/colony-firewall/nftables-inbound.conf
-ExecReload=-/bin/sh -c 'test ! -e /var/lib/colony-firewall/inbound-open.nft || exec /usr/bin/nft -f /var/lib/colony-firewall/inbound-open.nft'
+# a fault in the journal. nft has no path here for the reason that is in
+# colony-firewall-nft.service.
+ExecStart=nft -f /usr/share/colony-firewall/nftables-inbound.conf
+ExecStartPost=-/bin/sh -c 'test ! -e /var/lib/colony-firewall/inbound-open.nft || exec nft -f /var/lib/colony-firewall/inbound-open.nft'
+ExecReload=nft -f /usr/share/colony-firewall/nftables-inbound.conf
+ExecReload=-/bin/sh -c 'test ! -e /var/lib/colony-firewall/inbound-open.nft || exec nft -f /var/lib/colony-firewall/inbound-open.nft'
 # add, then delete: a table that is already gone must not leave the unit failed.
-ExecStop=/usr/bin/nft "add table inet colony_firewall_inbound; delete table inet colony_firewall_inbound"
+ExecStop=nft "add table inet colony_firewall_inbound; delete table inet colony_firewall_inbound"
 
 [Install]
 WantedBy=multi-user.target

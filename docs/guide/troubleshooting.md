@@ -602,9 +602,9 @@ and in the drop-in, override both commands (upgrades reload, so
 ```
 [Service]
 ExecStart=
-ExecStart=/usr/bin/nft -f /etc/colony-firewall/nftables-snippet.conf
+ExecStart=nft -f /etc/colony-firewall/nftables-snippet.conf
 ExecReload=
-ExecReload=/usr/bin/nft -f /etc/colony-firewall/nftables-snippet.conf
+ExecReload=nft -f /etc/colony-firewall/nftables-snippet.conf
 ```
 
 Then `sudo systemctl reload colony-firewall-nft`. Keep the first `table` block
@@ -615,7 +615,7 @@ drops the packets that wait for an answer. Upgrades do not touch the copy, so
 compare it with the shipped file after each one. The inbound unit takes the
 same drop-in with `nftables-inbound.conf`, and one more line, because the empty
 `ExecReload=` also clears the command that loads the ports kept open without the
-daemon: `ExecReload=-/usr/bin/nft -f /var/lib/colony-firewall/inbound-open.nft`.
+daemon: `ExecReload=-nft -f /var/lib/colony-firewall/inbound-open.nft`.
 An inbound copy needs the chain `judge`, which the daemon rewrites; without
 it, everything stays on the first queue. With another `[nfqueue] queue_num` than
 0, put that number in the chain `judge` of the copy: `cfc inbound on` refuses a

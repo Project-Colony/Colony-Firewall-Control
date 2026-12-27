@@ -69,11 +69,15 @@ assert [line for line in inbound_rules if "queue" in line] == ["queue num 0"], \
 # The inbound unit. The network managers require it, so whatever fails it at
 # boot leaves the machine without a network.
 INBOUND = "colony-firewall-nft-inbound.service"
-SHIPPED = "/usr/bin/nft -f /usr/share/colony-firewall/nftables-inbound.conf"
+# nft has no path: Debian and RHEL have it in /usr/sbin only.
+SHIPPED = "nft -f /usr/share/colony-firewall/nftables-inbound.conf"
 # The ports that stay open when the daemon does not start. The file may be
 # missing or broken, and a reload puts the shipped rules back without it.
 FILE = "/var/lib/colony-firewall/inbound-open.nft"
-OPEN = f"-/bin/sh -c 'test ! -e {FILE} || exec /usr/bin/nft -f {FILE}'"
+OPEN = f"-/bin/sh -c 'test ! -e {FILE} || exec nft -f {FILE}'"
+assert lines("colony-firewall-nft.service", "ExecStart") == \
+    lines("colony-firewall-nft.service", "ExecReload") == \
+    ["nft -f /usr/share/colony-firewall/nftables-snippet.conf"]
 assert (lines(INBOUND, "ExecStart"), lines(INBOUND, "ExecStartPost")) == ([SHIPPED], [OPEN])
 assert lines(INBOUND, "ExecReload") == [SHIPPED, OPEN], \
     "A reload must load the open ports after the shipped rules"
@@ -95,7 +99,7 @@ assert "\ntimeout -k 1 10 /usr/bin/colony-firewalld --check-inbound " in \
 for name, table in (("colony-firewall-nft.service", "colony_firewall"),
                     (INBOUND, "colony_firewall_inbound")):
     assert lines(name, "ExecStop") == [
-        f'/usr/bin/nft "add table inet {table}; delete table inet {table}"'], name
+        f'nft "add table inet {table}; delete table inet {table}"'], name
 
 # An upgrade reenables the enabled units, and Also= would then switch inbound
 # filtering on for a machine that never asked for it.

@@ -29,10 +29,12 @@ Wants=network-pre.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/nft -f /usr/share/colony-firewall/nftables-snippet.conf
-ExecReload=/usr/bin/nft -f /usr/share/colony-firewall/nftables-snippet.conf
+# No path for nft: Debian and RHEL have it in /usr/sbin, Arch in /usr/bin, and
+# systemd looks in both. Where it is not found, the network managers stay down.
+ExecStart=nft -f /usr/share/colony-firewall/nftables-snippet.conf
+ExecReload=nft -f /usr/share/colony-firewall/nftables-snippet.conf
 # add, then delete: a table that is already gone must not leave the unit failed.
-ExecStop=/usr/bin/nft "add table inet colony_firewall; delete table inet colony_firewall"
+ExecStop=nft "add table inet colony_firewall; delete table inet colony_firewall"
 
 [Install]
 WantedBy=multi-user.target
