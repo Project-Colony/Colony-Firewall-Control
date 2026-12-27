@@ -369,7 +369,7 @@ fn table_header<'a>(sort: RuleSort, fit: &Fit, buttons: f32) -> Element<'a, Mess
         cell(whole.into(), width)
     };
     let edge = |column| {
-        let line = container(Space::new().width(1).height(Length::Fill)).style(theme::divider);
+        let line = container(Space::new().width(1).height(Length::Fill)).style(theme::column_edge);
         let room = fit.name - MIN_NAME * colony_ui::font_scale();
         let grab = Resize::Grab {
             column,

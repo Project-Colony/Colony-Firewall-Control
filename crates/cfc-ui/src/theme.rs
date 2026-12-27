@@ -258,6 +258,31 @@ pub fn divider(_theme: &Theme) -> container::Style {
     }
 }
 
+/// The line between two headers of a list. It can be dragged, and nothing else
+/// shows that.
+pub fn column_edge(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(column_edge_ink())),
+        ..Default::default()
+    }
+}
+
+/// 3 to 1 on the page, the WCAG minimum for a part of a control. The divider of
+/// most themes has less than 1.5.
+fn column_edge_ink() -> Color {
+    let ink = |step| {
+        blend(
+            Palette::DIVIDER(),
+            Palette::TEXT_PRIMARY(),
+            step as f32 * 0.05,
+        )
+    };
+    (0..=20)
+        .map(ink)
+        .find(|ink| contrast_ratio(*ink, Palette::BG_PRIMARY()) >= 3.0)
+        .unwrap_or_else(Palette::TEXT_PRIMARY)
+}
+
 /// Prompt countdown - an accent bar draining over the progress track.
 pub fn countdown_bar(_theme: &Theme) -> progress_bar::Style {
     progress_bar::Style {
@@ -451,6 +476,7 @@ pub(crate) mod tests {
                     c(row_denied(&theme)),
                     c(row_alternate(&theme)),
                     c(divider(&theme)),
+                    c(column_edge(&theme)),
                 ],
                 [
                     b(column_header(&theme, button::Status::Hovered)),
@@ -478,9 +504,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// The other rows can be told apart, and read, in every theme.
+    /// The other rows can be told apart, and read, in every theme. So can the
+    /// line to drag.
     #[test]
-    fn every_other_row_shows_in_every_theme() {
+    fn rows_and_column_edges_show_in_every_theme() {
         let _lock = theme_lock();
         for family in colony_ui::THEME_FAMILIES {
             for variant in family.variants {
@@ -498,6 +525,8 @@ pub(crate) mod tests {
                     4.5
                 };
                 assert!(read(fill) >= least, "{name}: {}", read(fill));
+                let edge = contrast_ratio(column_edge_ink(), page);
+                assert!((3.0..4.5).contains(&edge), "{name}: {edge}");
             }
         }
         colony_ui::set_active_theme("parchment", "light");
