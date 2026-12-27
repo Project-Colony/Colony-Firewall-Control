@@ -30,8 +30,11 @@ pub struct Pixmap {
     pub argb: Vec<u8>,
 }
 
+/// With the decoder for PNG by its name: the functions that choose one by the
+/// format bring all of them into the program, 2 MB of code.
 fn rgba(png: &[u8]) -> image::RgbaImage {
-    image::load_from_memory_with_format(png, image::ImageFormat::Png)
+    image::codecs::png::PngDecoder::new(std::io::Cursor::new(png))
+        .and_then(image::DynamicImage::from_decoder)
         .expect("the embedded icon is a PNG")
         .into_rgba8()
 }
