@@ -954,7 +954,7 @@ fn kernel_uid_attached_even_without_pid() {
         ..NO_META
     };
     match env.handle(&tcp_packet(443), &meta) {
-        PacketOutcome::Prompt {
+        PacketOutcome::Deliver {
             connection,
             process,
             ..
@@ -964,7 +964,7 @@ fn kernel_uid_attached_even_without_pid() {
             assert_eq!(process.uid, Some(1000));
             assert_eq!(process.gid, None);
         }
-        other => panic!("expected Prompt, got {other:?}"),
+        other => panic!("expected a verdict, got {other:?}"),
     }
 }
 
@@ -1588,60 +1588,65 @@ fn unattributed(env: &mut TestEnv) {
     env.resolver.pid = None;
 }
 
-fn expect_undecided_prompt(outcome: PacketOutcome, rule: &Rule, fallback: Action) {
+/// Nobody is asked about a program without a name. The log says which rule
+/// may have been about it.
+fn expect_unasked(outcome: PacketOutcome, rule: Option<&Rule>, action: Action) {
     match outcome {
-        PacketOutcome::Prompt {
-            undecided,
-            fallback: f,
-            ..
+        PacketOutcome::Deliver {
+            undecided, verdict, ..
         } => {
-            assert_eq!(undecided, Some(rule.id));
-            assert_eq!(f.action, fallback);
-            assert_eq!(f.source, VerdictSource::DefaultPolicy);
+            assert_eq!(undecided, rule.map(|r| r.id));
+            assert_eq!(verdict.action, action);
+            assert_eq!(verdict.source, VerdictSource::DefaultPolicy);
         }
-        other => panic!("expected an undecided prompt, got {other:?}"),
+        other => panic!("expected a verdict without a question, got {other:?}"),
     }
 }
 
 #[test]
-fn an_unattributed_flow_under_a_program_allow_is_prompted_not_dropped() {
+fn an_unattributed_flow_under_a_program_allow_follows_the_policy_unasked() {
     let rule = exe_rule(Action::Allow, "/usr/bin/firefox");
     for policy in [dp_allow(), dp_deny()] {
         let no_ui_action = policy.no_ui_action;
         let mut env = TestEnv::new(vec![rule.clone()], policy);
         unattributed(&mut env);
-        expect_undecided_prompt(env.handle(&tcp_packet(443), &NO_META), &rule, no_ui_action);
+        expect_unasked(
+            env.handle(&tcp_packet(443), &NO_META),
+            Some(&rule),
+            no_ui_action,
+        );
     }
 }
 
 #[test]
-fn an_undecided_flow_is_prompted_while_paused() {
-    // Pause means "stop asking about flows no rule is about"; a program
-    // rule may be about this one.
-    let mut rule = deny_port_rule(443);
-    rule.scope.exe_path = Some(PathBuf::from("/usr/bin/curl"));
-    let mut env = TestEnv::new(vec![rule.clone()], dp_allow());
-    unattributed(&mut env);
-    env.stats.set_paused(true);
-    expect_undecided_prompt(env.handle(&tcp_packet(443), &NO_META), &rule, Action::Allow);
+fn a_pause_lets_an_unknown_program_through_unless_a_refusal_may_be_about_it() {
+    for (action, expected) in [(Action::Allow, Action::Allow), (Action::Deny, Action::Deny)] {
+        let rule = exe_rule(action, "/usr/bin/curl");
+        let mut env = TestEnv::new(vec![rule.clone()], dp_deny());
+        unattributed(&mut env);
+        env.stats.set_paused(true);
+        let undecided = (action == Action::Deny).then_some(&rule);
+        expect_unasked(env.handle(&tcp_packet(443), &NO_META), undecided, expected);
+    }
 }
 
 #[test]
-fn ambiguous_udp_under_a_program_deny_is_prompted() {
+fn ambiguous_udp_under_a_program_deny_is_refused_unasked() {
     let rule = exe_rule(Action::Deny, "/usr/bin/x");
     let mut env = TestEnv::new(vec![rule.clone()], dp_deny());
     unattributed(&mut env);
-    expect_undecided_prompt(env.handle(&udp_packet(53), &NO_META), &rule, Action::Deny);
+    expect_unasked(
+        env.handle(&udp_packet(53), &NO_META),
+        Some(&rule),
+        Action::Deny,
+    );
 }
 
 #[test]
-fn ambiguous_udp_with_no_rules_is_prompted() {
+fn ambiguous_udp_with_no_rules_follows_the_policy_unasked() {
     let mut env = TestEnv::new(vec![], dp_deny());
     unattributed(&mut env);
-    match env.handle(&udp_packet(53), &NO_META) {
-        PacketOutcome::Prompt { undecided, .. } => assert_eq!(undecided, None),
-        other => panic!("expected a prompt, got {other:?}"),
-    }
+    expect_unasked(env.handle(&udp_packet(53), &NO_META), None, Action::Deny);
 }
 
 #[test]
@@ -2310,16 +2315,19 @@ fn unattributed_harness(rules: Vec<Rule>, policy: DefaultPolicy) -> LoopHarness 
 }
 
 #[test]
-fn an_undecided_loopback_flow_is_prompted() {
-    let rule = exe_rule(Action::Deny, "/usr/bin/curl");
-    let mut h = unattributed_harness(vec![rule.clone()], dp_deny());
-    h.stats.set_paused(true);
-    let mut msg = FakeMsg::new(1, tcp_packet(53));
-    msg.outdev = 1;
-    h.worker().handle_message(msg).unwrap();
-    assert!(h.verdicts().is_empty(), "the packet waits for the answer");
-    let req = h.prompt_rx.try_recv().expect("prompt dispatched");
-    assert_eq!(req.undecided, Some(rule.id));
+fn a_loopback_flow_of_nobody_passes_unless_a_refusal_may_be_about_it() {
+    for (action, expected) in [
+        (Action::Allow, NfqVerdict::Accept),
+        (Action::Deny, NfqVerdict::Drop),
+    ] {
+        let rule = exe_rule(action, "/usr/bin/curl");
+        let mut h = unattributed_harness(vec![rule], dp_deny());
+        let mut msg = FakeMsg::new(1, tcp_packet(53));
+        msg.outdev = 1;
+        h.worker().handle_message(msg).unwrap();
+        assert_eq!(h.verdicts(), vec![(1, expected)]);
+        assert!(h.prompt_rx.try_recv().is_err(), "nobody was asked");
+    }
 }
 
 #[test]
@@ -2328,6 +2336,8 @@ fn resolve_prompt_applies_the_users_allow_to_an_undecided_flow() {
     // Deny whatever the user answered.
     let rule = exe_rule(Action::Deny, "/usr/bin/curl");
     let mut h = unattributed_harness(vec![rule.clone()], dp_deny());
+    // A socket of the kernel: the only one without a program that is asked about.
+    h.worker().uid_reported = true;
     h.worker()
         .handle_message(FakeMsg::new(1, tcp_packet(443)))
         .unwrap();
@@ -2350,8 +2360,10 @@ fn resolve_prompt_applies_the_users_allow_to_an_undecided_flow() {
 fn an_undecided_prompt_past_the_cap_is_refused_and_keeps_its_rule() {
     let rule = exe_rule(Action::Deny, "/usr/bin/curl");
     let mut h = unattributed_harness(vec![rule.clone()], dp_deny());
-    // An unknown process is asked about per destination, so each of these
-    // parks its own prompt until the cap for flows with no known owner.
+    // A socket of the kernel: the only one without a program that is asked about.
+    h.worker().uid_reported = true;
+    // It is asked about per destination, so each of these parks its own
+    // prompt until the cap for flows with no known owner.
     for i in 0..MAX_PARKED_PROMPTS_PER_UID {
         h.worker()
             .handle_message(FakeMsg::new(i as u32, tcp_packet(1000 + i as u16)))

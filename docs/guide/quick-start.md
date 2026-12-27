@@ -45,9 +45,13 @@ about the program (see [hardening](hardening.md#rule-design-principles)).
 daemon could not identify the content of the program's file, because no
 lasting Allow can be stored then; Customize opens on "This connection only" for
 the same reason. An answer for one connection covers that process and that
-destination; the program's other connections are asked about next. When the
-daemon cannot tell which program asks, the prompt and "Block for now" are about
-one destination, and Customize opens on a rule for its address and port.
+destination; the program's other connections are asked about next.
+
+When the daemon cannot tell which program asks, it asks nothing: the connection
+is refused, as if nobody had answered, and Live shows it as `<unknown>`. This is
+rare with the eBPF object (`in-kernel` in `cfc status`). A socket of the kernel
+itself, such as a WireGuard tunnel or an NFS mount, has no program and is still
+asked about, for one destination at a time.
 
 A program whose file changed less than 2 seconds ago (just built, copied or
 updated) waits until those 2 seconds are over, unless a rule already decides

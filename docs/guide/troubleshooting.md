@@ -1138,11 +1138,12 @@ rule naming a program may apply to it, instead of being refused in silence.
 The prompt names that rule and says the program could not be fully identified.
 An answer without a rule covers the connection shown. When the program's path
 is known, a lasting Block can still be stored, and it covers the whole program.
-When the process is not known at all, the prompt stands for one destination,
-"Block for now" covers that destination, and `cfc blocked` does not list it.
-With no app, tray or `sudo cfc prompts`
-connected the flow takes `no_ui_action`, and the event log shows it with that
-rule's id and source `default`.
+When the process is not known at all, nobody is asked: the flow takes
+`no_ui_action` (deny by default), as it does with no app, tray or
+`sudo cfc prompts` connected, and the event log shows it with that rule's id and
+source `default`. A socket of the kernel itself (WireGuard, NFS) is the
+exception. Its prompt stands for one destination, "Block for now" covers that
+destination, and `cfc blocked` does not list it.
 
 The usual rule named is a program Deny or Reject (`deny --exe X`, often one
 an earlier "Block this program" answer created): since 0.8.0 it beats every
@@ -1155,9 +1156,10 @@ attribution succeed (below). A `--sha256` Deny without `--exe` does the same
 to every image over 64 MiB (Chromium, Electron, VS Code), since any of them
 could be the denied one: re-create it with `--exe` as well.
 
-These prompts appear even while paused or for loopback flows, because a
-rule may be about them. If they are frequent, find out why attribution
-fails. Run the daemon with `--debug` (`systemctl edit colony-firewalld`,
+Neither a pause nor the loopback allowance lifts a flow of a known program that
+a rule may be about. For an unknown program only a Deny or Reject that may be
+about it counts there. If unknown programs are frequent, load the eBPF object,
+or find out why attribution fails. Run the daemon with `--debug` (`systemctl edit colony-firewalld`,
 then repeat `ExecStart=` with `--debug` appended) and look for:
 
 ```sh

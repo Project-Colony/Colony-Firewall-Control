@@ -711,12 +711,14 @@ refuse), it answers. Otherwise the flow is prompted, the prompt names the
 first rule that could not be decided (`PromptEvent.undecided_rule_id`), and
 the UIs show the identity as unknown. An answer without a rule covers the
 connection shown. When the program's path is known, a lasting Block can still
-be stored; for an unknown program no rule can. With no answering UI connected
-the flow takes `no_ui_action`; a packet that cannot park on a prompt is refused
+be stored. For an unknown program no rule can, so nobody is asked and the flow
+takes `no_ui_action`, unless its socket belongs to the kernel (WireGuard, NFS).
+With no answering UI connected the flow takes `no_ui_action` too; a packet that cannot park on a prompt is refused
 (see [bounded parking](#the-datapath-is-non-blocking)). A path-only Allow for a
 process whose path is not confirmed (`Process::exe_confirmed`) is undecidable
 the same way. Neither pause nor the loopback
-allowance lifts such a flow. The recorded event and the live feed carry the
+allowance lifts such a flow, except one of an unknown program that only an Allow
+may be about. The recorded event and the live feed carry the
 undecided rule's id in `rule_id` with a source other than `rule`. A legacy
 hostname rule (`dst_host`) that cannot be decided is still refused, since no
 answer can establish the name.

@@ -2228,6 +2228,34 @@ enum PacketOutcome {
 /// attribution -> hostname attach -> rule evaluation -> outcome. No queue
 /// I/O and no channel sends; the worker loop translates the outcome.
 fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> PacketOutcome {
+    match judge_or_put_off(payload, meta, deps) {
+        // The question would name nobody, and its answer could be about one
+        // address only: a browser that was not found in time brought one for
+        // each. Decided as a question that nobody answers. A socket of the
+        // kernel (WireGuard, NFS) has no program to find, so it is asked about.
+        PacketOutcome::Prompt {
+            connection,
+            process,
+            fallback,
+            undecided,
+            ..
+        } if !process.exe_is_known() && !is_fileless(meta) => PacketOutcome::Deliver {
+            connection,
+            process,
+            verdict: fallback,
+            undecided,
+        },
+        outcome => outcome,
+    }
+}
+
+/// The kernel reports the owner of every socket of a program.
+fn is_fileless(meta: &PacketMeta) -> bool {
+    meta.uid_reported && meta.uid.is_none()
+}
+
+/// [`handle_packet`] for a program that may be unknown.
+fn judge_or_put_off(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> PacketOutcome {
     let mut missed = None;
     let outcome = judge_packet(payload, meta, deps, &mut missed);
     let Some(Missed { tuple, goes_on }) = missed else {
@@ -2337,7 +2365,7 @@ fn judge_packet(
     // fileless too, but it carries its owner socket's inode, which the
     // search does find. So the search runs once per 5-tuple, and a miss is
     // remembered: retransmits and handshake retries do not pay again.
-    let fileless = meta.uid_reported && meta.uid.is_none();
+    let fileless = is_fileless(meta);
     let tuple = socket_tuple(&conn);
     let now = Instant::now();
     let owner = if conn.direction == Direction::Inbound
@@ -2441,7 +2469,7 @@ fn judge_packet(
         Decision::NeedsPrompt {
             fallback,
             undecided,
-            ..
+            may_refuse,
         } => {
             // A packet of another hook is never asked about: it is not for a
             // program of this machine, so there is nobody to name.
@@ -2466,7 +2494,9 @@ fn judge_packet(
             // Preserve desktop IPC for unmatched local flows after explicit
             // policy has had its say. Neither this nor pause lifts a flow a
             // rule may be about: its identity is incomplete, so it is asked.
-            if meta.loopback && undecided.is_none() {
+            // Without a name nobody is asked, and only a refusal matters.
+            let is_open = undecided.is_none() || (!may_refuse && !proc.exe_is_known());
+            if meta.loopback && is_open {
                 return PacketOutcome::Deliver {
                     connection: conn,
                     process: proc,
@@ -2474,7 +2504,7 @@ fn judge_packet(
                     undecided: None,
                 };
             }
-            if deps.stats.is_paused() && undecided.is_none() {
+            if deps.stats.is_paused() && is_open {
                 // Paused means "stop prompting", not "stop filtering":
                 // rules above still applied; only unmatched flows pass
                 // without a prompt.

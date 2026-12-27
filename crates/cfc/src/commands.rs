@@ -100,8 +100,8 @@ enum Command {
     /// about next. "Block for now" refuses everything that waits and raises
     /// no prompt about the program for the daemon's quiet period
     /// (`cfc status` shows it); `cfc blocked` lists such programs. When the
-    /// daemon cannot tell which program asks, both the prompt and "block for
-    /// now" are about one destination, and `cfc blocked` does not list it.
+    /// daemon cannot tell which program asks, nobody is asked and the
+    /// connection is refused; `cfc log` shows it.
     ///
     /// When another machine connects to a program here, the prompt says who
     /// connects and to which port. After a comes who is let in: 1=this
