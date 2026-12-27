@@ -760,7 +760,7 @@ mod tests {
         assert_eq!(stored(Deny, None, None, "any"), Ok(None));
         // The gates of the rule itself run here too.
         for (exe, uid, src) in [(x, None, "any"), (x, Some(1000), "")] {
-            assert!(stored(Allow, exe, uid, src).is_err(), "{uid:?} {src:?}");
+            assert!(stored(Allow, exe, uid, src).is_err(), "{src:?}");
         }
         assert!(stored(Deny, None, None, "local").is_err());
         assert!(stored(Allow, None, None, "lan").is_err());
