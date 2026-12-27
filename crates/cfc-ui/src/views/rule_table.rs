@@ -127,6 +127,8 @@ pub struct Dragged {
     room: f32,
     /// Where the pointer was first seen. The press does not say.
     from: Option<f32>,
+    /// The width chosen earlier, kept when the edge ends where it was.
+    before: Option<f32>,
 }
 
 /// Applies `resize`. True when the widths are to be saved.
@@ -142,6 +144,7 @@ pub fn resize(widths: &mut ColumnWidths, dragged: &mut Option<Dragged>, resize: 
                 width,
                 room,
                 from: None,
+                before: widths.0[column as usize],
             });
             false
         }
@@ -158,12 +161,18 @@ pub fn resize(widths: &mut ColumnWidths, dragged: &mut Option<Dragged>, resize: 
             } else {
                 from - x
             };
-            let width = drag.width + wider.min(drag.room.max(0.0));
-            let width = (width / colony_ui::font_scale()).clamp(MIN_WIDTH, MAX_WIDTH);
-            widths.0[drag.column as usize] = Some(width);
+            let wider = wider.min(drag.room.max(0.0));
+            let width = (drag.width + wider) / colony_ui::font_scale();
+            widths.0[drag.column as usize] = if wider.abs() < 0.5 {
+                drag.before
+            } else {
+                Some(width.clamp(MIN_WIDTH, MAX_WIDTH))
+            };
             false
         }
-        Resize::Release => dragged.take().is_some_and(|drag| drag.from.is_some()),
+        Resize::Release => dragged
+            .take()
+            .is_some_and(|drag| widths.0[drag.column as usize] != drag.before),
         Resize::Reset(column) => {
             *dragged = None;
             widths.0[column as usize].take().is_some()
@@ -936,8 +945,30 @@ mod tests {
         // Not over the name, and not down to nothing.
         assert_eq!(drag(Column::Action, &[300.0, 900.0]), (Some(150.0), true));
         assert_eq!(drag(Column::Action, &[300.0, 0.0]), (Some(MIN_WIDTH), true));
-        // A click alone changes nothing.
+        // A click alone changes nothing, nor does an edge that is brought back.
         assert_eq!(drag(Column::Action, &[]), (None, false));
+        let back = [300.0, 320.0, 300.0];
+        assert_eq!(drag(Column::Action, &back), (None, false));
+
+        // Nor one that has no room: the width chosen earlier, which this
+        // window cannot show, is still there for a wider one.
+        let (mut widths, mut dragged) = (with_width(Column::Created, 500.0), None);
+        for (what, saves) in [
+            (
+                Resize::Grab {
+                    column: Column::Created,
+                    width: 239.0,
+                    room: 0.0,
+                },
+                false,
+            ),
+            (Resize::Move(300.0), false),
+            (Resize::Move(240.0), false),
+            (Resize::Release, false),
+        ] {
+            assert_eq!(resize(&mut widths, &mut dragged, what), saves);
+        }
+        assert_eq!(widths, with_width(Column::Created, 500.0));
 
         let (mut widths, mut dragged) = (with_width(Column::Hits, 90.0), None);
         assert!(!resize(&mut widths, &mut dragged, Resize::Move(5.0)));
