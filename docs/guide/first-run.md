@@ -148,12 +148,12 @@ sudo cfc rules bootstrap-defaults   # same as: cfc rules bundle add system
 rules and the logs, but only root, or the installed Colony Firewall app and
 tray, can change the firewall.)
 
-This installs fourteen allow rules - systemd-resolved DNS (:53),
-systemd-timesyncd and chronyd NTP (:123/udp), the DHCP clients (dhcpcd,
-NetworkManager and systemd-networkd, :67 and :547/udp), pacman, paru and dnf
-HTTPS mirrors (:443/tcp), the SSH client (:22/tcp), and what avahi-daemon
-answers for `.local` names (:5353/udp) - and is
-idempotent (rules it installed are skipped, as are identical same-named
+This installs up to sixteen allow rules, for the programs installed here -
+systemd-resolved DNS (:53), systemd-timesyncd and chronyd NTP (:123/udp), the
+DHCP clients (dhcpcd, NetworkManager and systemd-networkd, :67 and :547/udp),
+the mirrors of pacman, paru, dnf and apt (:443/tcp, and :80/tcp for apt), the
+SSH client (:22/tcp), and what avahi-daemon answers for `.local` names
+(:5353/udp) - and is idempotent (rules it installed are skipped, as are identical same-named
 rules seeded before 0.7.0, which `bundle remove` also removes; a different rule with one of its names stops it
 before anything changes; `--dry-run` previews). **Do not skip this step.** No profile allows unmatched remote flows
 on its own. With no rules and no UI connected, unmatched queued remote

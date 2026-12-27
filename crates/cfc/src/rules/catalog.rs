@@ -145,7 +145,7 @@ pub(super) struct Bundle {
 ///
 /// `system` holds the twelve rules `bootstrap-defaults` has always installed,
 /// with the same names and ports, so that command keeps working and adds none
-/// of them a second time. dnf and avahi came later.
+/// of them a second time. dnf, apt and avahi came later.
 pub(super) fn bundles() -> Vec<Bundle> {
     use proto::Protocol::{Tcp, Udp};
     vec![
@@ -186,6 +186,19 @@ pub(super) fn bundles() -> Vec<Bundle> {
                     "default-dnf-https",
                     &["/usr/bin/dnf", "/usr/bin/dnf5"],
                     443,
+                    Some(Tcp),
+                ),
+                // The two of `updates`, which says why.
+                BundleRule::program(
+                    "default-apt-https",
+                    &["/usr/lib/apt/methods/https"],
+                    443,
+                    Some(Tcp),
+                ),
+                BundleRule::program(
+                    "default-apt-http",
+                    &["/usr/lib/apt/methods/http"],
+                    80,
                     Some(Tcp),
                 ),
                 // What it answers a question for a .local name with goes out to
@@ -252,7 +265,7 @@ pub(super) fn bundles() -> Vec<Bundle> {
         },
         Bundle {
             name: "updates",
-            summary: "package managers beyond pacman/paru, which are in `system`",
+            summary: "flatpak, yay, and (as in `system`) apt and dnf",
             rules: vec![
                 // apt-get hands the fetch to its method helpers.
                 BundleRule::program(

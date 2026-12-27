@@ -265,7 +265,8 @@ enum RulesCmd {
     },
     /// Install a small set of sensible starter rules (needs sudo): system DNS, NTP
     /// (timesyncd/chrony), DHCP clients (dhcpcd/NetworkManager/networkd),
-    /// pacman/paru HTTPS, and the SSH client.
+    /// package managers (pacman, paru, dnf, apt), the SSH client, and the
+    /// answers of avahi-daemon for .local names.
     BootstrapDefaults {
         /// List what would be installed without writing anything.
         #[arg(long)]

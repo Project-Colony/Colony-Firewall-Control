@@ -797,8 +797,8 @@ mod bundle_tests {
     /// contract, because they are what makes it idempotent across upgrades:
     /// the set may gain members, but must never silently lose or rename one.
     #[test]
-    fn the_system_bundle_still_contains_the_original_twelve() {
-        const ORIGINAL: &[&str] = &[
+    fn the_system_bundle_keeps_its_rules() {
+        const SEEDED: &[&str] = &[
             "default-systemd-resolved-dns",
             "default-systemd-timesyncd",
             "default-chrony",
@@ -811,13 +811,17 @@ mod bundle_tests {
             "default-networkmanager-dhcp6",
             "default-networkd-dhcp",
             "default-networkd-dhcp6",
+            "default-dnf-https",
+            "default-apt-https",
+            "default-apt-http",
+            "default-avahi-mdns",
         ];
         let system = bundles()
             .into_iter()
             .find(|b| b.name == "system")
             .expect("the `system` bundle must exist: bootstrap-defaults delegates to it");
         let have: std::collections::HashSet<&str> = system.rules.iter().map(|r| r.name).collect();
-        for want in ORIGINAL {
+        for want in SEEDED {
             assert!(
                 have.contains(want),
                 "{want} disappeared from the `system` bundle; an upgrade would \
