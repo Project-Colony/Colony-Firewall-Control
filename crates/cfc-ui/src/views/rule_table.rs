@@ -2,9 +2,10 @@
 //! lines per rule where the window has no room for a table.
 
 use cfc_client::{convert, proto};
+use iced::alignment::Horizontal;
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    button, column, container, mouse_area, responsive, row, scrollable, Button, Space,
+    button, column, container, mouse_area, responsive, row, scrollable, Button, Row, Space,
 };
 use iced::{mouse, touch, window, Alignment, Element, Event, Length, Padding};
 use serde::ser::SerializeMap;
@@ -244,6 +245,8 @@ struct Needed {
     buttons: f32,
     /// All that a block says beside its buttons where there is room for it.
     line: f32,
+    /// The hits alone.
+    hits: f32,
 }
 
 /// Between what a block says on one line.
@@ -289,6 +292,7 @@ impl Needed {
             delete,
             buttons: edit + BUTTON_GAP + delete,
             line: width(&[action.1, duration.1, created, &hits].join(DOT), 11),
+            hits: width(&hits, 11),
         }
     }
 
@@ -380,6 +384,8 @@ fn block_header<'a>(sort: RuleSort) -> Element<'a, Message> {
         sort_button("rules_col_hits", SortKey::Hits, sort),
     ]
     .spacing(16)
+    .wrap()
+    .vertical_spacing(0)
     .into()
 }
 
@@ -404,7 +410,7 @@ struct Parts<'a> {
     toggle: Element<'a, Message>,
     name: Element<'a, Message>,
     summary: Element<'a, Message>,
-    buttons: Element<'a, Message>,
+    buttons: Row<'a, Message>,
 }
 
 impl<'a> Parts<'a> {
@@ -481,7 +487,7 @@ impl<'a> Parts<'a> {
             toggle: toggle.into(),
             name: broken(name, 12).into(),
             summary: broken(convert::rule_summary(r), 10).into(),
-            buttons: buttons.into(),
+            buttons,
         }
     }
 
@@ -514,35 +520,46 @@ impl<'a> Parts<'a> {
     fn in_a_block(self, room: f32, needed: &Needed) -> Element<'a, Message> {
         const SPACING: f32 = 8.0;
         let r = self.rule;
-        let mut details = [
+        let details = [
             format::action_label(r.action).to_string(),
             format::duration_label(r),
             format::format_unix_ms(r.created_at_unix_ms),
         ]
         .join(DOT);
-        let mut beside = t_fmt("rules_hits", &[("count", &r.hit_count.to_string())]);
-        // On one line with the buttons where there is room for that.
-        if needed.line + SPACING + needed.buttons <= room {
-            beside = format!("{details}{DOT}{beside}");
-            details.clear();
-        }
+        let hits = t_fmt("rules_hits", &[("count", &r.hit_count.to_string())]);
+        let both = |details, hits| format!("{details}{DOT}{hits}");
+        let beside_the_buttons = |width| width + SPACING + needed.buttons <= room;
+        let (above, beside) = if beside_the_buttons(needed.line) {
+            (None, Some(both(details, hits)))
+        } else if beside_the_buttons(needed.hits) {
+            (Some(details), Some(hits))
+        } else {
+            (Some(both(details, hits)), None)
+        };
         let text = |text| {
             ui_text(text)
                 .size(sz(11))
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(Length::Fill)
         };
-        let last = row![text(beside), self.buttons]
-            .spacing(SPACING)
-            .align_y(Alignment::Center);
+        let last: Element<'_, Message> = match beside {
+            Some(beside) => row![text(beside), self.buttons]
+                .spacing(SPACING)
+                .align_y(Alignment::Center)
+                .into(),
+            // One below the other where even they have no room.
+            None => container(self.buttons.wrap().align_x(Horizontal::Right))
+                .align_right(Length::Fill)
+                .into(),
+        };
         let name = row![self.toggle, self.name]
             .spacing(SPACING)
             .align_y(Alignment::Center);
-        let mut lines = column![name, self.summary].spacing(3);
-        if !details.is_empty() {
-            lines = lines.push(text(details));
-        }
-        lines.push(last).into()
+        column![name, self.summary]
+            .push(above.map(text))
+            .push(last)
+            .spacing(3)
+            .into()
     }
 }
 
@@ -550,7 +567,7 @@ impl<'a> Parts<'a> {
 mod tests {
     use super::*;
     use crate::preferences::{Config, Language};
-    use crate::views::{check_texts, clicks, clicks_in, room_in, rooms, texts};
+    use crate::views::{check_texts, clicks, clicks_in, lay_out, room_in, rooms, texts};
 
     fn rule(name: &str, exe: &str) -> proto::RuleInfo {
         proto::RuleInfo {
@@ -638,8 +655,8 @@ mod tests {
                 }
                 config.apply();
                 let case = format!("{language:?}, large {large}, dyslexia {dyslexia_font}");
-                let narrow = 330.0 * colony_ui::font_scale();
-                for width in rooms().into_iter().chain([narrow, 1600.0]) {
+                let narrow = [330.0, 230.0, 180.0].map(|width| width * colony_ui::font_scale());
+                for width in rooms().into_iter().chain(narrow).chain([1600.0]) {
                     check_texts(table(&rules, &widths), width, &case);
                 }
                 if !large && !dyslexia_font {
@@ -705,6 +722,31 @@ mod tests {
             let whole = |line: &&str| line.contains(DOT) && line.contains("hits: ");
             let count = said.lines().filter(whole).count();
             assert_eq!(count, on_one_line, "{width}: {said}");
+        }
+    }
+
+    /// Beside the buttons the hits had what these left: one letter per line,
+    /// then nothing.
+    #[test]
+    fn a_narrow_block_does_not_squeeze_the_hits() {
+        let _lock = crate::theme::tests::theme_lock();
+        let rule = rule("a name", "/usr/bin/a");
+        let widths = ColumnWidths::default();
+        let args = Args {
+            rules: vec![&rule],
+            matching: 1,
+            sort: RuleSort::default(),
+            widths: &widths,
+            pending_delete: None,
+            pending_enable: None,
+            now_ms: 0,
+        };
+        let needed = Needed::by(&args.rules);
+        for room in (130..700).step_by(5) {
+            let parts = Parts::of(&rule, &args, 46.0, needed.delete);
+            let block = parts.in_a_block(room as f32, &needed);
+            let height = lay_out(block, room as f32).size().height;
+            assert!(height < 120.0, "{room}: {height}");
         }
     }
 
