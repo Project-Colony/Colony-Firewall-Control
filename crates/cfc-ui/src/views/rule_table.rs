@@ -242,6 +242,9 @@ pub fn view(args: Args<'_>) -> Element<'_, Message> {
 /// How wide the texts are, in the font and size of the moment.
 struct Needed {
     columns: [f32; COLUMNS.len()],
+    /// The narrowest that the user can have them. A date or a number that is
+    /// cut reads as another one.
+    least: [f32; COLUMNS.len()],
     /// The delete button, whichever label it has: it stays where it is when
     /// it asks for the second click.
     delete: f32,
@@ -293,7 +296,12 @@ impl Needed {
         let delete =
             widest(&[t("rules_delete"), t("rules_confirm_delete")], 11).0 + 2.0 * BUTTON_PADDING;
         let edit = width(t("rules_edit"), 11) + 2.0 * BUTTON_PADDING;
+        let mut least = [MIN_WIDTH * colony_ui::font_scale(); COLUMNS.len()];
+        // The time goes on a second line.
+        least[Column::Created as usize] = width("2088-08-08", 11);
+        least[Column::Hits as usize] = width(&most_hits, 12);
         Self {
+            least,
             columns: [
                 (widest(&toggles, 11).0 + 2.0 * TOGGLE_PADDING).max(width(t("rules_col_on"), 11)),
                 action.0.max(width(t("rules_col_action"), 11)),
@@ -313,8 +321,8 @@ impl Needed {
     fn fit(&self, room: f32, chosen: &ColumnWidths) -> Option<Fit> {
         let scale = colony_ui::font_scale();
         let mut columns = self.columns;
-        for (width, chosen) in columns.iter_mut().zip(chosen.0) {
-            *width = chosen.map_or(*width, |chosen| chosen * scale);
+        for ((width, least), chosen) in columns.iter_mut().zip(self.least).zip(chosen.0) {
+            *width = chosen.map_or(*width, |chosen| (chosen * scale).max(least));
         }
         let left = room - self.buttons - (COLUMNS.len() + 1) as f32 * GAP;
         let missing = MIN_NAME * scale - (left - columns.iter().sum::<f32>());
@@ -505,8 +513,9 @@ impl<'a> Parts<'a> {
 
     fn in_a_row(self, fit: &Fit) -> Element<'a, Message> {
         let r = self.rule;
+        // In a column that was made narrower, on several lines.
         let text = |text: String, size, column| {
-            let text = ui_text(text).size(sz(size)).wrapping(Wrapping::None);
+            let text = ui_text(text).size(sz(size)).wrapping(Wrapping::Word);
             cell(text.into(), fit.width(column))
         };
         row![
@@ -736,6 +745,22 @@ mod tests {
         assert!(before.len() >= COLUMNS.len());
         // Leaves out the rule that lasts until the restart.
         assert_eq!(edges("resolved"), before);
+    }
+
+    /// 1348082 hits were "134808" in a column made for 48213, and "until
+    /// restart" was "until" in one made for "always".
+    #[test]
+    fn a_narrow_column_does_not_make_another_date_or_number() {
+        let _lock = crate::theme::tests::theme_lock();
+        let mut rules = some_rules();
+        rules[1].hit_count = 134_808_213;
+        let mut widths = with_width(Column::Duration, 60.0);
+        widths.0[Column::Created as usize] = Some(MIN_WIDTH);
+        widths.0[Column::Hits as usize] = Some(MIN_WIDTH);
+        let own = Needed::by(&rules).fit(1500.0, &ColumnWidths::default());
+        let fit = Needed::by(&rules).fit(1500.0, &widths).unwrap();
+        assert!(fit.width(Column::Created) < own.unwrap().width(Column::Created));
+        check_texts(table(&rules, &widths), 1500.0, "narrow");
     }
 
     #[test]
