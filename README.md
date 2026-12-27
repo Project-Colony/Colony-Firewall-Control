@@ -34,12 +34,13 @@ terminal asks you about the rest.
 > upgrades](docs/guide/incoming.md#new-installs-and-upgrades)). An upgrade keeps
 > the setting it finds. CI tests real packet verdicts on a live
 > NFQUEUE in a network namespace, loads the eBPF layer on several kernels and
-> installs the RPM end to end on Fedora; the app and the tray are covered by
-> unit tests only. Nothing is published on the AUR yet: use the release
-> tarball or build the PKGBUILD each release carries. The copy Colony installs
-> is a read-only monitor (see [Via Colony](#via-colony-recommended)). Explicit
-> application confinement is experimental. Releases after 0.8.0 are signed
-> with the organisation key.
+> installs the RPM end to end on Fedora. The app and the tray have unit tests
+> only there. They were used by hand on one desktop, Arch with Hyprland and an
+> NVIDIA card. Nothing is published on the AUR yet: use the release tarball or
+> build the PKGBUILD each release carries. The copy Colony installs is a
+> read-only monitor (see [Via Colony](#via-colony-recommended)). Explicit
+> application confinement is experimental. Releases after 0.8.0 are signed with
+> the organisation key.
 
 ## Why Colony Firewall Control
 
