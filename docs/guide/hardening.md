@@ -758,12 +758,12 @@ of it between two reads of that process's start time (so a reused pid fails):
   `/proc/1/mountinfo`, not the unit's own namespace). An `LD_PRELOAD` or
   `LD_AUDIT` library from your home directory, from a disk image or FUSE tree
   you mounted, or from such a mount detached since, makes it read-only, with
-  the library named. Memory that a program shares with itself (a memfd mapped
-  shared) is not judged, like anonymous memory: NVIDIA's driver runs its code
-  from there, and a preloaded library is never mapped that way. On an overlayfs root (a live ISO, composefs) the device
-  is not compared. A deleted library is judged by its directory and device
-  only, so one deleted from a same-filesystem bind mount in a private
-  namespace is not caught.
+  the library named. A file without a name that is mapped shared (a memfd, or a
+  deleted file in `/tmp`) is not judged, like anonymous memory: NVIDIA's driver
+  runs its code from there, and a preloaded library is never mapped that way. On
+  an overlayfs root (a live ISO, composefs) the device is not compared. A
+  deleted library is judged by its directory and device only, so one deleted
+  from a same-filesystem bind mount in a private namespace is not caught.
 
 The prologue and the descriptor check are what stop the obvious trick:
 connect, write a whole request into the socket, then `exec` the installed app

@@ -386,6 +386,10 @@ installed Colony Firewall app and tray, or from root (sudo cfc ...).
   mount the host shows as `nosuid` never counts as sealed. Start the app
   without it. The daemon refuses to trust a process that runs code it cannot
   vouch for.
+- **"the caller loaded /memfd:/.glXXXXXX (deleted)"**: NVIDIA's driver, in
+  0.11 and older. The driver runs its code from memory it shares with itself,
+  and those versions took it for a foreign library, so every answer in the app
+  or the tray was refused. Update to 0.12.
 - **"the caller is being traced"**: a debugger or `strace` is attached.
 - **"the caller runs in a private mnt (or user) namespace"**: the app was
   started inside a sandbox or container wrapper. Start it directly.
