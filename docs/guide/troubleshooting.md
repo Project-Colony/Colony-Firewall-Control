@@ -1172,6 +1172,26 @@ sets any local source address. One program with separate IPv4 and IPv6
 sockets on a port (avahi, systemd-resolved on 5353) is attributed. Scope a
 rule on the port instead of the program for that traffic.
 
+"attribution budget expired" is about a computer with very many processes or
+open files. When the eBPF object is loaded, the kernel tells the daemon which
+program opened a connection. Without it (see the line `in-kernel` of
+`cfc status`) the daemon looks through the open files of every process, for 50 ms
+at most before it lets other connections pass. Up to 0.11 a program that it had not
+reached by then stayed unknown, and with several hundred processes that could be
+an old service such as systemd-resolved, so no name could be resolved. Since 0.12
+the search goes on when the packet comes again, a second later for TCP, and the
+journal says once a minute how many connections started late:
+
+```sh
+journalctl -u colony-firewalld -g 'started late'
+```
+
+The first connection of a program can take a few seconds this way, and the next
+ones are quick. A program with more than 6000 open files is the exception: it is
+looked at after all the others each time. From about 100,000 open files on, the
+search can still end without an answer. Install the eBPF object to have neither
+wait, or write the rule about the port or the user instead of the program.
+
 ## Journal lines that look worse than they are
 
 - `verdict for a packet the kernel no longer held (a ruleset reload or a

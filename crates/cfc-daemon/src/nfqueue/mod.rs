@@ -241,6 +241,13 @@ fn overflow_refusal() -> Verdict {
 const UNOWNED_TTL: Duration = Duration::from_secs(60);
 const UNOWNED_CAP: usize = 1024;
 
+/// How often a connection may wait for its next packet because the search for
+/// its program ran out of time. TCP sends the first packet again after 1, 3
+/// and 7 seconds, so the fourth one is judged in any case.
+pub(crate) const PUT_OFF_TIMES: u8 = 3;
+const PUT_OFF_TTL: Duration = Duration::from_secs(30);
+const PUT_OFF_CAP: usize = 1024;
+
 /// `NF_INET_LOCAL_IN` - a packet addressed to this machine.
 const NF_INET_LOCAL_IN: u8 = 1;
 /// `NF_INET_LOCAL_OUT` - a packet this machine is sending.
@@ -402,6 +409,8 @@ struct LeftOut {
     outgoing: u64,
     incoming_refused: u64,
     incoming_allowed: u64,
+    /// Connections that waited for their next packet; see [`PUT_OFF_TIMES`].
+    put_off: u64,
 }
 
 /// The worker's budgets for what it writes about connections; see
@@ -413,6 +422,7 @@ struct RefusalLog {
     outgoing: Budget,
     incoming_refused: Budget,
     incoming_allowed: Budget,
+    put_off: u64,
 }
 
 impl RefusalLog {
@@ -422,6 +432,7 @@ impl RefusalLog {
             outgoing: Budget::new(REFUSAL_LINES_PER_WINDOW),
             incoming_refused: Budget::new(INCOMING_REFUSED_PER_WINDOW),
             incoming_allowed: Budget::new(INCOMING_ALLOWED_PER_WINDOW),
+            put_off: 0,
         }
     }
 
@@ -453,6 +464,7 @@ impl RefusalLog {
             outgoing: self.outgoing.renew(),
             incoming_refused: self.incoming_refused.renew(),
             incoming_allowed: self.incoming_allowed.renew(),
+            put_off: std::mem::take(&mut self.put_off),
         };
         if left.outgoing > 0 {
             info!(
@@ -468,6 +480,16 @@ impl RefusalLog {
                 "incoming connections: {} more refused and {} more allowed packets were counted, with no line here, in the event log or in the live feed",
                 left.incoming_refused,
                 left.incoming_allowed
+            );
+        }
+        if left.put_off > 0 {
+            info!(
+                connections = left.put_off,
+                "{} connections started late: finding their program took longer than one packet \
+                 may wait, so the search went on when the packet came again. That happens on a \
+                 computer with very many processes or open files, mostly when the eBPF programs \
+                 are not loaded",
+                left.put_off
             );
         }
         left
@@ -784,6 +806,7 @@ pub fn spawn(
         stale_verdicts: 0,
         refusal_log: RefusalLog::new(Instant::now()),
         unowned: unowned_cache(),
+        put_off: put_off_cache(),
         stop: stop.clone(),
         last_activity: Arc::new(AtomicI64::new(unix_ms())),
         caps: match inbound {
@@ -983,6 +1006,8 @@ struct Worker<Q: PacketQueue> {
     refusal_log: RefusalLog,
     /// Fileless sockets whose owner was not found; see [`handle_packet`].
     unowned: std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>>,
+    /// See [`PUT_OFF_TIMES`].
+    put_off: std::cell::RefCell<process_resolve::TtlCache<SocketTuple, u8>>,
     /// Set by main's shutdown path; observed at the top of every iteration.
     stop: Arc<AtomicBool>,
     /// Watchdog liveness cell shared with main's heartbeat task: the
@@ -1465,9 +1490,14 @@ impl<Q: PacketQueue> Worker<Q> {
             resolver: self.resolver.as_ref(),
             net: self.net.as_ref(),
             unowned: &self.unowned,
+            put_off: &self.put_off,
         };
         match handle_packet(msg.payload(), &meta, &deps) {
             PacketOutcome::Silent(verdict) => self.send_verdict(msg, verdict),
+            PacketOutcome::PutOff { is_first } => {
+                self.refusal_log.put_off += u64::from(is_first);
+                self.send_verdict(msg, NfqVerdict::Drop)
+            }
             PacketOutcome::Deliver {
                 connection,
                 process,
@@ -2030,7 +2060,7 @@ trait ProcessResolver {
         dst_ip: IpAddr,
         dst_port: u16,
         uid: Option<u32>,
-    ) -> Option<process_resolve::SocketOwner>;
+    ) -> process_resolve::Search;
     /// See [`process_resolve::SocketOwner::resolve`].
     fn resolve(
         &self,
@@ -2063,7 +2093,7 @@ impl ProcessResolver for ProcfsResolver {
         dst_ip: IpAddr,
         dst_port: u16,
         uid: Option<u32>,
-    ) -> Option<process_resolve::SocketOwner> {
+    ) -> process_resolve::Search {
         process_resolve::socket_owner(protocol, direction, src_ip, src_port, dst_ip, dst_port, uid)
     }
 
@@ -2143,10 +2173,15 @@ struct PipelineDeps<'a> {
     resolver: &'a dyn ProcessResolver,
     net: &'a dyn inbound::Network,
     unowned: &'a std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>>,
+    put_off: &'a std::cell::RefCell<process_resolve::TtlCache<SocketTuple, u8>>,
 }
 
 fn unowned_cache() -> std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>> {
     std::cell::RefCell::new(process_resolve::TtlCache::new(UNOWNED_TTL, UNOWNED_CAP))
+}
+
+fn put_off_cache() -> std::cell::RefCell<process_resolve::TtlCache<SocketTuple, u8>> {
+    std::cell::RefCell::new(process_resolve::TtlCache::new(PUT_OFF_TTL, PUT_OFF_CAP))
 }
 
 /// Outcome of the pure per-packet decision pipeline.
@@ -2155,6 +2190,11 @@ enum PacketOutcome {
     /// Immediate verdict with nothing to observe (self traffic, packets we
     /// can't parse). Not counted in stats.
     Silent(NfqVerdict),
+    /// The search for the program ran out of time and what happens to the
+    /// packet depends on it. Dropped without an answer, a question or a
+    /// record: the sender sends it again, and the search goes on then.
+    /// `is_first` for the first such packet of a connection.
+    PutOff { is_first: bool },
     /// Parsed decision, verdicted, recorded and counted by [`Worker::deliver`].
     /// `undecided` names a rule that may apply but could not be decided.
     Deliver {
@@ -2182,6 +2222,40 @@ enum PacketOutcome {
 /// attribution -> hostname attach -> rule evaluation -> outcome. No queue
 /// I/O and no channel sends; the worker loop translates the outcome.
 fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> PacketOutcome {
+    let mut waits = None;
+    let outcome = judge_packet(payload, meta, deps, &mut waits);
+    let Some(tuple) = waits else {
+        return outcome;
+    };
+    // What the program cannot change is not put off: a rule that decides
+    // without knowing it, or an Allow that holds for all of them.
+    let needs_program = match &outcome {
+        PacketOutcome::Prompt { .. } => true,
+        PacketOutcome::Deliver { verdict, .. } => {
+            verdict.action != Action::Allow && !matches!(verdict.source, VerdictSource::Rule(_))
+        }
+        PacketOutcome::Silent(_) | PacketOutcome::PutOff { .. } => false,
+    };
+    let now = Instant::now();
+    let mut put_off = deps.put_off.borrow_mut();
+    let times = put_off.get(&tuple, now).unwrap_or(0);
+    if !needs_program || times >= PUT_OFF_TIMES {
+        return outcome;
+    }
+    put_off.insert(tuple, times + 1, now);
+    PacketOutcome::PutOff {
+        is_first: times == 0,
+    }
+}
+
+/// [`handle_packet`] for this one packet. Sets `waits` to its connection when
+/// the search for the program ran out of time; the program is unknown then.
+fn judge_packet(
+    payload: &[u8],
+    meta: &PacketMeta,
+    deps: &PipelineDeps,
+    waits: &mut Option<SocketTuple>,
+) -> PacketOutcome {
     let mut conn = match packet::parse(payload, meta.direction) {
         Ok(c) => c,
         Err(e) => {
@@ -2248,7 +2322,7 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
     {
         None
     } else {
-        let owner = deps.resolver.socket_owner(
+        let search = deps.resolver.socket_owner(
             conn.protocol,
             conn.direction,
             conn.src_ip,
@@ -2257,10 +2331,20 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
             conn.dst_port,
             meta.uid,
         );
-        if fileless && owner.is_none() {
-            deps.unowned.borrow_mut().insert(tuple, (), now);
+        match search {
+            process_resolve::Search::Found(owner) => Some(owner),
+            // Mostly a socket of the kernel, which no search finds. It is not
+            // worth a wait.
+            _ if fileless => {
+                deps.unowned.borrow_mut().insert(tuple, (), now);
+                None
+            }
+            process_resolve::Search::Nobody => None,
+            process_resolve::Search::PutOff => {
+                *waits = Some(tuple);
+                None
+            }
         }
-        owner
     };
     let pid_hint = owner.as_ref().map(process_resolve::SocketOwner::pid);
 

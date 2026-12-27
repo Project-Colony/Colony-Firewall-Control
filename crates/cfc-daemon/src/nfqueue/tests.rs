@@ -79,6 +79,8 @@ fn test_process(pid: u32, exe: &str) -> Process {
 struct StubResolver {
     pid: Option<u32>,
     process: Process,
+    /// How many of the next searches run out of time.
+    out_of_time: std::sync::atomic::AtomicUsize,
     /// How many times the packet path asked for socket attribution.
     ///
     /// Counted because "did not call it" is the property worth pinning on
@@ -100,6 +102,7 @@ impl StubResolver {
         Self {
             pid: Some(4242),
             process: fresh(),
+            out_of_time: std::sync::atomic::AtomicUsize::new(0),
             socket_lookups: std::sync::atomic::AtomicUsize::new(0),
             tree: None,
             tree_lookups: std::sync::atomic::AtomicUsize::new(0),
@@ -118,10 +121,17 @@ impl ProcessResolver for StubResolver {
         _dst_ip: IpAddr,
         _dst_port: u16,
         _uid: Option<u32>,
-    ) -> Option<process_resolve::SocketOwner> {
+    ) -> process_resolve::Search {
         self.socket_lookups
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.pid.map(process_resolve::SocketOwner::for_test)
+        let left = &self.out_of_time;
+        if left.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            return process_resolve::Search::PutOff;
+        }
+        self.pid.map_or(process_resolve::Search::Nobody, |pid| {
+            process_resolve::Search::Found(process_resolve::SocketOwner::for_test(pid))
+        })
     }
 
     fn resolve(
@@ -206,6 +216,7 @@ struct TestEnv {
     dns: StubDns,
     resolver: StubResolver,
     unowned: std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>>,
+    put_off: std::cell::RefCell<process_resolve::TtlCache<SocketTuple, u8>>,
 }
 
 impl TestEnv {
@@ -224,12 +235,14 @@ impl TestEnv {
             resolver: StubResolver {
                 pid: Some(4242),
                 process: test_process(4242, "/usr/bin/curl"),
+                out_of_time: std::sync::atomic::AtomicUsize::new(0),
                 socket_lookups: std::sync::atomic::AtomicUsize::new(0),
                 tree: None,
                 tree_lookups: std::sync::atomic::AtomicUsize::new(0),
                 unsettled: None,
             },
             unowned: unowned_cache(),
+            put_off: put_off_cache(),
         }
     }
 
@@ -241,6 +254,7 @@ impl TestEnv {
             resolver: &self.resolver,
             net: &inbound::World::default(),
             unowned: &self.unowned,
+            put_off: &self.put_off,
         };
         handle_packet(payload, meta, &deps)
     }
@@ -867,6 +881,7 @@ fn decisions_do_not_start_dns_enrichment_before_delivery() {
         resolver: &env.resolver,
         net: &inbound::World::default(),
         unowned: &env.unowned,
+        put_off: &env.put_off,
     };
     assert!(matches!(
         handle_packet(&tcp_packet(443), &NO_META, &deps),
@@ -1131,6 +1146,95 @@ fn a_spent_journal_budget_costs_no_audit_row() {
     assert_eq!(h.stats.connections_denied(), u64::from(n));
 }
 
+// ---- A search that needs longer than one packet may wait ----
+
+/// The packet is dropped without a trace, and judged when it comes again and
+/// the program is found.
+#[test]
+fn a_search_that_runs_out_of_time_says_nothing_about_the_program() {
+    let rule = Rule::new("curl", Action::Allow, {
+        let mut scope = RuleScope::any();
+        scope.exe_path = Some(PathBuf::from("/usr/bin/curl"));
+        scope
+    });
+    let mut h = LoopHarness::new(vec![], vec![rule], dp_deny());
+    let resolver = StubResolver {
+        out_of_time: 2.into(),
+        ..StubResolver::just_changed(Duration::ZERO, None)
+    };
+    h.worker().resolver = Box::new(StubResolver {
+        process: test_process(4242, "/usr/bin/curl"),
+        unsettled: None,
+        ..resolver
+    });
+    for id in 0..3 {
+        let packet = FakeMsg::new(id, tcp_packet(443));
+        h.worker().handle_message(packet).unwrap();
+    }
+    let verdicts = [
+        (0, NfqVerdict::Drop),
+        (1, NfqVerdict::Drop),
+        (2, NfqVerdict::Accept),
+    ];
+    assert_eq!(h.verdicts(), verdicts);
+    assert!(h.prompt_rx.try_recv().is_err(), "nobody was asked");
+    assert!(h.audited().is_empty(), "no line in the event log");
+    assert_eq!(h.stats.connections_denied(), 0);
+    let shown = h.observed_rx.try_recv().unwrap();
+    assert_eq!(shown.process.exe.to_str(), Some("/usr/bin/curl"));
+    assert!(h.observed_rx.try_recv().is_err());
+
+    // One connection, however many packets it took.
+    let log = &mut h.worker().refusal_log;
+    let left = log.roll(Instant::now() + REFUSAL_LOG_WINDOW);
+    assert_eq!(left.put_off, 1);
+}
+
+#[test]
+fn a_connection_waits_for_its_program_a_few_times_only() {
+    let mut env = TestEnv::new(vec![], dp_allow());
+    env.resolver.out_of_time = 100.into();
+    env.resolver.pid = None;
+    let is_put_off = |port| {
+        let outcome = env.handle(&tcp_packet(port), &NO_META);
+        matches!(outcome, PacketOutcome::PutOff { .. })
+    };
+    for _ in 0..PUT_OFF_TIMES {
+        assert!(is_put_off(443));
+    }
+    assert!(!is_put_off(443), "asked about as an unknown program");
+    assert!(!is_put_off(443), "and so is the next copy");
+    assert!(is_put_off(80), "another connection has its own tries");
+}
+
+/// What holds for every program needs no search.
+#[test]
+fn a_verdict_that_needs_no_program_does_not_wait_for_it() {
+    let rules = vec![deny_port_rule(25), allow_port_rule(53)];
+    let mut env = TestEnv::new(rules, dp_deny());
+    env.resolver.out_of_time = 100.into();
+    let verdict = |port, meta| match env.handle(&tcp_packet(port), meta) {
+        PacketOutcome::Deliver { verdict, .. } => Some(verdict.action),
+        _ => None,
+    };
+    assert_eq!(verdict(25, &NO_META), Some(Action::Deny));
+    assert_eq!(verdict(53, &NO_META), Some(Action::Allow));
+    let loopback = PacketMeta {
+        loopback: true,
+        ..NO_META
+    };
+    assert_eq!(verdict(443, &loopback), Some(Action::Allow));
+    assert_eq!(verdict(443, &NO_META), None);
+
+    // A socket without a file is the kernel's, which no search finds.
+    let kernel = PacketMeta {
+        uid_reported: true,
+        ..NO_META
+    };
+    let outcome = env.handle(&tcp_packet(2049), &kernel);
+    assert!(!matches!(outcome, PacketOutcome::PutOff { .. }));
+}
+
 // ---- Confined application trees ----
 
 /// A [`TestEnv`] whose process runs in a confined tree that approves
@@ -1346,6 +1450,7 @@ fn one_process_parks_its_parallel_connections_on_one_prompt() {
             started_at,
             ..test_process(me, "/usr/bin/curl")
         },
+        out_of_time: std::sync::atomic::AtomicUsize::new(0),
         socket_lookups: std::sync::atomic::AtomicUsize::new(0),
         tree: None,
         tree_lookups: std::sync::atomic::AtomicUsize::new(0),
@@ -1810,6 +1915,7 @@ impl LoopHarness {
             resolver: Box::new(StubResolver {
                 pid: Some(4242),
                 process: test_process(4242, "/usr/bin/curl"),
+                out_of_time: std::sync::atomic::AtomicUsize::new(0),
                 socket_lookups: std::sync::atomic::AtomicUsize::new(0),
                 tree: None,
                 tree_lookups: std::sync::atomic::AtomicUsize::new(0),
@@ -1830,6 +1936,7 @@ impl LoopHarness {
             stale_verdicts: 0,
             refusal_log: RefusalLog::new(Instant::now()),
             unowned: unowned_cache(),
+            put_off: put_off_cache(),
             stop: stop.clone(),
             last_activity: Arc::new(AtomicI64::new(unix_ms())),
             caps: OUTBOUND_CAPS,
@@ -2165,6 +2272,7 @@ fn unattributed_harness(rules: Vec<Rule>, policy: DefaultPolicy) -> LoopHarness 
     h.worker().resolver = Box::new(StubResolver {
         pid: None,
         process: Process::unknown(0),
+        out_of_time: std::sync::atomic::AtomicUsize::new(0),
         socket_lookups: std::sync::atomic::AtomicUsize::new(0),
         tree: None,
         tree_lookups: std::sync::atomic::AtomicUsize::new(0),

@@ -236,10 +236,9 @@ impl KernelProcTable {
     ///
     /// The attribution fallback's prior: when the socket-cookie map cannot
     /// answer, the process that opened a brand-new connection is very often one
-    /// that exec'd moments ago - and those are exactly the pids the full
-    /// `/proc` walk reaches *last*, because a fresh pid sorts highest. Probing
-    /// these first turns the curl-just-ran case from a 40 ms walk into a
-    /// couple of readlinks.
+    /// that exec'd moments ago. Probing these first turns the curl-just-ran
+    /// case into a couple of readlinks: the `/proc` walk has to list every
+    /// process before it looks at the first one.
     pub fn recent_pids(&self, limit: usize, now: Instant) -> Vec<u32> {
         if !self.is_live() {
             return Vec::new();

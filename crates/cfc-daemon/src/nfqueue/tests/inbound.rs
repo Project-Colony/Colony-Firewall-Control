@@ -1761,6 +1761,7 @@ fn a_scan_hides_neither_who_got_in_nor_what_was_refused_here() {
         outgoing: 0,
         incoming_refused: 980,
         incoming_allowed: 100,
+        put_off: 0,
     };
     assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW), left);
     let later = t0 + REFUSAL_LOG_WINDOW;

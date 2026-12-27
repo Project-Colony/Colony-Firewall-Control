@@ -445,10 +445,9 @@ hundred microseconds before the packet's latency becomes visible.
    that closes its socket before the daemon reads the tables can still be
    attributed to another process holding the port: the closed socket has
    already left `/proc/net/udp` and `udp_diag`, and only a socket cookie
-   recorded at egress would close that. An unreadable table, an exhausted
-   lookup budget or an ambiguous port leave attribution unknown (with
-   `--debug` the
-   journal says which: "table unreadable", "attribution budget expired",
+   recorded at egress would close that. An unreadable table, a lookup
+   budget used up before the tables were read, or an ambiguous port leave
+   attribution unknown (with `--debug` the journal says which: "table unreadable", "attribution budget expired",
    "udp attribution ambiguous"); an absent table (`udp6` under
    `ipv6.disable=1`) counts as empty. An unknown owner is judged like any
    other incomplete identity: rules that name no program still answer, and
@@ -461,13 +460,32 @@ hundred microseconds before the packet's latency becomes visible.
    orphans) are dropped first so they cannot shadow a live socket.
 3. **inode -> pid** via the diagnostic cookie when available, otherwise by
    walking `/proc/*/fd` for a `socket:[inode]` link. A shared or passed socket
-   descriptor still does not identify which holder sent a packet. One walk of
-   a process's descriptor table reads at most 6000 entries (about 20 ms). A
-   process whose walk passes that count is skipped for 10 s by searches for
-   other processes' sockets; when the eBPF connect cookie names it as the
-   connecting process, it is still walked up to 6000 entries, and the search
-   stops if the socket is not there. A socket whose descriptor lies past 6000
-   entries is not found, and its flow is prompted as an unknown process.
+   descriptor still does not identify which holder sent a packet.
+
+   Without a cookie, the processes that lately connected for the same user
+   are tried first, with a quarter of the time. Then come the processes of the
+   socket's user, the newest first, then all others, and PID 1 last, which
+   keeps the socket of every systemd `.socket` unit while a service uses it.
+   When a process of root has the socket and a child of it that runs as
+   another user has it too, the child is named. A child that has detached
+   itself from its parent is not seen, and its packets carry the parent's
+   name.
+
+   One walk of a process's descriptor table reads at most 6000 entries (about
+   20 ms). The rest of a longer table is left for the end of the search, and
+   is read for a process of the socket's own user only. The process that the
+   cookie names is walked to its end at once.
+
+A search that runs out of time says nothing about the program. It is kept for
+30 s, and the packet is dropped without an answer to the sender, a question or
+a line in the log. TCP sends its first packet again after one second, a DNS
+client after its own delay, and the search goes on where it stopped, with three
+times the budget. A connection waits this way three times at most, then it is
+judged as an unknown process. A verdict that does not depend on the program is
+given at once. The journal says once a minute how many connections started
+late. A search for another socket of the same user looks at the newest
+processes for half of its time and then jumps to where the last search stopped,
+because some programs open a new socket for every try.
 
 An outbound packet the kernel queues without `NFQA_UID`, while uid reporting
 is on, comes from a socket with no file: a kernel socket (NFS, Ceph, kernel
@@ -495,7 +513,11 @@ is re-verified by reading the `/proc/<pid>/fd` link back before it is trusted.
 The socket lookup has a budget of 50 ms per flow, counted while its thread runs:
 on a computer so busy that the daemon has to wait for a processor, the wait does
 not use it up. After one second by the clock the lookup ends in any case, because
-every other new outgoing connection waits behind it.
+every other new outgoing connection waits behind it. The lookups for one user's
+sockets that find nothing, or that take longer than 10 ms, may use half a second
+in a row and a quarter of the time after that. Past it they get 5 ms each until
+the user has rested, so a program with thousands of descriptors cannot keep the
+other users waiting.
 
 The binary's SHA-256 is read through `/proc/<pid>/exe`, so it hashes the
 image actually running even if the file on disk was replaced or deleted.
