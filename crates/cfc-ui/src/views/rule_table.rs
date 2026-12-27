@@ -521,7 +521,7 @@ impl<'a> Parts<'a> {
 mod tests {
     use super::*;
     use crate::preferences::{Config, Language};
-    use crate::views::{check_texts, clicks, rooms, texts};
+    use crate::views::{check_texts, clicks, room_in, rooms, texts};
 
     fn rule(name: &str, exe: &str) -> proto::RuleInfo {
         proto::RuleInfo {
@@ -612,6 +612,15 @@ mod tests {
                 let narrow = 330.0 * colony_ui::font_scale();
                 for width in rooms().into_iter().chain([narrow, 1600.0]) {
                     check_texts(table(&rules, &widths), width, &case);
+                }
+                if !large && !dyslexia_font {
+                    // The page around the list takes 16 px more.
+                    let opening = room_in(crate::WINDOW.width) - 16.0;
+                    let sent = clicks(table(&rules, &widths), opening);
+                    let grab = |m: &Message| {
+                        matches!(m, Message::ResizeRuleColumn(Resize::Grab { .. }))
+                    };
+                    assert!(sent.iter().any(grab), "{case}: no edge to drag at first");
                 }
             }
         }

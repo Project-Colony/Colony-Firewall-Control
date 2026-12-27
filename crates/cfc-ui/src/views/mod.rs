@@ -114,19 +114,23 @@ pub(crate) fn clicks_in<Message>(
     all
 }
 
-/// What the 1024 px window the app opens with, and one of 760 px, leave for
-/// the content of a tab beside the sidebar, in the text size of the moment.
+/// What a window of 1024 px, and one of 760 px, leave for the content of a tab.
 /// Above 1.3 the smaller window has no room for the title of any form.
 #[cfg(test)]
 pub(crate) fn rooms() -> Vec<f32> {
-    let scale = colony_ui::font_scale();
-    let around = sidebar::SIDEBAR_WIDTH * scale + 48.0;
-    let windows = if scale > 1.3 {
+    let windows = if colony_ui::font_scale() > 1.3 {
         &[1024.0][..]
     } else {
         &[1024.0, 760.0]
     };
-    windows.iter().map(|window| window - around).collect()
+    windows.iter().copied().map(room_in).collect()
+}
+
+/// What a window of this width leaves for the content of a tab beside the
+/// sidebar, in the text size of the moment.
+#[cfg(test)]
+pub(crate) fn room_in(window: f32) -> f32 {
+    window - sidebar::SIDEBAR_WIDTH * colony_ui::font_scale() - 48.0
 }
 
 /// The texts of `element`, one per line.

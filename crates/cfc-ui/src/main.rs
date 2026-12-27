@@ -20,6 +20,10 @@ use cfc_client::asking::{INCOMING_FLAG, PROMPTS_FLAG};
 use preferences::Config;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
+/// The window the app opens with. The columns of the Rules list need 1171 px in
+/// French, where iced's own 1024 px left none to drag.
+const WINDOW: iced::Size = iced::Size::new(1200.0, 768.0);
+
 /// Where the daemon accepts the app from (see `cfc-daemon`'s `official`).
 const INSTALLED_PATH: &str = "/usr/bin/colony-firewall";
 
@@ -86,6 +90,7 @@ fn main() -> iced::Result {
         .title(App::title)
         // The name of the .desktop file, by which a desktop finds the icon.
         .window(iced::window::Settings {
+            size: WINDOW,
             platform_specific: iced::window::settings::PlatformSpecific {
                 application_id: "colony-firewall".into(),
                 ..Default::default()
