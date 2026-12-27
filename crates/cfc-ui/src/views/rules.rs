@@ -222,6 +222,7 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
 
     let table = rule_table::view(rule_table::Args {
         rules: filtered,
+        all: rules,
         matching,
         sort,
         widths,

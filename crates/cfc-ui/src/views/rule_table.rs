@@ -11,7 +11,7 @@ use iced::{mouse, touch, window, Alignment, Element, Event, Length, Padding};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use crate::app::{Message, CONFIRM_MS};
 use crate::format;
@@ -174,6 +174,9 @@ pub fn resize(widths: &mut ColumnWidths, dragged: &mut Option<Dragged>, resize: 
 /// What the list shows.
 pub struct Args<'a> {
     pub rules: Vec<&'a proto::RuleInfo>,
+    /// Those the search leaves out too: the columns are as wide as the texts
+    /// of all of them, and stay where they are while one types.
+    pub all: &'a [proto::RuleInfo],
     /// How many rules match the search, shown or not.
     pub matching: usize,
     pub sort: RuleSort,
@@ -184,7 +187,7 @@ pub struct Args<'a> {
 }
 
 pub fn view(args: Args<'_>) -> Element<'_, Message> {
-    let needed = Needed::by(&args.rules);
+    let needed = Needed::by(args.all);
     responsive(move |size| {
         let room = size.width - theme::SCROLLBAR_ROOM - 2.0 * ROW_PADDING;
         let fit = needed.fit(room, args.widths);
@@ -259,7 +262,7 @@ struct Fit {
 }
 
 impl Needed {
-    fn by(rules: &[&proto::RuleInfo]) -> Self {
+    fn by(rules: &[proto::RuleInfo]) -> Self {
         // A text laid out in exactly its own width can still be cut.
         fn width(text: &str, size: u16) -> f32 {
             text_width(text, false, sz(size)).ceil() + 1.0
@@ -270,7 +273,14 @@ impl Needed {
         }
         // The arrow has its place before the column is sorted by.
         let sorted_by = |key| width(&format!("{} ▼", t(key)), 11);
-        let durations: BTreeSet<String> = rules.iter().map(|r| format::duration_label(r)).collect();
+        let durations: BTreeMap<_, _> = rules
+            .iter()
+            .map(|r| ((r.duration, r.duration_seconds), r))
+            .collect();
+        let durations: Vec<String> = durations
+            .into_values()
+            .map(format::duration_label)
+            .collect();
         let durations: Vec<&str> = durations.iter().map(String::as_str).collect();
         let most_hits = rules.iter().map(|r| r.hit_count).max().unwrap_or(0);
         let toggles = [t("rules_on"), t("rules_off"), t("rules_confirm_on")];
@@ -567,6 +577,7 @@ impl<'a> Parts<'a> {
 mod tests {
     use super::*;
     use crate::preferences::{Config, Language};
+    use crate::views::rules::{self, ListArgs};
     use crate::views::{check_texts, clicks, clicks_in, lay_out, room_in, rooms, texts};
 
     fn rule(name: &str, exe: &str) -> proto::RuleInfo {
@@ -597,6 +608,7 @@ mod tests {
     fn table<'a>(rules: &'a [proto::RuleInfo], widths: &'a ColumnWidths) -> Element<'a, Message> {
         view(Args {
             rules: rules.iter().collect(),
+            all: rules,
             matching: rules.len() + 1,
             sort: RuleSort::default(),
             widths,
@@ -609,7 +621,7 @@ mod tests {
     /// The table in this room, or that there is none.
     fn fit_in(room: f32, widths: &ColumnWidths) -> Option<Fit> {
         let rules = some_rules();
-        Needed::by(&rules.iter().collect::<Vec<_>>()).fit(room, widths)
+        Needed::by(&rules).fit(room, widths)
     }
 
     fn with_width(column: Column, width: f32) -> ColumnWidths {
@@ -689,6 +701,37 @@ mod tests {
         assert!(fit_in(400.0, &wide).is_none());
     }
 
+    /// They moved with each letter, and a middle window went from blocks to a
+    /// table and back.
+    #[test]
+    fn a_search_leaves_the_columns_where_they_are() {
+        let _lock = crate::theme::tests::theme_lock();
+        let rules = some_rules();
+        let widths = ColumnWidths::default();
+        let edges = |filter: &str| -> Vec<String> {
+            let list = rules::view(ListArgs {
+                rules: &rules,
+                filter,
+                editor: None,
+                prompt: None,
+                status: None,
+                sort: RuleSort::default(),
+                widths: &widths,
+                pending_delete: None,
+                pending_enable: None,
+                now_ms: 0,
+            });
+            let sent = clicks(list, 1000.0).into_iter();
+            sent.filter(|m| matches!(m, Message::ResizeRuleColumn(Resize::Grab { .. })))
+                .map(|grab| format!("{grab:?}"))
+                .collect()
+        };
+        let before = edges("");
+        assert!(before.len() >= COLUMNS.len());
+        // Leaves out the rule that lasts until the restart.
+        assert_eq!(edges("resolved"), before);
+    }
+
     #[test]
     fn a_block_says_what_a_row_says() {
         let _lock = crate::theme::tests::theme_lock();
@@ -711,7 +754,7 @@ mod tests {
         let _lock = crate::theme::tests::theme_lock();
         let rules = some_rules();
         let widths = ColumnWidths::default();
-        let needed = Needed::by(&rules.iter().collect::<Vec<_>>());
+        let needed = Needed::by(&rules);
         let around = 2.0 * ROW_PADDING + theme::SCROLLBAR_ROOM;
         let enough = needed.line + 8.0 + needed.buttons + around;
         // Only the first rule, which says "always", has room in the second one.
@@ -730,10 +773,11 @@ mod tests {
     #[test]
     fn a_narrow_block_does_not_squeeze_the_hits() {
         let _lock = crate::theme::tests::theme_lock();
-        let rule = rule("a name", "/usr/bin/a");
+        let rules = [rule("a name", "/usr/bin/a")];
         let widths = ColumnWidths::default();
         let args = Args {
-            rules: vec![&rule],
+            rules: vec![],
+            all: &rules,
             matching: 1,
             sort: RuleSort::default(),
             widths: &widths,
@@ -741,9 +785,9 @@ mod tests {
             pending_enable: None,
             now_ms: 0,
         };
-        let needed = Needed::by(&args.rules);
+        let needed = Needed::by(&rules);
         for room in (130..700).step_by(5) {
-            let parts = Parts::of(&rule, &args, 46.0, needed.delete);
+            let parts = Parts::of(&rules[0], &args, 46.0, needed.delete);
             let block = parts.in_a_block(room as f32, &needed);
             let height = lay_out(block, room as f32).size().height;
             assert!(height < 120.0, "{room}: {height}");
@@ -897,6 +941,7 @@ mod tests {
         let at = |now_ms| {
             view(Args {
                 rules: rules.iter().collect(),
+                all: &rules,
                 matching: 1,
                 sort: RuleSort::default(),
                 widths: &widths,
