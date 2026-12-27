@@ -501,9 +501,10 @@ daemon cannot tell from any program called `sshd`. Start the service, then use
 
 `this daemon is older than cfc and has no switch for incoming connections` means
 that the daemon was not restarted after the upgrade:
-`sudo systemctl restart colony-firewalld`. `this daemon filters no incoming
-connections` can mean the same, or that the daemon runs with `--dry-run`: it then
-filters nothing, and a restart with the same option changes nothing.
+`sudo systemctl restart colony-firewalld`. `this daemon says nothing about
+incoming connections` can mean the same, and what was filtered before the upgrade
+still is. Or the daemon runs with `--dry-run`: it then filters nothing, and a
+restart with the same option changes nothing.
 
 ## Loopback and the local resolver
 

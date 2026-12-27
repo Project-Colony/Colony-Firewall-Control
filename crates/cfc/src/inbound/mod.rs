@@ -43,8 +43,8 @@ const TOO_OLD: &str = "this daemon is older than cfc and has no switch for incom
 
 /// Of a daemon that leaves incoming connections out of its status.
 const SAYS_NOTHING: &str =
-    "this daemon filters no incoming connections: it runs with --dry-run, or it is older than \
-     0.12 and has to be restarted (sudo systemctl restart colony-firewalld)";
+    "this daemon says nothing about incoming connections: it runs with --dry-run, or it is older \
+     than 0.12 and has to be restarted (sudo systemctl restart colony-firewalld)";
 
 const PUBLISHED: &str = "Ports published by Docker, or by Podman run as root, are not filtered by \
                          Colony Firewall. Containers run without root are: they appear as \

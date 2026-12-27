@@ -524,10 +524,6 @@ fn run_cli(args: &[&str], timeout: Duration) -> std::process::Output {
     run_cli_with_stdin(args, None, timeout)
 }
 
-/// Runs the real binary, optionally feeding it keystrokes.
-///
-/// Piped stdin is not a terminal, so the CLI takes its documented
-/// line-mode path: one answer per line, confirmed with Enter.
 /// `cfc rules list | head -1` left a core dump: the release build aborts at a
 /// panic.
 #[test]
@@ -543,6 +539,10 @@ fn a_reader_that_goes_away_is_no_error() {
     assert!(out.stderr.is_empty(), "{out:?}");
 }
 
+/// Runs the real binary, optionally feeding it keystrokes.
+///
+/// Piped stdin is not a terminal, so the CLI takes its documented
+/// line-mode path: one answer per line, confirmed with Enter.
 fn run_cli_with_stdin(
     args: &[&str],
     stdin_text: Option<&str>,
@@ -2340,7 +2340,9 @@ async fn with_an_older_daemon_nothing_is_said_about_incoming_connections() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["inbound"], serde_json::Value::Null);
 
-    const EITHER: &str = "runs with --dry-run, or it is older than 0.12";
+    // The older one may well filter them.
+    const EITHER: &str = "says nothing about incoming connections: it runs with --dry-run, or it \
+                          is older than 0.12";
     for (args, says) in [
         (&["inbound"][..], EITHER),
         (&["inbound", "--json"], EITHER),
