@@ -2,10 +2,10 @@
 //! thread, and drawn in a place that has the same size with and without one.
 
 use cfc_client::app_icon::{self, WANTED_PIXELS};
-use colony_ui::Palette;
-use iced::widget::{container, image::Handle, text};
+use iced::widget::{container, image::Handle};
 use iced::Element;
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use crate::theme;
 
@@ -15,9 +15,12 @@ const MAX_PROGRAMS: usize = 256;
 /// The side of an icon's place on a card and in a list, at a text scale of 1.0.
 pub const SIDE: f32 = app_icon::DRAWN_PIXELS as f32;
 
-/// Stands for every program without an icon: a file of ones and zeros, a Nerd
-/// Font glyph like those colony-ui draws.
-const NEUTRAL: &str = "\u{eae8}";
+/// Stands for every program without an icon: that of Colony Firewall itself.
+/// Drawn from `colony-firewall.svg`, see the tray's `icon.rs`.
+static OWN: LazyLock<Handle> = LazyLock::new(|| {
+    let png = include_bytes!("../../../assets/icons/colony-firewall-128.png");
+    decode(png, u32::MAX).expect("the embedded icon is a PNG")
+});
 
 #[derive(Debug)]
 pub struct Icons {
@@ -85,21 +88,15 @@ fn decode(png: &[u8], pixels: u32) -> Option<Handle> {
     ))
 }
 
-/// The place of a program's icon, with the neutral symbol when it has none.
+/// The place of a program's icon, with our own when it has none, a little
+/// smaller than one of a program.
 pub fn place<'a, Message: 'a>(icon: Option<&Handle>, side: f32) -> Element<'a, Message> {
-    let symbol = side * 0.75 * colony_ui::font_scale();
-    let side = theme::scaled(side);
-    let content: Element<'a, Message> = match icon {
-        Some(icon) => iced::widget::image(icon.clone())
-            .width(side)
-            .height(side)
-            .into(),
-        None => text(NEUTRAL)
-            .font(colony_ui::fonts::glyph_font())
-            .size(symbol)
-            .color(Palette::TEXT_MUTED())
-            .into(),
+    let (icon, drawn) = match icon {
+        Some(icon) => (icon, side),
+        None => (&*OWN, side * 0.85),
     };
+    let (side, drawn) = (theme::scaled(side), theme::scaled(drawn));
+    let content = iced::widget::image(icon.clone()).width(drawn).height(drawn);
     container(content).center(side).into()
 }
 

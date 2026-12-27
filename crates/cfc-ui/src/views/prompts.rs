@@ -1925,7 +1925,7 @@ pub(crate) mod tests {
             crate::views::lay_out(prompt_card(card, &[], Some(&status), icons, 0, true), 760.0);
         let parts = iced::advanced::Layout::new(&node).child(0);
         let place = parts.child(2).child(0).child(1).child(0);
-        // An icon fills its place, the symbol does not.
+        // An icon of a program fills its place, ours does not.
         place.child(0).bounds().width == place.bounds().width
     }
 

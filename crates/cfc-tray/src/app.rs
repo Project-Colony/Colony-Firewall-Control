@@ -306,8 +306,8 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
         icons: icon::all()
             .into_iter()
             .map(|p| ksni::Icon {
-                width: p.width as i32,
-                height: p.height as i32,
+                width: p.width,
+                height: p.height,
                 data: p.argb,
             })
             .collect(),

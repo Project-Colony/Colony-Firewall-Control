@@ -111,7 +111,7 @@ crates/
   cfc-ebpf-proto/   POD event types and pure parsers shared by the eBPF programs and the daemon
   cfc-ebpf/         kernel-side eBPF programs, a workspace of its own
   cfc-xtask/        build automation, run as `cargo xtask` (builds the eBPF object)
-assets/icons/       the app icon, also embedded in the tray at compile time
+assets/icons/       the app icon; the app and the tray embed its PNGs, drawn from the SVG
 packaging/
   arch/             PKGBUILD (release), PKGBUILD-git and the pacman install scriptlet
   linux/            .desktop launchers, autostart entries and the polkit policy

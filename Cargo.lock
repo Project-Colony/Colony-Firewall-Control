@@ -850,6 +850,7 @@ version = "0.11.1"
 dependencies = [
  "anyhow",
  "cfc-client",
+ "image",
  "ksni",
  "notify-rust",
  "serde_json",
