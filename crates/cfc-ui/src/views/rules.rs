@@ -168,16 +168,17 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
 
     let (filtered, matching) = visible_rules(rules, filter, sort);
 
-    let count = if filter.trim().is_empty() {
-        t_fmt("rules_count", &[("count", &rules.len().to_string())])
-    } else {
-        t_fmt(
-            "rules_count_filtered",
-            &[
-                ("shown", &matching.to_string()),
-                ("count", &rules.len().to_string()),
-            ],
-        )
+    let all = rules.len().to_string();
+    let count = match (filter.trim(), rules.len()) {
+        ("", 1) => t("rules_count_one").to_string(),
+        ("", _) => t_fmt("rules_count", &[("count", &all)]),
+        _ => {
+            let shown = matching.to_string();
+            t_fmt(
+                "rules_count_filtered",
+                &[("shown", &shown), ("count", &all)],
+            )
+        }
     };
     let toolbar = responsive(move |size| {
         let add = button(ui_text(t("rules_add")).size(sz(12)))
@@ -880,6 +881,7 @@ pub(crate) mod tests {
             let hit = sent.iter().filter(searches).count();
             assert!(hit * 8 >= 100, "{window}: {hit}");
             crate::views::check_texts(list(), width, "narrow");
+            assert!(crate::views::texts(list()).contains("1 rule\n"));
         }
     }
 

@@ -485,6 +485,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     // Rules
     ("rules_add", "+ Ajouter une règle"),
     ("rules_search", "Rechercher par nom / exécutable / hôte"),
+    ("rules_count_one", "1 règle"),
     ("rules_count", "{count} règles"),
     ("rules_count_filtered", "{shown}/{count} règles"),
     (
