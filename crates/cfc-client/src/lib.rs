@@ -827,7 +827,11 @@ mod tests {
 
         // A socket file nobody listens on, as a killed daemon leaves it.
         let stale = dir.join("stale.sock");
-        drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+        let listener = std::os::unix::net::UnixListener::bind(&stale).unwrap();
+        // Ends the copies too: a test beside this one that forks at this moment
+        // holds one, and closing ours alone would leave somebody listening.
+        let listener: std::os::unix::net::UnixStream = std::os::fd::OwnedFd::from(listener).into();
+        listener.shutdown(std::net::Shutdown::Both).unwrap();
         let err = Client::connect(&stale).await.err().unwrap();
         assert!(matches!(err, ClientError::StaleSocket { .. }), "{err:?}");
 
