@@ -257,6 +257,12 @@ jobs:
           for target in systemd_unit_file_t sshd_unit_file_t; do
             need colony_firewall_systemctl_t "$target" service status
           done
+          # The guard of that unit asks the daemon for its rules, and nobody in
+          # the daemon's domain may connect to it. timeout(1) starts the guard,
+          # so it gets the domain that bin_t has.
+          sesearch -T -s init_t -t bin_t -c process "$policy" \
+            | grep unconfined_service_t \
+            || fail "the guard of the inbound unit runs in another domain than unconfined_service_t"
           # The daemon itself writes the links to disk.
           need colony_firewalld_t systemd_unit_file_t dir open
           # The unit behind a listening socket, and the networks of the host.
