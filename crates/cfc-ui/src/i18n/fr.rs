@@ -630,8 +630,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_unknown_title", "Inconnu"),
     (
         "in_unknown_text",
-        "Le démon n'a pas pu lire les règles du noyau : cette page ne peut pas dire si les \
-         connexions entrantes sont filtrées.",
+        "Le démon n'a pas pu lire les règles du noyau, ou a mis trop de temps : cette page ne \
+         peut pas dire si les connexions entrantes sont filtrées.",
     ),
     (
         "in_old_daemon",

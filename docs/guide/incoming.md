@@ -19,7 +19,7 @@ a line about it:
 | filtered | Blocked unless a rule allows them | a connection that no rule allows is refused, or asked about |
 | NOT filtered | Not filtered | this firewall lets every incoming connection in |
 | all dropped, except ports a rule opens by number | the same | the rules are loaded, but the daemon does not read their queue: restart it with `sudo systemctl restart colony-firewalld` |
-| unknown | Unknown | the daemon could not read the kernel, it is older than 0.12 and has to be restarted after the upgrade, or it runs with `--dry-run` and filters nothing |
+| unknown | Unknown | the daemon could not read the kernel or needed too long, it is older than 0.12 and has to be restarted after the upgrade, or it runs with `--dry-run` and filters nothing |
 
 All of them say when the state differs from what the next boot will do. The menu
 of the tray has a line only when something is wrong.

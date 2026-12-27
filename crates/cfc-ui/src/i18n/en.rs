@@ -551,8 +551,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("in_unknown_title", "Unknown"),
     (
         "in_unknown_text",
-        "The daemon could not read the kernel's rules, so this page cannot say whether incoming \
-         connections are filtered.",
+        "The daemon could not read the kernel's rules, or needed too long, so this page cannot \
+         say whether incoming connections are filtered.",
     ),
     (
         "in_old_daemon",

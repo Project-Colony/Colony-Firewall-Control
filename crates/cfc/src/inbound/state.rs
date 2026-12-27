@@ -13,7 +13,9 @@ use proto::{InboundOffReason, InboundState, InboundStatus};
 pub fn state_cell(inbound: Option<&InboundStatus>) -> &'static str {
     match inbound.map(|i| i.state()) {
         None => "unknown (this daemon is older than 0.12, or runs with --dry-run)",
-        Some(InboundState::Unknown) => "unknown (the daemon could not read the kernel's rules)",
+        Some(InboundState::Unknown) => {
+            "unknown (the daemon could not read the kernel's rules, or needed too long)"
+        }
         Some(InboundState::Off) => "NOT filtered",
         Some(InboundState::On) => "filtered",
         Some(InboundState::DropsAll) => "all dropped, except ports a rule opens by number",
@@ -266,6 +268,9 @@ mod tests {
             }
         }
         assert!(state_cell(None).starts_with("unknown"));
+        // With a slow systemctl the rules may be loaded, and read as well.
+        let unknown = state_cell(Some(&status(InboundState::Unknown, true)));
+        assert!(unknown.contains("needed too long"), "{unknown}");
     }
 
     #[test]
