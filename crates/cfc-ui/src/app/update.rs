@@ -18,7 +18,7 @@ use crate::editor::{
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::incoming::{self, Setup};
-use crate::views::{self, blocked::Section, prompts::PromptAction};
+use crate::views::{self, blocked::Section, prompts::PromptAction, rule_table};
 use colony_ui::preferences::Change;
 
 impl App {
@@ -467,6 +467,13 @@ impl App {
             }
             Message::RulesSortBy(sort) => {
                 self.rules_sort = sort;
+                Task::none()
+            }
+            Message::ResizeRuleColumn(resize) => {
+                let widths = &mut self.config.rule_columns;
+                if rule_table::resize(widths, &mut self.rules_dragged, resize) {
+                    self.save_preferences();
+                }
                 Task::none()
             }
             Message::LiveFilterChanged(s) => {

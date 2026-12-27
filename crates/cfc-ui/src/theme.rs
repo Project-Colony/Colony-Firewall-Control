@@ -222,12 +222,65 @@ pub fn row_denied(_theme: &Theme) -> container::Style {
     }
 }
 
+/// What every other row of a list is filled with: a little darker than the
+/// page, or lighter where the page is too dark for that or where the text
+/// would fall below 4.5 to 1.
+pub fn alternate_fill() -> Color {
+    let page = Palette::BG_PRIMARY();
+    let [darker, lighter] = [Color::BLACK, Color::WHITE].map(|toward| {
+        (1..=20)
+            .map(|step| blend(page, toward, step as f32 * 0.03))
+            .find(|fill| contrast_ratio(*fill, page) >= 1.1)
+    });
+    let readable = |fill: &Color| contrast_ratio(Palette::TEXT_PRIMARY(), *fill) >= 4.5;
+    darker
+        .filter(readable)
+        .or(lighter.filter(readable))
+        .or(darker)
+        .or(lighter)
+        .unwrap_or(page)
+}
+
+/// Every other row of a list.
+pub fn row_alternate(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(alternate_fill())),
+        border: iced::border::rounded(3),
+        ..Default::default()
+    }
+}
+
 /// A one-pixel rule between sections.
 pub fn divider(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(Palette::DIVIDER())),
         ..Default::default()
     }
+}
+
+/// The line between two headers of a list. It can be dragged, and nothing else
+/// shows that.
+pub fn column_edge(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(column_edge_ink())),
+        ..Default::default()
+    }
+}
+
+/// 3 to 1 on the page, the WCAG minimum for a part of a control. The divider of
+/// most themes has less than 1.5.
+fn column_edge_ink() -> Color {
+    let ink = |step| {
+        blend(
+            Palette::DIVIDER(),
+            Palette::TEXT_PRIMARY(),
+            step as f32 * 0.05,
+        )
+    };
+    (0..=20)
+        .map(ink)
+        .find(|ink| contrast_ratio(*ink, Palette::BG_PRIMARY()) >= 3.0)
+        .unwrap_or_else(Palette::TEXT_PRIMARY)
 }
 
 /// Prompt countdown - an accent bar draining over the progress track.
@@ -421,7 +474,9 @@ pub(crate) mod tests {
                     c(banner_warn(&theme)),
                     c(banner_err(&theme)),
                     c(row_denied(&theme)),
+                    c(row_alternate(&theme)),
                     c(divider(&theme)),
+                    c(column_edge(&theme)),
                 ],
                 [
                     b(column_header(&theme, button::Status::Hovered)),
@@ -447,6 +502,34 @@ pub(crate) mod tests {
         for (i, (a, b)) in parchment.2.iter().zip(&gruvbox.2).enumerate() {
             assert_ne!(a, b, "progress style #{i} ignores the theme");
         }
+    }
+
+    /// The other rows can be told apart, and read, in every theme. So can the
+    /// line to drag.
+    #[test]
+    fn rows_and_column_edges_show_in_every_theme() {
+        let _lock = theme_lock();
+        for family in colony_ui::THEME_FAMILIES {
+            for variant in family.variants {
+                colony_ui::set_active_theme(family.key, variant.key);
+                let (page, fill) = (Palette::BG_PRIMARY(), alternate_fill());
+                let name = format!("{}/{}", family.key, variant.key);
+                let seen = contrast_ratio(fill, page);
+                assert!((1.1..1.35).contains(&seen), "{name}: {seen}");
+                // One theme has less than 4.5 on the page already, and no
+                // lighter fill: it loses what tells the rows apart, no more.
+                let read = |ground| contrast_ratio(Palette::TEXT_PRIMARY(), ground);
+                let least = if read(page) < 4.5 {
+                    read(page) / seen - 0.01
+                } else {
+                    4.5
+                };
+                assert!(read(fill) >= least, "{name}: {}", read(fill));
+                let edge = contrast_ratio(column_edge_ink(), page);
+                assert!((3.0..4.5).contains(&edge), "{name}: {edge}");
+            }
+        }
+        colony_ui::set_active_theme("parchment", "light");
     }
 
     #[test]

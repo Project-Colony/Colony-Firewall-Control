@@ -27,6 +27,7 @@ use crate::theme::{sz, ui_text, ui_text_bold};
 use crate::views::blocked::Section;
 use crate::views::live::VerdictFilter;
 use crate::views::prompts::PromptAction;
+use crate::views::rule_table::{Dragged, Resize};
 use crate::views::rules::RuleSort;
 use crate::{format, streams, theme, views};
 
@@ -105,6 +106,8 @@ pub struct App {
     pub editor: Option<RuleEditor>,
     pub rules_filter: String,
     pub rules_sort: RuleSort,
+    /// The column edge of the Rules list that is being dragged.
+    pub rules_dragged: Option<Dragged>,
     /// Number of the last editor save sent, so a result reaches only the
     /// editor that sent it.
     pub saves_sent: u64,
@@ -348,6 +351,7 @@ pub enum Message {
     ToggleRuleEnabled(String),
     RulesFilterChanged(String),
     RulesSortBy(RuleSort),
+    ResizeRuleColumn(Resize),
     LiveFilterChanged(String),
     LiveVerdictFilter(VerdictFilter),
     ToggleLivePause,
@@ -440,6 +444,15 @@ pub struct KeyPress {
     pub repeat: bool,
 }
 
+/// `key` is what the key types without Shift. A French keyboard types its digits
+/// with it, and those open the tabs.
+fn or_digit(key: keyboard::Key, modified: keyboard::Key) -> keyboard::Key {
+    match &modified {
+        keyboard::Key::Character(c) if c.parse::<u8>().is_ok() => modified,
+        _ => key,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HandshakeData {
     pub status: proto::StatusResponse,
@@ -480,6 +493,7 @@ impl App {
             editor: None,
             rules_filter: String::new(),
             rules_sort: RuleSort::default(),
+            rules_dragged: None,
             saves_sent: 0,
             pending_delete: None,
             pending_enable: None,
@@ -911,6 +925,7 @@ impl App {
                 }),
                 status: self.status.as_ref(),
                 sort: self.rules_sort,
+                widths: &self.config.rule_columns,
                 pending_delete: self.pending_delete.as_ref(),
                 pending_enable: self.pending_enable.as_ref(),
                 now_ms: self.now_ms,
@@ -1173,11 +1188,12 @@ impl App {
             keyboard::listen().filter_map(|event| match event {
                 keyboard::Event::KeyPressed {
                     key,
+                    modified_key,
                     modifiers,
                     repeat,
                     ..
                 } => Some(Message::Key(KeyPress {
-                    key,
+                    key: or_digit(key, modified_key),
                     modifiers,
                     repeat,
                 })),
@@ -1191,6 +1207,12 @@ impl App {
         ];
         if self.connected() {
             subs.push(streams::live_subscription(self.socket_path.clone()));
+        }
+        // Every move of the pointer, wherever it is, while an edge is held.
+        if self.rules_dragged.is_some() {
+            subs.push(iced::event::listen_with(|event, _status, _window| {
+                Resize::while_held(&event).map(Message::ResizeRuleColumn)
+            }));
         }
         Subscription::batch(subs)
     }

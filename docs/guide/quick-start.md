@@ -91,6 +91,11 @@ does not offer (the legacy `other` protocol, an unset action) shows as
 "(not listed)", and Save sends it back unchanged. The Stats tab's Top apps
 table names each program by its full path.
 
+Drag the line between two headers of that list to widen or narrow a column, and
+double-click it to go back to the width of the texts. The widths are saved. In a
+window too narrow for the columns, each rule is shown on a few lines instead.
+Its headers then only sort.
+
 Or drive everything from the CLI:
 
 ```sh

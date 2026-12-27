@@ -1,15 +1,18 @@
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
-use iced::widget::{button, column, container, pick_list, row, scrollable, text_input, Space};
+use iced::widget::{
+    button, column, container, pick_list, responsive, row, scrollable, text_input, Space,
+};
 use iced::{Element, Length, Padding};
 use std::cmp::Ordering;
 
-use crate::app::{prompt_label, Message, PromptCard, CONFIRM_MS};
+use crate::app::{prompt_label, Message, PromptCard};
 use crate::editor::{hidden_scope_is_set, hidden_scope_summary, RuleEditor, Source};
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::theme::{self, sz, ui_text};
 use crate::views::prompts;
+use crate::views::rule_table::{self, ColumnWidths};
 
 /// Which column the list is ordered by, and in which direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +56,7 @@ impl RuleSort {
         }
     }
 
-    fn arrow(self, key: SortKey) -> &'static str {
+    pub fn arrow(self, key: SortKey) -> &'static str {
         match (self.key == key, self.desc) {
             (false, _) => "",
             (true, true) => " ▼",
@@ -96,6 +99,7 @@ pub struct ListArgs<'a> {
     pub pending_delete: Option<&'a (String, i64)>,
     /// The same for a rule that lets other machines in once it is on.
     pub pending_enable: Option<&'a (String, i64)>,
+    pub widths: &'a ColumnWidths,
     pub now_ms: i64,
 }
 
@@ -157,40 +161,50 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
         sort,
         pending_delete,
         pending_enable,
+        widths,
         now_ms,
         ..
     } = args;
 
     let (filtered, matching) = visible_rules(rules, filter, sort);
 
-    let toolbar = row![
-        button(ui_text(t("rules_add")).size(sz(12)))
+    let all = rules.len().to_string();
+    let count = match (filter.trim(), rules.len()) {
+        ("", 1) => t("rules_count_one").to_string(),
+        ("", _) => t_fmt("rules_count", &[("count", &all)]),
+        _ => {
+            let shown = matching.to_string();
+            t_fmt(
+                "rules_count_filtered",
+                &[("shown", &shown), ("count", &all)],
+            )
+        }
+    };
+    let toolbar = responsive(move |size| {
+        let add = button(ui_text(t("rules_add")).size(sz(12)))
             .padding([4, 12])
             .on_press(Message::OpenEditor)
-            .style(iced::widget::button::primary),
-        text_input(t("rules_search"), filter)
+            .style(iced::widget::button::primary);
+        let search = text_input(t("rules_search"), filter)
             .font(colony_ui::ui_font())
             .on_input(Message::RulesFilterChanged)
             .padding(4)
             .size(sz(12))
-            .width(theme::scaled(260.0)),
-        Space::new().width(Length::Fill),
-        ui_text(if filter.trim().is_empty() {
-            t_fmt("rules_count", &[("count", &rules.len().to_string())])
+            .width(Length::Fill);
+        let count = ui_text(count.clone()).size(sz(11));
+        // Beside the others the search would have less than 100 px.
+        if size.width < 350.0 * colony_ui::font_scale() {
+            let others = row![add, count].spacing(8).align_y(iced::Alignment::Center);
+            column![others.wrap(), search].spacing(6).padding(6).into()
         } else {
-            t_fmt(
-                "rules_count_filtered",
-                &[
-                    ("shown", &matching.to_string()),
-                    ("count", &rules.len().to_string()),
-                ],
-            )
-        })
-        .size(sz(11)),
-    ]
-    .spacing(8)
-    .padding(6)
-    .align_y(iced::Alignment::Center);
+            row![add, search, count]
+                .spacing(8)
+                .padding(6)
+                .align_y(iced::Alignment::Center)
+                .into()
+        }
+    })
+    .height(Length::Shrink);
 
     if rules.is_empty() {
         return column![
@@ -218,154 +232,17 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
         .into();
     }
 
-    let header = row![
-        ui_text(t("rules_col_on"))
-            .size(sz(11))
-            .width(theme::scaled(40.0)),
-        ui_text(t("rules_col_action"))
-            .size(sz(11))
-            .width(theme::scaled(56.0)),
-        ui_text(t("rules_col_duration"))
-            .size(sz(11))
-            .width(theme::scaled(84.0)),
-        sort_header(t("rules_col_name"), SortKey::Name, sort, Length::Fill),
-        sort_header(
-            t("rules_col_created"),
-            SortKey::Created,
-            sort,
-            theme::scaled(110.0)
-        ),
-        sort_header(
-            t("rules_col_hits"),
-            SortKey::Hits,
-            sort,
-            theme::scaled(54.0)
-        ),
-        ui_text("").width(theme::scaled(140.0)),
-    ]
-    .spacing(6)
-    .padding([0, 6])
-    .align_y(iced::Alignment::Center);
-
-    let mut rows: Vec<Element<'_, Message>> = filtered
-        .iter()
-        .map(|r| rule_row(r, pending_delete, pending_enable, now_ms))
-        .collect();
-    if matching > filtered.len() {
-        rows.push(
-            ui_text(t_fmt(
-                "rules_truncated",
-                &[
-                    ("shown", &filtered.len().to_string()),
-                    ("count", &matching.to_string()),
-                ],
-            ))
-            .size(sz(11))
-            .into(),
-        );
-    }
-
-    column![
-        toolbar,
-        header,
-        scrollable(column(rows).spacing(2).padding([0, 6])).height(Length::Fill),
-    ]
-    .spacing(4)
-    .into()
-}
-
-fn sort_header<'a>(
-    label: &'a str,
-    key: SortKey,
-    sort: RuleSort,
-    width: Length,
-) -> Element<'a, Message> {
-    button(ui_text(format!("{label}{}", sort.arrow(key))).size(sz(11)))
-        .padding([4, 4])
-        .width(width)
-        .on_press(Message::RulesSortBy(sort.toggled(key)))
-        .style(theme::column_header)
-        .into()
-}
-
-fn rule_row<'a>(
-    r: &'a proto::RuleInfo,
-    pending_delete: Option<&(String, i64)>,
-    pending_enable: Option<&(String, i64)>,
-    now_ms: i64,
-) -> Element<'a, Message> {
-    let is_armed = |pending: Option<&(String, i64)>| {
-        pending.is_some_and(|(id, at)| *id == r.id && now_ms.saturating_sub(*at) <= CONFIRM_MS)
-    };
-    let (toggle_label, toggle_style): (_, fn(&iced::Theme, button::Status) -> button::Style) =
-        if r.enabled {
-            ("rules_on", iced::widget::button::primary)
-        } else if is_armed(pending_enable) {
-            ("rules_confirm_on", iced::widget::button::warning)
-        } else {
-            ("rules_off", iced::widget::button::secondary)
-        };
-    let toggle_label = t(toggle_label);
-    // Pale for a moment before it takes the second click, which a double
-    // click is not.
-    let too_early = pending_enable.is_some_and(|(id, at)| *id == r.id && now_ms < *at);
-    let toggle = Message::ToggleRuleEnabled(r.id.clone());
-
-    // Two-step delete: the first click arms this row, a second click
-    // within CONFIRM_MS actually removes the rule.
-    let armed = is_armed(pending_delete);
-    let delete_label = t(if armed {
-        "rules_confirm_delete"
-    } else {
-        "rules_delete"
+    let table = rule_table::view(rule_table::Args {
+        rules: filtered,
+        all: rules,
+        matching,
+        sort,
+        widths,
+        pending_delete,
+        pending_enable,
+        now_ms,
     });
-
-    row![
-        button(ui_text(toggle_label).size(sz(11)))
-            .padding([2, 6])
-            .on_press_maybe((!too_early).then_some(toggle))
-            .style(toggle_style)
-            .width(theme::scaled(40.0)),
-        ui_text(format::action_label(r.action))
-            .size(sz(12))
-            .width(theme::scaled(56.0)),
-        ui_text(format::duration_label(r))
-            .size(sz(12))
-            .width(theme::scaled(84.0)),
-        column![
-            ui_text(if r.name.is_empty() {
-                t("rules_unnamed").to_string()
-            } else {
-                convert::display_safe(&r.name)
-            })
-            .size(sz(12)),
-            ui_text(convert::rule_summary(r)).size(sz(10)),
-        ]
-        .spacing(1)
-        .width(Length::Fill),
-        ui_text(format::format_unix_ms(r.created_at_unix_ms))
-            .size(sz(11))
-            .width(theme::scaled(110.0)),
-        ui_text(r.hit_count.to_string())
-            .size(sz(12))
-            .width(theme::scaled(54.0)),
-        button(ui_text(t("rules_edit")).size(sz(11)))
-            .padding([2, 8])
-            .on_press(Message::EditExistingRule(r.id.clone()))
-            .style(iced::widget::button::secondary),
-        button(ui_text(delete_label).size(sz(11)))
-            .padding([2, 8])
-            .on_press(Message::DeleteRule(r.id.clone()))
-            .style(if armed {
-                iced::widget::button::danger
-            } else {
-                iced::widget::button::secondary
-            }),
-    ]
-    .spacing(6)
-    .padding(4)
-    .align_y(iced::Alignment::Center)
-    .into()
+    column![toolbar, table].spacing(4).into()
 }
 
 /// How long an answer given from Customize, or a saved rule, may last.
@@ -763,30 +640,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::views::prompts::tests::inbound_event;
 
-    /// The button that asks "on?" stands where "off" was: the second click of
-    /// a double click let other machines in.
-    #[test]
-    fn a_rule_that_asks_for_a_second_click_is_pale_at_first() {
-        let rule = proto::RuleInfo {
-            id: "r".into(),
-            ..Default::default()
-        };
-        let pending = ("r".to_string(), 5_000);
-        let toggles = |now_ms| {
-            let row = rule_row(&rule, None, Some(&pending), now_ms);
-            assert!(
-                crate::views::texts(rule_row(&rule, None, Some(&pending), now_ms))
-                    .starts_with("on?")
-            );
-            crate::views::clicks(row, 760.0)
-                .iter()
-                .any(|m| matches!(m, Message::ToggleRuleEnabled(_)))
-        };
-        assert!(!toggles(4_999));
-        assert!(toggles(5_000));
-        assert!(toggles(5_000 + CONFIRM_MS));
-    }
-
     #[test]
     fn a_value_the_list_does_not_offer_is_not_shown_as_another() {
         assert_eq!(
@@ -986,6 +839,49 @@ pub(crate) mod tests {
                 let form = editor_view(&ed, Some(&card), None, 0);
                 crate::views::check_texts(form, width - 16.0, case);
             }
+        }
+    }
+
+    /// It had no room beside the button and the count below 560 px.
+    #[test]
+    fn the_search_can_be_used_in_a_narrow_window() {
+        use iced::keyboard::{key, Event, Key, Location, Modifiers};
+        let _lock = crate::theme::tests::theme_lock();
+        let typed = Event::KeyPressed {
+            key: Key::Character("x".into()),
+            modified_key: Key::Character("x".into()),
+            physical_key: key::Physical::Code(key::Code::KeyX),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: Some("x".into()),
+            repeat: false,
+        };
+        let widths = ColumnWidths::default();
+        let rules = [proto::RuleInfo::default()];
+        let list = || {
+            view(ListArgs {
+                rules: &rules,
+                filter: "",
+                editor: None,
+                prompt: None,
+                status: None,
+                sort: RuleSort::default(),
+                widths: &widths,
+                pending_delete: None,
+                pending_enable: None,
+                now_ms: 0,
+            })
+        };
+        for window in [440.0, 480.0, 540.0, 634.0, 1024.0] {
+            let width = crate::views::room_in(window);
+            let key = iced::Event::Keyboard(typed.clone());
+            let sent = crate::views::clicks_and(list(), width, &[key]);
+            let searches = |m: &&Message| matches!(m, Message::RulesFilterChanged(_));
+            // Every eighth pixel of a line is clicked.
+            let hit = sent.iter().filter(searches).count();
+            assert!(hit * 8 >= 100, "{window}: {hit}");
+            crate::views::check_texts(list(), width, "narrow");
+            assert!(crate::views::texts(list()).contains("1 rule\n"));
         }
     }
 
