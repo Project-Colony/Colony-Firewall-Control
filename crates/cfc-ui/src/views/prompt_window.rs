@@ -272,7 +272,7 @@ fn head<'a>(args: &Args<'a>) -> Element<'a, Message> {
         .into()
 }
 
-/// The icon, or the neutral symbol in a frame of the same size.
+/// The icon, or the app's own in a frame of the same size.
 fn place<'a>(icon: Option<&iced::widget::image::Handle>) -> Element<'a, Message> {
     if icon.is_some() {
         return icons::place(icon, ICON);

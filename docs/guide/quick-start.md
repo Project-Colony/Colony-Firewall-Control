@@ -31,8 +31,8 @@ another way.
 The icon beside the program's name, on a card and in the Blocked programs tab,
 comes from the installed application whose menu entry starts that program. A
 program in a home directory, an interpreter such as Python and a program with no
-menu entry all show the same plain symbol instead (see
-[hardening](hardening.md#rule-design-principles)).
+menu entry all show the icon of Colony Firewall instead, which says nothing
+about the program (see [hardening](hardening.md#rule-design-principles)).
 
 "Allow this connection only" takes the place of "Allow this program" when the
 daemon could not identify the content of the program's file, because no
