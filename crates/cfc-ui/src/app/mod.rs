@@ -1200,15 +1200,8 @@ impl App {
         }
         // Every move of the pointer, wherever it is, while an edge is held.
         if self.rules_dragged.is_some() {
-            use iced::mouse::{Button::Left, Event::ButtonReleased, Event::CursorMoved};
             subs.push(iced::event::listen_with(|event, _status, _window| {
-                let resize = match event {
-                    iced::Event::Mouse(CursorMoved { position }) => Resize::Move(position.x),
-                    iced::Event::Mouse(ButtonReleased(Left))
-                    | iced::Event::Window(iced::window::Event::Unfocused) => Resize::Release,
-                    _ => return None,
-                };
-                Some(Message::ResizeRuleColumn(resize))
+                Resize::while_held(&event).map(Message::ResizeRuleColumn)
             }));
         }
         Subscription::batch(subs)

@@ -4,7 +4,7 @@
 use cfc_client::{convert, proto};
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, mouse_area, responsive, row, scrollable, Space};
-use iced::{mouse, Alignment, Element, Length, Padding};
+use iced::{mouse, touch, window, Alignment, Element, Event, Length, Padding};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -98,6 +98,22 @@ pub enum Resize {
     Release,
     /// Double-clicked: back to the width of the texts.
     Reset(Column),
+}
+
+impl Resize {
+    /// What an event anywhere in the window does while an edge is held.
+    pub fn while_held(event: &Event) -> Option<Self> {
+        match event {
+            Event::Mouse(mouse::Event::CursorMoved { position })
+            | Event::Touch(touch::Event::FingerMoved { position, .. }) => {
+                Some(Self::Move(position.x))
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. })
+            | Event::Window(window::Event::Unfocused) => Some(Self::Release),
+            _ => None,
+        }
+    }
 }
 
 /// The edge that is being dragged.
@@ -317,6 +333,8 @@ fn table_header<'a>(sort: RuleSort, fit: &Fit) -> Element<'a, Message> {
         };
         mouse_area(container(line).center_x(GAP).height(theme::scaled(16.0)))
             .on_press(Message::ResizeRuleColumn(grab))
+            // A tap is over before `Resize::while_held` is asked.
+            .on_release(Message::ResizeRuleColumn(Resize::Release))
             .on_double_click(Message::ResizeRuleColumn(Resize::Reset(column)))
             .interaction(mouse::Interaction::ResizingColumn)
     };
@@ -671,6 +689,58 @@ mod tests {
                 matches!(message, Message::ResizeRuleColumn(Resize::Grab { column: c, .. }) if *c == column)
             });
             assert!(grabbed, "{key}");
+        }
+    }
+
+    /// The press and the release of a tap can come together: the column then
+    /// followed the pointer without a button.
+    #[test]
+    fn a_tap_on_an_edge_does_not_hold_it() {
+        let _lock = crate::theme::tests::theme_lock();
+        let rules = some_rules();
+        let widths = ColumnWidths::default();
+        let (mut after, mut dragged, mut grabs) = (widths.clone(), None, 0);
+        for message in clicks(table(&rules, &widths), 1000.0) {
+            // A click is a press and a release, and starts the next one free.
+            if let Message::ResizeRuleColumn(what) = message {
+                if matches!(what, Resize::Grab { .. }) {
+                    assert!(dragged.is_none());
+                    grabs += 1;
+                }
+                resize(&mut after, &mut dragged, what);
+            }
+        }
+        assert!(grabs >= COLUMNS.len() && dragged.is_none());
+        assert_eq!(after, widths);
+    }
+
+    #[test]
+    fn a_finger_drags_an_edge_as_the_mouse_does() {
+        let (id, position) = (touch::Finger(1), iced::Point::new(40.0, 7.0));
+        for (event, expected) in [
+            (
+                Event::Touch(touch::Event::FingerMoved { id, position }),
+                Some(Resize::Move(40.0)),
+            ),
+            (
+                Event::Touch(touch::Event::FingerLifted { id, position }),
+                Some(Resize::Release),
+            ),
+            (
+                Event::Touch(touch::Event::FingerLost { id, position }),
+                Some(Resize::Release),
+            ),
+            (
+                Event::Mouse(mouse::Event::CursorMoved { position }),
+                Some(Resize::Move(40.0)),
+            ),
+            (
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                Some(Resize::Release),
+            ),
+            (Event::Window(window::Event::Focused), None),
+        ] {
+            assert_eq!(Resize::while_held(&event), expected, "{event:?}");
         }
     }
 
