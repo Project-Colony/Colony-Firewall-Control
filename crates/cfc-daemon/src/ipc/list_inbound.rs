@@ -197,7 +197,8 @@ impl Lists {
         let suggested = seen.suggested(first);
         let by_port = suggested.is_some()
             || owner == pb::ListenerOwner::None
-            || process.exe == cfc_core::UNKNOWN_EXE
+            // Unknown, or another person's.
+            || !process.exe.starts_with('/')
             || !can_be_named(first);
         Row {
             entry: pb::InboundListener {

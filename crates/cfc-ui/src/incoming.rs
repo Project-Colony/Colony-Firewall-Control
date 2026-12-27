@@ -485,12 +485,7 @@ pub(crate) mod tests {
             vec![port(Udp, 51_820, true)],
         );
         wireguard.by_port = true;
-        let mut neighbour = listener(
-            "neighbour",
-            OtherUser,
-            cfc_core::UNKNOWN_EXE,
-            vec![port(Tcp, 8000, false)],
-        );
+        let mut neighbour = listener("neighbour", OtherUser, "", vec![port(Tcp, 8000, false)]);
         neighbour.by_port = true;
         neighbour.process.as_mut().unwrap().uid = Some(1001);
         let firefox = listener(

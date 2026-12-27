@@ -345,8 +345,8 @@ impl Viewer {
                 package: full.package,
                 ..Default::default()
             },
+            // Not `UNKNOWN_EXE`, which says that the search failed.
             _ => pb::ProcessInfo {
-                exe: cfc_core::UNKNOWN_EXE.into(),
                 uid: full.uid,
                 ..Default::default()
             },

@@ -183,9 +183,9 @@ async fn a_person_is_told_the_ports_of_others_and_nothing_else() {
     assert_eq!(samba.process, Some(shown));
 
     // An entry for each port: that two of them are one program is theirs to
-    // know, and so is that one has no program.
+    // know, and so is that one has no program. "Unknown" would tell the reader
+    // that the search failed.
     let hidden = pb::ProcessInfo {
-        exe: cfc_core::UNKNOWN_EXE.into(),
         uid: Some(1001),
         ..Default::default()
     };
