@@ -444,6 +444,15 @@ pub struct KeyPress {
     pub repeat: bool,
 }
 
+/// `key` is what the key types without Shift. A French keyboard types its digits
+/// with it, and those open the tabs.
+fn or_digit(key: keyboard::Key, modified: keyboard::Key) -> keyboard::Key {
+    match &modified {
+        keyboard::Key::Character(c) if c.parse::<u8>().is_ok() => modified,
+        _ => key,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HandshakeData {
     pub status: proto::StatusResponse,
@@ -1179,11 +1188,12 @@ impl App {
             keyboard::listen().filter_map(|event| match event {
                 keyboard::Event::KeyPressed {
                     key,
+                    modified_key,
                     modifiers,
                     repeat,
                     ..
                 } => Some(Message::Key(KeyPress {
-                    key,
+                    key: or_digit(key, modified_key),
                     modifiers,
                     repeat,
                 })),

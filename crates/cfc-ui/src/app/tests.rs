@@ -1388,6 +1388,19 @@ fn a_blocked_program_is_decided_once() {
     assert_eq!(app.update(decide("b")).units(), 1);
 }
 
+/// Shift and the key of "&" type a 1 on a French keyboard.
+#[test]
+fn a_digit_typed_with_shift_opens_a_tab_too() {
+    let character = |c: &str| keyboard::Key::Character(c.into());
+    let pressed = |key, modified| or_digit(character(key), character(modified));
+    assert_eq!(pressed("é", "2"), character("2"));
+    // Without Shift it is a letter like any other, and Shift+2 on an American
+    // keyboard is still the key of 2.
+    assert_eq!(pressed("é", "é"), character("é"));
+    assert_eq!(pressed("2", "@"), character("2"));
+    assert_eq!(pressed("a", "A"), character("a"));
+}
+
 #[test]
 fn the_blocked_programs_are_only_there_with_a_daemon_that_lists_them() {
     let once = keyboard::Modifiers::empty();
