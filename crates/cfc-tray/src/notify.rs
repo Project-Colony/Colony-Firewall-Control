@@ -132,6 +132,22 @@ pub fn notify_brief(body: String) {
     });
 }
 
+/// The last thing the tray says. It stays longer than a follow-up, and the
+/// server has it when this returns, or does not answer.
+pub async fn notify_last(body: &'static str) {
+    let (shown, is_shown) = tokio::sync::oneshot::channel();
+    on_notification_thread(move || {
+        let mut n = notify_rust::Notification::new();
+        let _ = brand(&mut n)
+            .summary("Colony Firewall")
+            .body(&model::body_markup(body))
+            .timeout(notify_rust::Timeout::Milliseconds(15_000))
+            .show();
+        let _ = shown.send(());
+    });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), is_shown).await;
+}
+
 /// Live actionable-notification bookkeeping, owned by the main loop.
 pub struct PromptNotifier {
     tx: mpsc::UnboundedSender<Cmd>,

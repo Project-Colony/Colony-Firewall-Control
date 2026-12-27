@@ -102,6 +102,9 @@ the overflow bubble open the app window, which lists the prompts still waiting.
 None of them answers a prompt. On servers that
 broadcast button clicks (mako, for one), the buttons that allow or store a
 rule open the app window instead of answering, and "Not now" still answers.
+The last entry of the tray's menu, "Quit and stop asking", ends the questions
+and leaves the firewall running; a last notification says so. To put the app
+away, close its window instead.
 The tray's menu shows how many programs are blocked without a rule, and that
 line opens the app too. It has another line when something is wrong with
 [incoming connections](incoming.md): they are not filtered although the filter is

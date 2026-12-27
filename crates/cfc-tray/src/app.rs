@@ -15,7 +15,9 @@ use tracing::{debug, info, warn};
 use crate::asker::{Asker, Watched};
 use crate::i18n::{t, t_fmt};
 use crate::model::{self, Asked, DaemonView, Notifications, NotifyGate, PromptChoice, Reaction};
-use crate::notify::{notify_brief, notify_pending, probe_actions_supported, PromptNotifier};
+use crate::notify::{
+    notify_brief, notify_last, notify_pending, probe_actions_supported, PromptNotifier,
+};
 use crate::prefs::TrayPreferences;
 use crate::tray::{Cmd, TrayApp};
 use crate::{icon, theme, window};
@@ -300,8 +302,10 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
     // A pause or resume is waiting on the daemon (and maybe on a password
     // dialog); further clicks are ignored until it answers.
     let mut pause_in_flight = false;
+    let asks = prefs.ask_with != AskWith::App;
     let tray = TrayApp {
         view: DaemonView::Connecting,
+        asks,
         tx,
         icons: icon::all()
             .into_iter()
@@ -338,7 +342,6 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
     // D-Bus activatable. Asked for even when the prompt window comes first,
     // because notifications take over from it. When prompts are only shown in
     // the app, there is no probe: the tray only shows its icon and menu.
-    let asks = prefs.ask_with != AskWith::App;
     let mut notifications = Notifications::Unknown;
     if asks {
         let probe = probe_actions_supported(&bus, true).await;
@@ -431,7 +434,11 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                 None => break,
                 Some(Cmd::Quit) => {
                     info!("quit requested - the daemon keeps running");
+                    let said = handle.update(|t| model::quit_body(&t.view, t.asks)).await;
                     handle.shutdown().await;
+                    if let Some(body) = said.flatten() {
+                        notify_last(body).await;
+                    }
                     break;
                 }
                 Some(Cmd::OpenGui) => open_gui(None),

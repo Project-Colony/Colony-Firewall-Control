@@ -28,6 +28,13 @@ appears in a small window in the corner of the screen, with Allow, Block and
 window](preferences.md#the-prompt-window) has the rest, and how to be asked in
 another way.
 
+Closing the window of the app changes nothing about this: the tray goes on
+asking. "Quit and stop asking" in the tray's menu does. The firewall keeps
+running then, but nobody is asked any more, and a program without a rule is
+blocked until the tray or the app is open again (`no_ui_action` in `daemon.toml`
+decides what happens to it). `colony-firewall-tray &` starts the tray again, and
+so does the next login.
+
 The icon beside the program's name, on a card and in the Blocked programs tab,
 comes from the installed application whose menu entry starts that program. A
 program in a home directory, an interpreter such as Python and a program with no

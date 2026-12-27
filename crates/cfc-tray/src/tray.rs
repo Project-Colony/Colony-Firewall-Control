@@ -53,6 +53,8 @@ pub enum Cmd {
 
 pub struct TrayApp {
     pub view: DaemonView,
+    /// Prompts are asked by the tray, not only in the app.
+    pub asks: bool,
     pub tx: mpsc::UnboundedSender<Cmd>,
     pub icons: Vec<ksni::Icon>,
     /// Runtime directory exported as the SNI `IconThemePath`. See [`theme`].
@@ -197,7 +199,12 @@ impl ksni::Tray for TrayApp {
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
-                label: t("menu_quit").into(),
+                label: t(if self.asks {
+                    "menu_quit_asking"
+                } else {
+                    "menu_quit"
+                })
+                .into(),
                 activate: Box::new(|t: &mut Self| t.send(Cmd::Quit)),
                 ..Default::default()
             }
@@ -230,6 +237,7 @@ mod tests {
     fn app(view: DaemonView) -> TrayApp {
         TrayApp {
             view,
+            asks: true,
             tx: mpsc::unbounded_channel().0,
             icons: Vec::new(),
             icon_theme_path: None,
@@ -262,6 +270,7 @@ mod tests {
                 prompts_pending: 2,
                 blocked_programs: 1,
                 quiet_seconds: 600,
+                refuses_unasked: true,
                 inbound: None,
             },
             DaemonView::Reachable {
@@ -271,6 +280,7 @@ mod tests {
                 prompts_pending: 1,
                 blocked_programs: 3,
                 quiet_seconds: 600,
+                refuses_unasked: true,
                 // Two lines: nothing reads the queue, and sshd has no rule.
                 inbound: Some(cfc_client::proto::InboundStatus {
                     state: cfc_client::proto::InboundState::DropsAll as i32,
@@ -293,11 +303,8 @@ mod tests {
                 // would also eat its underscores.
                 assert!(!label.contains('_'), "{label:?} in {view:?}");
             }
-            assert!(english.contains(&"Quit tray".to_string()), "{english:?}");
-            assert!(
-                french.contains(&"Quitter l'icône".to_string()),
-                "{french:?}"
-            );
+            assert_eq!(english.last().unwrap(), "Quit and stop asking");
+            assert_eq!(french.last().unwrap(), "Quitter et ne plus demander");
             assert_ne!(english[0], french[0], "the status line follows the locale");
             assert_eq!(
                 english.iter().any(|l| l.contains("blocked without a rule")),
@@ -305,6 +312,31 @@ mod tests {
                 "{english:?}"
             );
         }
+    }
+
+    /// With prompts in the app only, quitting the tray changes nothing.
+    #[test]
+    fn quitting_says_that_nobody_is_asked_any_more() {
+        use cfc_client::proto::{Action, StatusResponse};
+        let view = |enforcing, no_ui_action| {
+            DaemonView::from(StatusResponse {
+                enforcing,
+                no_ui_action: no_ui_action as i32,
+                ..Default::default()
+            })
+        };
+        let filters = view(true, Action::Deny);
+        let said = model::quit_body(&filters, true).unwrap();
+        assert!(said.contains("a program without a rule is blocked"));
+        assert_eq!(model::quit_body(&filters, false), None);
+        assert_eq!(model::quit_body(&view(false, Action::Deny), true), None);
+        assert_eq!(model::quit_body(&view(true, Action::Allow), true), None);
+        assert_eq!(model::quit_body(&DaemonView::Connecting, true), None);
+        let tray = TrayApp {
+            asks: false,
+            ..app(filters)
+        };
+        assert_eq!(labels(&tray.menu()).last().unwrap(), "Quit tray");
     }
 
     /// The switch needs room for what would be lost, and any program of the
@@ -321,6 +353,7 @@ mod tests {
                 prompts_pending: 0,
                 blocked_programs: 0,
                 quiet_seconds: 0,
+                refuses_unasked: true,
                 inbound: Some(cfc_client::proto::InboundStatus {
                     state: cfc_client::proto::InboundState::Off as i32,
                     on_at_boot: true,

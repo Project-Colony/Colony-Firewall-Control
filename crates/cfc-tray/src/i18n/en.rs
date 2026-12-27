@@ -7,6 +7,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("menu_resume_now", "Resume now"),
     ("menu_open", "Open Colony Firewall"),
     ("menu_quit", "Quit tray"),
+    ("menu_quit_asking", "Quit and stop asking"),
     ("pause_5_min", "For 5 min"),
     ("pause_30_min", "For 30 min"),
     ("pause_1_h", "For 1 h"),
@@ -245,6 +246,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("pause_failed", "Could not pause the firewall ({error})"),
     ("resume_denied", "Could not resume the firewall: {reason}"),
     ("resume_failed", "Could not resume the firewall ({error})"),
+    (
+        "quit_body",
+        "The firewall keeps running. While neither this icon nor the app is open, nobody is \
+         asked, and a program without a rule is blocked.",
+    ),
     (
         "replaced_on_disk",
         "Colony Firewall was updated. Quit the tray from its menu and start it again, and \

@@ -77,6 +77,8 @@ pub enum DaemonView {
         blocked_programs: u64,
         /// How long "Not now" keeps a program quiet; 0 when it does not.
         quiet_seconds: u32,
+        /// A program without a rule is refused while nobody can be asked.
+        refuses_unasked: bool,
         /// What happens to incoming connections; `None` from a daemon that
         /// does not say.
         inbound: Option<proto::InboundStatus>,
@@ -93,6 +95,7 @@ impl From<proto::StatusResponse> for DaemonView {
             prompts_pending: s.prompts_pending,
             blocked_programs,
             quiet_seconds: s.quiet_seconds,
+            refuses_unasked: s.no_ui_action() != proto::Action::Allow,
             inbound: s.inbound,
         }
     }
@@ -173,6 +176,20 @@ pub fn verdict_failed_body(err: &ClientError) -> String {
 /// Shown once when this tray's binary was replaced on disk while it ran.
 pub fn replaced_body() -> String {
     t("replaced_on_disk").into()
+}
+
+/// What to say when the tray that `asks` about prompts is quit. People quit it
+/// to put the app away, and then wonder why programs have no network.
+pub fn quit_body(view: &DaemonView, asks: bool) -> Option<&'static str> {
+    let is_filtering = matches!(
+        view,
+        DaemonView::Reachable {
+            enforcing: true,
+            refuses_unasked: true,
+            ..
+        }
+    );
+    (asks && is_filtering).then(|| t("quit_body"))
 }
 
 /// Whether `/proc/self/exe` (as read) names a file that was replaced or
@@ -1163,6 +1180,7 @@ mod tests {
             prompts_pending,
             blocked_programs: 0,
             quiet_seconds: 0,
+            refuses_unasked: true,
             inbound: None,
         }
     }
@@ -1411,6 +1429,7 @@ mod tests {
                     prompts_pending: 0,
                     blocked_programs,
                     quiet_seconds: 600,
+                    refuses_unasked: true,
                     inbound: None,
                 },
                 0,

@@ -7,6 +7,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("menu_resume_now", "Reprendre maintenant"),
     ("menu_open", "Ouvrir Colony Firewall"),
     ("menu_quit", "Quitter l'icône"),
+    ("menu_quit_asking", "Quitter et ne plus demander"),
     ("pause_5_min", "Pendant 5 min"),
     ("pause_30_min", "Pendant 30 min"),
     ("pause_1_h", "Pendant 1 h"),
@@ -270,6 +271,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "resume_failed",
         "Impossible de réactiver le pare-feu ({error})",
+    ),
+    (
+        "quit_body",
+        "Le pare-feu continue de tourner. Tant que ni cette icône ni l'application n'est \
+         ouverte, aucune question n'est posée, et un programme sans règle est bloqué.",
     ),
     (
         "replaced_on_disk",
