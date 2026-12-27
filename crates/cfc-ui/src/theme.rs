@@ -223,16 +223,21 @@ pub fn row_denied(_theme: &Theme) -> container::Style {
 }
 
 /// What every other row of a list is filled with: a little darker than the
-/// page, or lighter where the page is too dark for that.
+/// page, or lighter where the page is too dark for that or where the text
+/// would fall below 4.5 to 1.
 pub fn alternate_fill() -> Color {
     let page = Palette::BG_PRIMARY();
-    [Color::BLACK, Color::WHITE]
-        .into_iter()
-        .find_map(|toward| {
-            (1..=20)
-                .map(|step| blend(page, toward, step as f32 * 0.03))
-                .find(|fill| contrast_ratio(*fill, page) >= 1.1)
-        })
+    let [darker, lighter] = [Color::BLACK, Color::WHITE].map(|toward| {
+        (1..=20)
+            .map(|step| blend(page, toward, step as f32 * 0.03))
+            .find(|fill| contrast_ratio(*fill, page) >= 1.1)
+    });
+    let readable = |fill: &Color| contrast_ratio(Palette::TEXT_PRIMARY(), *fill) >= 4.5;
+    darker
+        .filter(readable)
+        .or(lighter.filter(readable))
+        .or(darker)
+        .or(lighter)
         .unwrap_or(page)
 }
 
@@ -484,10 +489,14 @@ pub(crate) mod tests {
                 let name = format!("{}/{}", family.key, variant.key);
                 let seen = contrast_ratio(fill, page);
                 assert!((1.1..1.35).contains(&seen), "{name}: {seen}");
-                // Darker under dark text costs contrast: no more than what
-                // tells the rows apart, also where the theme has little.
+                // One theme has less than 4.5 on the page already, and no
+                // lighter fill: it loses what tells the rows apart, no more.
                 let read = |ground| contrast_ratio(Palette::TEXT_PRIMARY(), ground);
-                let least = 4.5_f32.min(read(page) / seen) - 0.01;
+                let least = if read(page) < 4.5 {
+                    read(page) / seen - 0.01
+                } else {
+                    4.5
+                };
                 assert!(read(fill) >= least, "{name}: {}", read(fill));
             }
         }
