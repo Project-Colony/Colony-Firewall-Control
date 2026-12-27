@@ -405,6 +405,35 @@ fn a_first_prompt_raises_the_window_and_a_burst_does_not() {
     assert!(should_raise(0, false));
 }
 
+/// The prompt window steps back while this holds.
+#[test]
+fn the_app_says_when_the_user_has_the_prompts_in_front() {
+    let (mut app, _) = App::new(Startup::default());
+    app.say_shown = || tempfile::tempfile().ok();
+    app.daemon = DaemonState::Connected;
+    app.status = Some(grouping_status());
+    let _ = app.update(Message::WindowFocused);
+    assert!(app.shown.is_none(), "there is no prompt");
+    let _ = app.update(Message::PromptEvent(prompt("p", "/usr/bin/curl")));
+    assert!(app.shown.is_some());
+    for (leaves, comes_back) in [
+        (Message::WindowUnfocused, Message::WindowFocused),
+        (
+            Message::TabSelected(Tab::Rules),
+            Message::TabSelected(Tab::Prompts),
+        ),
+        (Message::TogglePreferences, Message::TogglePreferences),
+    ] {
+        let _ = app.update(leaves.clone());
+        assert!(app.shown.is_none(), "{leaves:?}");
+        let _ = app.update(comes_back);
+        assert!(app.shown.is_some(), "{leaves:?}");
+    }
+    app.prompts.clear();
+    let _ = app.update(Message::DeadlineTick);
+    assert!(app.shown.is_none(), "the last one was answered");
+}
+
 /// The app was started again: the open one takes that over, on the tab it was
 /// for, and answers only once its loop has come to it.
 #[test]

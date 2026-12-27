@@ -76,7 +76,9 @@ failure it does not ask for a minute.
 
 While the tray asks in this window, the app does not come forward for a prompt.
 It does when no tray is running, and within 2 seconds when the tray stops asking
-with a prompt open.
+with a prompt open. While the app has the focus on its Prompts tab, this window
+steps back. It is there again a second after you go to another window or tab, or
+close the app, if a prompt is still open.
 
 ## Notifications
 

@@ -44,6 +44,11 @@ impl App {
         if self.surroundings() != before {
             self.disarm_buttons();
         }
+        if !self.shows_prompts() {
+            self.shown = None;
+        } else if self.shown.is_none() {
+            self.shown = (self.say_shown)();
+        }
         task
     }
 

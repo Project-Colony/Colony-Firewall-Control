@@ -177,6 +177,10 @@ pub struct App {
     pub read_only: Option<String>,
     /// Whether a running tray asks about prompts. Another answer in tests.
     pub tray_asks: fn() -> bool,
+    /// Tells the prompt window that it can step back. Not in tests.
+    pub say_shown: fn() -> Option<std::fs::File>,
+    /// Kept while that holds.
+    pub shown: Option<std::fs::File>,
     /// The app did not come forward for the first of the prompts that wait,
     /// because the tray asked. It may stop before they are answered.
     pub stayed_back: bool,
@@ -550,6 +554,12 @@ impl App {
             stream_trouble: false,
             read_only: None,
             tray_asks: asking::tray_asks,
+            say_shown: if cfg!(test) {
+                || None
+            } else {
+                asking::say_app_shows
+            },
+            shown: None,
             stayed_back: false,
             now_ms: now_ms(),
         };
@@ -562,6 +572,17 @@ impl App {
 
     pub fn title(&self) -> String {
         "Colony Firewall Control".to_string()
+    }
+
+    /// Whether the user has the prompts in front of them here. Not when another
+    /// window has the focus: nothing tells an app that it is covered or on
+    /// another workspace.
+    fn shows_prompts(&self) -> bool {
+        self.focused
+            && self.connected()
+            && self.tab == Tab::Prompts
+            && !self.prefs_open
+            && !self.prompts.is_empty()
     }
 
     fn connected(&self) -> bool {

@@ -720,6 +720,35 @@ fn the_tray_is_told_which_prompts_are_held_once_they_are_drawn() {
     assert_eq!(pipe.lines(), ["held 3"]);
 }
 
+/// After "Details" the same question was on the screen twice.
+#[test]
+fn it_steps_back_while_the_app_has_the_prompts_in_front() {
+    let (mut window, pipe) = window(&["1"]);
+    let mut painter = Painter::new().unwrap();
+    assert!(painter.size(&window).is_some());
+    pipe.lines();
+
+    window.app_shows = || true;
+    let _ = window.update(Message::Tick);
+    assert_eq!(painter.size(&window), None);
+    // Or the tray would ask in a notification.
+    let _ = window.update(Message::Tick);
+    assert_eq!(pipe.lines(), ["held 1", "held 1"]);
+    window.busy_at = Instant::now() - IDLE;
+    let _ = window.update(Message::Tick);
+    assert!(!window.is_over(), "a prompt is open");
+
+    // The app was closed, or the user went to another window. Its buttons are
+    // held for a second again: it comes up under the pointer.
+    window.app_shows = || false;
+    pass(&mut window, 60);
+    let _ = window.update(Message::Tick);
+    assert!(painter.size(&window).is_some());
+    window.drawn();
+    let first = &window.app.prompts[0];
+    assert!(!first.armed(window.app.now_ms));
+}
+
 #[test]
 fn a_double_click_on_details_opens_the_app_once() {
     let (mut window, pipe) = window(&["1", "2"]);

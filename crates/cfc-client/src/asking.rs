@@ -113,6 +113,23 @@ fn asking_file() -> Option<PathBuf> {
     Some(runtime_folder("cfc-tray")?.join("asking"))
 }
 
+/// The file the app keeps locked while the user has its prompts in front.
+fn showing_file() -> Option<PathBuf> {
+    Some(runtime_folder("cfc-app")?.join("showing"))
+}
+
+/// Says to the prompt window, for as long as the result lives, that the user
+/// has the prompts in front in the app. See [`app_shows`].
+pub fn say_app_shows() -> Option<File> {
+    showing_file().and_then(|path| hold(&path))
+}
+
+/// Whether the app has the prompts in front of the user. The prompt window
+/// steps back then, or the same question is on the screen twice.
+pub fn app_shows() -> bool {
+    showing_file().is_some_and(|path| is_held(&path))
+}
+
 /// Never waits, whatever another program of the user put there: opening a pipe
 /// that nobody reads fails.
 pub fn open_lock(path: &Path, create: bool) -> std::io::Result<File> {

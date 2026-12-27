@@ -12,7 +12,7 @@
 //! On Wayland it is a layer surface ([`crate::layer`]); on X11 a small window
 //! that no window manager handles ([`x11`]).
 
-use cfc_client::asking::{Said, EXIT_CANNOT_SHOW, HELD_EVERY};
+use cfc_client::asking::{self, Said, EXIT_CANNOT_SHOW, HELD_EVERY};
 use futures::{channel::mpsc, StreamExt as _};
 use iced::advanced::renderer::{Headless as _, Style};
 use iced::advanced::{layout::Limits, widget::Tree};
@@ -112,6 +112,12 @@ pub struct PromptWindow {
     /// with one, or a tick later without.
     pub has_tokens: bool,
     token: Token,
+    /// Whether the app has the prompts in front of the user. Another answer in
+    /// tests.
+    app_shows: fn() -> bool,
+    /// It has, so nothing is shown here. The tray still hears which prompts
+    /// this process holds, or it would show them as notifications.
+    aside: bool,
     /// The card on screen and when its buttons are armed.
     target: Option<(String, i64)>,
     /// Counts the changes of `target`.
@@ -130,6 +136,11 @@ impl PromptWindow {
         let (mut app, first) = App::new(startup);
         // Enough for a 2x screen.
         app.icons.pixels = (2.0 * card::ICON * colony_ui::font_scale()).ceil() as u32;
+        let app_shows = if cfg!(test) {
+            || false
+        } else {
+            asking::app_shows
+        };
         let window = Self {
             app,
             out,
@@ -143,6 +154,8 @@ impl PromptWindow {
             opened: None,
             has_tokens: false,
             token: Token::No,
+            app_shows,
+            aside: app_shows(),
             target: None,
             turn: 0,
             awake_ms: app::now_ms(),
@@ -169,7 +182,8 @@ impl PromptWindow {
                 if self.token == Token::Asked {
                     self.open_app(None);
                 }
-                if self.visible {
+                self.aside = (self.app_shows)();
+                if self.visible || self.aside {
                     self.say_held();
                 }
             }
@@ -185,9 +199,8 @@ impl PromptWindow {
             Message::TrayGone => self.over = true,
             Message::Opened => self.drawn(),
         }
-        if self.is_empty() {
-            self.visible = false;
-        } else {
+        self.visible &= self.is_shown();
+        if !self.is_empty() {
             self.busy_at = Instant::now();
         }
         if !self.app.prompts.is_empty() {
@@ -258,9 +271,13 @@ impl PromptWindow {
         }
     }
 
-    /// Nothing to show: no window.
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.app.prompts.is_empty() && self.outcomes.is_empty()
+    }
+
+    /// Otherwise there is no window.
+    pub fn is_shown(&self) -> bool {
+        !self.is_empty() && !self.aside
     }
 
     pub fn is_over(&self) -> bool {
@@ -473,7 +490,9 @@ impl Painter {
 
     /// The size of what `window` shows, in whole pixels; `None` for nothing.
     pub fn size(&mut self, window: &PromptWindow) -> Option<Size> {
-        (!window.is_empty()).then(|| self.measure(window.view(Length::Shrink)))
+        window
+            .is_shown()
+            .then(|| self.measure(window.view(Length::Shrink)))
     }
 
     /// The height of the tallest card there can be.
