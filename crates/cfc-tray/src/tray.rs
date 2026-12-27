@@ -55,8 +55,7 @@ pub struct TrayApp {
     pub view: DaemonView,
     pub tx: mpsc::UnboundedSender<Cmd>,
     pub icons: Vec<ksni::Icon>,
-    /// Runtime directory exported as the SNI `IconThemePath`; `None`
-    /// (the common case) exports nothing. See [`theme`].
+    /// Runtime directory exported as the SNI `IconThemePath`. See [`theme`].
     pub icon_theme_path: Option<PathBuf>,
 }
 
@@ -95,15 +94,11 @@ impl ksni::Tray for TrayApp {
     }
 
     fn icon_name(&self) -> String {
-        // Installed by the package to hicolor/scalable/apps; when it is
-        // not, `icon_theme_path` below makes the same name resolvable.
         theme::ICON_NAME.into()
     }
 
     fn icon_theme_path(&self) -> String {
-        // Empty (the ksni default, what the tray always exported) unless
-        // the startup probe found no installed theme icon - the fallback
-        // for hosts that honour icon_name only and never read the pixmap.
+        // For hosts that honour icon_name only and never read the pixmap.
         self.icon_theme_path
             .as_ref()
             .map(|p| p.display().to_string())

@@ -257,12 +257,6 @@ Found by using it, ordered by what would change the most.
       path, the `rust-toolset` module (its default repositories stop short of
       the 1.100 MSRV), is untried, so "the deployment target can build this
       package" is still an assumption.
-- [ ] **Confirm the tray icon fallback on quickshell/Noctalia.** Without the
-      installed theme icon, the tray writes its SVG under
-      `$XDG_RUNTIME_DIR/cfc-tray/icons` and exports it through
-      `IconThemePath`. That is unit-tested, but nobody has yet watched
-      quickshell/Noctalia, the host that showed a placeholder, render it on a
-      machine without the package.
 - [ ] **Decide how the AUR package gets the eBPF object.** On Arch `rustup`
       conflicts with `rust`, so `-Z build-std` fails inside `makepkg` and an
       AUR install runs on `sock_diag` + `/proc`. The ways out: leave it (the
