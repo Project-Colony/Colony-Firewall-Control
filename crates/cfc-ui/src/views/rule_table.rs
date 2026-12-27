@@ -3,7 +3,9 @@
 
 use cfc_client::{convert, proto};
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, mouse_area, responsive, row, scrollable, Space};
+use iced::widget::{
+    button, column, container, mouse_area, responsive, row, scrollable, Button, Space,
+};
 use iced::{mouse, touch, window, Alignment, Element, Event, Length, Padding};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
@@ -189,7 +191,7 @@ pub fn view(args: Args<'_>) -> Element<'_, Message> {
             .left(ROW_PADDING)
             .right(ROW_PADDING + theme::SCROLLBAR_ROOM);
         let head = match &fit {
-            Some(fit) => table_header(args.sort, fit),
+            Some(fit) => table_header(args.sort, fit, needed.buttons),
             None => block_header(args.sort),
         };
 
@@ -246,7 +248,6 @@ struct Needed {
 struct Fit {
     columns: [f32; COLUMNS.len()],
     name: f32,
-    buttons: f32,
 }
 
 impl Needed {
@@ -306,7 +307,6 @@ impl Needed {
         Some(Fit {
             name: left - columns.iter().sum::<f32>(),
             columns,
-            buttons: self.buttons,
         })
     }
 }
@@ -317,12 +317,15 @@ impl Fit {
     }
 }
 
-fn table_header<'a>(sort: RuleSort, fit: &Fit) -> Element<'a, Message> {
+fn table_header<'a>(sort: RuleSort, fit: &Fit, buttons: f32) -> Element<'a, Message> {
     let label = |key, column| {
         let text = ui_text(t(key)).size(sz(11)).wrapping(Wrapping::None);
         cell(text.into(), fit.width(column))
     };
-    let sorted = |label, key, width| cell(sort_button(label, key, sort), width);
+    let sorted = |label, key, width| {
+        let whole = sort_button(label, key, sort).width(Length::Fill);
+        cell(whole.into(), width)
+    };
     let edge = |column| {
         let line = container(Space::new().width(1).height(Length::Fill)).style(theme::divider);
         let room = fit.name - MIN_NAME * colony_ui::font_scale();
@@ -354,7 +357,7 @@ fn table_header<'a>(sort: RuleSort, fit: &Fit) -> Element<'a, Message> {
         ),
         edge(Column::Hits),
         sorted("rules_col_hits", SortKey::Hits, fit.width(Column::Hits)),
-        Space::new().width(GAP + fit.buttons),
+        Space::new().width(GAP + buttons),
     ]
     .align_y(Alignment::Center)
     .into()
@@ -371,7 +374,7 @@ fn block_header<'a>(sort: RuleSort) -> Element<'a, Message> {
     .into()
 }
 
-fn sort_button<'a>(label: &str, key: SortKey, sort: RuleSort) -> Element<'a, Message> {
+fn sort_button<'a>(label: &str, key: SortKey, sort: RuleSort) -> Button<'a, Message> {
     let text = ui_text(format!("{}{}", t(label), sort.arrow(key)))
         .size(sz(11))
         .wrapping(Wrapping::None);
@@ -379,7 +382,6 @@ fn sort_button<'a>(label: &str, key: SortKey, sort: RuleSort) -> Element<'a, Mes
         .padding([4, 0])
         .on_press(Message::RulesSortBy(sort.toggled(key)))
         .style(theme::column_header)
-        .into()
 }
 
 /// `content` in a column: cut at its edge, never over the next one.
@@ -539,7 +541,7 @@ impl<'a> Parts<'a> {
 mod tests {
     use super::*;
     use crate::preferences::{Config, Language};
-    use crate::views::{check_texts, clicks, room_in, rooms, texts};
+    use crate::views::{check_texts, clicks, clicks_in, room_in, rooms, texts};
 
     fn rule(name: &str, exe: &str) -> proto::RuleInfo {
         proto::RuleInfo {
@@ -635,9 +637,8 @@ mod tests {
                     // The page around the list takes 16 px more.
                     let opening = room_in(crate::WINDOW.width) - 16.0;
                     let sent = clicks(table(&rules, &widths), opening);
-                    let grab = |m: &Message| {
-                        matches!(m, Message::ResizeRuleColumn(Resize::Grab { .. }))
-                    };
+                    let grab =
+                        |m: &Message| matches!(m, Message::ResizeRuleColumn(Resize::Grab { .. }));
                     assert!(sent.iter().any(grab), "{case}: no edge to drag at first");
                 }
             }
@@ -689,6 +690,27 @@ mod tests {
                 matches!(message, Message::ResizeRuleColumn(Resize::Grab { column: c, .. }) if *c == column)
             });
             assert!(grabbed, "{key}");
+        }
+    }
+
+    /// Only the words did.
+    #[test]
+    fn all_of_a_header_sorts() {
+        let _lock = crate::theme::tests::theme_lock();
+        let rules = some_rules();
+        let widths = ColumnWidths::default();
+        let fit = fit_in(1500.0 - 2.0 * ROW_PADDING - theme::SCROLLBAR_ROOM, &widths).unwrap();
+        // Every third pixel of the middle of the header.
+        let spots: Vec<usize> = (0..1500).step_by(3).collect();
+        let sent = clicks_in(table(&rules, &widths), 1500.0, &spots, &[]);
+        for (key, width) in [
+            (SortKey::Name, fit.name),
+            (SortKey::Created, fit.width(Column::Created)),
+            (SortKey::Hits, fit.width(Column::Hits)),
+        ] {
+            let sorts = |m: &Message| matches!(m, Message::RulesSortBy(sort) if sort.key == key);
+            let hit = sent.iter().filter(|(y, m)| *y == 8 && sorts(m)).count();
+            assert!(hit as f32 * 3.0 >= width - 6.0, "{key:?}: {hit} of {width}");
         }
     }
 
