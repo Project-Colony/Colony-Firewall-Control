@@ -110,6 +110,21 @@ pub fn action_label(action: i32) -> &'static str {
     }
 }
 
+/// What a rule is about, on one line: `"/usr/bin/curl -> *:443 tcp"`. Without
+/// the action, which has a place of its own wherever this is shown.
+pub fn rule_scope(rule: &proto::RuleInfo) -> String {
+    let words = cfc_client::convert::ScopeWords {
+        inbound: t("scope_line_inbound"),
+        from: t("scope_line_from"),
+        local: t("scope_line_local"),
+        any: t("scope_line_any"),
+        everybody: t("scope_line_any"),
+        legacy_hostname: t("scope_line_legacy_hostname"),
+        pinned: t("scope_line_pinned"),
+    };
+    cfc_client::convert::rule_scope(rule, &words)
+}
+
 /// How long a rule lasts, with a timed rule's exact lifetime.
 pub fn duration_label(rule: &proto::RuleInfo) -> String {
     match proto::Duration::try_from(rule.duration).unwrap_or(proto::Duration::Unspecified) {

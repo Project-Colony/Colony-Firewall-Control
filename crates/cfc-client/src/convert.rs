@@ -161,21 +161,54 @@ pub fn process_display(p: &pb::ProcessInfo) -> String {
     }
 }
 
-/// One line per rule, for `rules list` and the GUI's rule rows.
+/// The words between the facts of [`rule_scope`]. `cfc` speaks English, the app
+/// the user's language.
+pub struct ScopeWords {
+    /// Before the other machine, for a rule about incoming connections.
+    pub inbound: &'static str,
+    /// Before the source, for a rule about outgoing ones.
+    pub from: &'static str,
+    /// The two sources that are a word in a rule: `local` and `any`.
+    pub local: &'static str,
+    pub any: &'static str,
+    /// An incoming rule that names no source.
+    pub everybody: &'static str,
+    pub legacy_hostname: &'static str,
+    pub pinned: &'static str,
+}
+
+const COMMAND_LINE: ScopeWords = ScopeWords {
+    inbound: "in",
+    from: "from",
+    local: "local",
+    any: "any",
+    everybody: "*",
+    legacy_hostname: "[legacy hostname; uncertain]",
+    pinned: "[pinned]",
+};
+
+/// One line per rule, for `rules list`: the action, then [`rule_scope`].
+pub fn rule_summary(r: &pb::RuleInfo) -> String {
+    let scope = rule_scope(r, &COMMAND_LINE);
+    format!("{:<7} {scope}", action_label(r.action))
+}
+
+/// What a rule is about, on one line.
 ///
 /// Direction and the source predicates are part of the line, not only of
 /// `--json`: without them the inbound bundle's LAN-scoped SSH rule rendered as
 /// `allow * -> *:22` - byte-identical to an unrestricted outbound allow - so
 /// the one listing an operator audits hid both the inbound direction and the
 /// 192.168.0.0/16 that makes the rule safe.
-pub fn rule_summary(r: &pb::RuleInfo) -> String {
+pub fn rule_scope(r: &pb::RuleInfo, words: &ScopeWords) -> String {
     let scope = r.scope.as_ref();
     let target = scope
         .and_then(|s| {
             if !s.dst_host.is_empty() {
                 Some(format!(
-                    "{} [legacy hostname; uncertain]",
-                    display_safe(&s.dst_host)
+                    "{} {}",
+                    display_safe(&s.dst_host),
+                    words.legacy_hostname
                 ))
             } else if !s.dst_net.is_empty() {
                 Some(s.dst_net.clone())
@@ -200,7 +233,8 @@ pub fn rule_summary(r: &pb::RuleInfo) -> String {
             port.push_str(&format!(" uid={}", s.uid));
         }
         if !s.exe_sha256.is_empty() {
-            port.push_str(" [pinned]");
+            port.push(' ');
+            port.push_str(words.pinned);
         }
         port
     });
@@ -216,7 +250,12 @@ pub fn rule_summary(r: &pb::RuleInfo) -> String {
     // src_net and src_port collapse into one "peer" column, mirroring how
     // target and dst_port do.
     let src = scope.and_then(|s| {
-        let net = (!s.src_net.is_empty()).then(|| s.src_net.clone());
+        let net = match s.src_net.as_str() {
+            "" => None,
+            "local" => Some(words.local.into()),
+            "any" => Some(words.any.into()),
+            net => Some(net.to_string()),
+        };
         let sport = s.has_src_port.then(|| format!(":{}", s.src_port));
         match (net, sport) {
             (None, None) => None,
@@ -234,9 +273,9 @@ pub fn rule_summary(r: &pb::RuleInfo) -> String {
         // machine, so only a rule from before that was refused names one.
         let ours = if target == "*" { exe } else { target };
         format!(
-            "{:<7} in {} -> {}{}",
-            action_label(r.action),
-            src.unwrap_or_else(|| "*".into()),
+            "{} {} -> {}{}",
+            words.inbound,
+            src.unwrap_or_else(|| words.everybody.into()),
             ours,
             port
         )
@@ -244,22 +283,9 @@ pub fn rule_summary(r: &pb::RuleInfo) -> String {
         // An outbound rule constraining its source is unusual but
         // expressible; hiding the predicate would make the rule read wider
         // than it matches.
-        format!(
-            "{:<7} {} from {} -> {}{}",
-            action_label(r.action),
-            exe,
-            src,
-            target,
-            port
-        )
+        format!("{} {} {} -> {}{}", exe, words.from, src, target, port)
     } else {
-        format!(
-            "{:<7} {} -> {}{}",
-            action_label(r.action),
-            exe,
-            target,
-            port
-        )
+        format!("{exe} -> {target}{port}")
     }
 }
 
@@ -408,7 +434,10 @@ mod tests {
         scope.has_dst_port = true;
         scope.dst_port = 22;
         scope.has_uid = false;
-        assert_eq!(rule_summary(&rule(scope)), "allow   in local -> *:22");
+        let named = rule(scope.clone());
+        assert_eq!(rule_summary(&named), "allow   in local -> *:22");
+        scope.src_net.clear();
+        assert_eq!(rule_summary(&rule(scope)), "allow   in * -> *:22");
     }
 
     #[test]

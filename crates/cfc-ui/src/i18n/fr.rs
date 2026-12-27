@@ -928,6 +928,13 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("option_always", "Toujours"),
     ("option_one_hour", "1 heure"),
     ("option_this_connection", "Cette connexion uniquement"),
+    // A rule on one line: "incoming from the local network -> *:22 tcp"
+    ("scope_line_inbound", "entrant depuis"),
+    ("scope_line_from", "depuis"),
+    ("scope_line_local", "le réseau local"),
+    ("scope_line_any", "partout"),
+    ("scope_line_legacy_hostname", "[par nom, incertain]"),
+    ("scope_line_pinned", "[ce fichier précis]"),
     ("scope_inbound", "entrant"),
     ("scope_outbound", "sortant"),
     ("scope_direction_unknown", "direction ?"),

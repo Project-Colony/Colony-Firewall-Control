@@ -428,11 +428,10 @@ impl RuleEditor {
     }
 }
 
-/// `"allow /usr/bin/curl -> *:443 tcp"`: the scope of a rule for one line of
-/// text, without the padding of the list.
+/// `"allow /usr/bin/curl -> *:443 tcp"`: a rule on one line of text.
 pub fn saved_rule_summary(rule: &proto::RuleInfo) -> String {
-    let padded = cfc_client::convert::rule_summary(rule);
-    padded.split_whitespace().collect::<Vec<_>>().join(" ")
+    let action = format::action_label(rule.action);
+    format!("{action} {}", format::rule_scope(rule))
 }
 
 /// `"rule saved: allow /usr/bin/curl -> *:443 tcp, always"`.

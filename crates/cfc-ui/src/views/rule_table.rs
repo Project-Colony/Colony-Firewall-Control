@@ -515,7 +515,7 @@ impl<'a> Parts<'a> {
             rule: r,
             toggle: toggle.into(),
             name: broken(name, 12).into(),
-            summary: broken(convert::rule_summary(r), 10).into(),
+            summary: broken(format::rule_scope(r), 10).into(),
             buttons,
         }
     }
@@ -677,6 +677,21 @@ mod tests {
         rules[0].hit_count = 911_111_111;
         rules[1].hit_count = 888_888_888;
         rules[1].created_at_unix_ms = 1_849_334_880_000; // 2028-08-08 08:08
+                                                         // What the line under a name can say, in words of the language.
+        let mut from_here = rule("ssh", "");
+        from_here.scope = Some(proto::RuleScope {
+            direction: proto::Direction::Inbound as i32,
+            has_direction: true,
+            src_net: "local".into(),
+            dst_port: 22,
+            has_dst_port: true,
+            ..Default::default()
+        });
+        let mut by_name = rule("old", "/usr/bin/a");
+        let scope = by_name.scope.as_mut().unwrap();
+        scope.dst_host = "a.example".into();
+        scope.exe_sha256 = "ab".repeat(32);
+        rules.extend([from_here, by_name]);
         let widths = ColumnWidths::default();
         for language in [Language::Fr, Language::En] {
             for (large, dyslexia_font) in [(false, false), (false, true), (true, false)] {
@@ -690,6 +705,19 @@ mod tests {
                     config.standard.text_size_a11y = colony_ui::TextSize::XLarge;
                 }
                 config.apply();
+                let said = [2, 3].map(|i: usize| format::rule_scope(&rules[i]));
+                let expected = match language {
+                    Language::Fr => [
+                        "entrant depuis le réseau local -> *:22",
+                        "/usr/bin/a -> a.example [par nom, incertain] [ce fichier précis]",
+                    ],
+                    _ => [
+                        "incoming from the local network -> *:22",
+                        "/usr/bin/a -> a.example [by name, uncertain] [this exact file]",
+                    ],
+                };
+                assert_eq!(said, expected);
+                assert!(texts(table(&rules, &widths)).contains(&said[0]));
                 let case = format!("{language:?}, large {large}, dyslexia {dyslexia_font}");
                 let narrow = [330.0, 230.0, 180.0].map(|width| width * colony_ui::font_scale());
                 for width in rooms().into_iter().chain(narrow).chain([1600.0]) {

@@ -1651,7 +1651,7 @@ fn a_rule_that_lets_other_machines_in_is_switched_on_with_two_clicks() {
     assert!(!app.rules[0].enabled);
     assert!(logged(
         &app,
-        "click again to let other machines in: allow in * -> *:22"
+        "click again to let other machines in: allow incoming from anywhere -> *:22"
     ));
     // The handler reads the clock itself, so the first click moves back.
     let earlier = |app: &mut App, ms| app.pending_enable.as_mut().unwrap().1 -= ms;
