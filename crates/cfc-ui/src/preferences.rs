@@ -15,6 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::i18n;
+use crate::views::rule_table::ColumnWidths;
 
 /// The directory the file lives in, under `Colony/`. The tray reads the same
 /// file through `cfc_client::preferences_file`.
@@ -68,6 +69,8 @@ pub struct Config {
     /// How the tray asks. It reads this when it starts.
     #[serde(serialize_with = "ask_with")]
     pub ask_with: AskWith,
+    /// The columns of the Rules list that were given another width.
+    pub rule_columns: ColumnWidths,
 }
 
 fn ask_with<S: Serializer>(choice: &AskWith, serializer: S) -> Result<S::Ok, S::Error> {
@@ -85,6 +88,7 @@ impl Default for Config {
             language: Language::System,
             raise_on_prompt: true,
             ask_with: AskWith::default(),
+            rule_columns: ColumnWidths::default(),
         }
     }
 }
@@ -117,6 +121,7 @@ impl Config {
                 value.get("ask_with").and_then(Value::as_str),
                 value.get("tray_notifications").and_then(Value::as_bool),
             ),
+            rule_columns: ColumnWidths::from_saved(value.get("rule_columns")),
         }
     }
 
@@ -180,6 +185,8 @@ mod tests {
         config.language = Language::Fr;
         config.raise_on_prompt = false;
         config.ask_with = AskWith::Notification;
+        config.rule_columns =
+            ColumnWidths::from_saved(Some(&serde_json::json!({ "action": 90.0 })));
 
         let json = serde_json::to_string(&config).unwrap();
         assert_eq!(Config::from_json(&json), config);

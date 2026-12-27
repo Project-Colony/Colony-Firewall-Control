@@ -743,7 +743,7 @@ fn whole<'a>(text: &str, bold: bool, size: f32, room: f32) -> iced::widget::Text
     line(text, bold, fits).line_height(iced::Pixels(size * LINE_HEIGHT))
 }
 
-fn text_width(text: &str, bold: bool, size: f32) -> f32 {
+pub(crate) fn text_width(text: &str, bold: bool, size: f32) -> f32 {
     text_size(text, bold, size, f32::INFINITY, Wrapping::None).width
 }
 

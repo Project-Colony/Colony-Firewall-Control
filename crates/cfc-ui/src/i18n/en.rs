@@ -442,6 +442,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("rules_col_name", "name / scope"),
     ("rules_col_created", "created"),
     ("rules_col_hits", "hits"),
+    ("rules_hits", "hits: {count}"),
     ("rules_on", "on"),
     ("rules_off", "off"),
     ("rules_confirm_on", "on?"),

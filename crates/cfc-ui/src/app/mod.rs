@@ -27,6 +27,7 @@ use crate::theme::{sz, ui_text, ui_text_bold};
 use crate::views::blocked::Section;
 use crate::views::live::VerdictFilter;
 use crate::views::prompts::PromptAction;
+use crate::views::rule_table::{Dragged, Resize};
 use crate::views::rules::RuleSort;
 use crate::{format, streams, theme, views};
 
@@ -105,6 +106,8 @@ pub struct App {
     pub editor: Option<RuleEditor>,
     pub rules_filter: String,
     pub rules_sort: RuleSort,
+    /// The column edge of the Rules list that is being dragged.
+    pub rules_dragged: Option<Dragged>,
     /// Number of the last editor save sent, so a result reaches only the
     /// editor that sent it.
     pub saves_sent: u64,
@@ -348,6 +351,7 @@ pub enum Message {
     ToggleRuleEnabled(String),
     RulesFilterChanged(String),
     RulesSortBy(RuleSort),
+    ResizeRuleColumn(Resize),
     LiveFilterChanged(String),
     LiveVerdictFilter(VerdictFilter),
     ToggleLivePause,
@@ -480,6 +484,7 @@ impl App {
             editor: None,
             rules_filter: String::new(),
             rules_sort: RuleSort::default(),
+            rules_dragged: None,
             saves_sent: 0,
             pending_delete: None,
             pending_enable: None,
@@ -911,6 +916,7 @@ impl App {
                 }),
                 status: self.status.as_ref(),
                 sort: self.rules_sort,
+                widths: &self.config.rule_columns,
                 pending_delete: self.pending_delete.as_ref(),
                 pending_enable: self.pending_enable.as_ref(),
                 now_ms: self.now_ms,
@@ -1191,6 +1197,19 @@ impl App {
         ];
         if self.connected() {
             subs.push(streams::live_subscription(self.socket_path.clone()));
+        }
+        // Every move of the pointer, wherever it is, while an edge is held.
+        if self.rules_dragged.is_some() {
+            use iced::mouse::{Button::Left, Event::ButtonReleased, Event::CursorMoved};
+            subs.push(iced::event::listen_with(|event, _status, _window| {
+                let resize = match event {
+                    iced::Event::Mouse(CursorMoved { position }) => Resize::Move(position.x),
+                    iced::Event::Mouse(ButtonReleased(Left))
+                    | iced::Event::Window(iced::window::Event::Unfocused) => Resize::Release,
+                    _ => return None,
+                };
+                Some(Message::ResizeRuleColumn(resize))
+            }));
         }
         Subscription::batch(subs)
     }

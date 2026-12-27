@@ -4,6 +4,7 @@ pub mod live;
 pub mod preferences;
 pub mod prompt_window;
 pub mod prompts;
+pub mod rule_table;
 pub mod rules;
 pub mod sidebar;
 pub mod stats;

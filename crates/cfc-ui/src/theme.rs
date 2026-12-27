@@ -222,6 +222,29 @@ pub fn row_denied(_theme: &Theme) -> container::Style {
     }
 }
 
+/// What every other row of a list is filled with: a little darker than the
+/// page, or lighter where the page is too dark for that.
+pub fn alternate_fill() -> Color {
+    let page = Palette::BG_PRIMARY();
+    [Color::BLACK, Color::WHITE]
+        .into_iter()
+        .find_map(|toward| {
+            (1..=20)
+                .map(|step| blend(page, toward, step as f32 * 0.03))
+                .find(|fill| contrast_ratio(*fill, page) >= 1.1)
+        })
+        .unwrap_or(page)
+}
+
+/// Every other row of a list.
+pub fn row_alternate(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(alternate_fill())),
+        border: iced::border::rounded(3),
+        ..Default::default()
+    }
+}
+
 /// A one-pixel rule between sections.
 pub fn divider(_theme: &Theme) -> container::Style {
     container::Style {
@@ -421,6 +444,7 @@ pub(crate) mod tests {
                     c(banner_warn(&theme)),
                     c(banner_err(&theme)),
                     c(row_denied(&theme)),
+                    c(row_alternate(&theme)),
                     c(divider(&theme)),
                 ],
                 [
@@ -447,6 +471,27 @@ pub(crate) mod tests {
         for (i, (a, b)) in parchment.2.iter().zip(&gruvbox.2).enumerate() {
             assert_ne!(a, b, "progress style #{i} ignores the theme");
         }
+    }
+
+    /// The other rows can be told apart, and read, in every theme.
+    #[test]
+    fn every_other_row_shows_in_every_theme() {
+        let _lock = theme_lock();
+        for family in colony_ui::THEME_FAMILIES {
+            for variant in family.variants {
+                colony_ui::set_active_theme(family.key, variant.key);
+                let (page, fill) = (Palette::BG_PRIMARY(), alternate_fill());
+                let name = format!("{}/{}", family.key, variant.key);
+                let seen = contrast_ratio(fill, page);
+                assert!((1.1..1.35).contains(&seen), "{name}: {seen}");
+                // Darker under dark text costs contrast: no more than what
+                // tells the rows apart, also where the theme has little.
+                let read = |ground| contrast_ratio(Palette::TEXT_PRIMARY(), ground);
+                let least = 4.5_f32.min(read(page) / seen) - 0.01;
+                assert!(read(fill) >= least, "{name}: {}", read(fill));
+            }
+        }
+        colony_ui::set_active_theme("parchment", "light");
     }
 
     #[test]
