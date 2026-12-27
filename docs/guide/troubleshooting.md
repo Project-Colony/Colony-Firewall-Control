@@ -67,8 +67,9 @@ enforcement is enabled, not initramfs networking or already configured
 interfaces.
 
 `nft flush ruleset` removes both tables, and everything gets in and out from then on.
-`nftables.service` of Fedora runs it when it is stopped, restarted or reloaded. `cfc
-status` says so within a minute, and the journal of `colony-firewalld` has a warning.
+`nftables.service` of Fedora and Debian runs it when it is stopped, restarted or
+reloaded. `cfc status` says so within a minute, and the journal of `colony-firewalld`
+has a warning.
 This brings them back, the second one only where incoming connections are filtered:
 
 ```sh

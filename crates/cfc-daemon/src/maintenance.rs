@@ -183,8 +183,8 @@ pub fn spawn_nft_presence_probe(stats: stats::Stats) {
                         (false, false) => tracing::warn!(
                             "the table colony_firewall is not loaded: outgoing connections are NOT \
                              filtered. `nft flush ruleset` removes it, and the one for incoming \
-                             connections too; nftables.service of Fedora runs that when it is \
-                             stopped or reloaded. To have them back: systemctl reload \
+                             connections too; nftables.service of Fedora and Debian runs that \
+                             when it is stopped or reloaded. To have them back: systemctl reload \
                              colony-firewall-nft, and colony-firewall-nft-inbound if it was on"
                         ),
                         (true, true) => info!("the table colony_firewall is loaded again"),
