@@ -40,8 +40,8 @@
 //! a connect-time credential (setgid binaries) would; see docs/guide/hardening.md.
 //!
 //! What it cannot see: code already running inside the official image that
-//! moved itself into anonymous memory (anonymous executable mappings are
-//! not judged, GPU drivers JIT into them), code a tracer wrote into the
+//! moved itself into anonymous memory or a shared memfd (such executable
+//! mappings are not judged, GPU drivers JIT into them), code a tracer wrote into the
 //! image before the prologue ran and then detached (Yama's default
 //! `ptrace_scope = 1` lets a program trace its own child from `exec`; see
 //! [`ptrace_scope_warning`]), synthetic input to the GUI, and a library
@@ -309,7 +309,10 @@ fn holds_connection(proc: &Path, sock_ino: u64) -> Result<(), String> {
 /// must have a sealed parent directory other than `/`. `/` is excluded
 /// because memfd and SysV shared memory show up as `/memfd:…` and `/SYSV…`
 /// "(deleted)". Anonymous mappings are not judged: GPU drivers JIT into
-/// them.
+/// them. Nor is a memfd that is mapped shared: NVIDIA's driver keeps its code
+/// in one, written through one mapping and run through another. The loader
+/// maps every library privately, a memfd named in `LD_PRELOAD` too, so only
+/// code that already runs in the program can have made such a mapping.
 fn maps_are_sealed(maps: &str, mounts: &str) -> Result<(), String> {
     let mut seen: HashMap<(&str, &str, &str), bool> = HashMap::new();
     for line in maps.lines() {
@@ -325,6 +328,9 @@ fn maps_are_sealed(maps: &str, mounts: &str) -> Result<(), String> {
         };
         let path = fields.next().unwrap_or_default().trim_start();
         if !perms.contains('x') || !path.starts_with('/') {
+            continue;
+        }
+        if perms.ends_with('s') && path.starts_with("/memfd:") {
             continue;
         }
         // Keyed by the whole identity: the same rendered path can stand for
@@ -710,6 +716,11 @@ mod tests {
         assert!(maps_are_sealed(&line("/memfd:payload (deleted)"), ROOT).is_err());
         assert!(maps_are_sealed(&line("/SYSV00000000 (deleted)"), ROOT).is_err());
         assert!(maps_are_sealed("7f00-7f01 r-xp 00000000 00:00 0 \n", ROOT).is_ok());
+        // The code of NVIDIA's driver. The name alone proves nothing.
+        let driver = line("/memfd:/.glXXXXXX (deleted)");
+        assert!(maps_are_sealed(&driver, ROOT).is_err());
+        assert!(maps_are_sealed(&driver.replace("r-xp", "r-xs"), ROOT).is_ok());
+        assert!(maps_are_sealed(&line("/home/u/x.so").replace("r-xp", "r-xs"), ROOT).is_err());
         if sealed_dir(Path::new("/usr/lib"), ROOT) {
             assert!(maps_are_sealed(&line("/usr/lib/libgone.so.1 (deleted)"), ROOT).is_ok());
         }
