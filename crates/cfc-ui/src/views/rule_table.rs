@@ -202,7 +202,7 @@ pub fn view(args: Args<'_>) -> Element<'_, Message> {
             let parts = Parts::of(rule, &args, toggle, needed.delete);
             let content = match &fit {
                 Some(fit) => parts.in_a_row(fit),
-                None => parts.in_a_block(room, needed.buttons),
+                None => parts.in_a_block(room, &needed),
             };
             let line = container(content)
                 .padding([4.0, ROW_PADDING])
@@ -242,7 +242,12 @@ struct Needed {
     /// it asks for the second click.
     delete: f32,
     buttons: f32,
+    /// All that a block says beside its buttons where there is room for it.
+    line: f32,
 }
+
+/// Between what a block says on one line.
+const DOT: &str = " · ";
 
 /// The widths of a table that has room for the name.
 struct Fit {
@@ -253,13 +258,13 @@ struct Fit {
 impl Needed {
     fn by(rules: &[&proto::RuleInfo]) -> Self {
         // A text laid out in exactly its own width can still be cut.
-        let width = |text: &str, size| text_width(text, false, sz(size)).ceil() + 1.0;
-        let widest = |texts: &[&str], size| {
-            texts
-                .iter()
-                .map(|text| width(text, size))
-                .fold(0.0, f32::max)
-        };
+        fn width(text: &str, size: u16) -> f32 {
+            text_width(text, false, sz(size)).ceil() + 1.0
+        }
+        fn widest<'t>(texts: &[&'t str], size: u16) -> (f32, &'t str) {
+            let texts = texts.iter().map(|text| (width(text, size), *text));
+            texts.fold((0.0, ""), |a, b| if b.0 > a.0 { b } else { a })
+        }
         // The arrow has its place before the column is sorted by.
         let sorted_by = |key| width(&format!("{} ▼", t(key)), 11);
         let durations: BTreeSet<String> = rules.iter().map(|r| format::duration_label(r)).collect();
@@ -267,19 +272,23 @@ impl Needed {
         let most_hits = rules.iter().map(|r| r.hit_count).max().unwrap_or(0);
         let toggles = [t("rules_on"), t("rules_off"), t("rules_confirm_on")];
         let actions = [t("action_allow"), t("action_deny"), t("action_reject")];
+        let (action, duration) = (widest(&actions, 12), widest(&durations, 12));
+        let created = "2026-12-27 15:01";
+        let hits = t_fmt("rules_hits", &[("count", &most_hits.to_string())]);
         let delete =
-            widest(&[t("rules_delete"), t("rules_confirm_delete")], 11) + 2.0 * BUTTON_PADDING;
+            widest(&[t("rules_delete"), t("rules_confirm_delete")], 11).0 + 2.0 * BUTTON_PADDING;
         let edit = width(t("rules_edit"), 11) + 2.0 * BUTTON_PADDING;
         Self {
             columns: [
-                (widest(&toggles, 11) + 2.0 * TOGGLE_PADDING).max(width(t("rules_col_on"), 11)),
-                widest(&actions, 12).max(width(t("rules_col_action"), 11)),
-                widest(&durations, 12).max(width(t("rules_col_duration"), 11)),
-                width("2026-12-27 15:01", 11).max(sorted_by("rules_col_created")),
+                (widest(&toggles, 11).0 + 2.0 * TOGGLE_PADDING).max(width(t("rules_col_on"), 11)),
+                action.0.max(width(t("rules_col_action"), 11)),
+                duration.0.max(width(t("rules_col_duration"), 11)),
+                width(created, 11).max(sorted_by("rules_col_created")),
                 width(&most_hits.to_string(), 12).max(sorted_by("rules_col_hits")),
             ],
             delete,
             buttons: edit + BUTTON_GAP + delete,
+            line: width(&[action.1, duration.1, created, &hits].join(DOT), 11),
         }
     }
 
@@ -500,8 +509,9 @@ impl<'a> Parts<'a> {
         .into()
     }
 
-    /// In `room`, with the buttons `buttons` wide.
-    fn in_a_block(self, room: f32, buttons: f32) -> Element<'a, Message> {
+    /// In `room`. All the blocks of a list have the same lines, and nothing is
+    /// measured for one of them: that took ten times as long as the rest.
+    fn in_a_block(self, room: f32, needed: &Needed) -> Element<'a, Message> {
         const SPACING: f32 = 8.0;
         let r = self.rule;
         let mut details = [
@@ -509,13 +519,12 @@ impl<'a> Parts<'a> {
             format::duration_label(r),
             format::format_unix_ms(r.created_at_unix_ms),
         ]
-        .join(" · ");
+        .join(DOT);
         let mut beside = t_fmt("rules_hits", &[("count", &r.hit_count.to_string())]);
-        let line = format!("{details} · {beside}");
         // On one line with the buttons where there is room for that.
-        if text_width(&line, false, sz(11)).ceil() + 1.0 + SPACING + buttons <= room {
+        if needed.line + SPACING + needed.buttons <= room {
+            beside = format!("{details}{DOT}{beside}");
             details.clear();
-            beside = line;
         }
         let text = |text| {
             ui_text(text)
@@ -677,6 +686,26 @@ mod tests {
             assert!(block.contains(text), "{text}: {block}");
         }
         assert!(block.contains(" · ") && !row.contains(" · "));
+    }
+
+    /// Measuring the line of each of 200 rules took 10 ms for every message.
+    #[test]
+    fn all_the_blocks_have_the_same_lines() {
+        let _lock = crate::theme::tests::theme_lock();
+        let rules = some_rules();
+        let widths = ColumnWidths::default();
+        let needed = Needed::by(&rules.iter().collect::<Vec<_>>());
+        let around = 2.0 * ROW_PADDING + theme::SCROLLBAR_ROOM;
+        let enough = needed.line + 8.0 + needed.buttons + around;
+        // Only the first rule, which says "always", has room in the second one.
+        for (width, on_one_line) in [(enough, 2), (enough - 9.0, 0)] {
+            let said = texts(Element::from(
+                container(table(&rules, &widths)).width(width),
+            ));
+            let whole = |line: &&str| line.contains(DOT) && line.contains("hits: ");
+            let count = said.lines().filter(whole).count();
+            assert_eq!(count, on_one_line, "{width}: {said}");
+        }
     }
 
     #[test]
