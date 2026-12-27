@@ -1324,6 +1324,22 @@ fn proc_net_inode(
     None
 }
 
+/// Whether no TCP socket is left on the local port of an outgoing packet. Its
+/// program gave the connection up, as a browser does with the slower of two
+/// addresses, and the packet in the queue is all that is left of it.
+///
+/// Looks at the port only: behind a DNAT rule the row of the socket has
+/// another remote address than the packet. False when the tables can't be
+/// read in time.
+pub fn is_given_up(src_ip: IpAddr, src_port: u16) -> bool {
+    let tables: &[&str] = match src_ip.to_canonical() {
+        IpAddr::V4(_) => &["/proc/net/tcp", "/proc/net/tcp6"],
+        IpAddr::V6(_) => &["/proc/net/tcp6"],
+    };
+    table_entries(tables, Deadline::of_a_search())
+        .is_some_and(|rows| rows.iter().all(|row| row.local.1 != src_port))
+}
+
 /// Every UDP socket of `uid` bound to the flow's local port, across the
 /// tables that can carry a flow from `src_ip`. See [`udp_candidates`].
 fn udp_inodes(
@@ -2376,6 +2392,15 @@ pub(crate) const SH_WAITS: [&str; 2] = ["-c", "read _"];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_is_given_up_when_its_socket_is_closed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(!is_given_up(addr.ip(), addr.port()));
+        drop(listener);
+        assert!(is_given_up(addr.ip(), addr.port()));
+    }
     use std::io::Write;
 
     // -- hex address formatting / parsing ---------------------------------

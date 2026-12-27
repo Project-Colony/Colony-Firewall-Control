@@ -81,6 +81,8 @@ struct StubResolver {
     process: Process,
     /// How many of the next searches run out of time.
     out_of_time: std::sync::atomic::AtomicUsize,
+    /// The program has closed the socket of every connection.
+    given_up: bool,
     /// How many times the packet path asked for socket attribution.
     ///
     /// Counted because "did not call it" is the property worth pinning on
@@ -103,6 +105,7 @@ impl StubResolver {
             pid: Some(4242),
             process: fresh(),
             out_of_time: std::sync::atomic::AtomicUsize::new(0),
+            given_up: false,
             socket_lookups: std::sync::atomic::AtomicUsize::new(0),
             tree: None,
             tree_lookups: std::sync::atomic::AtomicUsize::new(0),
@@ -132,6 +135,10 @@ impl ProcessResolver for StubResolver {
         self.pid.map_or(process_resolve::Search::Nobody, |pid| {
             process_resolve::Search::Found(process_resolve::SocketOwner::for_test(pid))
         })
+    }
+
+    fn is_given_up(&self, _src_ip: IpAddr, _src_port: u16) -> bool {
+        self.given_up
     }
 
     fn resolve(
@@ -236,6 +243,7 @@ impl TestEnv {
                 pid: Some(4242),
                 process: test_process(4242, "/usr/bin/curl"),
                 out_of_time: std::sync::atomic::AtomicUsize::new(0),
+                given_up: false,
                 socket_lookups: std::sync::atomic::AtomicUsize::new(0),
                 tree: None,
                 tree_lookups: std::sync::atomic::AtomicUsize::new(0),
@@ -1207,6 +1215,23 @@ fn a_connection_waits_for_its_program_a_few_times_only() {
     assert!(is_put_off(80), "another connection has its own tries");
 }
 
+/// A browser closes the slower of two connections while it waits in the
+/// queue. There is no program to ask about then.
+#[test]
+fn nobody_is_asked_about_a_connection_that_was_given_up() {
+    let mut env = TestEnv::new(vec![], dp_deny());
+    env.resolver.pid = None;
+    let outcome = env.handle(&tcp_packet(443), &NO_META);
+    assert!(!matches!(outcome, PacketOutcome::Silent(_)), "still open");
+
+    env.resolver.given_up = true;
+    let outcome = env.handle(&tcp_packet(443), &NO_META);
+    assert!(matches!(outcome, PacketOutcome::Silent(NfqVerdict::Drop)));
+    // A datagram that was sent is still one: who sent it matters.
+    let outcome = env.handle(&udp_packet(443), &NO_META);
+    assert!(!matches!(outcome, PacketOutcome::Silent(_)));
+}
+
 /// What holds for every program needs no search.
 #[test]
 fn a_verdict_that_needs_no_program_does_not_wait_for_it() {
@@ -1451,6 +1476,7 @@ fn one_process_parks_its_parallel_connections_on_one_prompt() {
             ..test_process(me, "/usr/bin/curl")
         },
         out_of_time: std::sync::atomic::AtomicUsize::new(0),
+        given_up: false,
         socket_lookups: std::sync::atomic::AtomicUsize::new(0),
         tree: None,
         tree_lookups: std::sync::atomic::AtomicUsize::new(0),
@@ -1916,6 +1942,7 @@ impl LoopHarness {
                 pid: Some(4242),
                 process: test_process(4242, "/usr/bin/curl"),
                 out_of_time: std::sync::atomic::AtomicUsize::new(0),
+                given_up: false,
                 socket_lookups: std::sync::atomic::AtomicUsize::new(0),
                 tree: None,
                 tree_lookups: std::sync::atomic::AtomicUsize::new(0),
@@ -2273,6 +2300,7 @@ fn unattributed_harness(rules: Vec<Rule>, policy: DefaultPolicy) -> LoopHarness 
         pid: None,
         process: Process::unknown(0),
         out_of_time: std::sync::atomic::AtomicUsize::new(0),
+        given_up: false,
         socket_lookups: std::sync::atomic::AtomicUsize::new(0),
         tree: None,
         tree_lookups: std::sync::atomic::AtomicUsize::new(0),

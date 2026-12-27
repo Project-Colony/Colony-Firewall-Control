@@ -1192,6 +1192,10 @@ looked at after all the others each time. From about 100,000 open files on, the
 search can still end without an answer. Install the eBPF object to have neither
 wait, or write the rule about the port or the user instead of the program.
 
+Since 0.12 the daemon also asks nothing about a TCP connection whose program has
+closed the socket before it was found. Browsers do that with the slower of two
+addresses. The packet is dropped, and only the debug log has a line about it.
+
 ## Journal lines that look worse than they are
 
 - `verdict for a packet the kernel no longer held (a ruleset reload or a

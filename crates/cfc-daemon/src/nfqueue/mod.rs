@@ -2061,6 +2061,8 @@ trait ProcessResolver {
         dst_port: u16,
         uid: Option<u32>,
     ) -> process_resolve::Search;
+    /// See [`process_resolve::is_given_up`].
+    fn is_given_up(&self, src_ip: IpAddr, src_port: u16) -> bool;
     /// See [`process_resolve::SocketOwner::resolve`].
     fn resolve(
         &self,
@@ -2095,6 +2097,10 @@ impl ProcessResolver for ProcfsResolver {
         uid: Option<u32>,
     ) -> process_resolve::Search {
         process_resolve::socket_owner(protocol, direction, src_ip, src_port, dst_ip, dst_port, uid)
+    }
+
+    fn is_given_up(&self, src_ip: IpAddr, src_port: u16) -> bool {
+        process_resolve::is_given_up(src_ip, src_port)
     }
 
     fn resolve(
@@ -2222,9 +2228,9 @@ enum PacketOutcome {
 /// attribution -> hostname attach -> rule evaluation -> outcome. No queue
 /// I/O and no channel sends; the worker loop translates the outcome.
 fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> PacketOutcome {
-    let mut waits = None;
-    let outcome = judge_packet(payload, meta, deps, &mut waits);
-    let Some(tuple) = waits else {
+    let mut missed = None;
+    let outcome = judge_packet(payload, meta, deps, &mut missed);
+    let Some(Missed { tuple, goes_on }) = missed else {
         return outcome;
     };
     // What the program cannot change is not put off: a rule that decides
@@ -2236,10 +2242,20 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
         }
         PacketOutcome::Silent(_) | PacketOutcome::PutOff { .. } => false,
     };
+    if !needs_program {
+        return outcome;
+    }
+    // Nobody waits for this connection any more: a question about it would
+    // name no program, and no answer would change anything.
+    let (protocol, src_ip, src_port, ..) = tuple;
+    if protocol == Protocol::Tcp && deps.resolver.is_given_up(src_ip, src_port) {
+        debug!(?tuple, "dropped: its program has closed the socket");
+        return PacketOutcome::Silent(NfqVerdict::Drop);
+    }
     let now = Instant::now();
     let mut put_off = deps.put_off.borrow_mut();
     let times = put_off.get(&tuple, now).unwrap_or(0);
-    if !needs_program || times >= PUT_OFF_TIMES {
+    if !goes_on || times >= PUT_OFF_TIMES {
         return outcome;
     }
     put_off.insert(tuple, times + 1, now);
@@ -2248,13 +2264,20 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
     }
 }
 
-/// [`handle_packet`] for this one packet. Sets `waits` to its connection when
-/// the search for the program ran out of time; the program is unknown then.
+/// A connection whose program was not found.
+struct Missed {
+    tuple: SocketTuple,
+    /// The search ran out of time and goes on with the next packet.
+    goes_on: bool,
+}
+
+/// [`handle_packet`] for this one packet. Sets `missed` when the search found
+/// no program; it is unknown then.
 fn judge_packet(
     payload: &[u8],
     meta: &PacketMeta,
     deps: &PipelineDeps,
-    waits: &mut Option<SocketTuple>,
+    missed: &mut Option<Missed>,
 ) -> PacketOutcome {
     let mut conn = match packet::parse(payload, meta.direction) {
         Ok(c) => c,
@@ -2339,9 +2362,9 @@ fn judge_packet(
                 deps.unowned.borrow_mut().insert(tuple, (), now);
                 None
             }
-            process_resolve::Search::Nobody => None,
-            process_resolve::Search::PutOff => {
-                *waits = Some(tuple);
+            search => {
+                let goes_on = search == process_resolve::Search::PutOff;
+                *missed = Some(Missed { tuple, goes_on });
                 None
             }
         }
