@@ -129,7 +129,8 @@ The first two are why the module uses neither `init_daemon_domain` nor
 What stays possible is what the daemon is there for: deciding about every connection,
 switching the inbound filter, changing the tables of nftables, forging packets with
 `CAP_NET_RAW`, and reading every file with a label from the table above, whatever its
-mode. With `CAP_BPF` and `CAP_PERFMON` a BPF program can also read the memory of the
+mode. It can also read the environment of every process, where a service may have its
+tokens. With `CAP_BPF` and `CAP_PERFMON` a BPF program can read the memory of the
 kernel, and so the keys and passwords that other programs hold. The policy does not
 protect those.
 
