@@ -148,24 +148,19 @@ static LOOKUP_CACHE: LazyLock<Mutex<TtlCache<(u64, u64, i64, i64), Option<Packag
 
 /// Picks a backend by which database directory exists.
 ///
-/// Ordered by how much the answer is worth, not alphabetically. pacman and rpm
-/// both record SHA-256 and can therefore say something about the *bytes*; dpkg
-/// records MD5 and can only name the package. On the (unusual but real - think
-/// a converted image, or a container with both trees mounted) host carrying
-/// more than one, preferring a backend that can verify is preferring the answer
-/// that means something.
-///
-/// pacman before rpm only because a host with a pacman database is an Arch
-/// host; nothing else ships one.
+/// pacman first because a host with its database is an Arch host; nothing else
+/// ships one. rpm and dpkg can be installed as tools on a system of the other,
+/// and leave a database there that knows no program. dpkg has a record of
+/// itself only where it installed the system.
 pub fn detect(pacman_root: &Path, rpm_root: &Path, dpkg_root: &Path) -> Option<Box<dyn PackageDb>> {
     if is_database(pacman_root) {
         return Some(Box::new(Pacman::new(pacman_root.to_path_buf())));
     }
+    if is_database(dpkg_root) && dpkg_root.join("dpkg.list").exists() {
+        return Some(Box::new(Dpkg::new(dpkg_root.to_path_buf())));
+    }
     if is_database(rpm_root) {
         return Some(Box::new(Rpm::new(rpm_root.to_path_buf())));
-    }
-    if is_database(dpkg_root) {
-        return Some(Box::new(Dpkg::new(dpkg_root.to_path_buf())));
     }
     None
 }
@@ -1967,7 +1962,7 @@ mod tests {
     }
 
     #[test]
-    fn detection_prefers_a_backend_that_can_verify_and_gives_up_cleanly() {
+    fn detection_asks_the_database_that_installed_the_system() {
         let tmp = tempfile::tempdir().unwrap();
         let pac = tmp.path().join("pacman");
         let rpm = tmp.path().join("rpm");
@@ -1979,17 +1974,16 @@ mod tests {
             "no database anywhere"
         );
 
+        // The package dpkg of Fedora.
         std::fs::create_dir_all(&deb).unwrap();
-        assert_eq!(detect(&none, &none, &deb).map(|d| d.name()), Some("dpkg"));
-
-        // rpm records SHA-256 and dpkg records MD5, so on a host carrying both
-        // trees the one that can say something about the bytes must win.
         std::fs::create_dir_all(&rpm).unwrap();
-        assert_eq!(
-            detect(&none, &rpm, &deb).map(|d| d.name()),
-            Some("rpm"),
-            "rpm wins over dpkg: only one of them can verify"
-        );
+        assert_eq!(detect(&none, &rpm, &deb).map(|d| d.name()), Some("rpm"));
+
+        // The package rpm of Debian, whose empty database would be asked again
+        // every two minutes.
+        std::fs::write(deb.join("dpkg.list"), "/usr/bin/dpkg\n").unwrap();
+        assert_eq!(detect(&none, &rpm, &deb).map(|d| d.name()), Some("dpkg"));
+        assert_eq!(detect(&none, &none, &deb).map(|d| d.name()), Some("dpkg"));
 
         std::fs::create_dir_all(&pac).unwrap();
         assert_eq!(
