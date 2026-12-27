@@ -2102,3 +2102,76 @@ fn a_line_around_the_panel_holds_the_switch() {
     app.now_ms += 100;
     assert_eq!(app.update(Message::SwitchInboundOn).units(), 1);
 }
+
+/// iced's software renderer draws only the parts that changed, over the
+/// picture that is there. The window got darker every second: a shadow was
+/// drawn whole each time, over parts that nothing had cleared.
+#[test]
+fn drawing_a_part_of_the_window_again_changes_nothing() {
+    use iced::advanced::{clipboard, graphics::Viewport, renderer::Style};
+    use iced::{mouse::Cursor, window::Event, Rectangle, Size};
+    use iced_runtime::user_interface::{Cache, UserInterface};
+    let mut app = app_with_armed_card();
+    app.read_only = Some("refused".into());
+    app.daemon = DaemonState::Failed("no socket".into());
+    app.log.error("a line", app.now_ms);
+    let mut renderer = crate::views::renderer();
+    let page = colony_ui::Palette::BG_PRIMARY();
+    let (width, height) = (1200, 768);
+    let (parts_x, parts_y) = (4, 4);
+    let part = Size::new((width / parts_x) as f32, (height / parts_y) as f32);
+    let tabs = [
+        Tab::Prompts,
+        Tab::Rules,
+        Tab::Live,
+        Tab::Stats,
+        Tab::Blocked,
+        Tab::Incoming,
+    ];
+    for (tab, prefs_open) in tabs
+        .map(|tab| (tab, false))
+        .into_iter()
+        .chain([(Tab::Prompts, true)])
+    {
+        app.tab = tab;
+        app.prefs_open = prefs_open;
+        let size = Size::new(width as f32, height as f32);
+        let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
+        let _ = ui.update(
+            &[iced::Event::Window(Event::RedrawRequested(
+                std::time::Instant::now(),
+            ))],
+            Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        let style = Style {
+            text_color: colony_ui::Palette::TEXT_PRIMARY(),
+        };
+        ui.draw(&mut renderer, &app.theme(), &style, Cursor::Unavailable);
+        let iced::Renderer::Secondary(software) = &mut renderer else {
+            panic!("not the software renderer");
+        };
+        let mut window = tiny_skia::Pixmap::new(width, height).unwrap();
+        let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+        let viewport = Viewport::with_physical_size(Size::new(width, height), 1.0);
+        let mut draw = |window: &mut tiny_skia::Pixmap, damage| {
+            software.draw(&mut window.as_mut(), &mut mask, &viewport, &[damage], page);
+        };
+        draw(&mut window, Rectangle::with_size(size));
+        let whole = window.clone();
+        for at in 0..parts_x * parts_y {
+            let corner = iced::Point::new(
+                (at % parts_x) as f32 * part.width,
+                (at / parts_x) as f32 * part.height,
+            );
+            draw(&mut window, Rectangle::new(corner, part));
+        }
+        // A clipped fill is rounded in another way, by 3 of 255 at the most.
+        let changed = std::iter::zip(whole.data(), window.data())
+            .filter(|(before, after)| before.abs_diff(**after) > 4)
+            .count();
+        assert_eq!(changed, 0, "{tab:?}, preferences {prefs_open}");
+    }
+}

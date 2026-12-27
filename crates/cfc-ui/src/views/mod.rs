@@ -12,7 +12,7 @@ pub mod stats;
 /// The software renderer, which needs no display. It has the app's own fonts,
 /// as in `main`: with the system's, a text is as wide as the machine decides.
 #[cfg(test)]
-fn renderer() -> iced::Renderer {
+pub(crate) fn renderer() -> iced::Renderer {
     static FONTS: std::sync::Once = std::sync::Once::new();
     FONTS.call_once(|| {
         let mut system = iced::advanced::graphics::text::font_system()
