@@ -20,6 +20,13 @@ ignore = [
     # so it does not fail every run; cargo-deny no longer reports it, so remove
     # this entry when chrono goes.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fixed release; replacing it is a separate code migration" },
+    # Any peer on the bus can cut a program off from D-Bus. The daemon, which is
+    # on the system bus, has the repaired zbus 6.9.0. What is left is zbus 5, for
+    # which there is no repair: iced's mundy (the desktop's light or dark mode)
+    # and the tray's ksni 0.3. Both are on the session bus, where only programs
+    # of the same user can send to them, and those can end the app and the tray
+    # anyway. Remove this entry when iced and ksni are on zbus 6.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5 has no fixed release; only the app and the tray use it, on the session bus" },
 ]
 
 [licenses]
