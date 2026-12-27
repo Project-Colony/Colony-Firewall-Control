@@ -721,13 +721,42 @@ fn the_tray_is_told_which_prompts_are_held_once_they_are_drawn() {
 }
 
 #[test]
-fn details_opens_the_app_once_for_each_prompt() {
+fn a_double_click_on_details_opens_the_app_once() {
     let (mut window, pipe) = window(&["1", "2"]);
     pipe.lines();
     for id in ["1", "1", "2"] {
         let _ = window.update(Message::Details(id.into()));
     }
     assert_eq!(pipe.lines(), ["open", "open"]);
+
+    // The app was closed since, or is behind another window.
+    window.opened.as_mut().unwrap().1 -= OPENING_MS;
+    let _ = window.update(Message::Details("2".into()));
+    assert_eq!(pipe.lines(), ["open"]);
+}
+
+/// The token of the click goes to the app, which comes forward with it. A
+/// compositor that gives none keeps nobody waiting.
+#[test]
+fn details_waits_a_moment_for_the_token_of_the_click() {
+    let (mut window, pipe) = window(&["1", "2"]);
+    window.has_tokens = true;
+    pipe.lines();
+    let _ = window.update(Message::Details("1".into()));
+    assert!(pipe.lines().is_empty());
+    assert!(window.asks_for_token());
+    assert!(!window.asks_for_token(), "once for a click");
+    window.open_app(Some("41".into()));
+    assert_eq!(pipe.lines(), ["open 41"]);
+
+    let _ = window.update(Message::Details("2".into()));
+    assert!(window.asks_for_token());
+    let _ = window.update(Message::Tick);
+    let said = pipe.lines();
+    assert_eq!(said.iter().filter(|line| *line == "open").count(), 1);
+    // It comes too late, or nobody asked.
+    window.open_app(Some("42".into()));
+    assert!(pipe.lines().is_empty());
 }
 
 #[test]

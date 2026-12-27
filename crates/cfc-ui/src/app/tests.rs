@@ -405,6 +405,39 @@ fn a_first_prompt_raises_the_window_and_a_burst_does_not() {
     assert!(should_raise(0, false));
 }
 
+/// The app was started again: the open one takes that over, on the tab it was
+/// for, and answers only once its loop has come to it.
+#[test]
+fn a_second_start_shows_the_open_app_on_the_tab_it_wants() {
+    use crate::one_app::{Request, Waiting};
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
+    let (mut app, _) = App::new(Startup::default());
+    app.tab = Tab::Stats;
+    app.prefs_open = true;
+    app.focused = true;
+    let start = |app: &mut App, request: &str| {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let request: Request = serde_json::from_str(request).unwrap();
+        let task = app.update(Message::Requested(request, Waiting(Arc::new(ours))));
+        let mut said = String::new();
+        theirs.read_to_string(&mut said).unwrap();
+        assert_eq!(said, "shown\n");
+        assert!(task.units() > 0);
+    };
+    start(&mut app, r#"{"flag":null,"token":null}"#);
+    assert_eq!((app.tab, app.prefs_open), (Tab::Stats, true), "as it was");
+    start(&mut app, r#"{"flag":"--answer","token":"41"}"#);
+    assert_eq!((app.tab, app.prefs_open), (Tab::Prompts, false));
+
+    // A window that is still behind others is opened again.
+    assert_eq!(app.update(Message::HasComeForward).units(), 0);
+    let _ = app.update(Message::WindowUnfocused);
+    assert!(app.update(Message::HasComeForward).units() > 0);
+    let _ = app.update(Message::WindowFocused);
+    assert_eq!(app.update(Message::HasComeForward).units(), 0);
+}
+
 #[test]
 fn an_open_rule_editor_suppresses_the_raise_and_the_tab_switch() {
     // Yanking the tab out from under a half-filled form loses it.

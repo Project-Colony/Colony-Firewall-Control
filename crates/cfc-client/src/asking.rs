@@ -67,17 +67,23 @@ pub const HELD_EVERY: Duration = Duration::from_secs(1);
 pub enum Said {
     /// These prompts are on screen or wait behind the one that is.
     Held(Vec<String>),
-    /// "Details" was pressed: open the app.
-    Open,
+    /// "Details" was pressed: open the app. With the token by which a Wayland
+    /// compositor knows the click, if it gave one.
+    Open(Option<String>),
 }
 
 impl Said {
     /// `None` for a line this version does not know.
     pub fn read(line: &str) -> Option<Self> {
-        let mut words = line.split_ascii_whitespace();
-        match words.next()? {
-            "held" => Some(Said::Held(words.map(str::to_string).collect())),
-            "open" => Some(Said::Open),
+        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match word {
+            "held" => {
+                let ids = rest.split_ascii_whitespace();
+                Some(Said::Held(ids.map(str::to_string).collect()))
+            }
+            "open" => Some(Said::Open(
+                (!rest.is_empty()).then(|| rest.trim_end().to_string()),
+            )),
             _ => None,
         }
     }
@@ -87,19 +93,29 @@ impl std::fmt::Display for Said {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Said::Held(ids) => write!(f, "held {}", ids.join(" ")),
-            Said::Open => f.write_str("open"),
+            Said::Open(None) => f.write_str("open"),
+            Said::Open(Some(token)) => write!(f, "open {}", token.replace('\n', "")),
         }
     }
 }
 
+/// The argument that makes the app open on its tab with the prompts, for
+/// "Details" on one of them.
+pub const ANSWER_FLAG: &str = "--answer";
+
+/// A folder of ours that lives as long as the session. `None` without one.
+pub fn runtime_folder(name: &str) -> Option<PathBuf> {
+    Some(dirs::runtime_dir()?.join(name))
+}
+
 /// The file the tray keeps locked while it asks. `None` without a session.
 fn asking_file() -> Option<PathBuf> {
-    Some(dirs::runtime_dir()?.join("cfc-tray").join("asking"))
+    Some(runtime_folder("cfc-tray")?.join("asking"))
 }
 
 /// Never waits, whatever another program of the user put there: opening a pipe
 /// that nobody reads fails.
-fn open_lock(path: &Path, create: bool) -> std::io::Result<File> {
+pub fn open_lock(path: &Path, create: bool) -> std::io::Result<File> {
     File::options()
         .create(create)
         .truncate(false)
@@ -175,7 +191,8 @@ mod tests {
         for said in [
             Said::Held(vec!["41".into(), "42".into()]),
             Said::Held(vec![]),
-            Said::Open,
+            Said::Open(None),
+            Said::Open(Some("kwin 41-a".into())),
         ] {
             assert_eq!(Said::read(&said.to_string()), Some(said));
         }

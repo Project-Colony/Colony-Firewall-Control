@@ -12,7 +12,9 @@ use iced::keyboard;
 use iced::widget::{button, column, container, row, stack, Space};
 use iced::{Element, Length, Subscription, Task};
 use std::collections::{HashSet, VecDeque};
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
@@ -29,7 +31,7 @@ use crate::views::live::VerdictFilter;
 use crate::views::prompts::PromptAction;
 use crate::views::rule_table::{Dragged, Resize};
 use crate::views::rules::RuleSort;
-use crate::{format, streams, theme, views};
+use crate::{format, one_app, streams, theme, views};
 
 const LIVE_CAP: usize = 500;
 
@@ -73,6 +75,8 @@ pub struct Startup {
     pub official: bool,
     /// The tab to open on.
     pub tab: Tab,
+    /// Where later starts of the app say what they want.
+    pub requests: Option<Arc<UnixListener>>,
 }
 
 pub struct App {
@@ -101,6 +105,8 @@ pub struct App {
     /// How many times the window has taken keyboard focus. A card records
     /// it on arrival; see [`PromptCard::focus_count`].
     pub focus_count: u32,
+    /// The window has it now.
+    pub focused: bool,
     pub status: Option<proto::StatusResponse>,
     pub log: StatusLog,
     pub editor: Option<RuleEditor>,
@@ -285,6 +291,23 @@ fn raise_window() -> Task<Message> {
     })
 }
 
+/// How long the desktop has to bring the window forward when it is asked to.
+const COMES_FORWARD: Duration = Duration::from_millis(300);
+
+/// Puts a new window in the place of the one that is behind others or on
+/// another workspace. What the app holds stays as it is. Many compositors do
+/// not let a program raise its window, but every one shows a new one.
+fn reopen_window() -> Task<Message> {
+    use iced::window;
+    window::latest().and_then(|old| {
+        window::size(old).then(move |size| {
+            // First, because the app ends with its last window.
+            let (_, open) = window::open(crate::window(size));
+            open.then(move |_| window::close(old))
+        })
+    })
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     #[default]
@@ -371,6 +394,11 @@ pub enum Message {
     Key(KeyPress),
     /// The window took keyboard focus.
     WindowFocused,
+    WindowUnfocused,
+    /// Somebody started the app again. See [`one_app`].
+    Requested(one_app::Request, one_app::Waiting),
+    /// It had [`COMES_FORWARD`] to come forward for that.
+    HasComeForward,
     TogglePaused,
     /// `(paused, resume_at_unix_ms)` as reported by the daemon.
     PausedSet(Result<(bool, i64), String>),
@@ -488,6 +516,7 @@ impl App {
             key_target: None,
             pending_always: None,
             focus_count: 0,
+            focused: false,
             status: None,
             log: StatusLog::default(),
             editor: None,
@@ -525,10 +554,10 @@ impl App {
             now_ms: now_ms(),
         };
         let socket = app.socket_path.clone();
-        (
-            app,
-            Task::perform(handshake(socket), Message::HandshakeDone),
-        )
+        let requests = startup.requests.and_then(|open| open.try_clone().ok());
+        let requests = requests.map(|open| Task::stream(one_app::requests(open)));
+        let connect = Task::perform(handshake(socket), Message::HandshakeDone);
+        (app, Task::batch(requests.into_iter().chain([connect])))
     }
 
     pub fn title(&self) -> String {
@@ -1201,6 +1230,9 @@ impl App {
             }),
             iced::event::listen_with(|event, _status, _window| match event {
                 iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
+                iced::Event::Window(iced::window::Event::Unfocused) => {
+                    Some(Message::WindowUnfocused)
+                }
                 _ => None,
             }),
             self.prompt_subscription(),

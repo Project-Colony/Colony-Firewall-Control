@@ -46,6 +46,10 @@ pub const MARGIN: f32 = 16.0;
 /// A frame that took longer counts too; only the first of a card can.
 const STOPPED_MS: i64 = app::PROMPT_ARM_MS;
 
+/// How long "Details" does nothing after it was pressed. The app needs a second
+/// to appear.
+const OPENING_MS: i64 = 2_000;
+
 /// Why the window ended without being told to.
 #[derive(Debug)]
 pub enum Failure {
@@ -67,6 +71,15 @@ pub enum Message {
     TrayGone,
     /// X11: the window is on screen.
     Opened,
+}
+
+/// The token by which a Wayland compositor lets the click on "Details" bring
+/// the app forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Token {
+    No,
+    Wanted,
+    Asked,
 }
 
 /// What an answer did instead of what its button says.
@@ -93,8 +106,12 @@ pub struct PromptWindow {
     busy_at: Instant,
     /// When the first of `outcomes` came on screen.
     outcome_at: Option<Instant>,
-    /// The prompt "Details" was pressed for.
-    opened: Option<String>,
+    /// The prompt "Details" was pressed for, and when.
+    opened: Option<(String, i64)>,
+    /// The compositor gives tokens for clicks: [`Self::open_app`] is called
+    /// with one, or a tick later without.
+    pub has_tokens: bool,
+    token: Token,
     /// The card on screen and when its buttons are armed.
     target: Option<(String, i64)>,
     /// Counts the changes of `target`.
@@ -124,6 +141,8 @@ impl PromptWindow {
             busy_at: Instant::now(),
             outcome_at: None,
             opened: None,
+            has_tokens: false,
+            token: Token::No,
             target: None,
             turn: 0,
             awake_ms: app::now_ms(),
@@ -147,15 +166,20 @@ impl PromptWindow {
                     self.outcome_at = None;
                 }
                 self.over |= self.is_empty() && self.busy_at.elapsed() >= IDLE;
+                if self.token == Token::Asked {
+                    self.open_app(None);
+                }
                 if self.visible {
                     self.say_held();
                 }
             }
             Message::Details(id) => {
-                // A double click opens one app.
-                if self.opened.as_ref() != Some(&id) {
-                    self.opened = Some(id);
-                    self.say(&Said::Open);
+                if !self.is_opening(&id, now) {
+                    self.opened = Some((id, now));
+                    self.token = Token::Wanted;
+                    if !self.has_tokens {
+                        self.open_app(None);
+                    }
                 }
             }
             Message::TrayGone => self.over = true,
@@ -269,7 +293,7 @@ impl PromptWindow {
                 .as_ref()
                 .filter(|(about, _)| about == id)
                 .map(|(_, why)| why.as_str()),
-            opened: self.opened.as_ref() == Some(id),
+            opened: self.is_opening(id, self.app.now_ms),
             turn: self.turn,
             frame,
         })
@@ -313,6 +337,29 @@ impl PromptWindow {
     fn say_held(&mut self) {
         self.said = self.held();
         self.say(&Said::Held(self.said.clone()));
+    }
+
+    /// Whether the app is on its way for this prompt: a double click asks for it
+    /// once. Later it may be behind other windows again, or closed.
+    fn is_opening(&self, id: &str, now: i64) -> bool {
+        let opened = self.opened.as_ref();
+        opened.is_some_and(|(about, at)| about == id && now - at < OPENING_MS)
+    }
+
+    /// Whether to ask the compositor for a token now. True once for a click.
+    pub fn asks_for_token(&mut self) -> bool {
+        let asks = self.token == Token::Wanted;
+        if asks {
+            self.token = Token::Asked;
+        }
+        asks
+    }
+
+    /// Has the tray open the app, unless it was told to already.
+    pub fn open_app(&mut self, token: Option<String>) {
+        if std::mem::replace(&mut self.token, Token::No) != Token::No {
+            self.say(&Said::Open(token));
+        }
     }
 
     fn say(&mut self, said: &Said) {

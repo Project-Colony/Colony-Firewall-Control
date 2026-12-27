@@ -141,13 +141,17 @@ fn spawn_set_paused(
     });
 }
 
-/// Launches the GUI, with `flag` when it is to open on one of its tabs, detached: resolved via PATH, environment (including
-/// `CFC_SOCKET`) inherited. A reaper thread waits on the child so it
-/// never lingers as a zombie while the tray keeps running.
-fn open_gui(flag: Option<&str>) {
+/// Launches the GUI, with `flag` when it is to open on one of its tabs,
+/// detached: resolved via PATH, environment (including `CFC_SOCKET`)
+/// inherited. When one is open already, the new one tells it and ends.
+/// `token` is the one a Wayland compositor gave for the click. A reaper
+/// thread waits on the child so it never lingers as a zombie while the tray
+/// keeps running.
+fn open_gui(flag: Option<&str>, token: Option<String>) {
     use std::process::{Command, Stdio};
     match Command::new(GUI_BIN)
         .args(flag)
+        .envs(token.map(|token| ("XDG_ACTIVATION_TOKEN", token)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -426,7 +430,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                 }
             },
             watched = asker.watch() => match watched {
-                Watched::OpenApp => open_gui(None),
+                Watched::OpenApp(token) => open_gui(Some(asking::ANSWER_FLAG), token),
                 // Whether the tray can still ask is looked at above.
                 Watched::WindowEnded => {}
             },
@@ -441,8 +445,9 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                     }
                     break;
                 }
-                Some(Cmd::OpenGui) => open_gui(None),
-                Some(Cmd::OpenIncoming) => open_gui(Some(asking::INCOMING_FLAG)),
+                Some(Cmd::OpenGui) => open_gui(None, None),
+                Some(Cmd::OpenPrompts) => open_gui(Some(asking::ANSWER_FLAG), None),
+                Some(Cmd::OpenIncoming) => open_gui(Some(asking::INCOMING_FLAG), None),
                 Some(Cmd::Pause(_) | Cmd::Resume) if pause_in_flight => {
                     debug!("pause or resume already waiting; click ignored");
                 }
@@ -471,7 +476,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                     let held = asker.notifier.on_prompt_result(&prompt_id, serial);
                     match model::reaction(&answer.key, answer.addressed, held) {
                         Reaction::Ignore => {}
-                        Reaction::OpenApp => open_gui(None),
+                        Reaction::OpenApp => open_gui(Some(asking::ANSWER_FLAG), None),
                         Reaction::Submit(choice) => {
                             spawn_submit(socket.clone(), prompt_id, choice, asked);
                         }
@@ -490,7 +495,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
                 // starts a new one; nothing to reset here.
                 Some(Cmd::OverflowResult { key }) => {
                     if key == model::KEY_DEFAULT {
-                        open_gui(None);
+                        open_gui(Some(asking::ANSWER_FLAG), None);
                     }
                 }
             }

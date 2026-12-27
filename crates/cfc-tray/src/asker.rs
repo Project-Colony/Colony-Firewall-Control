@@ -22,8 +22,8 @@ pub struct Asker {
 /// What the main loop may have to do after [`Asker::watch`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Watched {
-    /// "Details" was pressed in the window.
-    OpenApp,
+    /// "Details" was pressed in the window. See [`Said::Open`].
+    OpenApp(Option<String>),
     /// The window's process ended, and with it maybe
     /// [`Asker::window_usable`].
     WindowEnded,
@@ -87,7 +87,7 @@ impl Asker {
             tokio::select! {
                 news = news => match news {
                     News::Said(Said::Held(ids)) => self.asking.held(&ids, Instant::now()),
-                    News::Said(Said::Open) => return Watched::OpenApp,
+                    News::Said(Said::Open(token)) => return Watched::OpenApp(token),
                     News::Ended(end) => {
                         self.window = None;
                         self.on_window_ended(end);
@@ -362,7 +362,7 @@ mod tests {
         desk.asker.on_prompt(&prompt("1", 1));
         assert_eq!(
             desk.run(Duration::from_millis(1_000)).await,
-            [Watched::OpenApp]
+            [Watched::OpenApp(Some("a token".into()))]
         );
 
         let Some(mut desk) = Desk::with("follows-the-tray").await else {

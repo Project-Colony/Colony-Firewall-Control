@@ -21,6 +21,8 @@ pub enum Cmd {
     Pause(u32),
     Resume,
     OpenGui,
+    /// The GUI, on its tab with the prompts.
+    OpenPrompts,
     /// The GUI, on its tab about incoming connections.
     OpenIncoming,
     Quit,
@@ -135,15 +137,18 @@ impl ksni::Tray for TrayApp {
         }
         .into()];
 
-        for line in [m.prompts_line, m.blocked_line].into_iter().flatten() {
-            items.push(
+        for (line, cmd) in [
+            (m.prompts_line, Cmd::OpenPrompts),
+            (m.blocked_line, Cmd::OpenGui),
+        ] {
+            items.extend(line.map(|line| {
                 StandardItem {
                     label: line,
-                    activate: Box::new(|t: &mut Self| t.send(Cmd::OpenGui)),
+                    activate: Box::new(move |t: &mut Self| t.send(cmd.clone())),
                     ..Default::default()
                 }
-                .into(),
-            );
+                .into()
+            }));
         }
 
         for line in m.incoming_lines {

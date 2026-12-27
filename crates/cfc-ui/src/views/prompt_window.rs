@@ -76,7 +76,7 @@ pub struct Args<'a> {
     pub now_ms: i64,
     /// Why the last answer to this prompt did not go through.
     pub failure: Option<&'a str>,
-    /// "Details" was pressed for this prompt already.
+    /// "Details" was pressed for this prompt a moment ago.
     pub opened: bool,
     /// Counts how often the card changed or moved: see [`forget_presses`].
     pub turn: u8,

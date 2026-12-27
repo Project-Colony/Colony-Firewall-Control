@@ -2,14 +2,14 @@
 
 use cfc_client::{asking::AskWith, proto};
 use iced::{keyboard, Task};
-use tracing::info;
+use tracing::{debug, info};
 
 use super::{
     asks_for_admin, decide_blocked, delete_rule, fetch_blocked, fetch_rules, fetch_status,
-    list_inbound, now_ms, prompt_label, raise_window, set_inbound, set_paused, should_raise,
-    submit_verdict, upsert_rule, App, DaemonState, KeyPress, Message, NotSwitched, OnceDecided,
-    PromptCard, Tab, CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS, RULES_REFRESH_EVERY_TICKS,
-    STATUS_FAILURES_BEFORE_DEAD,
+    list_inbound, now_ms, prompt_label, raise_window, reopen_window, set_inbound, set_paused,
+    should_raise, submit_verdict, upsert_rule, App, DaemonState, KeyPress, Message, NotSwitched,
+    OnceDecided, PromptCard, Tab, COMES_FORWARD, CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS,
+    RULES_REFRESH_EVERY_TICKS, STATUS_FAILURES_BEFORE_DEAD,
 };
 use crate::editor::{
     build_rule_from_editor, prompt_answer, saved_rule_summary, scope_covers_prompt, toggled_rule,
@@ -18,6 +18,7 @@ use crate::editor::{
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::incoming::{self, Setup};
+use crate::one_app;
 use crate::views::{self, blocked::Section, prompts::PromptAction, rule_table};
 use colony_ui::preferences::Change;
 
@@ -527,9 +528,49 @@ impl App {
                 // typing in (a first prompt raises this one).
                 self.now_ms = now_ms();
                 self.focus_count = self.focus_count.wrapping_add(1);
+                self.focused = true;
                 self.pending_always = None;
                 self.hold_keys();
                 Task::none()
+            }
+            Message::WindowUnfocused => {
+                self.focused = false;
+                Task::none()
+            }
+            Message::Requested(request, waiting) => {
+                waiting.is_shown();
+                debug!(
+                    ?request,
+                    focused = self.focused,
+                    "the app was started again"
+                );
+                let show = match request.tab() {
+                    Some(tab) => self.update(Message::TabSelected(tab)),
+                    None => Task::none(),
+                };
+                let activate = request.token().map(|token| {
+                    let token = token.to_string();
+                    iced::window::latest().and_then(move |id| {
+                        let token = token.clone();
+                        iced::window::run(id, move |window| one_app::activate(window, &token))
+                    })
+                });
+                let time = async { tokio::time::sleep(COMES_FORWARD).await };
+                // The click that asked for this may be a double one.
+                self.disarm_buttons();
+                Task::batch([
+                    show,
+                    raise_window(),
+                    activate.map_or_else(Task::none, Task::discard),
+                    Task::perform(time, |()| Message::HasComeForward),
+                ])
+            }
+            Message::HasComeForward => {
+                if self.focused {
+                    Task::none()
+                } else {
+                    reopen_window()
+                }
             }
             Message::TogglePaused => {
                 let current = self.status.as_ref().map(|s| s.paused).unwrap_or(false);

@@ -25,7 +25,12 @@ When a program asks, the tray opens a small window in the bottom right corner
 of the screen in use. It shows one prompt at a time, the oldest first, with
 "1 of 3" when others wait. Allow and Block store a lasting rule for the program.
 "Not now" is the app's "Block for now", with the time it lasts beside it.
-"Details" opens the app, where Customize is.
+"Details" opens the app, where Customize is. An app that is open already comes
+forward on its Prompts tab, as it does for a click on the tray icon and for a
+second start from the application menu. Where the desktop does not let a program
+raise its window, the app closes it and opens it again where you are, with
+everything as it was. An open app that does not answer within 3 seconds, or that
+an upgrade has replaced, stays where it is and a new one opens.
 
 When another machine connects to a program of yours, the card names the program,
 the address and the port. Allow is for the local network then, and a third
