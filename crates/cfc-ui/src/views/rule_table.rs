@@ -286,8 +286,10 @@ impl Needed {
         let toggles = [t("rules_on"), t("rules_off"), t("rules_confirm_on")];
         let actions = [t("action_allow"), t("action_deny"), t("action_reject")];
         let (action, duration) = (widest(&actions, 12), widest(&durations, 12));
-        let created = "2026-12-27 15:01";
-        let hits = t_fmt("rules_hits", &[("count", &most_hits.to_string())]);
+        // No digit is wider than an eight. In OpenDyslexic most are narrower.
+        let created = "2088-08-08 08:08";
+        let most_hits = "8".repeat(most_hits.to_string().len());
+        let hits = t_fmt("rules_hits", &[("count", &most_hits)]);
         let delete =
             widest(&[t("rules_delete"), t("rules_confirm_delete")], 11).0 + 2.0 * BUTTON_PADDING;
         let edit = width(t("rules_edit"), 11) + 2.0 * BUTTON_PADDING;
@@ -297,7 +299,7 @@ impl Needed {
                 action.0.max(width(t("rules_col_action"), 11)),
                 duration.0.max(width(t("rules_col_duration"), 11)),
                 width(created, 11).max(sorted_by("rules_col_created")),
-                width(&most_hits.to_string(), 12).max(sorted_by("rules_col_hits")),
+                width(&most_hits, 12).max(sorted_by("rules_col_hits")),
             ],
             delete,
             buttons: edit + BUTTON_GAP + delete,
@@ -652,7 +654,11 @@ mod tests {
             );
             return;
         }
-        let rules = some_rules();
+        let mut rules = some_rules();
+        // Digits that OpenDyslexic draws wider than those of the largest number.
+        rules[0].hit_count = 911_111_111;
+        rules[1].hit_count = 888_888_888;
+        rules[1].created_at_unix_ms = 1_849_334_880_000; // 2028-08-08 08:08
         let widths = ColumnWidths::default();
         for language in [Language::Fr, Language::En] {
             for (large, dyslexia_font) in [(false, false), (false, true), (true, false)] {
