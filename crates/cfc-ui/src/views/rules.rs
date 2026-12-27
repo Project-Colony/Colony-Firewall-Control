@@ -1,6 +1,8 @@
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
-use iced::widget::{button, column, container, pick_list, row, scrollable, text_input, Space};
+use iced::widget::{
+    button, column, container, pick_list, responsive, row, scrollable, text_input, Space,
+};
 use iced::{Element, Length, Padding};
 use std::cmp::Ordering;
 
@@ -166,33 +168,42 @@ fn list_view(args: ListArgs<'_>) -> Element<'_, Message> {
 
     let (filtered, matching) = visible_rules(rules, filter, sort);
 
-    let toolbar = row![
-        button(ui_text(t("rules_add")).size(sz(12)))
+    let count = if filter.trim().is_empty() {
+        t_fmt("rules_count", &[("count", &rules.len().to_string())])
+    } else {
+        t_fmt(
+            "rules_count_filtered",
+            &[
+                ("shown", &matching.to_string()),
+                ("count", &rules.len().to_string()),
+            ],
+        )
+    };
+    let toolbar = responsive(move |size| {
+        let add = button(ui_text(t("rules_add")).size(sz(12)))
             .padding([4, 12])
             .on_press(Message::OpenEditor)
-            .style(iced::widget::button::primary),
-        text_input(t("rules_search"), filter)
+            .style(iced::widget::button::primary);
+        let search = text_input(t("rules_search"), filter)
             .font(colony_ui::ui_font())
             .on_input(Message::RulesFilterChanged)
             .padding(4)
             .size(sz(12))
-            .width(Length::Fill),
-        ui_text(if filter.trim().is_empty() {
-            t_fmt("rules_count", &[("count", &rules.len().to_string())])
+            .width(Length::Fill);
+        let count = ui_text(count.clone()).size(sz(11));
+        // Beside the others the search would have less than 100 px.
+        if size.width < 350.0 * colony_ui::font_scale() {
+            let others = row![add, count].spacing(8).align_y(iced::Alignment::Center);
+            column![others.wrap(), search].spacing(6).padding(6).into()
         } else {
-            t_fmt(
-                "rules_count_filtered",
-                &[
-                    ("shown", &matching.to_string()),
-                    ("count", &rules.len().to_string()),
-                ],
-            )
-        })
-        .size(sz(11)),
-    ]
-    .spacing(8)
-    .padding(6)
-    .align_y(iced::Alignment::Center);
+            row![add, search, count]
+                .spacing(8)
+                .padding(6)
+                .align_y(iced::Alignment::Center)
+                .into()
+        }
+    })
+    .height(Length::Shrink);
 
     if rules.is_empty() {
         return column![
@@ -827,6 +838,48 @@ pub(crate) mod tests {
                 let form = editor_view(&ed, Some(&card), None, 0);
                 crate::views::check_texts(form, width - 16.0, case);
             }
+        }
+    }
+
+    /// It had no room beside the button and the count below 560 px.
+    #[test]
+    fn the_search_can_be_used_in_a_narrow_window() {
+        use iced::keyboard::{key, Event, Key, Location, Modifiers};
+        let _lock = crate::theme::tests::theme_lock();
+        let typed = Event::KeyPressed {
+            key: Key::Character("x".into()),
+            modified_key: Key::Character("x".into()),
+            physical_key: key::Physical::Code(key::Code::KeyX),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: Some("x".into()),
+            repeat: false,
+        };
+        let widths = ColumnWidths::default();
+        let rules = [proto::RuleInfo::default()];
+        let list = || {
+            view(ListArgs {
+                rules: &rules,
+                filter: "",
+                editor: None,
+                prompt: None,
+                status: None,
+                sort: RuleSort::default(),
+                widths: &widths,
+                pending_delete: None,
+                pending_enable: None,
+                now_ms: 0,
+            })
+        };
+        for window in [440.0, 480.0, 540.0, 634.0, 1024.0] {
+            let width = crate::views::room_in(window);
+            let key = iced::Event::Keyboard(typed.clone());
+            let sent = crate::views::clicks_and(list(), width, &[key]);
+            let searches = |m: &&Message| matches!(m, Message::RulesFilterChanged(_));
+            // Every eighth pixel of a line is clicked.
+            let hit = sent.iter().filter(searches).count();
+            assert!(hit * 8 >= 100, "{window}: {hit}");
+            crate::views::check_texts(list(), width, "narrow");
         }
     }
 
