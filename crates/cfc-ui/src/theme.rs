@@ -8,7 +8,7 @@
 
 use colony_ui::{contrast_on, contrast_ratio, Palette};
 use iced::widget::{button, container, progress_bar, text, Text};
-use iced::{Background, Border, Color, Length, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Length, Shadow, Theme};
 
 // --- Typography --------------------------------------------------------------
 
@@ -106,7 +106,9 @@ pub fn sidebar_bg(_theme: &Theme) -> container::Style {
     }
 }
 
-/// Main content card - bordered box on the page.
+/// Main content card - bordered box on the page. No shadow here or in any
+/// other style: iced's software renderer draws only the changed parts of the
+/// window, but the shadow whole, so it gets darker with every frame.
 pub fn card(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(Palette::BG_PRIMARY())),
@@ -116,11 +118,7 @@ pub fn card(_theme: &Theme) -> container::Style {
             radius: 6.0.into(),
         },
         text_color: Some(Palette::TEXT_PRIMARY()),
-        shadow: Shadow {
-            color: tint(Palette::TEXT_PRIMARY(), 0.05),
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 4.0,
-        },
+        shadow: Shadow::default(),
         snap: false,
     }
 }

@@ -878,6 +878,7 @@ dependencies = [
  "serde_json",
  "smithay-client-toolkit 0.20.0",
  "tempfile",
+ "tiny-skia",
  "tokio",
  "tokio-stream",
  "tonic",
