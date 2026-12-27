@@ -48,13 +48,17 @@
 use crate::ebpf::proc_table::KernelProcTable;
 use cfc_core::{Direction, Process, Protocol};
 use parking_lot::Mutex;
-use procfs::process::{FDTarget, Process as ProcFsProcess};
+use procfs::process::Process as ProcFsProcess;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CString;
 use std::fs;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -925,7 +929,7 @@ fn find_owner(
         .or_else(|| udp_inodes.as_ref().and_then(|c| c.first().copied()))
         .or_else(|| proc_net_inode(protocol, src_ip, src_port, dst_ip, dst_port, uid, deadline))?;
 
-    let owner = pid_owning_inode(inode, cookie_pid, deadline)?;
+    let owner = pid_owning_inode(inode, uid, cookie_pid, deadline)?;
     match udp_inodes {
         Some(candidates) if candidates.len() > 1 => {
             let one_owner = pid_holds_sockets(owner.pid, &candidates, deadline);
@@ -974,8 +978,7 @@ fn record_resolved_pid(pid: u32) {
 /// Most descriptors one walk of a process's table reads. A process can hold
 /// enough of them (RLIMIT_NOFILE allows hundreds of thousands) for one walk
 /// to cost the whole [`RESOLVE_BUDGET`]. Counted rather than timed, so a walk
-/// slowed by load or preemption is not taken for a long table. About 20 ms
-/// of work at 3 us per entry.
+/// slowed by load or preemption is not taken for a long table.
 ///
 /// Known limit: a socket whose descriptor lies past the cap is not found, so
 /// its flow is prompted as an unknown process.
@@ -988,6 +991,39 @@ const OVERRUN_TTL: Duration = Duration::from_secs(10);
 /// `(pid, starttime)` of processes whose walk passed [`PID_WALK_CAP`].
 static OVERRUN_PIDS: LazyLock<Mutex<TtlCache<(u32, u64), ()>>> =
     LazyLock::new(|| Mutex::new(TtlCache::new(OVERRUN_TTL, CACHE_CAP)));
+
+/// The descriptors of `pid`, each with the inode of its socket, if it is one.
+/// `None` for one that was closed meanwhile.
+///
+/// procfs reads the mode of each descriptor too, which doubles the work, and
+/// [`walk_every_process`] looks at every descriptor of the computer.
+fn descriptors(pid: u32) -> Option<impl Iterator<Item = Option<(i32, Option<u64>)>>> {
+    let table = fs::File::open(format!("/proc/{pid}/fd")).ok()?;
+    let entries = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    Some(entries.map(move |entry| {
+        let name = entry.ok()?.file_name();
+        let number = name.to_str()?.parse().ok()?;
+        let name = CString::new(name.into_vec()).ok()?;
+        // Longer than "socket:[18446744073709551615]". What is cut is no socket.
+        let mut target = [0u8; 32];
+        // SAFETY: the name ends with a zero, and at most the length of
+        // `target` is written.
+        let len = unsafe {
+            libc::readlinkat(
+                table.as_raw_fd(),
+                name.as_ptr(),
+                target.as_mut_ptr().cast(),
+                target.len(),
+            )
+        };
+        let target = target.get(..usize::try_from(len).ok()?)?;
+        let socket = target
+            .strip_prefix(b"socket:[")
+            .and_then(|inode| inode.strip_suffix(b"]"))
+            .and_then(|inode| std::str::from_utf8(inode).ok()?.parse().ok());
+        Some((number, socket))
+    }))
+}
 
 /// What one walk of a process's descriptor table found.
 #[derive(Debug, PartialEq, Eq)]
@@ -1023,9 +1059,6 @@ fn walk_for_socket(
     if inode == 0 || deadline.has_passed() {
         return Probe::Absent;
     }
-    let Ok(p) = ProcFsProcess::new(pid as i32) else {
-        return Probe::Absent;
-    };
     let Some(starttime) = read_starttime(pid) else {
         return Probe::Absent;
     };
@@ -1037,7 +1070,7 @@ fn walk_for_socket(
     {
         return Probe::Overran;
     }
-    let Ok(fds) = p.fd() else {
+    let Some(fds) = descriptors(pid) else {
         return Probe::Absent;
     };
     // Not `flatten()`: it would skip a run of failed entries (descriptors
@@ -1053,16 +1086,16 @@ fn walk_for_socket(
                 .insert((pid, starttime), (), Instant::now());
             return Probe::Overran;
         }
-        let Ok(fd) = fd else { continue };
-        if matches!(fd.target, FDTarget::Socket(i) if i == inode) {
+        let Some((fd, socket)) = fd else { continue };
+        if socket == Some(inode) {
             INODE_PID_CACHE
                 .lock()
-                .insert(inode, (pid, fd.fd), Instant::now());
+                .insert(inode, (pid, fd), Instant::now());
             return Probe::Found(SocketOwner {
                 pid,
                 starttime,
                 inode,
-                fd: fd.fd,
+                fd,
             });
         }
     }
@@ -1072,7 +1105,7 @@ fn walk_for_socket(
 /// Whether `pid` holds every socket in `inodes`, read in one walk of at most
 /// [`PID_WALK_CAP`] of its descriptors.
 fn pid_holds_sockets(pid: u32, inodes: &[u64], deadline: Deadline) -> bool {
-    let Ok(fds) = ProcFsProcess::new(pid as i32).and_then(|p| p.fd()) else {
+    let Some(fds) = descriptors(pid) else {
         return false;
     };
     let mut missing: Vec<u64> = inodes.to_vec();
@@ -1080,10 +1113,8 @@ fn pid_holds_sockets(pid: u32, inodes: &[u64], deadline: Deadline) -> bool {
         if missing.is_empty() || deadline.has_passed() {
             break;
         }
-        if let Ok(fd) = fd {
-            if let FDTarget::Socket(i) = fd.target {
-                missing.retain(|m| *m != i);
-            }
+        if let Some((_, Some(socket))) = fd {
+            missing.retain(|m| *m != socket);
         }
     }
     missing.is_empty()
@@ -1387,7 +1418,7 @@ fn format_addr_port(ip: IpAddr, port: u16) -> String {
     }
 }
 
-/// Map a socket inode to its owning pid.
+/// Map a socket inode to its owning pid. `uid` is the user of the socket.
 ///
 /// A verified cache fronts the /proc/*/fd walk: on a hit we re-readlink
 /// the remembered fd and only trust the pid if it still points at
@@ -1402,6 +1433,7 @@ fn format_addr_port(ip: IpAddr, port: u16) -> String {
 /// rather than walking every other process for a socket it most likely holds.
 fn pid_owning_inode(
     inode: u64,
+    uid: Option<u32>,
     cookie_pid: Option<u32>,
     deadline: Deadline,
 ) -> Option<SocketOwner> {
@@ -1466,26 +1498,84 @@ fn pid_owning_inode(
         }
     }
 
-    // Last resort: every process - in DESCENDING pid order, because the socket
-    // being resolved belongs to a new connection and new connections skew
-    // heavily toward new processes. Collecting-and-sorting ~500 dirents is
-    // microseconds against the tens of milliseconds the walk itself costs.
-    let proc_dir = fs::read_dir("/proc").ok()?;
-    let mut pids: Vec<u32> = proc_dir
+    walk_every_process(inode, uid, deadline)
+}
+
+/// How long the place where a walk stopped is kept.
+const STOPPED_TTL: Duration = Duration::from_secs(30);
+
+/// Where the last walk for a socket of a user ran out of time.
+static STOPPED_AT: LazyLock<Mutex<TtlCache<Option<u32>, Place>>> =
+    LazyLock::new(|| Mutex::new(TtlCache::new(STOPPED_TTL, 64)));
+
+/// A process in the order of [`walk_every_process`]: those of the socket's
+/// user first, each group from the newest to the oldest.
+type Place = (bool, Reverse<u32>);
+
+/// Last resort: look for the socket in every process.
+///
+/// The processes of its user come first. A service such as systemd-resolved
+/// is the only one of its user, and also one of the oldest on the computer:
+/// from the newest process down, the time was over before its turn on a
+/// desktop with 550 processes, for every name it looked up. Within a group
+/// the newest is first, because new connections mostly come from new
+/// processes. A process whose memory may not be dumped shows as root's, and
+/// one can hold a socket that another user made, so the others follow.
+///
+/// A walk that runs out of time is not lost: the next one for the same user
+/// goes on from there. Otherwise every try would end at the same process.
+fn walk_every_process(inode: u64, uid: Option<u32>, deadline: Deadline) -> Option<SocketOwner> {
+    let mut places: Vec<Place> = fs::read_dir("/proc")
+        .ok()?
         .flatten()
-        .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+        .filter_map(|e| {
+            let pid = e.file_name().to_str()?.parse().ok()?;
+            let owner = e.metadata().ok()?.uid();
+            Some((uid.is_some_and(|uid| uid != owner), Reverse(pid)))
+        })
         .collect();
-    pids.sort_unstable_by(|a, b| b.cmp(a));
-    for pid in pids {
-        if deadline.has_passed() {
-            return None;
-        }
+    let stopped = STOPPED_AT.lock().get(&uid, Instant::now());
+    put_in_order(&mut places, stopped);
+    if deadline.has_passed() {
+        return None;
+    }
+    for (i, place) in places.iter().enumerate() {
+        let pid = place.1 .0;
         if let Probe::Found(found) = pid_has_socket_inode(pid, inode, deadline) {
+            STOPPED_AT.lock().remove(&uid);
             record_resolved_pid(found.pid);
             return Some(found);
         }
+        if deadline.has_passed() {
+            debug!(
+                ?uid,
+                visited = i + 1,
+                of = places.len(),
+                "attribution budget expired"
+            );
+            // This process may have been left halfway, so it is the next to
+            // look at, unless it took all the time by itself.
+            let next = if i == 0 { places.get(1) } else { Some(place) };
+            if let Some(next) = next {
+                STOPPED_AT.lock().insert(uid, *next, Instant::now());
+            }
+            return None;
+        }
     }
+    STOPPED_AT.lock().remove(&uid);
     None
+}
+
+/// Sort `places`, then start at `from`, or at what follows it when that
+/// process is gone. What stands before comes last.
+fn put_in_order(places: &mut [Place], from: Option<Place>) {
+    places.sort_unstable();
+    if let Some(from) = from {
+        let start = places.partition_point(|place| *place < from);
+        if start < places.len() {
+            places.rotate_left(start);
+        }
+    }
 }
 
 fn fd_points_at_socket(pid: u32, fd: i32, inode: u64) -> bool {
@@ -2105,6 +2195,56 @@ mod tests {
     }
 
     #[test]
+    fn the_processes_of_the_sockets_user_are_looked_at_first() {
+        let theirs = |pid| (true, Reverse(pid));
+        let ours = |pid| (false, Reverse(pid));
+        let all = [theirs(900), ours(413), theirs(1), theirs(700), ours(800)];
+        let order = |from| {
+            let mut places = all;
+            put_in_order(&mut places, from);
+            places.map(|(_, Reverse(pid))| pid)
+        };
+        assert_eq!(order(None), [800, 413, 900, 700, 1]);
+        // The next walk goes on where the last one stopped, and still comes
+        // to every process.
+        assert_eq!(order(Some(theirs(900))), [900, 700, 1, 800, 413]);
+        assert_eq!(order(Some(theirs(750))), [700, 1, 800, 413, 900]);
+        assert_eq!(order(Some(theirs(0))), [800, 413, 900, 700, 1]);
+    }
+
+    /// Each walk has time for a few processes only, as on a computer that has
+    /// far too many.
+    #[test]
+    fn walks_that_run_out_of_time_get_to_the_socket_together() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let link = fs::read_link(format!("/proc/self/fd/{}", theirs.as_raw_fd())).unwrap();
+        let link = link.to_str().unwrap();
+        let inode = link["socket:[".len()..link.len() - 1].parse().unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(SH_WAITS)
+            .stdin(OwnedFd::from(theirs))
+            .spawn()
+            .unwrap();
+        // A user of its own keeps other tests from moving the place.
+        let nobody = Some(u32::MAX - 7);
+        // Three times what it takes to list the processes, in this build and
+        // on this computer.
+        let started = thread_time();
+        let processes = fs::read_dir("/proc").unwrap().flatten();
+        let processes = processes.filter_map(|e| e.metadata().ok()).count();
+        let budget = (thread_time() - started) * 3;
+        let found = (0..processes * 2).find_map(|_| {
+            let deadline = Deadline::new(budget, Duration::from_secs(3600));
+            walk_every_process(inode, nobody, deadline).map(|o| o.pid())
+        });
+        drop(ours);
+        let _ = child.wait();
+        assert_eq!(found, Some(child.id()));
+    }
+
+    #[test]
     fn cookie_pid_hint_requires_live_socket_ownership() {
         use std::os::fd::AsRawFd;
         use std::os::unix::net::UnixDatagram;
@@ -2122,18 +2262,18 @@ mod tests {
             .parse()
             .unwrap();
         let budget = || within(Duration::from_secs(2));
-        let owner = pid_owning_inode(inode, Some(pid), budget()).unwrap();
+        let owner = pid_owning_inode(inode, None, Some(pid), budget()).unwrap();
         assert_eq!(owner.pid(), pid);
         assert_ne!(owner.resolve().0.exe.to_str(), Some(cfc_core::UNKNOWN_EXE));
-        assert_eq!(pid_owning_inode(u64::MAX, Some(pid), budget()), None);
+        assert_eq!(pid_owning_inode(u64::MAX, None, Some(pid), budget()), None);
         // A dead hint must not mask the descriptor's current holder.
         assert_eq!(
-            pid_owning_inode(inode, Some(u32::MAX), budget()).map(|o| o.pid()),
+            pid_owning_inode(inode, None, Some(u32::MAX), budget()).map(|o| o.pid()),
             Some(pid)
         );
-        assert_eq!(pid_owning_inode(0, Some(pid), budget()), None);
+        assert_eq!(pid_owning_inode(0, None, Some(pid), budget()), None);
         assert_eq!(
-            pid_owning_inode(inode, Some(pid), within(Duration::ZERO)),
+            pid_owning_inode(inode, None, Some(pid), within(Duration::ZERO)),
             None
         );
         // Model a different process generation at the validation-to-use edge.
@@ -2164,7 +2304,7 @@ mod tests {
             .parse()
             .unwrap();
         let budget = within(Duration::from_secs(2));
-        let owner = pid_owning_inode(inode, Some(std::process::id()), budget).unwrap();
+        let owner = pid_owning_inode(inode, None, Some(std::process::id()), budget).unwrap();
         let generation = (owner.pid, owner.starttime);
         // The memo counts from the start of a read. The first one in a process
         // fills the caches under it, and on a busy machine that alone can take
@@ -3013,7 +3153,7 @@ mod tests {
             s.spawn(|| {
                 crate::provenance::mark_datapath_thread();
                 let budget = within(Duration::from_secs(2));
-                let owner = pid_owning_inode(inode, Some(child.id()), budget).unwrap();
+                let owner = pid_owning_inode(inode, None, Some(child.id()), budget).unwrap();
                 // Changed again if this machine is too busy to get here
                 // within 2 s.
                 let (fresh, was) = (0..5)
@@ -3148,8 +3288,8 @@ mod tests {
         // A zero cap stands in for a descriptor table too long to walk.
         let first = walk_for_socket(pid, u64::MAX, far(), 0, true);
         let again = pid_has_socket_inode(pid, inode, far());
-        let unhinted = pid_owning_inode(inode, None, far()).map(|o| o.pid());
-        let hinted = pid_owning_inode(inode, Some(pid), far()).map(|o| o.pid());
+        let unhinted = pid_owning_inode(inode, None, None, far()).map(|o| o.pid());
+        let hinted = pid_owning_inode(inode, None, Some(pid), far()).map(|o| o.pid());
         let _ = child.kill();
         let _ = child.wait();
 
