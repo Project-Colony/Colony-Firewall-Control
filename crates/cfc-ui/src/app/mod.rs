@@ -1159,6 +1159,13 @@ impl App {
                     .style(theme::badge_err)
                     .into()
             }
+            // Not for "off": the Arch and Fedora packages come without it.
+            Some(s) if self.connected() && s.enforcement == "unavailable" => {
+                container(ui_text(format!("⚠ {}", t("badge_no_kernel"))).size(sz(11)))
+                    .padding([3, 10])
+                    .style(theme::badge_warn)
+                    .into()
+            }
             _ => Space::new().into(),
         };
 

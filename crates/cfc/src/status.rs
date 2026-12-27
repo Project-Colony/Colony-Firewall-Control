@@ -121,8 +121,13 @@ fn enforcement_cell(level: &str) -> String {
         "inherited" => "yes (inherited from a previous daemon's pins)".to_string(),
         "unsteered" => "yes (a previous daemon's pins, not steered by this one)".to_string(),
         "process" => "yes (this process only - lifted when it stops)".to_string(),
-        "unavailable" => "no (the kernel refused the programs)".to_string(),
-        "off" => "no (not enabled, or the object never loaded)".to_string(),
+        "unavailable" => {
+            "no (the kernel refused the programs) - some programs may not be recognised".to_string()
+        }
+        "off" => {
+            "no (not enabled, or the object never loaded) - some programs may not be recognised"
+                .to_string()
+        }
         "starting" => "not decided yet (the daemon is still starting)".to_string(),
         // A daemon that predates this field sends the proto3 default. Saying
         // nothing at all would read as an empty answer rather than an absent

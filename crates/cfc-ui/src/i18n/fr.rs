@@ -28,6 +28,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("badge_connected", "connecté"),
     ("badge_disconnected", "déconnecté"),
     ("badge_not_enforcing", "filtrage inactif"),
+    ("badge_no_kernel", "partie noyau inactive"),
     ("button_pause", "Pause"),
     ("button_resume", "Reprendre"),
     ("button_reconnect", "Reconnecter"),
@@ -1004,6 +1005,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "stats_not_enforcing_body",
         "Aucun paquet vu : la règle NFQUEUE nftables/iptables est-elle chargée ? (Attendu \
          aussi avec --dry-run.)",
+    ),
+    (
+        "stats_no_kernel_body",
+        "Les programmes eBPF du pare-feu ne sont pas chargés. Il peut alors ne pas trouver \
+         quel programme a ouvert une connexion, et bloque cette connexion sans demander. Le \
+         journal de colony-firewalld dit pourquoi ils manquent.",
     ),
     ("stats_rules_skipped", "règles ignorées"),
     (

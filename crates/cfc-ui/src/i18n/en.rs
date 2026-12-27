@@ -28,6 +28,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("badge_connected", "connected"),
     ("badge_disconnected", "disconnected"),
     ("badge_not_enforcing", "not enforcing"),
+    ("badge_no_kernel", "kernel part not running"),
     ("button_pause", "Pause"),
     ("button_resume", "Resume"),
     ("button_reconnect", "Reconnect"),
@@ -901,6 +902,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "stats_not_enforcing_body",
         "No packets seen - is the nftables/iptables NFQUEUE rule loaded? (Also expected \
          under --dry-run.)",
+    ),
+    (
+        "stats_no_kernel_body",
+        "The eBPF programs of the firewall are not loaded. It can then miss which program \
+         opened a connection, and blocks that connection without asking. The journal of \
+         colony-firewalld says why they are missing.",
     ),
     ("stats_rules_skipped", "rules skipped"),
     (

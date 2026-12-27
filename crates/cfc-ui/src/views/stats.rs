@@ -35,6 +35,13 @@ pub fn view<'a>(
             t("stats_not_enforcing_body"),
         ));
     }
+    if lacks_kernel_part(s) {
+        blocks.push(banner(
+            theme::banner_warn,
+            t("badge_no_kernel"),
+            t("stats_no_kernel_body"),
+        ));
+    }
     if s.skipped_rules > 0 {
         blocks.push(banner(
             theme::banner_warn,
@@ -233,9 +240,37 @@ fn humanize_seconds(s: u64) -> String {
     }
 }
 
+/// The daemon runs without its eBPF programs. Everything still works then, but
+/// it can miss the program behind a connection, and refuses that one.
+pub(crate) fn lacks_kernel_part(s: &proto::StatusResponse) -> bool {
+    matches!(s.enforcement.as_str(), "off" | "unavailable")
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_kernel_part_is_told() {
+        let told = |level: &str| {
+            lacks_kernel_part(&proto::StatusResponse {
+                enforcement: level.into(),
+                ..Default::default()
+            })
+        };
+        assert!(["off", "unavailable"].into_iter().all(told));
+        // An older daemon, and one that has not finished starting.
+        assert!(![
+            "",
+            "starting",
+            "pinned",
+            "inherited",
+            "process",
+            "unsteered"
+        ]
+        .into_iter()
+        .any(told));
+    }
 
     /// What the page says about a pause and about nobody answering is whole.
     /// Called for every language, font and text size.

@@ -476,7 +476,8 @@ impl Report {
             EbpfMode::Off => Level::DEBUG,
             EbpfMode::On => Level::ERROR,
             EbpfMode::Auto => match self.degrade {
-                Some(Rejected) => Level::WARN,
+                // An object of another version is a half-finished upgrade.
+                Some(Rejected | AbiMismatch) => Level::WARN,
                 _ if self.ring0() == Ring0::Partial => Level::WARN,
                 _ => Level::INFO,
             },
@@ -939,7 +940,6 @@ mod tests {
             Degrade::ObjectMissing,
             Degrade::Unsupported,
             Degrade::ObjectUntrusted,
-            Degrade::AbiMismatch,
         ] {
             assert_eq!(
                 with(EbpfMode::Auto, Some(d)).note_level(),
@@ -958,8 +958,13 @@ mod tests {
             "EPERM under auto is normal in a container, not a misconfiguration"
         );
 
-        // A verifier rejection is ours, not the host's: the one auto case
-        // worth a warning.
+        assert_eq!(
+            with(EbpfMode::Auto, Some(Degrade::AbiMismatch)).note_level(),
+            tracing::Level::WARN,
+            "whoever installed the object can replace it"
+        );
+
+        // A verifier rejection is ours, not the host's.
         assert_eq!(
             with(EbpfMode::Auto, Some(Degrade::Rejected)).note_level(),
             tracing::Level::WARN,
