@@ -111,7 +111,7 @@ crates/
   cfc-ebpf-proto/   POD event types and pure parsers shared by the eBPF programs and the daemon
   cfc-ebpf/         kernel-side eBPF programs, a workspace of its own
   cfc-xtask/        build automation, run as `cargo xtask` (builds the eBPF object)
-assets/icons/       the app icon, also embedded in the tray at compile time
+assets/icons/       the app icon; the app and the tray embed its PNGs, drawn from the SVG
 packaging/
   arch/             PKGBUILD (release), PKGBUILD-git and the pacman install scriptlet
   linux/            .desktop launchers, autostart entries and the polkit policy
@@ -157,7 +157,7 @@ kernel (nftables OUTPUT hook), in rule order
    |
    |  1. meta mark 0xcfc00002 oifname != "lo"  drop
    |  2. ct state established                   accept
-   |  3. ct state related, ICMP/ICMPv6 errors   accept
+   |  3. ct state related, ICMP/ICMPv6 errors and bare TCP resets  accept
    |  4. daemon refusal packets (root socket, RST or port-unreachable only):
    |       mark 0xcfc00001 on any interface, 0xcfc00002 on lo only  accept
    |  5. link control: ND, MLD, IGMP           accept
@@ -299,6 +299,12 @@ Flows with no known uid share one bucket.
 - A connection that finds no room behind its open prompt is dropped without a
   record too, and counted on the prompt. The worker remembers the last 1024 of
   these for 120 s, so a retransmit is not counted twice.
+- A copy of a connection the user has refused without a rule (`d` then `1`, or
+  "Block for now" with `quiet_secs = 0`) gets the same answer, without a prompt or
+  a record. The worker remembers the last 1024 of these for 75 s, by process,
+  addresses and ports: a connect sends its last copy 67 s after the first on
+  Linux. A rule is read first. What only the policy has refused, such as while a
+  password dialog stays open, asks again, and so does a ping, which has no port.
 - A packet that cannot open a prompt (512 prompts, its uid's share, a packet
   cap, or a full router channel) is refused with Deny, recorded with source
   `default`.
@@ -439,10 +445,9 @@ hundred microseconds before the packet's latency becomes visible.
    that closes its socket before the daemon reads the tables can still be
    attributed to another process holding the port: the closed socket has
    already left `/proc/net/udp` and `udp_diag`, and only a socket cookie
-   recorded at egress would close that. An unreadable table, an exhausted
-   lookup budget or an ambiguous port leave attribution unknown (with
-   `--debug` the
-   journal says which: "table unreadable", "attribution budget expired",
+   recorded at egress would close that. An unreadable table, a lookup
+   budget used up before the tables were read, or an ambiguous port leave
+   attribution unknown (with `--debug` the journal says which: "table unreadable", "attribution budget expired",
    "udp attribution ambiguous"); an absent table (`udp6` under
    `ipv6.disable=1`) counts as empty. An unknown owner is judged like any
    other incomplete identity: rules that name no program still answer, and
@@ -455,13 +460,32 @@ hundred microseconds before the packet's latency becomes visible.
    orphans) are dropped first so they cannot shadow a live socket.
 3. **inode -> pid** via the diagnostic cookie when available, otherwise by
    walking `/proc/*/fd` for a `socket:[inode]` link. A shared or passed socket
-   descriptor still does not identify which holder sent a packet. One walk of
-   a process's descriptor table reads at most 6000 entries (about 20 ms). A
-   process whose walk passes that count is skipped for 10 s by searches for
-   other processes' sockets; when the eBPF connect cookie names it as the
-   connecting process, it is still walked up to 6000 entries, and the search
-   stops if the socket is not there. A socket whose descriptor lies past 6000
-   entries is not found, and its flow is prompted as an unknown process.
+   descriptor still does not identify which holder sent a packet.
+
+   Without a cookie, the processes that lately connected for the same user
+   are tried first, with a quarter of the time. Then come the processes of the
+   socket's user, the newest first, then all others, and PID 1 last, which
+   keeps the socket of every systemd `.socket` unit while a service uses it.
+   When a process of root has the socket and a child of it that runs as
+   another user has it too, the child is named. A child that has detached
+   itself from its parent is not seen, and its packets carry the parent's
+   name.
+
+   One walk of a process's descriptor table reads at most 6000 entries (about
+   20 ms). The rest of a longer table is left for the end of the search, and
+   is read for a process of the socket's own user only. The process that the
+   cookie names is walked to its end at once.
+
+A search that runs out of time says nothing about the program. It is kept for
+30 s, and the packet is dropped without an answer to the sender, a question or
+a line in the log. TCP sends its first packet again after one second, a DNS
+client after its own delay, and the search goes on where it stopped, with three
+times the budget. A connection waits this way three times at most, then it is
+judged as an unknown process. A verdict that does not depend on the program is
+given at once. The journal says once a minute how many connections started
+late. A search for another socket of the same user looks at the newest
+processes for half of its time and then jumps to where the last search stopped,
+because some programs open a new socket for every try.
 
 An outbound packet the kernel queues without `NFQA_UID`, while uid reporting
 is on, comes from a socket with no file: a kernel socket (NFS, Ceph, kernel
@@ -486,7 +510,14 @@ package data, and the old path and arguments after an exec of the same file
 through another name (a hard link or a bind mount). The descriptor and start
 time checks still run on every packet. A cache hit on the inode cache
 is re-verified by reading the `/proc/<pid>/fd` link back before it is trusted.
-The socket lookup has a 50ms budget per flow.
+The socket lookup has a budget of 50 ms per flow, counted while its thread runs:
+on a computer so busy that the daemon has to wait for a processor, the wait does
+not use it up. After one second by the clock the lookup ends in any case, because
+every other new outgoing connection waits behind it. The lookups for one user's
+sockets that find nothing, or that take longer than 10 ms, may use half a second
+in a row and a quarter of the time after that. Past it they get 5 ms each until
+the user has rested, so a program with thousands of descriptors cannot keep the
+other users waiting.
 
 The binary's SHA-256 is read through `/proc/<pid>/exe`, so it hashes the
 image actually running even if the file on disk was replaced or deleted.
@@ -636,7 +667,8 @@ not depend on what SQLite happened to return:
 
 1. specificity descending (how many scope predicates are set; a `/0`
    network is not counted, since it narrows nothing within its address
-   family)
+   family, nor are the sources `local` and `any`: `allow tcp/22 from local`
+   loses to `deny tcp/22`)
 2. Deny, then Reject, then Allow
 3. oldest `created_at` first
 4. `id`, as a total-order tiebreak
@@ -679,12 +711,15 @@ refuse), it answers. Otherwise the flow is prompted, the prompt names the
 first rule that could not be decided (`PromptEvent.undecided_rule_id`), and
 the UIs show the identity as unknown. An answer without a rule covers the
 connection shown. When the program's path is known, a lasting Block can still
-be stored; for an unknown program no rule can. With no answering UI connected
-the flow takes `no_ui_action`; a packet that cannot park on a prompt is refused
+be stored; for an unknown program no rule can. A TCP or UDP flow for which no
+process was found is not asked about at all and takes `no_ui_action`, unless its
+socket belongs to the kernel (WireGuard, NFS). With no answering UI connected any
+flow takes `no_ui_action`; a packet that cannot park on a prompt is refused
 (see [bounded parking](#the-datapath-is-non-blocking)). A path-only Allow for a
 process whose path is not confirmed (`Process::exe_confirmed`) is undecidable
 the same way. Neither pause nor the loopback
-allowance lifts such a flow. The recorded event and the live feed carry the
+allowance lifts such a flow, except one of an unknown program that only an Allow
+may be about. The recorded event and the live feed carry the
 undecided rule's id in `rule_id` with a source other than `rule`. A legacy
 hostname rule (`dst_host`) that cannot be decided is still refused, since no
 answer can establish the name.
@@ -749,6 +784,202 @@ rule, an answered prompt, or the default policy - so a persisted `Reject`
 rule refuses exactly like an interactive one. Deny and Reject are only
 merged at the very last step, when the kernel is told to DROP.
 
+## Inbound rules in the kernel
+
+`colony-firewall-nft-inbound.service` owns `table inet
+colony_firewall_inbound`, and the table is loaded when inbound filtering is on.
+The shipped file sends each new connection to the chain `judge`, which queues
+it to the first queue. Once the daemon has an inbound queue
+(`[nfqueue] queue_num` + 3324), it replaces the content of `judge`: the kernel
+then drops closed ports and floods without asking. The code is in
+`crates/cfc-daemon/src/inbound/`, and the two texts are `judge.nft` and
+`judge-short.nft` there. The short one is for kernels that lack `nft_socket`,
+`nft_fib` or `nft_limit`.
+
+An `always` Allow that names a protocol, a port and at most a source network
+puts its port into the sets `open`, `open4` and `open6` (`sets.rs`). The kernel
+accepts these ports by itself in two cases: nobody reads the queue, or more
+connections arrive than the daemon can judge. SSH therefore stays reachable
+when the daemon is dead. A refusal that could win over the Allow takes the port
+out again, or closes it to one network through `shut4` and `shut6`. A refusal
+for one user's program is ignored on the ports of root that no program of this
+user holds. A UDP rule with the source `local` stays out of the sets, so its
+port closes with the daemon: the sets do not know which card a packet came
+through, and one datagram with a forged source would be enough. For TCP, `local`
+stands for the private networks the computer is on, without those that a VPN has a
+part of (`shared_networks` in `local_net.rs`): an address of the VPN inside the
+network of the card, or a route into it that leaves by the VPN. The answers to such
+an address do leave by the VPN, so its peers would get in.
+
+One task (`writer.rs`) runs every `nft` that writes the table, four times a
+second at most, always with a whole text. Before the long one, a transaction of its
+own empties the chain `seen`: packets pass the old chain until a text is in force, and
+a UDP caller added meanwhile would stay in for 30 seconds after its rule is gone.
+Every minute, and 5 and 15 seconds
+after a start, it compares the table with what it would write, and repairs it.
+It also keeps `/var/lib/colony-firewall/inbound-open.nft`, the short text for
+the first queue, meant for a boot in which the daemon does not start. The daemon
+starts before the network and stops after it and after sshd, so this file goes
+by what was there last (`remembered.rs`): a network stays in it until the
+computer is on another one, and so does the fact that a VPN has a part of it. A
+port stays root's until somebody else holds it, and a user who held it beside root
+counts until the port has been free.
+
+Rule changes go through `rule_change::apply`. A change that closes one of these
+ports is written to the file and to the kernel first, then to the database, then
+to the kernel again, because until the database has it the daemon still accepts
+with the old rules. When nft refuses, or does not answer within five seconds,
+the rule stays and the client gets the error. Other changes are stored first.
+When the disk is too full for the new file, the change is refused before anything
+is touched, and the error says that the disk is full. The old file is never
+deleted to make room. A full btrfs has no room for another one after that either,
+and the file is what keeps SSH open when the daemon does not start. When the
+database refuses a change whose file is written already, the old file comes back,
+which takes no room: until the change is stored it keeps a second name,
+`inbound-open.nft.before`. At a start the rules can differ from the file with
+nobody there to refuse. The old file then stays, the journal says that it may
+open a port that a rule closes now, and the daemon tries again every minute.
+
+`UpsertRule`, `ApplyRules`, `DeleteRule` and the answers to a prompt or in the
+blocked list compare the ways in to SSH under the rules before and after, on one
+reading of the computer (`closed_by_change` in `reachable.rs`). `note` names what
+the change closes: "sshd listens on port 22 and no rule lets it in", open sessions
+that could not connect again, a VPN or a relay, an address family. A change that
+can only let more in is not looked at, and while nothing is filtered only the first
+of these is said.
+
+### Switching it on and off
+
+`colony-firewall-nft-inbound.service` is the only owner of the table: enabled
+means that the next boot filters, a loaded table that this one does. The daemon
+keeps no setting of its own. `SetInbound` (`inbound/switch.rs`) drives the unit
+through `systemctl`, one switch at a time, in the order below. Under the SELinux
+policy the daemon may not talk to systemd. It starts its own file again there, which
+runs `systemctl` in another domain (`systemctl.rs`).
+
+1. Read what listens, the open connections and the VPN interfaces. Stop when
+   something cannot be read, when a program the caller wants to keep is gone,
+   or when a way into the machine would close that the caller has not accepted
+   (`losses` in `reachable.rs`). A port held by something of root that is only
+   called like an SSH server counts too, and so does an SSH unit that is enabled
+   while nothing listens (the id `ssh-unknown`, no port). The rules are asked about
+   the program that listens, so a refusal of another program of root is no loss. An
+   Allow that names the program does not count, because the kernel cannot keep a
+   port open for one program when the daemon is gone. A port of SSH that no rule
+   opens to anybody is a loss as well when it is not among `shown_tcp_ports`, the
+   ports of the list the caller chose from: a list can be two seconds old. What the
+   daemon keeps of the last reading is dropped after each switch.
+   The open connections say more (`ssh_ports.rs`). One that a process of root named
+   like an SSH server holds, on a port where something else listens, makes that port
+   one of SSH (`xinetd`). When nothing listens there any more, the session has to
+   come back on a port that sshd has now. One from this computer to its own sshd,
+   held by a program that other machines can reach, makes that program a way in like
+   a VPN (sslh). A UDP port of the temporary range does not count there: cloudflared
+   calls out from one. IPsec stays a loss whatever the rules open, since ESP has no port.
+   A VPN is no way in either when nobody with an address of the networks behind it gets
+   in to SSH. Those are the networks of its interface and of the routes into it.
+2. Store the rules that keep things open, in one transaction with that check. The
+   caller sends the ports it has shown, and a UDP port of the temporary range gets a
+   rule only when it is among them.
+3. Write `/run/colony-firewall/inbound-checked` for the unit's guard and set
+   `inbound-open.nft` aside, which would hide what the shipped file says.
+4. `systemctl reload-or-restart`, then read the table back. It has to send new
+   connections to the first queue. With another `queue_num` the unit needs a
+   local copy of the shipped file, as the outbound one does.
+5. Write the daemon's own text and `inbound-open.nft`.
+6. `systemctl enable`, and `syncfs` on `/etc/systemd/system`. Without the last
+   one a power cut undoes the switch.
+
+No kernel text is written between 3 and 5. A change of a rule that would close a
+port is refused during that time, because the lock on the rules must not wait
+for `systemctl`.
+
+A step that fails puts back what was there: a table that was not loaded is taken
+out again, and the unit is enabled or disabled as before. Taking the table out
+takes `disable --now`, so a unit that was enabled is enabled again after it. The
+rules that were added go last, and only when neither a table nor an enabled unit
+is left that was not there before the call, because they may be the only way in.
+They also stay when the unit was enabled without a table: the next boot filters.
+From on, the texts are written again without the new rules. The caller gets the
+reason, which for a mistake in the file is the line `nft -c` names, and whatever
+is not as it was. A client that hangs up does not stop a switch that has begun.
+
+Off is `systemctl disable --now`, never a plain stop, which would take the
+network managers down with the unit. The open questions about incoming
+connections end with it, and the rules stay. When the table is gone and the unit
+could not be disabled for good, on a read-only `/etc` for example, the reply is an
+error that says so.
+
+`GetStatus` reads the table, the unit, the other firewalls
+(`other_firewalls.rs`) and the SSH ports when a client asks: the first three when
+the last answer is over 10 s old or the rules have changed since, the ports once
+a minute. It waits 2 s for them. After that the state is unknown.
+
+### The guard of the unit
+
+`colony-firewalld --check-inbound` (`inbound/guard.rs`) runs before the unit
+loads its table, through `scripts/inbound-lockout-guard.sh`. It uses the same
+`losses` with the rules of the database, opened read-only, or with those that
+`ListRules` gives when a daemon runs and has the database locked. It exits with 3
+when somebody who is connected over SSH could not come back, also when nobody reads
+its standard error. When nobody would be cut
+off, but SSH is in use on a port that nobody can vouch for, it exits with 1 and
+says so in the journal. The script refuses the load on 3 and on nothing else.
+NetworkManager and systemd-networkd require the unit, so a refusal for any other
+reason would cost the machine its network at boot. At that point nobody is
+connected, and neither the configuration nor the database is opened.
+
+The unit runs the script once before that, with the word `state`, as its
+`ExecCondition=`. When `/var/lib/colony-firewall` does not exist, the start is
+skipped and counts as no failure: `inbound-open.nft` is not there, the daemon has no
+place for its state, and the table would close SSH to everybody. `After=` names the
+mounts that can hold the folder, so a slow disk is not taken for a missing one.
+
+### The first start after an installation
+
+A first installation leaves an empty file, `/var/lib/colony-firewall/new-install`
+(see [packaging](packaging.md)). The daemon uses it once
+(`inbound/switch/first_start.rs`), in the background after `READY=1`, because
+sshd waits for the network and the network for the daemon:
+
+1. Ask systemd every two seconds for `FinishTimestampMonotonic`, until the boot
+   has been over for a minute. A VPN can create its interface some seconds after
+   the end of the boot. On a computer that has been up for longer there is
+   nothing to wait for.
+2. Look for the ports of SSH and for VPNs: their interfaces, and the servers that
+   make one for each client and have none before (`VPN_SERVERS` in `reachable.rs`:
+   ocserv, accel-ppp, pptpd, xl2tpd, SoftEther). A server with another name that
+   does the same is not noticed.
+3. Turn the switch as `SetInbound` does, with the rules `inbound-ssh-<port>` for
+   each port of SSH and `inbound-mdns` for `.local` names from the local network.
+   A rule is not stored when one with its name is there, or one that a button
+   stored for the port, nor for a port of SSH that a lasting Allow is about. Another
+   Allow about that port gives the new rule its source. Whether a refusal wins over
+   them is not asked: that nobody gets in is no reason to let in others.
+4. Delete the file and call `syncfs`.
+
+When the unit is enabled and its table loaded already, the switch is left out: the
+rules of step 3 are stored, and the journal names what is closed all the same.
+
+Filtering stays off when SSH is in use on a port that was not found, when a VPN
+could be the way to SSH and no rule opens its port, when a port of SSH would have
+no rule, when nobody could be asked about incoming connections, when the boot is
+not over after five minutes, and when the switch fails. The reason goes to
+`/var/lib/colony-firewall/inbound-off-reason` before the first file is deleted,
+and from there to `GetStatus`. It is deleted when the kernel filters, whoever
+loaded the table, and by `SetInbound(off)`. It does not say whether filtering is
+on; only the kernel does.
+
+The daemon does not try twice. A server that was stopped at the first start would
+otherwise be closed at some boot months later. Only a crash, a power cut or a stop
+of the daemon or of the computer leaves the file, and the next start then does the
+whole sequence again. It finds the rules by name, and completes or takes out a
+table that was loaded but not enabled. Turning the switch during the wait, on or
+off, or deleting the file ends the first start without a change.
+
+A daemon that systemd did not start (`STATE_DIRECTORY` is missing) and one under
+`--dry-run` leave the file to the next one: their rules can be in another database.
+
 ## Event log
 
 Every verdict is persisted off the packet path. The worker verdicts a parsed
@@ -768,6 +999,10 @@ lines a second at info level, then debug lines and one info summary a second
 with the count, so a refusal flood cannot push the control-plane audit lines
 past journald's per-unit rate limit.
 
+Incoming connections have budgets of their own, for the journal, the event log
+and the live feed together: 20 refused and 200 allowed ones a second, the rest
+only counted. Somebody who scans the machine can therefore not hide who got in.
+
 Nothing on the worker thread waits for the database. An fsync per refusal
 there let a flood of refused packets stall every new flow on the machine, and
 a failed or slow commit used to end the worker, which dropped all new
@@ -779,7 +1014,9 @@ writer's batch, at most about a second of them, are lost on a crash, a power
 cut or a stop. This does not audit malformed packets, nftables drops or
 kernel-ring refusals. It is not a lossless audit or protection against root
 rewriting the database.
-The table is pruned to `[events] max_rows` every 60 seconds. `ListEvents`
+The table is pruned to `[events] max_rows` every 60 seconds. Incoming
+connections get at most a quarter of it, refused ones at most an eighth.
+`ListEvents`
 queries it with executable-substring, action and since filters; `cfc log` is
 the front end. The action and start-time filters use the index
 `idx_events_action_ts` on `events(action, ts_unix_ms)`, created when the
@@ -804,9 +1041,10 @@ the entire attack surface. Two layers:
    exist the daemon does not refuse to start: it warns with the exact fix and
    leaves the socket 0600, root-only.
 2. **Who the peer process is.** Read-only RPCs (`ListRules`, `GetStatus`,
-   `ListEvents`, `ListBlockedPrograms`, `StreamConnections`,
+   `ListEvents`, `ListBlockedPrograms`, `ListInbound`, `StreamConnections`,
    `StreamPrompts`) are open to any peer that got past layer 1. Change RPCs
-   (`SubmitVerdict`, `DecideBlockedProgram`, `UpsertRule`, `DeleteRule`, `ApplyRules`, `SetPaused`) are accepted from root (or the
+   (`SubmitVerdict`, `DecideBlockedProgram`, `UpsertRule`, `DeleteRule`,
+   `ApplyRules`, `SetPaused`, `SetInbound`) are accepted from root (or the
    daemon's own uid) and from the installed app and tray only. From
    `SO_PEERCRED`'s pid, `official.rs` checks, between two start-time reads,
    that the process runs in the host namespaces, is not traced, runs under
@@ -819,16 +1057,18 @@ the entire attack surface. Two layers:
    sealed directories on such a mount. `nosuid` is judged from
    `/proc/1/mountinfo`, not the unit's own mount namespace; on an overlayfs
    root the device is not compared. The check runs on the blocking pool.
-3. **polkit.** `SetPaused` (pause and resume), `ApplyRules`, and an
-   `UpsertRule` (or a customized prompt answer) storing an enabled Allow that
-   names no program, from the app or tray, also need `CheckAuthorization`
+3. **polkit.** `SetPaused` (pause and resume), `ApplyRules`, `SetInbound`,
+   and an `UpsertRule` (or an answer) storing an enabled Allow that names no
+   program, or an inbound one that is not limited to the caller's own uid,
+   from the app or tray, also need `CheckAuthorization`
    for `org.projectcolony.firewall.pause`,
-   `org.projectcolony.firewall.import-rules` or
-   `org.projectcolony.firewall.allow-every-program`
+   `org.projectcolony.firewall.import-rules`,
+   `org.projectcolony.firewall.allow-every-program` or, for the switch and
+   the inbound rules among these, `org.projectcolony.firewall.inbound`
    (`polkit.rs`, one system-bus connection per call, 120 s timeout, the
    dialog cancelled on expiry). The policy keeps an authorization for a few
-   minutes only for rule import; pause and every-program Allows ask every
-   time. Root is never asked.
+   minutes only for rule import; the others ask every time. Root is never
+   asked. `SetInbound` asks once, for the switch and the rules it stores.
 
 Every other peer is read-only. Its prompt subscription is not counted in the
 router's census, so `no_ui_action` still applies when only such peers
@@ -849,12 +1089,15 @@ addresses, ports, protocol, verdict and owner uid, with the process shown as
 `<unknown>`, pid 0, and no command line, working directory, digest, package,
 host name or rule id. A non-root executable filter searches only the caller's
 own rows. `ListBlockedPrograms` returns the caller's own programs only, and
-`GetStatus` counts the same ones; root sees every user's.
+`GetStatus` counts the same ones; root sees every user's. A client that asks for
+the entries about incoming connections also gets the system services and the ports
+without a program that other machines were refused, which `GetStatus` counts apart
+in `inbound.blocked`.
 
 Resource limits apply to non-root peers only (root and the daemon's own uid
 take no share): 32 connections, 16 `StreamPrompts`/`StreamConnections`
-subscriptions and 2 `ListEvents` calls in flight per uid, and 256, 256 and 32
-for all non-root uids together. Past a limit a call gets
+subscriptions, 2 `ListEvents` calls and 1 `ListInbound` call in flight per uid,
+and 256, 256, 32 and 32 for all non-root uids together. Past a limit a call gets
 `RESOURCE_EXHAUSTED` and an extra connection is closed at accept. One
 connection carries at most 32 concurrent HTTP/2 streams, a connection that
 sends no HTTP/2 preface within 10 s is closed, and running out of
@@ -876,9 +1119,20 @@ drop these lines. See [hardening](../guide/hardening.md).
 
 `colony-firewalld` runs on a multi-threaded tokio runtime:
 
-- **nfqueue worker** - a blocking thread owning the NFQUEUE recv loop, the
-  parked-packet maps, and the reject injector. Everything on the packet path
-  is synchronous; nothing here awaits.
+- **nfqueue workers** - two blocking threads, one for each queue, each with its
+  own netlink socket, recv loop, parked-packet maps and reject injector. The
+  first queue is for outgoing connections, the second (`queue_num` + 3324) for
+  incoming ones. Everything on the packet path is synchronous; nothing here
+  awaits. When either ends, the daemon does.
+- **receiver search** (`receivers.rs`, thread `cfc-receivers`) - reads the
+  descriptors of every process to find who holds a listening socket. The inbound
+  worker keeps the packet meanwhile, for 6 seconds at most, and looks at the
+  answer on its beat. After an Allow it waits for a search that began after the
+  click.
+- **inbound writer** (`inbound/writer.rs`) - the one task that writes the inbound
+  table and `inbound-open.nft`. nft runs on the one thread of this task
+  (`cfc-inbound`), not on the blocking pool, where rule changes wait for it. When
+  the task ends, the daemon does: nothing else repairs the table.
 - **decision engine** - sync, hot path. Rule lookup under a
   `parking_lot::RwLock`; hit counts accumulate in memory and are flushed
   every 30s.
@@ -892,32 +1146,43 @@ drop these lines. See [hardening](../guide/hardening.md).
   The worker queues refusals into it after their verdict and never waits for
   it; rows it cannot take are counted and logged.
 - **storage** - sqlite behind a mutex. Reads are served from the in-memory
-  `RuleSet`. Production startup requires WAL with synchronous=FULL. The packet
+  `RuleSet`. Production startup requires WAL with synchronous=FULL. The daemon
+  opens the database with `locking_mode=EXCLUSIVE`: the index of the WAL is then in
+  its memory and not in a mapped `rules.db-shm`, where a write ends the process with
+  SIGBUS when a btrfs disk is full. Nobody else can read the database meanwhile. When
+  another program has it open at the start, the daemon shares it instead. The packet
   path never touches it. Event-log queries, rule writes, the hit-count flush,
   rule expiry and the in-kernel resync run on the blocking pool, never on the
   async runtime workers.
 
 ## Lifecycle and systemd integration
 
-The unit is `Type=notify`. `READY=1` is sent only once **both** the NFQUEUE
+The unit is `Type=notify`. `READY=1` is sent only once **both** the first queue
 and the control socket are bound, so "started" means "actually filtering".
-A bind failure propagates and the process exits non-zero *before* READY, so
-systemd marks the unit failed and `Restart=on-failure` retries - it used to
-exit 0, which under the shipped fail-closed nftables rule meant a healthy
+A failure to bind one of them propagates and the process exits non-zero *before*
+READY, so systemd marks the unit failed and `Restart=on-failure` retries - it
+used to exit 0, which under the shipped fail-closed nftables rule meant a healthy
 looking unit and a blackholed machine.
 
+The second queue is not needed for READY. When its number is taken, or when the
+receiver search cannot be started, the daemon warns and goes on without an
+inbound worker. The writer then sends incoming connections to the first queue,
+where only rules decide: nobody is asked about them, a rule that names a program
+lets nothing in, and `GetStatus` says why in `cannot_ask_reason`.
+
 `WatchdogSec=30` is backed by a real liveness signal rather than a timer
-that always fires. The worker stamps the time on every turn of its loop, and
+that always fires. Each worker stamps the time on every turn of its loop, and
 no turn blocks for more than a few milliseconds (the idle wait is
-`RECV_POLL_INTERVAL`), so an idle machine keeps the stamp fresh and is never
+`RECV_POLL_INTERVAL`), so an idle machine keeps the stamps fresh and is never
 mistaken for a stall. The main task heartbeats `WATCHDOG=1` every 10s and
-withholds it once the stamp is 60s old, which bounds detection of a wedged
-daemon at about 90 seconds.
+withholds it once the older of the two stamps is 60s old, which bounds detection
+of a wedged daemon at about 90 seconds.
 
 Signals:
 
-- **SIGTERM / SIGINT** - graceful shutdown: `STOPPING=1`, final hit-count
-  flush, control socket removed.
+- **SIGTERM / SIGINT** - graceful shutdown: `STOPPING=1`, both queues closed,
+  the inbound chain sent back to the first queue for whichever daemon starts
+  next, final hit-count flush, control socket removed.
 - **SIGHUP** - reloads `profile`, `[default_policy]`, `[prompts]` and
   `[provenance]` in place, without dropping a packet. The policy lives behind a
   shared `RwLock` that the engine and the prompt router read per decision, so the

@@ -48,21 +48,126 @@
 use crate::ebpf::proc_table::KernelProcTable;
 use cfc_core::{Direction, Process, Protocol};
 use parking_lot::Mutex;
-use procfs::process::{FDTarget, Process as ProcFsProcess};
+use procfs::process::Process as ProcFsProcess;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CString;
 use std::fs;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tracing::{debug, trace};
+use tracing::{debug, info, trace};
 
-/// Per-lookup budget for the /proc slow path.
+/// How long one search may work, in time of its thread. By the clock it would
+/// be over as soon as the thread is not scheduled for that long: the search
+/// gives up without having looked, and the connection of a program that has a
+/// rule waits behind a question about an unknown one.
 const RESOLVE_BUDGET: Duration = Duration::from_millis(50);
+
+/// How long one search may last by the clock, however little of it the thread
+/// was given. Every packet behind this one waits meanwhile. After a second
+/// without an answer, TCP sends the first packet of a connection again.
+const RESOLVE_LIMIT: Duration = Duration::from_secs(1);
+
+/// How many times [`RESOLVE_BUDGET`] a search may work that goes on where an
+/// earlier one ran out of time. The packet came again a second later, so this
+/// takes the thread less often than first searches do.
+const RESUMED_TIMES: u32 = 3;
+
+/// How long the searches for one user's sockets may work in a row, and which
+/// part of the time after that: a quarter. One thread searches for everybody,
+/// and a program with thousands of descriptors that opens connection after
+/// connection would keep the others waiting.
+const WORK_BURST: Duration = Duration::from_millis(500);
+const WORK_SHARE: u32 = 4;
+
+/// What a search may work in any case, which is enough to find a socket in one
+/// of the first processes.
+const LEAST_BUDGET: Duration = Duration::from_millis(5);
+
+/// What a search that found the program may work without a charge.
+const SHORT_SEARCH: Duration = Duration::from_millis(10);
+
+/// When a search gives up. Looked at between two system calls, so the one
+/// that is running still ends.
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    started: Instant,
+    /// What the thread had worked by then.
+    worked: Duration,
+    budget: Duration,
+    limit: Duration,
+}
+
+/// How much of a [`Deadline`] is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Time {
+    Left,
+    HalfOver,
+    Over,
+}
+
+impl Deadline {
+    fn of_a_search() -> Self {
+        Self::new(RESOLVE_BUDGET, RESOLVE_LIMIT)
+    }
+
+    /// The same search with another budget.
+    fn with(self, budget: Duration) -> Self {
+        Self { budget, ..self }
+    }
+
+    fn half(self) -> Self {
+        self.with(self.budget / 2)
+    }
+
+    fn time(&self) -> Time {
+        if self.has_passed() {
+            Time::Over
+        } else if self.half().has_passed() {
+            Time::HalfOver
+        } else {
+            Time::Left
+        }
+    }
+
+    fn new(budget: Duration, limit: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            worked: thread_time(),
+            budget,
+            limit,
+        }
+    }
+
+    fn has_passed(&self) -> bool {
+        let elapsed = self.started.elapsed();
+        // The thread has not worked for longer than the clock ran, so most
+        // searches end before they need the second system call.
+        elapsed >= self.limit
+            || elapsed >= self.budget && thread_time().saturating_sub(self.worked) >= self.budget
+    }
+}
+
+/// How long this thread has run on a processor.
+fn thread_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is there for the length of the call, and the kernel
+    // always has this clock.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
 
 /// inode -> (pid, fd) entries live this long before a re-walk is forced.
 /// Short: it only needs to cover the burst of packets a new connection
@@ -129,11 +234,16 @@ type ImageKey = (u64, u64, u64, i64, i64, i64, i64);
 static SHA_CACHE: LazyLock<Mutex<TtlCache<ImageKey, String>>> =
     LazyLock::new(|| Mutex::new(TtlCache::new(SHA_CACHE_TTL, CACHE_CAP)));
 
-/// Hash budgets of the packet thread: root-owned images, then all others.
-/// Two classes, not one per uid: subordinate uids (`newuidmap`) let one user
-/// own files under 65536 uids, and so take 65536 budgets.
-static HASH_BUDGETS: LazyLock<Mutex<[HashBudget; 2]>> =
-    LazyLock::new(|| Mutex::new([HashBudget::new(Instant::now()); 2]));
+thread_local! {
+    /// Hash budgets of a packet thread: root-owned images, then all others.
+    /// Two classes, not one per uid: subordinate uids (`newuidmap`) let one
+    /// user own files under 65536 uids, and so take 65536 budgets.
+    ///
+    /// One pair per thread: programs that receive connections must not use up
+    /// what the outbound packet worker may hash.
+    static HASH_BUDGETS: Mutex<[HashBudget; 2]> =
+        Mutex::new([HashBudget::new(Instant::now()); 2]);
+}
 
 /// How long [`SocketOwner::resolve`] reuses a resolved identity.
 ///
@@ -148,11 +258,16 @@ static HASH_BUDGETS: LazyLock<Mutex<[HashBudget; 2]>> =
 /// same file through another name (a hard link or a bind mount). An identity
 /// read without a digest because its image had not settled is dropped when
 /// the image does.
+///
+/// One per thread, like [`HASH_BUDGETS`]: an identity one thread read without
+/// a digest, its budget being spent, is not served to another.
 const IDENTITY_MEMO_TTL: Duration = Duration::from_secs(1);
 
-#[allow(clippy::type_complexity)]
-static IDENTITY_MEMO: LazyLock<Mutex<TtlCache<(u32, u64), (ImageKey, Process)>>> =
-    LazyLock::new(|| Mutex::new(TtlCache::new(IDENTITY_MEMO_TTL, 256)));
+thread_local! {
+    #[allow(clippy::type_complexity)]
+    static IDENTITY_MEMO: Mutex<TtlCache<(u32, u64), (ImageKey, Process)>> =
+        Mutex::new(TtlCache::new(IDENTITY_MEMO_TTL, 256));
+}
 
 /// Build a full Process record for `pid` from /proc/{pid}, with credentials
 /// from the kernel exec table once /proc/{pid}/status is gone.
@@ -260,7 +375,7 @@ impl SocketOwner {
         let current = fs::metadata(format!("/proc/{}/exe", self.pid))
             .ok()
             .map(|m| image_key(&m));
-        let memo = IDENTITY_MEMO.lock().get(&generation, now);
+        let memo = IDENTITY_MEMO.with(|memo| memo.lock().get(&generation, now));
         if let Some((key, process)) = memo {
             if current == Some(key) {
                 return (process, Some(key));
@@ -279,9 +394,10 @@ impl SocketOwner {
                 } else {
                     now
                 };
-                IDENTITY_MEMO
-                    .lock()
-                    .insert(generation, (key, process.clone()), read_at);
+                IDENTITY_MEMO.with(|memo| {
+                    memo.lock()
+                        .insert(generation, (key, process.clone()), read_at)
+                });
                 (process, Some(key))
             }
             Ok((process, None)) => (process, None),
@@ -298,6 +414,254 @@ impl SocketOwner {
             fd: -1,
         }
     }
+}
+
+/// What a process runs: the path the kernel gives for its image, and the
+/// image. Two processes with the same pair run the same bytes under the same
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Program {
+    path: Option<Arc<Path>>,
+    image: Option<ImageKey>,
+}
+
+/// A process at one moment, read once for all the sockets it holds.
+#[derive(Debug, Clone)]
+pub struct Running {
+    pid: u32,
+    starttime: u64,
+    program: Program,
+    is_remote: bool,
+}
+
+impl Running {
+    /// `process` is the directory of `pid` in /proc. `None` when it is gone.
+    /// `remote` keeps the answers of [`is_remote_image`] by mount id.
+    pub fn read(process: &Path, pid: u32, remote: &mut HashMap<u64, bool>) -> Option<Self> {
+        let starttime = starttime_in(process)?;
+        let exe = process.join("exe");
+        let path: Option<Arc<Path>> = fs::read_link(&exe).ok().map(Arc::from);
+        let (image, mount) = stat_in_memory(&exe).unzip();
+        let is_remote = mount.zip(image).is_some_and(|(mount, image)| {
+            is_remote_image(process, path.as_deref(), &image, mount, remote)
+        });
+        Some(Self {
+            pid,
+            starttime,
+            program: Program { path, image },
+            is_remote,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Whether the image may be on a filesystem that a server or another
+    /// process answers for. To open such a file can take for ever.
+    pub fn is_remote(&self) -> bool {
+        self.is_remote
+    }
+
+    pub fn runs_image_of(&self, other: &Self) -> bool {
+        self.program.image.is_some() && self.program.image == other.program.image
+    }
+
+    /// The process as the holder of the socket `inode` on its descriptor `fd`.
+    pub fn holding(&self, fd: i32, inode: u64) -> Holder {
+        let owner = SocketOwner {
+            pid: self.pid,
+            starttime: self.starttime,
+            inode,
+            fd,
+        };
+        Holder {
+            owner,
+            program: self.program.clone(),
+        }
+    }
+}
+
+/// A process that holds a socket, and what it ran when it was found. One of
+/// several, unlike a [`SocketOwner`] on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    owner: SocketOwner,
+    program: Program,
+}
+
+impl Holder {
+    /// The pid and the start time, which tell the process from a later one
+    /// with the same pid.
+    pub fn generation(&self) -> (u32, u64) {
+        (self.owner.pid, self.owner.starttime)
+    }
+
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    /// Whether the process still holds the socket, whatever it runs by now.
+    pub fn still_holds(&self) -> bool {
+        let SocketOwner { pid, fd, inode, .. } = self.owner;
+        fd_points_at_socket(pid, fd, inode) && self.owner.is_same_process()
+    }
+
+    /// Whether the process still holds the socket and runs the same image.
+    /// The start time is read last: it says whose the rest was.
+    ///
+    /// Asks no server, so the packet thread may call it. The path comes
+    /// first: another one is an answer without a look at the file.
+    pub fn is_unchanged(&self) -> bool {
+        let SocketOwner { pid, fd, inode, .. } = self.owner;
+        let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+        fd_points_at_socket(pid, fd, inode)
+            && fs::read_link(&exe).ok().as_deref() == self.program.path.as_deref()
+            && stat_in_memory(&exe).map(|(image, _)| image) == self.program.image
+            && self.owner.is_same_process()
+    }
+
+    /// See [`SocketOwner::resolve`].
+    pub fn resolve(&self) -> (Process, Option<Unsettled>) {
+        self.owner.resolve()
+    }
+}
+
+/// The key of the file at `path` and the id of the mount it is on, from what
+/// the kernel has in memory: an ordinary stat of a file on NFS asks the
+/// server, and waits for ever when that is gone. The kernel has the inode of
+/// an image that runs.
+fn stat_in_memory(path: &Path) -> Option<(ImageKey, u64)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: all zeroes is a valid statx.
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is terminated and `stat` is writable.
+    let done = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_STATX_DONT_SYNC,
+            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
+            &mut stat,
+        )
+    };
+    if done != 0 {
+        return None;
+    }
+    let key = (
+        libc::makedev(stat.stx_dev_major, stat.stx_dev_minor),
+        stat.stx_ino,
+        stat.stx_size,
+        stat.stx_mtime.tv_sec,
+        i64::from(stat.stx_mtime.tv_nsec),
+        stat.stx_ctime.tv_sec,
+        i64::from(stat.stx_ctime.tv_nsec),
+    );
+    Some((key, stat.stx_mnt_id))
+}
+
+/// Whether the image of `process`, a directory in /proc, may be on a
+/// filesystem that a server or another process answers for. `path` is what
+/// the kernel calls it and `mount` the id of the mount it is on.
+fn is_remote_image(
+    process: &Path,
+    path: Option<&Path>,
+    image: &ImageKey,
+    mount: u64,
+    remote: &mut HashMap<u64, bool>,
+) -> bool {
+    let known = remote.get(&mount).copied();
+    let is_remote = known
+        .or_else(|| is_remote_mount(process, mount))
+        .or_else(|| {
+            let mounts = fs::read("/proc/self/mountinfo").ok()?;
+            let mounts = String::from_utf8_lossy(&mounts);
+            is_local_file(path?, image, &mounts).then_some(false)
+        });
+    // Not when it stays open: the next image on this mount can settle it.
+    remote.extend(is_remote.map(|is_remote| (mount, is_remote)));
+    // Only a file on a block device is then taken for local.
+    is_remote.unwrap_or(libc::major(image.0) == 0)
+}
+
+/// Whether the mount `id`, seen from the process whose directory in /proc is
+/// `process`, is of a filesystem that a server or another process answers
+/// for.
+///
+/// `None` for a mount in neither table. It was detached, as administrators do
+/// to a dead NFS, or is hidden from a process that called chroot, or belongs
+/// to a third namespace: pasta leaves the one in which rootless podman starts
+/// it.
+fn is_remote_mount(process: &Path, id: u64) -> Option<bool> {
+    let host = Path::new(cfc_core::exe_path::HOST_MOUNTINFO);
+    [process.join("mountinfo").as_path(), host]
+        .iter()
+        .find_map(|table| is_remote_in(&String::from_utf8_lossy(&fs::read(table).ok()?), id))
+}
+
+/// Whether `path` names the file `image` here too, on filesystems of this
+/// computer alone. `mounts` is the `mountinfo` of the daemon.
+///
+/// The device of `image` cannot tell: Btrfs gives each subvolume a number
+/// without a disk, as NFS and FUSE have, and no table has that number. Nor
+/// may `/proc/<pid>/maps`, where a process can put another file in the place
+/// of its image. A look at `path` is safe once no mount on the way to it is
+/// remote or would be mounted by the look, and without symbolic links, which
+/// could lead elsewhere.
+fn is_local_file(path: &Path, image: &ImageKey, mounts: &str) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let is_on_the_way = |line: &&str| {
+        let point = line.split(' ').nth(4);
+        point.is_some_and(|point| path.starts_with(cfc_core::exe_path::unescape_mount_field(point)))
+    };
+    let mut way = mounts.lines().filter(is_on_the_way).peekable();
+    if way.peek().is_none() || way.any(|line| kind_of(line).is_none_or(is_remote_kind)) {
+        return false;
+    }
+    let held = |file: &fs::File| PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    // One name at a time, from a folder that is held open. What is below a link
+    // is not found then. openat2(2) does it in one call, but the unit has
+    // RestrictSUIDSGID=, which refuses that call.
+    let open = |path: &Path| {
+        fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(path)
+    };
+    let mut names = path.iter();
+    let root = names.next().map(Path::new).map(open);
+    let Some(Ok(root)) = root else {
+        return false;
+    };
+    let file = names.try_fold(root, |folder, name| open(&held(&folder).join(name)));
+    file.is_ok_and(|file| stat_in_memory(&held(&file)).is_some_and(|(here, _)| here == *image))
+}
+
+/// [`is_remote_mount`] by the text of one `mountinfo`. `None` when it has no
+/// such mount.
+fn is_remote_in(mountinfo: &str, id: u64) -> Option<bool> {
+    let id = id.to_string();
+    let line = mountinfo
+        .lines()
+        .find(|line| line.split(' ').next() == Some(&id))?;
+    kind_of(line).map(is_remote_kind)
+}
+
+/// The type of the filesystem in one line of a `mountinfo`.
+fn kind_of(line: &str) -> Option<&str> {
+    line.split_once(" - ")?.1.split(' ').next()
+}
+
+/// A program on `autofs` is on what gets mounted there, so only the way to a
+/// file meets that one, and the look that mounts it can wait for a server.
+fn is_remote_kind(kind: &str) -> bool {
+    let is_fuse = kind == "fuse" || kind == "fuseblk" || kind.starts_with("fuse.");
+    let is_network = matches!(
+        kind,
+        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "afs" | "lustre" | "gfs2" | "ocfs2"
+    );
+    is_fuse || is_network || kind == "autofs"
 }
 
 /// The table is a parameter rather than a reach into
@@ -452,6 +816,7 @@ fn resolve_keyed(
         started_at,
         package,
         provenance,
+        service: None,
     };
     Ok((process, key))
 }
@@ -474,7 +839,7 @@ pub(crate) fn live_ids(p: &ProcFsProcess) -> Option<(Option<u32>, u32, u32, u32)
 
 /// [`live_ids`] from the text of a status file. The `Uid:` line lists the
 /// real, effective, saved and filesystem uids, in that order.
-fn status_ids(status: &str) -> Option<(Option<u32>, u32, u32, u32)> {
+pub(crate) fn status_ids(status: &str) -> Option<(Option<u32>, u32, u32, u32)> {
     let field = |name: &str, nth: usize| {
         status
             .lines()
@@ -528,8 +893,8 @@ fn split_cmdline(buf: &[u8]) -> Vec<String> {
 /// TCP tries sock_diag first. UDP first collects every socket of the packet's
 /// uid on the flow's local port, across all relevant tables, and accepts an
 /// owner only if it holds all of them (see [`udp_candidates`]).
-/// Returns None if no match found within a short budget; caller falls
-/// back to `Process::unknown`.
+/// Says whether nobody holds the socket or there was no time to look at
+/// everybody; the caller falls back to `Process::unknown`.
 ///
 /// `direction` is not decoration. Every step below looks for a socket whose
 /// 4-tuple is already this flow - which is a thing that exists for an outbound
@@ -562,17 +927,83 @@ pub fn socket_owner(
     dst_ip: IpAddr,
     dst_port: u16,
     uid: Option<u32>,
-) -> Option<SocketOwner> {
+) -> Search {
     if direction == Direction::Inbound {
-        return None;
+        return Search::Nobody;
     }
-    let deadline = Instant::now() + RESOLVE_BUDGET;
+    let budget = WORKED.lock().budget(uid, Instant::now());
+    let deadline = Deadline::of_a_search().with(budget);
+    let search = find_owner(protocol, src_ip, src_port, dst_ip, dst_port, uid, deadline);
+    let worked = thread_time().saturating_sub(deadline.worked);
+    let charge = match search {
+        Search::Found(_) => worked.saturating_sub(SHORT_SEARCH),
+        Search::Nobody | Search::PutOff => worked,
+    };
+    WORKED.lock().charge(uid, charge, Instant::now());
+    search
+}
 
+/// What a search for the program behind a connection came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Search {
+    Found(SocketOwner),
+    /// No process that was looked at has the socket, and there is no other
+    /// left to look at.
+    Nobody,
+    /// The time was over. The next search for the same socket goes on from
+    /// there.
+    PutOff,
+}
+
+/// What the searches for each user's sockets have worked, and until when that
+/// is counted. See [`WORK_BURST`].
+struct Worked(TtlCache<Option<u32>, (Duration, Instant)>);
+
+static WORKED: LazyLock<Mutex<Worked>> = LazyLock::new(|| Mutex::new(Worked::new()));
+
+impl Worked {
+    fn new() -> Self {
+        // By then everything is given back.
+        Self(TtlCache::new(WORK_BURST * WORK_SHARE, CACHE_CAP))
+    }
+
+    /// What was worked for `uid` and is not given back yet.
+    fn owed(&mut self, uid: Option<u32>, now: Instant) -> Duration {
+        let (worked, at) = self.0.get(&uid, now).unwrap_or((Duration::ZERO, now));
+        worked.saturating_sub(now.saturating_duration_since(at) / WORK_SHARE)
+    }
+
+    fn budget(&mut self, uid: Option<u32>, now: Instant) -> Duration {
+        let left = WORK_BURST.saturating_sub(self.owed(uid, now));
+        left.clamp(LEAST_BUDGET, RESOLVE_BUDGET)
+    }
+
+    fn charge(&mut self, uid: Option<u32>, worked: Duration, now: Instant) {
+        if !worked.is_zero() {
+            let owed = (self.owed(uid, now) + worked).min(WORK_BURST);
+            self.0.insert(uid, (owed, now), now);
+        }
+    }
+}
+
+/// [`socket_owner`] of an outgoing connection.
+fn find_owner(
+    protocol: Protocol,
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_ip: IpAddr,
+    dst_port: u16,
+    uid: Option<u32>,
+    deadline: Deadline,
+) -> Search {
     // UDP diagnostics return one socket, not proof that it sent this packet.
     // Any socket on the local port can have sent it, so collect them all
     // across both address-family tables first.
     let udp_inodes = if protocol == Protocol::Udp {
-        Some(udp_inodes(src_ip, src_port, uid, deadline)?)
+        let Some(inodes) = udp_inodes(src_ip, src_port, uid, deadline) else {
+            return Search::Nobody;
+        };
+        Some(inodes)
     } else {
         None
     };
@@ -596,18 +1027,25 @@ pub fn socket_owner(
     let inode = info
         .map(|i| i.inode)
         .or_else(|| udp_inodes.as_ref().and_then(|c| c.first().copied()))
-        .or_else(|| proc_net_inode(protocol, src_ip, src_port, dst_ip, dst_port, uid, deadline))?;
+        .or_else(|| proc_net_inode(protocol, src_ip, src_port, dst_ip, dst_port, uid, deadline));
+    let Some(inode) = inode else {
+        return Search::Nobody;
+    };
 
-    let owner = pid_owning_inode(inode, cookie_pid, deadline)?;
-    match udp_inodes {
-        Some(candidates) if candidates.len() > 1 => {
-            let one_owner = pid_holds_sockets(owner.pid, &candidates, deadline);
-            if !one_owner {
-                debug!(local = ?(src_ip, src_port), "udp attribution ambiguous");
+    let search = pid_owning_inode(inode, uid, cookie_pid, deadline);
+    match (search, udp_inodes) {
+        (Search::Found(owner), Some(candidates)) if candidates.len() > 1 => {
+            if pid_holds_sockets(owner.pid, &candidates, deadline) {
+                return search;
             }
-            one_owner.then_some(owner)
+            if deadline.has_passed() {
+                // The next search finds the owner in the cache.
+                return Search::PutOff;
+            }
+            debug!(local = ?(src_ip, src_port), "udp attribution ambiguous");
+            Search::Nobody
         }
-        _ => Some(owner),
+        _ => search,
     }
 }
 
@@ -623,7 +1061,8 @@ fn cookies_recorded() -> bool {
     }
 }
 
-/// Pids that recently owned a resolved socket, most recent first.
+/// Pids that recently owned a resolved socket, each with the user of that
+/// socket, most recent first.
 ///
 /// The walk fallback's second prior, after recent execs: a browser opens
 /// dozens of connections from one long-lived pid, and each new socket is a new
@@ -631,36 +1070,85 @@ fn cookies_recorded() -> bool {
 /// seconds ago. Sixteen entries covers every interactive workload; this is a
 /// hint list, not a cache, so staleness costs a few wasted readlinks and
 /// nothing else.
-static RESOLVED_PIDS: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::new());
+///
+/// A search looks only at those of its own socket's user: sixteen programs of
+/// one user, with thousands of descriptors each, took the time of every
+/// search for the others.
+static RESOLVED_PIDS: Mutex<VecDeque<(u32, Option<u32>)>> = Mutex::new(VecDeque::new());
 const RESOLVED_PIDS_CAP: usize = 16;
 
-fn record_resolved_pid(pid: u32) {
+/// Not PID 1. It keeps the socket of every `.socket` unit, and would be found
+/// in the place of the service that uses it.
+fn record_resolved_pid(pid: u32, uid: Option<u32>) {
+    let entry = (pid, uid);
     let mut q = RESOLVED_PIDS.lock();
-    if q.front() == Some(&pid) {
+    if pid == 1 || q.front() == Some(&entry) {
         return;
     }
-    q.retain(|p| *p != pid);
-    q.push_front(pid);
+    q.retain(|e| *e != entry);
+    q.push_front(entry);
     q.truncate(RESOLVED_PIDS_CAP);
+}
+
+/// [`RESOLVED_PIDS`] for a socket of `uid`.
+fn recently_resolved(uid: Option<u32>) -> Vec<u32> {
+    let pids = RESOLVED_PIDS.lock();
+    let of_this_user = pids.iter().filter(|(_, u)| uid.is_none() || *u == uid);
+    of_this_user.map(|(pid, _)| *pid).collect()
 }
 
 /// Most descriptors one walk of a process's table reads. A process can hold
 /// enough of them (RLIMIT_NOFILE allows hundreds of thousands) for one walk
 /// to cost the whole [`RESOLVE_BUDGET`]. Counted rather than timed, so a walk
-/// slowed by load or preemption is not taken for a long table. About 20 ms
-/// of work at 3 us per entry.
+/// slowed by load or preemption is not taken for a long table.
 ///
-/// Known limit: a socket whose descriptor lies past the cap is not found, so
-/// its flow is prompted as an unknown process.
+/// It does not hold for the process that eBPF names, nor for one of the
+/// socket's own user once every other process was looked at.
+///
+/// Known limit: a socket that another user's process holds past the cap is not
+/// found, so its flow is prompted as an unknown process.
 const PID_WALK_CAP: usize = 6000;
 
-/// How long a process whose walk passed [`PID_WALK_CAP`] is skipped by walks
-/// for other processes' sockets.
+/// How long a process whose walk passed [`PID_WALK_CAP`] is not walked again
+/// up to there.
 const OVERRUN_TTL: Duration = Duration::from_secs(10);
 
-/// `(pid, starttime)` of processes whose walk passed [`PID_WALK_CAP`].
-static OVERRUN_PIDS: LazyLock<Mutex<TtlCache<(u32, u64), ()>>> =
+/// The processes whose walk passed [`PID_WALK_CAP`], with their start time.
+static OVERRUN_PIDS: LazyLock<Mutex<TtlCache<u32, u64>>> =
     LazyLock::new(|| Mutex::new(TtlCache::new(OVERRUN_TTL, CACHE_CAP)));
+
+/// The descriptors of `pid`, each with the inode of its socket, if it is one.
+/// `None` for one that was closed meanwhile.
+///
+/// procfs reads the mode of each descriptor too, which doubles the work, and
+/// [`walk_every_process`] looks at every descriptor of the computer.
+fn descriptors(pid: u32) -> Option<impl Iterator<Item = Option<(i32, Option<u64>)>>> {
+    let table = fs::File::open(format!("/proc/{pid}/fd")).ok()?;
+    let entries = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    Some(entries.map(move |entry| {
+        let name = entry.ok()?.file_name();
+        let number = name.to_str()?.parse().ok()?;
+        let name = CString::new(name.into_vec()).ok()?;
+        // Longer than "socket:[18446744073709551615]". What is cut is no socket.
+        let mut target = [0u8; 32];
+        // SAFETY: the name ends with a zero, and at most the length of
+        // `target` is written.
+        let len = unsafe {
+            libc::readlinkat(
+                table.as_raw_fd(),
+                name.as_ptr(),
+                target.as_mut_ptr().cast(),
+                target.len(),
+            )
+        };
+        let target = target.get(..usize::try_from(len).ok()?)?;
+        let socket = target
+            .strip_prefix(b"socket:[")
+            .and_then(|inode| inode.strip_suffix(b"]"))
+            .and_then(|inode| std::str::from_utf8(inode).ok()?.parse().ok());
+        Some((number, socket))
+    }))
+}
 
 /// What one walk of a process's descriptor table found.
 #[derive(Debug, PartialEq, Eq)]
@@ -669,6 +1157,8 @@ enum Probe {
     Absent,
     /// The walk passed its cap, now or within [`OVERRUN_TTL`].
     Overran,
+    /// The time was over before the end of the table.
+    Cut,
 }
 
 /// Does `/proc/<pid>/fd` contain a socket with this inode? A process that
@@ -676,84 +1166,123 @@ enum Probe {
 ///
 /// The unit of work the probe lists reuse: one process's fd table instead of
 /// every process's.
-fn pid_has_socket_inode(pid: u32, inode: u64, deadline: Instant) -> Probe {
-    walk_for_socket(pid, inode, deadline, PID_WALK_CAP, true)
+fn pid_has_socket_inode(pid: u32, inode: u64, deadline: Deadline) -> Probe {
+    walk_for_socket(pid, inode, deadline, Some(PID_WALK_CAP))
 }
 
-/// One walk of `pid`'s descriptors, at most `cap` of them. Passing the cap
-/// records the process in [`OVERRUN_PIDS`]; the deadline expiring does not.
-/// With `skip_overran`, a recorded process is not walked.
-///
-/// The start time is read once, before the walk. A pid recycled during the
-/// walk is caught by [`SocketOwner::resolve`], which checks it again.
-fn walk_for_socket(
-    pid: u32,
-    inode: u64,
-    deadline: Instant,
-    cap: usize,
-    skip_overran: bool,
-) -> Probe {
-    if inode == 0 || Instant::now() >= deadline {
+/// One walk of `pid`'s descriptors. With a `cap`, at most that many of them,
+/// and none when [`OVERRUN_PIDS`] has the process. Passing the cap records it
+/// there; the deadline expiring does not.
+fn walk_for_socket(pid: u32, inode: u64, deadline: Deadline, cap: Option<usize>) -> Probe {
+    if inode == 0 {
         return Probe::Absent;
     }
-    let Ok(p) = ProcFsProcess::new(pid as i32) else {
-        return Probe::Absent;
-    };
-    let Some(starttime) = read_starttime(pid) else {
-        return Probe::Absent;
-    };
-    if skip_overran
-        && OVERRUN_PIDS
-            .lock()
-            .get(&(pid, starttime), Instant::now())
-            .is_some()
-    {
-        return Probe::Overran;
+    if deadline.has_passed() {
+        return Probe::Cut;
     }
-    let Ok(fds) = p.fd() else {
+    if cap.is_some() {
+        let overran = OVERRUN_PIDS.lock().get(&pid, Instant::now());
+        if overran.is_some() && overran == read_starttime(pid) {
+            return Probe::Overran;
+        }
+    }
+    let Some(fds) = descriptors(pid) else {
         return Probe::Absent;
     };
     // Not `flatten()`: it would skip a run of failed entries (descriptors
     // closing under the walk) inside one `next()`, past the deadline check.
     for (visited, fd) in fds.enumerate() {
-        let now = Instant::now();
-        if now >= deadline {
-            return Probe::Absent;
+        if deadline.has_passed() {
+            return Probe::Cut;
         }
-        if visited >= cap {
+        if cap.is_some_and(|cap| visited >= cap) {
             debug!(pid, "descriptor walk passed its cap");
-            OVERRUN_PIDS.lock().insert((pid, starttime), (), now);
+            if let Some(starttime) = read_starttime(pid) {
+                OVERRUN_PIDS.lock().insert(pid, starttime, Instant::now());
+            }
             return Probe::Overran;
         }
-        let Ok(fd) = fd else { continue };
-        if matches!(fd.target, FDTarget::Socket(i) if i == inode) {
-            INODE_PID_CACHE.lock().insert(inode, (pid, fd.fd), now);
+        let Some((fd, socket)) = fd else { continue };
+        if socket == Some(inode) {
+            // Read for this process only: for every process it was a fifth of
+            // the walk. The second look at the descriptor says that the start
+            // time is of the process that has the socket, and not of a later
+            // one with the same pid.
+            let starttime = read_starttime(pid);
+            let Some(starttime) = starttime.filter(|_| fd_points_at_socket(pid, fd, inode)) else {
+                return Probe::Absent;
+            };
+            INODE_PID_CACHE
+                .lock()
+                .insert(inode, (pid, fd), Instant::now());
             return Probe::Found(SocketOwner {
                 pid,
                 starttime,
                 inode,
-                fd: fd.fd,
+                fd,
             });
         }
     }
     Probe::Absent
 }
 
-/// Whether `pid` holds every socket in `inodes`, read in one walk of at most
-/// [`PID_WALK_CAP`] of its descriptors.
-fn pid_holds_sockets(pid: u32, inodes: &[u64], deadline: Instant) -> bool {
-    let Ok(fds) = ProcFsProcess::new(pid as i32).and_then(|p| p.fd()) else {
+/// `found`, or the child of it that has the socket too and runs as another
+/// user: a program of root can make a socket and start another one with it,
+/// which is then the one that uses it. `user_of` names the user of a process.
+///
+/// Known limit: a child that has left its parent (`daemon()`) is not seen, and
+/// neither is one on a kernel built without `CONFIG_PROC_CHILDREN`.
+fn handed_on(
+    found: SocketOwner,
+    deadline: Deadline,
+    user_of: impl Fn(u32) -> Option<u32>,
+) -> Probe {
+    // Nobody else may start a program under another user.
+    if user_of(found.pid) != Some(0) {
+        return Probe::Found(found);
+    }
+    let threads = fs::read_dir(format!("/proc/{}/task", found.pid));
+    let lists = threads
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|thread| fs::read_to_string(thread.path().join("children")).ok());
+    let mut children: Vec<u32> = lists
+        .flat_map(|list| {
+            let pids = list.split_whitespace().filter_map(|pid| pid.parse().ok());
+            pids.collect::<Vec<u32>>()
+        })
+        .filter(|pid| user_of(*pid).is_some_and(|user| user != 0))
+        .collect();
+    children.sort_unstable_by_key(|pid| Reverse(*pid));
+    for child in children {
+        match pid_has_socket_inode(child, found.inode, deadline) {
+            Probe::Found(child) => return Probe::Found(child),
+            Probe::Cut => return Probe::Cut,
+            Probe::Absent | Probe::Overran => {}
+        }
+    }
+    Probe::Found(found)
+}
+
+/// The user a process runs as.
+fn user_of(pid: u32) -> Option<u32> {
+    Some(fs::metadata(format!("/proc/{pid}")).ok()?.uid())
+}
+
+/// Whether `pid` holds every socket in `inodes`, read in one walk of its
+/// descriptors.
+fn pid_holds_sockets(pid: u32, inodes: &[u64], deadline: Deadline) -> bool {
+    let Some(fds) = descriptors(pid) else {
         return false;
     };
     let mut missing: Vec<u64> = inodes.to_vec();
-    for fd in fds.take(PID_WALK_CAP) {
-        if missing.is_empty() || Instant::now() >= deadline {
+    for fd in fds {
+        if missing.is_empty() || deadline.has_passed() {
             break;
         }
-        if let Ok(fd) = fd {
-            if let FDTarget::Socket(i) = fd.target {
-                missing.retain(|m| *m != i);
-            }
+        if let Some((_, Some(socket))) = fd {
+            missing.retain(|m| *m != socket);
         }
     }
     missing.is_empty()
@@ -771,7 +1300,7 @@ fn proc_net_inode(
     dst_ip: IpAddr,
     dst_port: u16,
     uid: Option<u32>,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Option<u64> {
     let tables: &[&str] = match (protocol, src_ip.to_canonical()) {
         (Protocol::Tcp, IpAddr::V4(_)) => &["/proc/net/tcp", "/proc/net/tcp6"],
@@ -780,7 +1309,7 @@ fn proc_net_inode(
     };
 
     for table in tables {
-        if Instant::now() > deadline {
+        if deadline.has_passed() {
             break;
         }
         let Ok(contents) = fs::read_to_string(table) else {
@@ -795,13 +1324,29 @@ fn proc_net_inode(
     None
 }
 
+/// Whether no TCP socket is left on the local port of an outgoing packet. Its
+/// program gave the connection up, as a browser does with the slower of two
+/// addresses, and the packet in the queue is all that is left of it.
+///
+/// Looks at the port only: behind a DNAT rule the row of the socket has
+/// another remote address than the packet. False when the tables can't be
+/// read in time.
+pub fn is_given_up(src_ip: IpAddr, src_port: u16) -> bool {
+    let tables: &[&str] = match src_ip.to_canonical() {
+        IpAddr::V4(_) => &["/proc/net/tcp", "/proc/net/tcp6"],
+        IpAddr::V6(_) => &["/proc/net/tcp6"],
+    };
+    table_entries(tables, Deadline::of_a_search())
+        .is_some_and(|rows| rows.iter().all(|row| row.local.1 != src_port))
+}
+
 /// Every UDP socket of `uid` bound to the flow's local port, across the
 /// tables that can carry a flow from `src_ip`. See [`udp_candidates`].
 fn udp_inodes(
     src_ip: IpAddr,
     src_port: u16,
     uid: Option<u32>,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Option<Vec<u64>> {
     let tables: &[&str] = match src_ip.to_canonical() {
         IpAddr::V4(_) => &["/proc/net/udp", "/proc/net/udp6"],
@@ -820,17 +1365,24 @@ fn udp_inodes_from_tables(
     tables: &[&str],
     port: u16,
     uid: Option<u32>,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Option<Vec<u64>> {
-    // Each `None` below leaves the flow unattributed; it is then prompted
-    // with the identity shown as unknown. Named, so the journal says which.
+    // `None` leaves the flow unattributed; it is then prompted with the
+    // identity shown as unknown.
+    let inodes = udp_candidates(&table_entries(tables, deadline)?, port, uid);
+    (!inodes.is_empty()).then_some(inodes)
+}
+
+/// Every row of `tables`, or `None` when one could not be read in time.
+fn table_entries(tables: &[&str], deadline: Deadline) -> Option<Vec<TableEntry>> {
+    // Named, so the journal says why.
     let expired = || {
         debug!("attribution budget expired");
         None
     };
     let mut entries = Vec::new();
     for table in tables {
-        if Instant::now() > deadline {
+        if deadline.has_passed() {
             return expired();
         }
         let contents = match fs::read_to_string(table) {
@@ -843,11 +1395,72 @@ fn udp_inodes_from_tables(
         };
         entries.extend(contents.lines().skip(1).filter_map(parse_table_line));
     }
-    if Instant::now() > deadline {
+    if deadline.has_passed() {
         return expired();
     }
-    let inodes = udp_candidates(&entries, port, uid);
-    (!inodes.is_empty()).then_some(inodes)
+    Some(entries)
+}
+
+/// The uid of the socket that receives an inbound packet, read from the
+/// /proc/net tables for when sock_diag cannot say. The rules then still know
+/// that a refusal about another user is not about this packet.
+///
+/// `None` when no socket fits or sockets of several users do: the tables say
+/// neither which one the kernel would choose nor which are IPv6 only.
+///
+/// Reading the tables takes 2.4 ms on a desktop, and one of the callers is the
+/// thread every outbound connection waits for, so they are kept for a second.
+pub fn receiver_uid(
+    protocol: Protocol,
+    local: (IpAddr, u16),
+    remote: (IpAddr, u16),
+) -> Option<u32> {
+    let tables: &[&'static str] = match (protocol, local.0.to_canonical()) {
+        (Protocol::Tcp, IpAddr::V4(_)) => &["/proc/net/tcp", "/proc/net/tcp6"],
+        (Protocol::Tcp, IpAddr::V6(_)) => &["/proc/net/tcp6"],
+        (Protocol::Udp, IpAddr::V4(_)) => &["/proc/net/udp", "/proc/net/udp6"],
+        (Protocol::Udp, IpAddr::V6(_)) => &["/proc/net/udp6"],
+        _ => return None,
+    };
+    RECEIVER_TABLES.with_borrow_mut(|kept| {
+        let now = Instant::now();
+        // The first name tells the four sets of tables apart.
+        let entries = kept.get(&tables[0], now).unwrap_or_else(|| {
+            let read = table_entries(tables, Deadline::of_a_search()).map(Rc::new);
+            // Not `now`: a read held up for a second would be made again for
+            // the next packet.
+            kept.insert(tables[0], read.clone(), Instant::now());
+            read
+        });
+        receiver_uid_in(&entries?, protocol, local, remote)
+    })
+}
+
+thread_local! {
+    /// What [`receiver_uid`] last read, a failure included.
+    static RECEIVER_TABLES: RefCell<TtlCache<&'static str, Option<Rc<Vec<TableEntry>>>>> =
+        RefCell::new(TtlCache::new(Duration::from_secs(1), 4));
+}
+
+fn receiver_uid_in(
+    entries: &[TableEntry],
+    protocol: Protocol,
+    local: (IpAddr, u16),
+    remote: (IpAddr, u16),
+) -> Option<u32> {
+    let mut uids = entries
+        .iter()
+        .filter(|e| {
+            let here =
+                endpoint_eq(e.local, local) || endpoint_is_any(e.local) && e.local.1 == local.1;
+            here && match protocol {
+                Protocol::Tcp => e.state == 0x0A, // TCP_LISTEN
+                _ => endpoint_is_zero(e.remote) || endpoint_eq(e.remote, remote),
+            }
+        })
+        .map(|e| e.uid);
+    let uid = uids.next()?;
+    uids.all(|other| other == uid).then_some(uid)
 }
 
 /// One parsed row of a /proc/net table.
@@ -911,8 +1524,12 @@ fn endpoint_eq(a: (IpAddr, u16), b: (IpAddr, u16)) -> bool {
     a.1 == b.1 && a.0.to_canonical() == b.0.to_canonical()
 }
 
+fn endpoint_is_any(a: (IpAddr, u16)) -> bool {
+    a.0.to_canonical().is_unspecified()
+}
+
 fn endpoint_is_zero(a: (IpAddr, u16)) -> bool {
-    a.1 == 0 && a.0.to_canonical().is_unspecified()
+    a.1 == 0 && endpoint_is_any(a)
 }
 
 fn parse_table_line(line: &str) -> Option<TableEntry> {
@@ -985,7 +1602,7 @@ fn format_addr_port(ip: IpAddr, port: u16) -> String {
     }
 }
 
-/// Map a socket inode to its owning pid.
+/// Map a socket inode to its owning pid. `uid` is the user of the socket.
 ///
 /// A verified cache fronts the /proc/*/fd walk: on a hit we re-readlink
 /// the remembered fd and only trust the pid if it still points at
@@ -993,22 +1610,25 @@ fn format_addr_port(ip: IpAddr, port: u16) -> String {
 /// cache goes first because its check is one readlink, where the cookie
 /// hint costs a walk of the hinted process's descriptors.
 ///
-/// Every process walk reads at most [`PID_WALK_CAP`] descriptors. A process
-/// that passed the cap is skipped for [`OVERRUN_TTL`] by the walks below,
-/// except as the connecting process the cookie names: that one is walked up
-/// to the cap, and if the socket is not found within it, attribution gives up
-/// rather than walking every other process for a socket it most likely holds.
-fn pid_owning_inode(inode: u64, cookie_pid: Option<u32>, deadline: Instant) -> Option<SocketOwner> {
-    if inode == 0 || Instant::now() >= deadline {
-        return None;
+/// A search that ran out of time is kept, and the next one for the same socket
+/// goes on with it. So the search says [`Search::Nobody`] only when it has
+/// looked at every process.
+fn pid_owning_inode(
+    inode: u64,
+    uid: Option<u32>,
+    cookie_pid: Option<u32>,
+    deadline: Deadline,
+) -> Search {
+    if inode == 0 {
+        return Search::Nobody;
     }
     let cached = INODE_PID_CACHE.lock().get(&inode, Instant::now());
     if let Some((pid, fd)) = cached {
         // One start time read: `SocketOwner::resolve` reads it again after
         // the descriptor check, which catches a pid recycled in between.
         if let Some(starttime) = read_starttime(pid) {
-            if fd_points_at_socket(pid, fd, inode) && Instant::now() < deadline {
-                return Some(SocketOwner {
+            if fd_points_at_socket(pid, fd, inode) {
+                return Search::Found(SocketOwner {
                     pid,
                     starttime,
                     inode,
@@ -1019,16 +1639,53 @@ fn pid_owning_inode(inode: u64, cookie_pid: Option<u32>, deadline: Instant) -> O
         INODE_PID_CACHE.lock().remove(&inode);
     }
 
+    let probe = |place: Place, deadline: Deadline| {
+        let cap = (!place.is_large).then_some(PID_WALK_CAP);
+        match walk_for_socket(place.pid.0, inode, deadline, cap) {
+            Probe::Found(found) => handed_on(found, deadline, user_of),
+            other => other,
+        }
+    };
+    let finish = |looked| match looked {
+        Looked::Found(found) => {
+            record_resolved_pid(found.pid, uid);
+            Search::Found(found)
+        }
+        Looked::Nobody => Search::Nobody,
+        Looked::TimeOver(places) => {
+            debug!(?uid, left = places.len(), "attribution budget expired");
+            keep_search(inode, uid, places);
+            Search::PutOff
+        }
+    };
+
+    if let Some(places) = kept_search(inode) {
+        let deadline = deadline.with(deadline.budget.saturating_mul(RESUMED_TIMES));
+        let looked = look_in(
+            places,
+            Start::Resumed,
+            || deadline.time(),
+            |p, _| probe(p, deadline),
+        );
+        return finish(looked);
+    }
+
     // The connect-time cookie records a numeric PID, not its lifetime or
-    // current descriptor ownership. It is only a hint for the verified walk.
+    // current descriptor ownership. It is only a hint for the verified walk,
+    // which has no cap: the socket is most likely there.
     if let Some(pid) = cookie_pid {
-        match walk_for_socket(pid, inode, deadline, PID_WALK_CAP, false) {
-            Probe::Found(found) => {
-                record_resolved_pid(found.pid);
-                return Some(found);
+        match walk_for_socket(pid, inode, deadline, None) {
+            Probe::Found(found) => return finish(Looked::Found(found)),
+            Probe::Cut => {
+                let place = Place {
+                    is_large: true,
+                    is_init: false,
+                    is_other_user: true,
+                    pid: Reverse(pid),
+                };
+                return finish(Looked::TimeOver([place].into()));
             }
-            Probe::Overran => return None,
-            Probe::Absent => {}
+            Probe::Absent | Probe::Overran => {}
         }
     }
 
@@ -1045,41 +1702,219 @@ fn pid_owning_inode(inode: u64, cookie_pid: Option<u32>, deadline: Instant) -> O
     // cache can know, and the pid may be old and therefore low. So that list
     // is now the one consulted first, and it is also the shorter of the two
     // (16 entries against 24), which makes the miss cheaper as well.
-    let recently_resolved: Vec<u32> = RESOLVED_PIDS.lock().iter().copied().collect();
-    for pid in recently_resolved {
-        if let Probe::Found(found) = pid_has_socket_inode(pid, inode, deadline) {
-            record_resolved_pid(found.pid);
-            return Some(found);
-        }
-    }
+    //
+    // Both together get a quarter of the time. They are guesses, and programs
+    // with many descriptors left nothing for the walk.
+    let recently_resolved = recently_resolved(uid);
     let recent_execs = crate::ebpf::proc_table::global().recent_pids(24, Instant::now());
-    for pid in recent_execs {
-        if let Probe::Found(found) = pid_has_socket_inode(pid, inode, deadline) {
-            record_resolved_pid(found.pid);
-            return Some(found);
+    let quarter = deadline.with(deadline.budget / 4);
+    for pid in recently_resolved.into_iter().chain(recent_execs) {
+        let place = Place {
+            is_large: false,
+            is_init: false,
+            is_other_user: true,
+            pid: Reverse(pid),
+        };
+        match probe(place, quarter) {
+            Probe::Found(found) => return finish(Looked::Found(found)),
+            Probe::Cut => break,
+            Probe::Absent | Probe::Overran => {}
         }
     }
 
-    // Last resort: every process - in DESCENDING pid order, because the socket
-    // being resolved belongs to a new connection and new connections skew
-    // heavily toward new processes. Collecting-and-sorting ~500 dirents is
-    // microseconds against the tens of milliseconds the walk itself costs.
-    let proc_dir = fs::read_dir("/proc").ok()?;
-    let mut pids: Vec<u32> = proc_dir
-        .flatten()
-        .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
-        .collect();
-    pids.sort_unstable_by(|a, b| b.cmp(a));
-    for pid in pids {
-        if Instant::now() > deadline {
-            return None;
-        }
-        if let Probe::Found(found) = pid_has_socket_inode(pid, inode, deadline) {
-            record_resolved_pid(found.pid);
-            return Some(found);
-        }
+    let hint = STOPPED_AT.lock().get(&uid, Instant::now());
+    let looked = look_in(
+        every_process(uid),
+        Start::New(hint),
+        || deadline.time(),
+        |p, until| match until {
+            Time::Over => probe(p, deadline),
+            Time::Left | Time::HalfOver => probe(p, deadline.half()),
+        },
+    );
+    finish(looked)
+}
+
+/// How long a search that ran out of time is kept.
+const STOPPED_TTL: Duration = Duration::from_secs(30);
+
+/// Where the last search for a socket of a user ran out of time. One for
+/// another socket jumps there: a program that opens a new socket for each try
+/// would otherwise never be found.
+static STOPPED_AT: LazyLock<Mutex<TtlCache<Option<u32>, Place>>> =
+    LazyLock::new(|| Mutex::new(TtlCache::new(STOPPED_TTL, 64)));
+
+/// A search that ran out of time, with the processes it did not get to.
+struct Kept {
+    inode: u64,
+    uid: Option<u32>,
+    places: VecDeque<Place>,
+    at: Instant,
+}
+
+/// The oldest first.
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+/// How many searches are kept, and how many of them for one user, who could
+/// otherwise push out those of all the others. Each has 8 bytes for a process.
+const KEPT_CAP: usize = 64;
+const KEPT_PER_USER: usize = 16;
+
+fn keep_search(inode: u64, uid: Option<u32>, places: VecDeque<Place>) {
+    let now = Instant::now();
+    if let Some(next) = places.front().filter(|place| !place.is_large) {
+        STOPPED_AT.lock().insert(uid, *next, now);
     }
-    None
+    let mut kept = KEPT.lock();
+    kept.retain(|k| k.inode != inode && now.saturating_duration_since(k.at) < STOPPED_TTL);
+    if kept.iter().filter(|k| k.uid == uid).count() >= KEPT_PER_USER {
+        let oldest = kept.iter().position(|k| k.uid == uid);
+        oldest.map(|i| kept.remove(i));
+    } else if kept.len() >= KEPT_CAP {
+        kept.remove(0);
+    }
+    kept.push(Kept {
+        inode,
+        uid,
+        places,
+        at: now,
+    });
+}
+
+/// Takes the search for this socket out of those that are kept.
+fn kept_search(inode: u64) -> Option<VecDeque<Place>> {
+    let mut kept = KEPT.lock();
+    let i = kept.iter().position(|k| k.inode == inode)?;
+    let search = kept.remove(i);
+    (search.at.elapsed() < STOPPED_TTL).then_some(search.places)
+}
+
+/// A process still to look at, in the order of the search: `false` comes
+/// before `true`, and the newest process first.
+///
+/// The processes of the socket's user come first. A service such as
+/// systemd-resolved is the only one of its user, and also one of the oldest on
+/// the computer: from the newest process down, the time was over before its
+/// turn on a desktop with 550 processes, for every name it looked up. Within a
+/// group the newest is first, because new connections mostly come from new
+/// processes. A process can hold a socket that another user made, so the
+/// others follow.
+///
+/// PID 1 is the last of all. It keeps the socket of every `.socket` unit while
+/// the service uses it, often under another user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    /// Has more descriptors than [`PID_WALK_CAP`], which were put off until
+    /// every other process was looked at.
+    is_large: bool,
+    is_init: bool,
+    is_other_user: bool,
+    pid: Reverse<u32>,
+}
+
+/// Every process, in the order of the search. `uid` is the user of the socket.
+fn every_process(uid: Option<u32>) -> VecDeque<Place> {
+    let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
+    let mut places: Vec<Place> = entries
+        .filter_map(|e| {
+            let pid = e.file_name().to_str()?.parse().ok()?;
+            let owner = e.metadata().ok()?.uid();
+            Some(Place {
+                is_large: false,
+                is_init: pid == 1,
+                is_other_user: uid != Some(owner),
+                pid: Reverse(pid),
+            })
+        })
+        .collect();
+    places.sort_unstable();
+    places.into()
+}
+
+/// What [`look_in`] came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Looked {
+    Found(SocketOwner),
+    Nobody,
+    /// The processes that are left, the next one first.
+    TimeOver(VecDeque<Place>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// From the newest process. Half of the time later the search jumps to
+    /// where the last one for this user stopped, if it is not there yet, and
+    /// comes back to what lies between at the end. Without the first half a
+    /// new program would not be found, and without the jump an old one.
+    New(Option<Place>),
+    /// On from where this search stopped.
+    Resumed,
+}
+
+/// Look for a socket in `places`, one after the other. `time` says how much of
+/// the search's time is over, and `probe` looks at one process until then at
+/// the latest.
+fn look_in(
+    mut places: VecDeque<Place>,
+    start: Start,
+    time: impl Fn() -> Time,
+    mut probe: impl FnMut(Place, Time) -> Probe,
+) -> Looked {
+    let mut hint = match start {
+        Start::New(hint) => hint,
+        Start::Resumed => None,
+    };
+    // Whether a whole budget, or the half after the jump, begins with the
+    // process that is next.
+    let mut has_all_the_time = start == Start::Resumed;
+    while let Some(&place) = places.front() {
+        let now = time();
+        if now == Time::Over {
+            return Looked::TimeOver(places);
+        }
+        if let Some(there) = hint.filter(|_| now == Time::HalfOver) {
+            hint = None;
+            // At what follows it when that process is gone.
+            let there = places.partition_point(|place| *place < there);
+            if there < places.len() {
+                places.rotate_left(there);
+                has_all_the_time = true;
+            }
+            continue;
+        }
+        let until = match hint {
+            Some(_) => Time::HalfOver,
+            None => Time::Over,
+        };
+        match probe(place, until) {
+            Probe::Found(found) => return Looked::Found(found),
+            // From its beginning again, after the jump.
+            Probe::Cut if hint.is_some() && time() < Time::Over => continue,
+            Probe::Cut => {
+                // Left halfway, so it is the next to look at. Unless it took
+                // all the time by itself: then the others come first, or
+                // every search would end here.
+                if has_all_the_time {
+                    places.rotate_left(1);
+                }
+                return Looked::TimeOver(places);
+            }
+            Probe::Absent => {
+                places.pop_front();
+            }
+            Probe::Overran => {
+                places.pop_front();
+                if !place.is_other_user {
+                    places.push_back(Place {
+                        is_large: true,
+                        ..place
+                    });
+                }
+            }
+        }
+        has_all_the_time = false;
+    }
+    Looked::Nobody
 }
 
 fn fd_points_at_socket(pid: u32, fd: i32, inode: u64) -> bool {
@@ -1098,7 +1933,12 @@ fn fd_points_at_socket(pid: u32, fd: i32, inode: u64) -> bool {
 /// strict read answered `None` - "no process" - for every live process whose
 /// name is not UTF-8. U+FFFD cannot add a ')' or a field.
 pub(crate) fn read_starttime(pid: u32) -> Option<u64> {
-    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    starttime_in(Path::new(&format!("/proc/{pid}")))
+}
+
+/// [`read_starttime`] of the process whose directory in /proc is `process`.
+fn starttime_in(process: &Path) -> Option<u64> {
+    let stat = fs::read(process.join("stat")).ok()?;
     parse_starttime(&String::from_utf8_lossy(&stat))
 }
 
@@ -1146,6 +1986,32 @@ pub(crate) fn policy_exe_path(path: PathBuf, unlinked: bool) -> PathBuf {
     stripped.unwrap_or(path)
 }
 
+/// The programs [`report_unreadable`] has named.
+static UNREADABLE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+/// Says once for each program why it stays unknown, when its file may not be
+/// read: the label SELinux knows it by, or a FUSE mount, which is its owner's
+/// alone. Without a line in the journal, nothing tells such a program from one
+/// that had ended. `link` is `/proc/<pid>/exe`.
+fn report_unreadable(link: &Path, error: &std::io::Error) {
+    // Anybody can run any number of such files.
+    const MOST: usize = 100;
+    if error.kind() != std::io::ErrorKind::PermissionDenied {
+        return;
+    }
+    let Ok(path) = fs::read_link(link) else {
+        return;
+    };
+    let mut named = UNREADABLE.lock();
+    if named.len() < MOST && named.insert(path.clone()) {
+        info!(
+            "{path:?} may not be read ({error}), so it counts as an unknown program and no rule \
+             about it applies. SELinux decides by the label of the file, and a FUSE mount \
+             such as an AppImage admits its owner only"
+        );
+    }
+}
+
 /// One opened mapped image. Its link and metadata must still describe this
 /// file after hashing; otherwise no executable identity is published.
 struct MappedImage {
@@ -1156,7 +2022,9 @@ struct MappedImage {
 
 impl MappedImage {
     fn open(link: &Path) -> Option<Self> {
-        let file = fs::File::open(link).ok()?;
+        let file = fs::File::open(link)
+            .inspect_err(|e| report_unreadable(link, e))
+            .ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() {
             return None;
@@ -1212,7 +2080,9 @@ impl MappedImage {
         let sha256 = if packet_thread && !settled(&meta, SystemTime::now()) {
             trace!("exe changed in the last {DIGEST_SETTLE:?}; not hashed on the packet thread");
             None
-        } else if packet_thread && !hash_admitted(&meta, &HASH_BUDGETS, Instant::now()) {
+        } else if packet_thread
+            && !HASH_BUDGETS.with(|budgets| hash_admitted(&meta, budgets, Instant::now()))
+        {
             trace!("hash budget of the exe's owner spent; not hashed on the packet thread");
             None
         } else {
@@ -1522,6 +2392,15 @@ pub(crate) const SH_WAITS: [&str; 2] = ["-c", "read _"];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_is_given_up_when_its_socket_is_closed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(!is_given_up(addr.ip(), addr.port()));
+        drop(listener);
+        assert!(is_given_up(addr.ip(), addr.port()));
+    }
     use std::io::Write;
 
     // -- hex address formatting / parsing ---------------------------------
@@ -1625,6 +2504,386 @@ mod tests {
 
     // -- table scanning ---------------------------------------------------
 
+    /// A deadline by the clock alone.
+    fn within(limit: Duration) -> Deadline {
+        Deadline::new(Duration::MAX, limit)
+    }
+
+    /// The thread that sleeps here stands for one that is not scheduled.
+    #[test]
+    fn a_search_that_is_held_up_still_finds_the_program() {
+        use std::net::{TcpListener, TcpStream};
+        let here = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let listener = TcpListener::bind((here, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let caller = TcpStream::connect((here, port)).unwrap();
+        let from = caller.local_addr().unwrap().port();
+        let us = std::process::id();
+        let search = |deadline| {
+            // Looked at first, so that the walk is short on any computer.
+            record_resolved_pid(us, None);
+            INODE_PID_CACHE.lock().map.clear();
+            KEPT.lock().clear();
+            pid_of(find_owner(
+                Protocol::Tcp,
+                here,
+                from,
+                here,
+                port,
+                None,
+                deadline,
+            ))
+        };
+
+        // More than once, for a computer so busy that the limit passes too.
+        let held_up = |time| {
+            let deadline = Deadline::of_a_search();
+            std::thread::sleep(time);
+            search(deadline)
+        };
+        assert!((0..5).any(|_| held_up(RESOLVE_BUDGET * 2) == Some(us)));
+        assert_eq!(held_up(RESOLVE_LIMIT), None, "the clock has the last word");
+
+        let working = Deadline::new(RESOLVE_BUDGET, Duration::from_secs(3600));
+        while !working.has_passed() {
+            std::hint::spin_loop();
+        }
+        assert!(thread_time() - working.worked >= RESOLVE_BUDGET);
+        assert_eq!(search(working), None, "it has worked for long enough");
+    }
+
+    fn pid_of(search: Search) -> Option<u32> {
+        match search {
+            Search::Found(owner) => Some(owner.pid()),
+            Search::Nobody | Search::PutOff => None,
+        }
+    }
+
+    fn place(is_other_user: bool, pid: u32) -> Place {
+        Place {
+            is_large: false,
+            is_init: pid == 1,
+            is_other_user,
+            pid: Reverse(pid),
+        }
+    }
+
+    /// A computer with a clock of its own. The processes are in the order of
+    /// the search, each with the milliseconds that a look at it takes.
+    struct Computer {
+        processes: Vec<(Place, u32)>,
+        /// Where the last search that ran out of time stopped.
+        stopped_at: Option<Place>,
+    }
+
+    impl Computer {
+        /// `pids` of the socket's user, from the newest down.
+        fn new(pids: std::ops::Range<u32>, cost: u32) -> Self {
+            let processes = pids.rev().map(|pid| (place(false, pid), cost));
+            Self {
+                processes: processes.collect(),
+                stopped_at: None,
+            }
+        }
+
+        /// One search of `budget` for a socket that `holder` has.
+        fn search(&mut self, holder: u32, start: Option<VecDeque<Place>>, budget: u32) -> Looked {
+            let worked = std::cell::Cell::new(0);
+            let time = || match worked.get() {
+                w if w >= budget => Time::Over,
+                w if w * 2 >= budget => Time::HalfOver,
+                _ => Time::Left,
+            };
+            let probe = |place: Place, until| {
+                let (_, cost) = self
+                    .processes
+                    .iter()
+                    .find(|p| p.0.pid == place.pid)
+                    .unwrap();
+                let until = match until {
+                    Time::Over => budget,
+                    _ => budget.div_ceil(2),
+                };
+                if worked.get() + cost > until {
+                    worked.set(until);
+                    return Probe::Cut;
+                }
+                worked.set(worked.get() + cost);
+                if place.pid.0 == holder {
+                    return Probe::Found(SocketOwner::for_test(holder));
+                }
+                Probe::Absent
+            };
+            let every = || self.processes.iter().map(|p| p.0).collect();
+            let looked = match start {
+                Some(places) => look_in(places, Start::Resumed, time, probe),
+                None => look_in(every(), Start::New(self.stopped_at), time, probe),
+            };
+            if let Looked::TimeOver(places) = &looked {
+                self.stopped_at = places.front().copied();
+            }
+            looked
+        }
+
+        /// How many packets of one connection it takes to find `holder`.
+        fn packets_until_found(&mut self, holder: u32) -> Option<u32> {
+            let mut looked = self.search(holder, None, 50);
+            for packet in 1..=u32::from(crate::nfqueue::PUT_OFF_TIMES) + 1 {
+                match looked {
+                    Looked::Found(_) => return Some(packet),
+                    Looked::Nobody => return None,
+                    Looked::TimeOver(places) => {
+                        looked = self.search(holder, Some(places), 50 * RESUMED_TIMES);
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn a_connection_goes_on_with_its_own_search() {
+        // The oldest of 400 processes is 400 ms away.
+        let mut computer = Computer::new(1000..1400, 1);
+        assert_eq!(computer.packets_until_found(1390), Some(1));
+        assert_eq!(computer.packets_until_found(1300), Some(2));
+        assert_eq!(computer.packets_until_found(1000), Some(4));
+
+        // One that took all of the time by itself comes back after the others.
+        let mut computer = Computer::new(1000..1100, 1);
+        computer.processes[10].1 = 1000;
+        assert_eq!(computer.packets_until_found(1000), Some(3));
+
+        // Nobody has the socket. Said once everybody was looked at, and never
+        // because the time was over.
+        assert_eq!(Computer::new(1..40, 1).search(0, None, 50), Looked::Nobody);
+        let first = Computer::new(1..90, 1).search(0, None, 50);
+        let Looked::TimeOver(rest) = first else {
+            panic!("{first:?}");
+        };
+        assert_eq!(rest.len(), 39);
+        let second = Computer::new(1..90, 1).search(0, Some(rest), 50);
+        assert_eq!(second, Looked::Nobody);
+    }
+
+    /// The old program opens a new socket for each try, so that it cannot go
+    /// on with the search for the last one.
+    #[test]
+    fn new_and_old_programs_are_both_found() {
+        for old in [1339, 1317] {
+            let mut computer = Computer::new(1000..1400, 1);
+            let new = 1395;
+            let (mut found_new, mut found_old) = (0, 0);
+            for _ in 0..30 {
+                let is_found = |looked| u32::from(matches!(looked, Looked::Found(_)));
+                found_old += is_found(computer.search(old, None, 50));
+                found_new += is_found(computer.search(new, None, 50));
+            }
+            assert_eq!(found_new, 30, "with the old one at {old}");
+            assert!(found_old >= 20, "{old}: {found_old} of 30");
+        }
+
+        // Few processes with many descriptors each: a look at one takes most
+        // of the half that is left after the jump, or more than that.
+        for cost in [20, 40] {
+            let mut computer = Computer::new(100..110, cost);
+            computer.processes[9].1 = 1;
+            let tries = (1..=30).find(|_| {
+                let looked = computer.search(100, None, 50);
+                matches!(looked, Looked::Found(_))
+            });
+            assert!(tries.is_some_and(|tries| tries <= 10), "{cost}: {tries:?}");
+        }
+    }
+
+    #[test]
+    fn the_processes_of_the_sockets_user_are_looked_at_first() {
+        let mut places = [900, 1, 413, 700, 800].map(|pid| place(pid != 413 && pid != 800, pid));
+        places.sort_unstable();
+        assert_eq!(places.map(|p| p.pid.0), [800, 413, 900, 700, 1]);
+        // systemd keeps the sockets of its `.socket` units, as root.
+        let mut roots = [1, 300, 7000].map(|pid| place(pid == 7000, pid));
+        roots.sort_unstable();
+        assert_eq!(roots.map(|p| p.pid.0), [300, 7000, 1]);
+
+        // Half of the time later the search jumps to where the last one
+        // stopped, or to what follows when that process is gone, and comes
+        // to every process all the same.
+        let order = |hint, half| {
+            let seen = RefCell::new(Vec::new());
+            let time = || match seen.borrow().len() < half {
+                true => Time::Left,
+                false => Time::HalfOver,
+            };
+            let probe = |place: Place, _| {
+                seen.borrow_mut().push(place.pid.0);
+                Probe::Absent
+            };
+            let looked = look_in(places.into(), Start::New(hint), time, probe);
+            assert_eq!(looked, Looked::Nobody);
+            seen.into_inner()
+        };
+        assert_eq!(order(None, 1), [800, 413, 900, 700, 1]);
+        assert_eq!(order(Some(place(true, 900)), 1), [800, 900, 700, 1, 413]);
+        assert_eq!(order(Some(place(true, 750)), 1), [800, 700, 1, 413, 900]);
+        assert_eq!(order(Some(place(false, 800)), 1), [800, 413, 900, 700, 1]);
+        assert_eq!(order(Some(place(true, 2)), 0), [1, 800, 413, 900, 700]);
+    }
+
+    /// A process of the socket's user with a descriptor table past the cap is
+    /// looked at to its end, after all the others.
+    #[test]
+    fn a_program_with_very_many_descriptors_comes_last() {
+        let places = [place(false, 30), place(false, 20), place(true, 40)];
+        let mut seen = Vec::new();
+        let looked = look_in(
+            places.into(),
+            Start::New(None),
+            || Time::Left,
+            |place, _| {
+                seen.push((place.pid.0, place.is_large));
+                match (place.pid.0, place.is_large) {
+                    (30, true) => Probe::Found(SocketOwner::for_test(30)),
+                    (20, _) => Probe::Absent,
+                    _ => Probe::Overran,
+                }
+            },
+        );
+        assert_eq!(looked, Looked::Found(SocketOwner::for_test(30)));
+        assert_eq!(seen, [(30, false), (20, false), (40, false), (30, true)]);
+    }
+
+    #[test]
+    fn one_user_cannot_spend_the_thread_of_all() {
+        let t0 = Instant::now();
+        let mut worked = Worked::new();
+        let (busy, other) = (Some(1000), Some(990));
+        assert_eq!(worked.budget(busy, t0), RESOLVE_BUDGET);
+        // Fifty connections a second for a minute, none of which is found.
+        let mut spent = Duration::ZERO;
+        for n in 0..3000 {
+            let now = t0 + Duration::from_millis(20) * n;
+            let budget = worked.budget(busy, now);
+            worked.charge(busy, budget, now);
+            spent += budget;
+        }
+        let minute = Duration::from_secs(60);
+        assert!(spent <= minute / 2, "{spent:?} of a minute");
+        let then = t0 + minute;
+        assert_eq!(worked.budget(other, then), RESOLVE_BUDGET);
+        assert!(worked.budget(busy, then) < RESOLVE_BUDGET);
+        let rested = then + WORK_BURST * WORK_SHARE;
+        assert_eq!(worked.budget(busy, rested), RESOLVE_BUDGET);
+    }
+
+    #[test]
+    fn a_user_cannot_push_out_the_kept_searches_of_others() {
+        // Inodes and users that no other test has.
+        let theirs = u64::MAX - 500;
+        let places = || VecDeque::from([place(false, 7)]);
+        keep_search(theirs, Some(u32::MAX - 8), places());
+        for i in 0..200 {
+            keep_search(u64::MAX - 400 + i, Some(u32::MAX - 9), places());
+        }
+        assert_eq!(kept_search(theirs), Some(places()));
+        assert_eq!(kept_search(theirs), None, "taken");
+        assert_eq!(kept_search(u64::MAX - 400), None, "the oldest went first");
+        assert_eq!(kept_search(u64::MAX - 201), Some(places()));
+    }
+
+    /// The inode of a socket of this process, and a copy of it for a child.
+    fn a_socket() -> (std::os::unix::net::UnixStream, std::os::fd::OwnedFd, u64) {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let link = fs::read_link(format!("/proc/self/fd/{}", theirs.as_raw_fd())).unwrap();
+        let link = link.to_str().unwrap();
+        let inode = link["socket:[".len()..link.len() - 1].parse().unwrap();
+        (ours, theirs.into(), inode)
+    }
+
+    /// The real search on this computer, which gets no further than the list
+    /// of processes at first.
+    #[test]
+    fn a_search_that_ran_out_of_time_goes_on_when_the_packet_comes_again() {
+        let (ours, theirs, inode) = a_socket();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(SH_WAITS)
+            .stdin(theirs)
+            .spawn()
+            .unwrap();
+        // A user of its own keeps other tests from moving the place.
+        let nobody = Some(u32::MAX - 7);
+        let search = |budget| {
+            let deadline = Deadline::new(budget, Duration::from_secs(3600));
+            pid_owning_inode(inode, nobody, None, deadline)
+        };
+        let first = search(Duration::from_nanos(1));
+        // Less than the list takes on a computer with some processes.
+        let later: Vec<Search> = std::iter::repeat_with(|| search(Duration::from_micros(500)))
+            .take(10_000)
+            .scan(false, |is_over, s| {
+                (!std::mem::replace(is_over, s != Search::PutOff)).then_some(s)
+            })
+            .collect();
+        drop(ours);
+        let _ = child.wait();
+        assert_eq!(first, Search::PutOff);
+        assert_eq!(pid_of(*later.last().unwrap()), Some(child.id()));
+    }
+
+    #[test]
+    fn a_process_that_was_not_looked_at_to_its_end_may_have_the_socket() {
+        let null = fs::File::open("/dev/null").unwrap();
+        let _many: Vec<_> = (0..200).map(|_| null.try_clone().unwrap()).collect();
+        let short = Deadline::new(Duration::from_micros(100), Duration::from_secs(3600));
+        let probe = walk_for_socket(std::process::id(), u64::MAX, short, None);
+        assert_eq!(probe, Probe::Cut);
+    }
+
+    /// inetd and systemd make a socket as root and start a service with it.
+    #[test]
+    fn a_socket_made_by_root_is_the_childs_that_runs_as_another_user() {
+        let (ours, theirs, inode) = a_socket();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(SH_WAITS)
+            .stdin(theirs.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let far = within(Duration::from_secs(5));
+        let (us, service) = (std::process::id(), child.id());
+        let Probe::Found(parent) = walk_for_socket(us, inode, far, None) else {
+            panic!("we have the socket");
+        };
+        let named = |parent_is, child_is, deadline| {
+            let user_of = |pid| Some(if pid == service { child_is } else { parent_is });
+            match handed_on(parent, deadline, user_of) {
+                Probe::Found(owner) => Some(owner.pid()),
+                _ => None,
+            }
+        };
+        let as_a_service = named(0, 1234, far);
+        let both_root = named(0, 0, far);
+        let not_root = named(1000, 1234, far);
+        let no_time = named(0, 1234, within(Duration::ZERO));
+        drop((ours, theirs));
+        let _ = child.wait();
+        assert_eq!(as_a_service, Some(service));
+        assert_eq!(both_root, Some(us));
+        assert_eq!(not_root, Some(us));
+        assert_eq!(no_time, None, "no guess when the time is over");
+    }
+
+    #[test]
+    fn programs_that_connected_lately_are_a_guess_for_their_own_user_only() {
+        let (busy, other) = (Some(u32::MAX - 10), Some(u32::MAX - 11));
+        record_resolved_pid(1, busy);
+        record_resolved_pid(u32::MAX - 1, busy);
+        record_resolved_pid(u32::MAX - 2, busy);
+        assert!(recently_resolved(other).is_empty());
+        // Fewer when other tests have filled the list meanwhile. PID 1 has the
+        // socket of every `.socket` unit.
+        assert!([u32::MAX - 2, u32::MAX - 1].starts_with(&recently_resolved(busy)));
+    }
+
     #[test]
     fn cookie_pid_hint_requires_live_socket_ownership() {
         use std::os::fd::AsRawFd;
@@ -1642,20 +2901,25 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let budget = || Instant::now() + Duration::from_secs(2);
-        let owner = pid_owning_inode(inode, Some(pid), budget()).unwrap();
+        let budget = || within(Duration::from_secs(2));
+        let Search::Found(owner) = pid_owning_inode(inode, None, Some(pid), budget()) else {
+            panic!("we have the socket");
+        };
         assert_eq!(owner.pid(), pid);
         assert_ne!(owner.resolve().0.exe.to_str(), Some(cfc_core::UNKNOWN_EXE));
-        assert_eq!(pid_owning_inode(u64::MAX, Some(pid), budget()), None);
+        let nobody = pid_owning_inode(u64::MAX, None, Some(pid), budget());
+        assert_eq!(nobody, Search::Nobody);
         // A dead hint must not mask the descriptor's current holder.
         assert_eq!(
-            pid_owning_inode(inode, Some(u32::MAX), budget()).map(|o| o.pid()),
+            pid_of(pid_owning_inode(inode, None, Some(u32::MAX), budget())),
             Some(pid)
         );
-        assert_eq!(pid_owning_inode(0, Some(pid), budget()), None);
+        let orphan = pid_owning_inode(0, None, Some(pid), budget());
+        assert_eq!(orphan, Search::Nobody);
+        INODE_PID_CACHE.lock().remove(&inode);
         assert_eq!(
-            pid_owning_inode(inode, Some(pid), Instant::now() - Duration::from_secs(1)),
-            None
+            pid_owning_inode(inode, None, Some(pid), within(Duration::ZERO)),
+            Search::PutOff
         );
         // Model a different process generation at the validation-to-use edge.
         let changed_generation = SocketOwner {
@@ -1684,28 +2948,31 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let budget = Instant::now() + Duration::from_secs(2);
-        let owner = pid_owning_inode(inode, Some(std::process::id()), budget).unwrap();
+        let budget = within(Duration::from_secs(2));
+        let search = pid_owning_inode(inode, None, Some(std::process::id()), budget);
+        let Search::Found(owner) = search else {
+            panic!("we have the socket");
+        };
         let generation = (owner.pid, owner.starttime);
         // The memo counts from the start of a read. The first one in a process
         // fills the caches under it, and on a busy machine that alone can take
         // longer than the memo lasts.
         owner.resolve();
-        IDENTITY_MEMO.lock().remove(&generation);
+        let memo = |value, read_at| {
+            IDENTITY_MEMO.with(|memo| memo.lock().insert(generation, value, read_at));
+        };
+        IDENTITY_MEMO.with(|memo| memo.lock().remove(&generation));
         let first = owner.resolve().0;
         assert!(first.exe_is_known());
         let (key, _) = IDENTITY_MEMO
-            .lock()
-            .get(&generation, Instant::now())
+            .with(|memo| memo.lock().get(&generation, Instant::now()))
             .expect("a resolved identity is memoized");
 
         // Mark the memo so a hit is visible.
         let mut marked = first.clone();
         marked.cmdline = vec!["memoized".into()];
         let now = Instant::now();
-        IDENTITY_MEMO
-            .lock()
-            .insert(generation, (key, marked.clone()), now);
+        memo((key, marked.clone()), now);
         assert_eq!(
             owner.resolve().0.cmdline,
             marked.cmdline,
@@ -1715,9 +2982,7 @@ mod tests {
         // Another image key, as after an exec at the same pid: read again.
         let mut other = key;
         other.1 ^= 1;
-        IDENTITY_MEMO
-            .lock()
-            .insert(generation, (other, marked.clone()), Instant::now());
+        memo((other, marked.clone()), Instant::now());
         assert_ne!(
             owner.resolve().0.cmdline,
             marked.cmdline,
@@ -1725,8 +2990,7 @@ mod tests {
         );
 
         // An entry older than the memo's lifetime is read again too.
-        IDENTITY_MEMO.lock().insert(
-            generation,
+        memo(
             (key, marked.clone()),
             Instant::now() - IDENTITY_MEMO_TTL - Duration::from_millis(1),
         );
@@ -1737,9 +3001,7 @@ mod tests {
         );
 
         // A reused identity still needs the descriptor.
-        IDENTITY_MEMO
-            .lock()
-            .insert(generation, (key, marked), Instant::now());
+        memo((key, marked), Instant::now());
         drop(socket);
         assert!(!owner.resolve().0.exe_is_known());
     }
@@ -1912,8 +3174,8 @@ mod tests {
         let Ok(other) = UdpSocket::bind(("127.0.0.2", port)) else {
             return;
         };
-        let owner = || {
-            socket_owner(
+        let owner = || loop {
+            let search = socket_owner(
                 Protocol::Udp,
                 Direction::Outbound,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -1921,8 +3183,11 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)),
                 9,
                 Some(uid),
-            )
-            .map(|o| o.pid())
+            );
+            // As on a computer under load, when the next packet goes on.
+            if search != Search::PutOff {
+                return pid_of(search);
+            }
         };
         assert_eq!(owner(), Some(std::process::id()), "both sockets are ours");
 
@@ -2007,7 +3272,7 @@ mod tests {
         let Some(bound) = reuse_bound(Ipv4Addr::LOCALHOST, port) else {
             return;
         };
-        let owner = socket_owner(
+        let owner = pid_of(socket_owner(
             Protocol::Udp,
             Direction::Outbound,
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -2015,8 +3280,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)),
             9,
             Some(nix::unistd::getuid().as_raw()),
-        )
-        .map(|o| o.pid());
+        ));
         drop((wildcard, bound));
         assert_eq!(owner, Some(std::process::id()));
     }
@@ -2030,7 +3294,7 @@ mod tests {
         let remote = v4(9, 9, 9, 9, 443);
         fs::write(&table4, format!("{HEADER}{}", line(local, remote, "01", 1))).unwrap();
         let tables = [table4.to_str().unwrap(), table6.to_str().unwrap()];
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = within(Duration::from_secs(1));
         // A table that exists but cannot be read leaves the search partial.
         fs::create_dir(&table6).unwrap();
         assert_eq!(
@@ -2068,12 +3332,7 @@ mod tests {
         );
         fs::write(&table6, HEADER).unwrap();
         assert_eq!(
-            udp_inodes_from_tables(
-                &tables,
-                local.1,
-                Some(1000),
-                Instant::now() - Duration::from_secs(1)
-            ),
+            udp_inodes_from_tables(&tables, local.1, Some(1000), within(Duration::ZERO)),
             None
         );
         // No socket on the port at all.
@@ -2081,6 +3340,213 @@ mod tests {
             udp_inodes_from_tables(&tables, 9001, Some(1000), deadline),
             None
         );
+    }
+
+    #[test]
+    fn the_receiver_uid_is_given_only_when_one_user_can_receive() {
+        let entry = |local, remote, state, uid| TableEntry {
+            local,
+            remote,
+            state,
+            inode: 1,
+            uid,
+        };
+        let any = v4(0, 0, 0, 0, 0);
+        let to = v4(10, 0, 0, 1, 22);
+        let from = v4(10, 0, 0, 2, 40000);
+        let ssh = entry(v4(0, 0, 0, 0, 22), any, 0x0A, 0);
+        let tcp = |entries: &[_]| receiver_uid_in(entries, Protocol::Tcp, to, from);
+
+        // A connection of another user, a listener on another address and one
+        // on another port say nothing.
+        let others = [
+            entry(to, from, 0x01, 1000),
+            entry(v4(127, 0, 0, 1, 22), any, 0x0A, 1000),
+            entry(v4(0, 0, 0, 0, 2222), any, 0x0A, 1000),
+        ];
+        assert_eq!(tcp(&others), None);
+        assert_eq!(tcp(&[&others[..], &[ssh]].concat()), Some(0));
+
+        // A dual-stack listener counts for IPv4, whoever it belongs to.
+        let six = |uid| {
+            let any = (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 22);
+            entry(any, (any.0, 0), 0x0A, uid)
+        };
+        assert_eq!(tcp(&[six(0)]), Some(0));
+        assert_eq!(tcp(&[ssh, six(0)]), Some(0));
+        assert_eq!(tcp(&[ssh, six(1000)]), None);
+
+        // A connected UDP socket receives from its peer only.
+        let udp = |entries: &[_]| receiver_uid_in(entries, Protocol::Udp, to, from);
+        assert_eq!(udp(&[entry(to, any, 0x07, 5)]), Some(5));
+        assert_eq!(udp(&[entry(to, from, 0x01, 5)]), Some(5));
+        let elsewhere = v4(10, 0, 0, 3, 40000);
+        assert_eq!(udp(&[entry(to, elsewhere, 0x01, 5)]), None);
+    }
+
+    #[test]
+    fn the_tables_name_the_user_of_a_real_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap();
+        let from = v4(127, 0, 0, 1, 40000);
+        let uid = receiver_uid(Protocol::Tcp, (local.ip(), local.port()), from);
+        // SAFETY: getuid has no preconditions.
+        assert_eq!(uid, Some(unsafe { libc::getuid() }));
+        assert_eq!(receiver_uid(Protocol::Icmp, from, from), None);
+    }
+
+    /// This process, as a pass reads it.
+    fn running() -> Running {
+        let me = std::process::id();
+        let process = PathBuf::from(format!("/proc/{me}"));
+        Running::read(&process, me, &mut HashMap::new()).unwrap()
+    }
+
+    #[test]
+    fn a_holder_changes_when_it_closes_the_socket_or_execs() {
+        use std::os::fd::AsRawFd as _;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = socket.as_raw_fd();
+        let inode = fs::metadata(format!("/proc/self/fd/{fd}")).unwrap().ino();
+        let running = running();
+        let holder = running.holding(fd, inode);
+        assert_eq!(holder.generation().0, std::process::id());
+        assert!(holder.is_unchanged());
+        let ran = |change: &dyn Fn(&mut Program)| {
+            let mut other = holder.clone();
+            change(&mut other.program);
+            other
+        };
+        let other_path = ran(&|p| p.path = Some(Path::new("/bin/other").into()));
+        assert!(!other_path.is_unchanged());
+        // Replaced under the same name.
+        let other_file = ran(&|p| p.image.as_mut().unwrap().1 ^= 1);
+        assert!(!other_file.is_unchanged() && other_file.still_holds());
+        let mut recycled = holder.clone();
+        recycled.owner.starttime += 1;
+        assert!(!recycled.is_unchanged(), "another process, same pid");
+        assert!(!recycled.still_holds());
+        drop(socket);
+        assert!(!holder.is_unchanged() && !holder.still_holds());
+        let gone = Path::new("/proc/4294967295");
+        assert!(Running::read(gone, u32::MAX, &mut HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn processes_are_compared_by_an_image_that_could_be_read() {
+        let me = running();
+        assert!(me.runs_image_of(&running()));
+        let mut unread = me.clone();
+        unread.program.image = None;
+        assert!(!unread.runs_image_of(&me));
+        assert!(!unread.runs_image_of(&unread), "two unknown images");
+    }
+
+    #[test]
+    fn a_stat_in_memory_gives_the_key_of_an_ordinary_one() {
+        let exe = Path::new("/proc/self/exe");
+        let (key, mount) = stat_in_memory(exe).unwrap();
+        assert_eq!(key, image_key(&fs::metadata(exe).unwrap()));
+        assert_ne!(mount, 0, "this kernel gives mount ids");
+        assert!(!running().is_remote(), "the tests are built on a disk");
+        assert_eq!(stat_in_memory(Path::new("/proc/self/none")), None);
+    }
+
+    #[test]
+    fn an_image_that_somebody_else_answers_for_is_told_by_its_mount() {
+        let table = "\
+33 2 0:30 /@ / rw,relatime shared:1 - btrfs /dev/nvme1n1p2 rw,ssd
+92 33 0:70 / /home rw,nosuid shared:52 - nfs4 server:/home rw,hard
+93 33 0:71 / /mnt/a\\040- rw,nosuid shared:53 master:1 - fuse.sshfs u@h: rw,user_id=1000
+94 33 8:17 / /media rw,nosuid - fuseblk /dev/sdb1 rw
+95 33 0:72 / /share rw - cifs //server/share rw
+96 33 0:40 / /sys/fs/fuse/connections rw - fusectl fusectl rw
+9 33 0:9 / /srv rw - overlay overlay rw
+";
+        for (id, remote) in [
+            (33, Some(false)),
+            (92, Some(true)),
+            (93, Some(true)),
+            (94, Some(true)),
+            (95, Some(true)),
+            (96, Some(false)),
+            (9, Some(false)),
+            (3, None),
+        ] {
+            assert_eq!(is_remote_in(table, id), remote, "mount {id}");
+        }
+
+        let process = tempfile::tempdir().unwrap();
+        fs::write(process.path().join("mountinfo"), table).unwrap();
+        let is_remote = |id| is_remote_mount(process.path(), id);
+        assert_eq!([92, 94, 33].map(is_remote), [true, true, false].map(Some));
+        assert_eq!(is_remote(u64::MAX), None, "detached");
+    }
+
+    #[test]
+    fn a_program_that_may_not_be_read_is_named_once_in_the_journal() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        if nix::unistd::getuid().is_root() {
+            eprintln!("skipped: root may read everything");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (program, link) = (dir.path().join("net-srv"), dir.path().join("exe"));
+        let named = |path: &Path| UNREADABLE.lock().contains(path);
+        symlink(&program, &link).unwrap();
+        assert!(MappedImage::open(&link).is_none(), "it has ended");
+        assert!(!named(&program));
+        fs::write(&program, "").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(MappedImage::open(&link).is_none());
+        assert!(named(&program));
+    }
+
+    /// pasta serves the ports of a rootless container and leaves the mount
+    /// namespace it was started in. On Btrfs it counted as a program on a
+    /// network drive: its ports had no name, and nobody was asked.
+    #[test]
+    fn an_image_on_a_mount_of_nobody_is_looked_for_at_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        // Resolved, or a link in it would have the last word.
+        let at = fs::canonicalize(dir.path()).unwrap();
+        let (program, other, alias) = (at.join("pasta"), at.join("other"), at.join("alias"));
+        fs::write(&program, "the same bytes").unwrap();
+        fs::write(&other, "the same bytes").unwrap();
+        std::os::unix::fs::symlink(&at, &alias).unwrap();
+        let (image, _) = stat_in_memory(&program).unwrap();
+
+        const ROOT: &str = "33 2 0:33 /root / rw,relatime shared:1 - btrfs /dev/vda3 rw\n";
+        let mounted = |kind: &str| {
+            let point = at.display();
+            format!("{ROOT}92 33 0:70 / {point} rw,nosuid - {kind} x rw\n")
+        };
+        assert!(is_local_file(&program, &image, ROOT));
+        assert!(is_local_file(&program, &image, &mounted("tmpfs")));
+        // To look there could take for ever.
+        for kind in ["nfs4", "fuse.sshfs", "autofs"] {
+            assert!(!is_local_file(&program, &image, &mounted(kind)), "{kind}");
+        }
+        assert!(!is_local_file(&alias.join("pasta"), &image, ROOT), "a link");
+        assert!(!is_local_file(&other, &image, ROOT), "another file");
+        assert!(!is_local_file(&program, &image, ""), "an unknown table");
+
+        // The whole answer, with a mount that no table has. What is not at
+        // its path is remote, unless it is on a disk.
+        const DETACHED: u64 = u64::MAX;
+        let mut remote = HashMap::new();
+        let mut is_remote = |path: &Path| {
+            is_remote_image(
+                Path::new("/proc/self"),
+                Some(path),
+                &image,
+                DETACHED,
+                &mut remote,
+            )
+        };
+        assert_eq!(is_remote(&other), libc::major(image.0) == 0);
+        assert!(!is_remote(&program));
+        assert!(!is_remote(&other), "the mount is known by now");
     }
 
     #[test]
@@ -2336,8 +3802,11 @@ mod tests {
         let (fresh, unsettled, later, given_up, memoized, touched) = std::thread::scope(|s| {
             s.spawn(|| {
                 crate::provenance::mark_datapath_thread();
-                let budget = Instant::now() + Duration::from_secs(2);
-                let owner = pid_owning_inode(inode, Some(child.id()), budget).unwrap();
+                let budget = within(Duration::from_secs(2));
+                let search = pid_owning_inode(inode, None, Some(child.id()), budget);
+                let Search::Found(owner) = search else {
+                    panic!("the child has the socket: {search:?}");
+                };
                 // Changed again if this machine is too busy to get here
                 // within 2 s.
                 let (fresh, was) = (0..5)
@@ -2459,32 +3928,38 @@ mod tests {
         drop(socket);
         let pid = child.id();
         let held = format!("/proc/{pid}/fd/{raw}");
-        let far = || Instant::now() + Duration::from_secs(5);
-        let wait = far();
+        let far = || within(Duration::from_secs(5));
+        let wait = Instant::now() + Duration::from_secs(5);
         while !fs::read_link(&held).is_ok_and(|t| t == link) && Instant::now() < wait {
             std::thread::sleep(Duration::from_millis(10));
         }
 
         // An expired deadline, as under load, says nothing about the table.
-        let expired = walk_for_socket(pid, u64::MAX, Instant::now(), 0, true);
+        let expired = walk_for_socket(pid, u64::MAX, within(Duration::ZERO), Some(0));
         let after_expiry = pid_has_socket_inode(pid, inode, far());
         INODE_PID_CACHE.lock().remove(&inode);
         // A zero cap stands in for a descriptor table too long to walk.
-        let first = walk_for_socket(pid, u64::MAX, far(), 0, true);
+        let first = walk_for_socket(pid, u64::MAX, far(), Some(0));
         let again = pid_has_socket_inode(pid, inode, far());
-        let unhinted = pid_owning_inode(inode, None, far()).map(|o| o.pid());
-        let hinted = pid_owning_inode(inode, Some(pid), far()).map(|o| o.pid());
+        let of = |uid, cookie| {
+            INODE_PID_CACHE.lock().remove(&inode);
+            pid_of(pid_owning_inode(inode, uid, cookie, far()))
+        };
+        let of_another_user = of(Some(u32::MAX - 12), None);
+        let of_its_user = of(user_of(pid), None);
+        let hinted = of(None, Some(pid));
         let _ = child.kill();
         let _ = child.wait();
 
-        assert_eq!(expired, Probe::Absent);
+        assert_eq!(expired, Probe::Cut);
         assert!(
             matches!(after_expiry, Probe::Found(o) if o.pid() == pid),
             "not remembered, so walked and found"
         );
         assert_eq!(first, Probe::Overran);
         assert_eq!(again, Probe::Overran, "remembered, not walked again");
-        assert_eq!(unhinted, None, "other searches skip it");
+        assert_eq!(of_another_user, None, "other searches skip it");
+        assert_eq!(of_its_user, Some(pid), "after all the others");
         assert_eq!(hinted, Some(pid), "its own connection still walks it");
     }
 

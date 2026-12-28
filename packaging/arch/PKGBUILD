@@ -8,7 +8,7 @@ pkgname=colony-firewall-control
 pkgver=0.11.2
 # x-release-please-end
 pkgrel=1
-pkgdesc="Application-aware outbound firewall for Linux, written in Rust"
+pkgdesc="Application-aware firewall for Linux, written in Rust"
 arch=('x86_64')
 url="https://github.com/Project-Colony/Colony-Firewall-Control"
 license=('GPL-3.0-or-later')
@@ -38,7 +38,10 @@ optdepends=(
     'libbpf: mandatory interface filters for application confinement'
     'libnotify: desktop notifications on new prompts'
     'libx11: run the GUI in X11/XWayland sessions'
-    'polkit: administrator prompt when the app or tray pauses filtering or imports rules'
+    'libxcursor: run the GUI in X11/XWayland sessions'
+    'libxi: run the GUI in X11/XWayland sessions'
+    'libxkbcommon-x11: run the GUI in X11/XWayland sessions'
+    'polkit: administrator prompt when the app or tray pauses filtering, imports rules or lets other machines in'
 )
 backup=('etc/colony-firewall/daemon.toml')
 install=colony-firewall-control.install
@@ -95,9 +98,10 @@ package() {
         "$pkgdir/usr/lib/systemd/system/colony-firewalld.service"
     install -Dm644 packaging/systemd/colony-firewall-nft.service \
         "$pkgdir/usr/lib/systemd/system/colony-firewall-nft.service"
-    # Inbound is a separate unit, and stays disabled until someone enables it:
-    # switching it on can strand a machine reached over the network, so it must
-    # never be something an upgrade does to them.
+    # Inbound is a separate unit, which `cfc inbound on` or the app enables,
+    # and the daemon at the first start after a first installation. Switching it
+    # on can strand a machine reached over the network, so it must never be
+    # something an upgrade does to them.
     install -Dm644 packaging/systemd/colony-firewall-nft-inbound.service \
         "$pkgdir/usr/lib/systemd/system/colony-firewall-nft-inbound.service"
 
@@ -117,7 +121,7 @@ package() {
         "$pkgdir/usr/share/colony-firewall/nftables-inbound.conf"
 
     # The lockout pre-flight, run as that unit's ExecStartPre. 0755: systemd
-    # execs it directly.
+    # execs it directly. It needs coreutils and the daemon binary, no more.
     install -Dm755 scripts/inbound-lockout-guard.sh \
         "$pkgdir/usr/lib/colony-firewall/inbound-lockout-guard.sh"
 
@@ -144,6 +148,8 @@ package() {
         "$pkgdir/usr/share/doc/$pkgname/hardening.md"
     install -Dm644 docs/guide/first-run.md \
         "$pkgdir/usr/share/doc/$pkgname/first-run.md"
+    install -Dm644 docs/guide/incoming.md \
+        "$pkgdir/usr/share/doc/$pkgname/incoming.md"
     # `cfc status` names this file when it warns that nothing is being
     # enforced, so it has to actually be on disk.
     install -Dm644 docs/guide/troubleshooting.md \

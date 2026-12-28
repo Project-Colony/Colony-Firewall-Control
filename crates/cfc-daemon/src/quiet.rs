@@ -6,6 +6,7 @@
 //! refusal and is looked at only where no rule decides, so it can keep
 //! something closed and never open it. Memory only: a restart forgets it.
 
+use crate::process_resolve::read_starttime;
 use crate::question::ProgramKey;
 use cfc_core::{Action, Verdict};
 use std::collections::HashMap;
@@ -42,10 +43,24 @@ pub struct Quiet {
     misses: u32,
 }
 
-/// Owned by the packet worker, so no lock.
+/// A period, and the processes it also waits for.
+#[derive(Debug)]
+struct Entry {
+    quiet: Quiet,
+    /// Pid and start time. See [`QuietTable::outlast`].
+    processes: Vec<(u32, u64)>,
+}
+
+/// Whether the process with this pid and start time has not ended.
+pub fn still_runs((pid, start): &(u32, u64)) -> bool {
+    read_starttime(*pid) == Some(*start)
+}
+
+/// Owned by the packet worker, so no lock. Keyed by
+/// [`ProgramKey::quiet_key`].
 #[derive(Debug, Default)]
 pub struct QuietTable {
-    entries: HashMap<ProgramKey, Quiet>,
+    entries: HashMap<ProgramKey, Entry>,
 }
 
 impl QuietTable {
@@ -73,7 +88,10 @@ impl QuietTable {
         }
         let misses = match cause {
             Cause::ForNow => 0,
-            Cause::Unanswered => self.entries.get(program).map_or(0, |q| q.misses) + 1,
+            Cause::Unanswered => {
+                let last = self.entries.get(&*program.quiet_key());
+                last.map_or(0, |e| e.quiet.misses) + 1
+            }
         };
         let secs = if misses == 1 {
             quiet_secs.min(FIRST_MISS_SECS)
@@ -84,17 +102,31 @@ impl QuietTable {
             return 0;
         }
         let until_unix_ms = now_unix_ms + i64::from(secs) * 1000;
+        let quiet = Quiet {
+            until: now + Duration::from_secs(secs.into()),
+            until_unix_ms,
+            verdict,
+            cause,
+            misses,
+        };
         self.entries.insert(
-            program.clone(),
-            Quiet {
-                until: now + Duration::from_secs(secs.into()),
-                until_unix_ms,
-                verdict,
-                cause,
-                misses,
+            program.quiet_key().into_owned(),
+            Entry {
+                quiet,
+                processes: Vec::new(),
             },
         );
         until_unix_ms
+    }
+
+    /// Keeps the period just started for `program` for as long as one of
+    /// `processes` runs, if that is longer. For "not now" about an incoming
+    /// connection: other machines choose when the next one comes, and with a
+    /// time alone a scanner would bring the question back all day.
+    pub fn outlast(&mut self, program: &ProgramKey, processes: Vec<(u32, u64)>) {
+        if let Some(entry) = self.entries.get_mut(&*program.quiet_key()) {
+            entry.processes = processes;
+        }
     }
 
     /// Makes room for `program` inside its uid's share. An ended entry stays
@@ -104,12 +136,13 @@ impl QuietTable {
     /// uids fill the table and this one has nothing to give up; the program is
     /// then asked about again instead.
     fn make_room(&mut self, program: &ProgramKey, quiet_secs: u32, now: Instant) -> bool {
-        if self.entries.contains_key(program) || self.has_room(program.uid) {
+        if self.entries.contains_key(&*program.quiet_key()) || self.has_room(program.uid) {
             return true;
         }
         let kept = Duration::from_secs(quiet_secs.into());
-        self.entries
-            .retain(|_, q| now.saturating_duration_since(q.until) <= kept);
+        self.entries.retain(|_, e| {
+            now.saturating_duration_since(e.quiet.until) <= kept || !e.processes.is_empty()
+        });
         if self.has_room(program.uid) {
             return true;
         }
@@ -117,7 +150,7 @@ impl QuietTable {
             .entries
             .iter()
             .filter(|(k, _)| k.uid == program.uid)
-            .min_by_key(|(_, q)| q.until)
+            .min_by_key(|(_, e)| e.quiet.until)
             .map(|(k, _)| k.clone());
         soonest.is_some_and(|key| self.entries.remove(&key).is_some())
     }
@@ -128,16 +161,25 @@ impl QuietTable {
     }
 
     /// The period `program` is in, if any.
-    pub fn active(&self, program: &ProgramKey, now: Instant, now_unix_ms: i64) -> Option<Quiet> {
-        self.entries
-            .get(program)
-            .filter(|q| now < q.until && now_unix_ms < q.until_unix_ms)
-            .copied()
+    pub fn active(
+        &mut self,
+        program: &ProgramKey,
+        now: Instant,
+        now_unix_ms: i64,
+    ) -> Option<Quiet> {
+        let Entry { quiet, processes } = self.entries.get_mut(&*program.quiet_key())?;
+        if now < quiet.until && now_unix_ms < quiet.until_unix_ms {
+            return Some(*quiet);
+        }
+        // One that runs is enough. Those before it have ended for good.
+        let first = processes.iter().position(still_runs);
+        processes.drain(..first.unwrap_or(processes.len()));
+        first.map(|_| *quiet)
     }
 
     /// The "block for now" period `program` is in, if any.
     fn blocked_for_now(
-        &self,
+        &mut self,
         program: &ProgramKey,
         now: Instant,
         now_unix_ms: i64,
@@ -158,7 +200,7 @@ impl QuietTable {
 
     /// Ends the period of `program`, whatever started it.
     pub fn forget(&mut self, program: &ProgramKey) {
-        self.entries.remove(program);
+        self.entries.remove(&*program.quiet_key());
     }
 
     #[cfg(test)]
@@ -169,8 +211,8 @@ impl QuietTable {
     /// Ends every running period, as time would.
     #[cfg(test)]
     pub(crate) fn expire_all(&mut self) {
-        for quiet in self.entries.values_mut() {
-            quiet.until_unix_ms = 0;
+        for entry in self.entries.values_mut() {
+            entry.quiet.until_unix_ms = 0;
         }
     }
 }
@@ -179,11 +221,13 @@ impl QuietTable {
 mod tests {
     use super::*;
     use crate::question::Origin;
+    use cfc_core::Direction;
 
     const HOUR_MS: i64 = 3_600_000;
 
     fn program(uid: u32, name: usize) -> ProgramKey {
         ProgramKey {
+            direction: Direction::Outbound,
             uid: Some(uid),
             origin: Origin::Image {
                 path: format!("/usr/bin/{name}").into(),
@@ -245,6 +289,49 @@ mod tests {
         );
         // Once it has ended it is like any other.
         table.answered(&key, now, 600_000);
+        assert_eq!(table.len(), 0);
+    }
+
+    /// "Not now" about an incoming connection: until the program is started
+    /// again, and never for less than the time.
+    #[test]
+    fn a_period_can_outlast_its_time_with_the_processes_it_was_about() {
+        let (mut table, now) = (QuietTable::default(), Instant::now());
+        let inbound = |sha256: Option<&str>| ProgramKey {
+            direction: Direction::Inbound,
+            origin: Origin::Image {
+                path: "/home/u/server".into(),
+                sha256: sha256.map(str::to_string),
+            },
+            ..program(1, 1)
+        };
+        let me = std::process::id();
+        let mine = (me, read_starttime(me).unwrap());
+        let gone = (me, mine.1 + 1);
+        table.start(&inbound(Some("aa")), deny(), Cause::ForNow, 60, now, 0);
+        // The first of the two pids has been given to another process.
+        table.outlast(&inbound(Some("aa")), vec![gone, mine]);
+        let later = now + Duration::from_secs(3600);
+        let left = |table: &mut QuietTable, at| {
+            let rebuilt = inbound(Some("bb"));
+            let quiet = table.active(&rebuilt, at, HOUR_MS);
+            quiet.map(|q| (q.cause, q.until_unix_ms))
+        };
+        assert_eq!(left(&mut table, later), Some((Cause::ForNow, 60_000)));
+        assert_eq!(left(&mut table, later), Some((Cause::ForNow, 60_000)));
+        // A question nobody answered does not end it either.
+        table.answered(&inbound(None), later, HOUR_MS);
+        assert!(left(&mut table, later).is_some());
+
+        // The program was started again: only the time counts.
+        table.outlast(&inbound(None), vec![gone]);
+        assert!(table.active(&inbound(None), now, 0).is_some());
+        assert_eq!(left(&mut table, later), None);
+
+        // A rule about it ends it at once.
+        table.start(&inbound(Some("aa")), deny(), Cause::ForNow, 60, now, 0);
+        table.outlast(&inbound(Some("aa")), vec![mine]);
+        table.forget(&inbound(Some("cc")));
         assert_eq!(table.len(), 0);
     }
 

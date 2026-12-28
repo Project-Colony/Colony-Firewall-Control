@@ -1,4 +1,4 @@
-policy_module(colony_firewall, 0.4.0)
+policy_module(colony_firewall, 0.6.0)
 
 ########################################
 #
@@ -24,8 +24,12 @@ policy_module(colony_firewall, 0.4.0)
 #   * reads the manifest of each confined application tree, under
 #     /run/colony-firewall-apps, to know which peers the tree may reach;
 #   * runs rpm(8) once per package-database generation, for provenance;
-#   * runs nft(8) once at start, to flush a legacy Fast Allow set, and once a
-#     minute, to ask whether the filtering table is loaded;
+#   * runs nft(8) at start, to flush a legacy Fast Allow set, once a minute, to
+#     ask whether the filtering tables are loaded, and to write the chain that
+#     judges new inbound connections;
+#   * has systemctl(1) look for the units of SSH, and load, unload, enable and
+#     disable the unit that filters inbound connections. That runs in a second
+#     domain, colony_firewall_systemctl_t;
 #   * serves a unix socket under /run/colony-firewall to the CLI, tray and GUI,
 #     and checks that a non-root client is the installed app or tray: it stats
 #     the client's image and every executable file it mapped, and asks
@@ -43,7 +47,19 @@ policy_module(colony_firewall, 0.4.0)
 
 type colony_firewalld_t;
 type colony_firewalld_exec_t;
-init_daemon_domain(colony_firewalld_t, colony_firewalld_exec_t)
+# Not init_daemon_domain, nor auth_use_nsswitch further down. Both let the
+# domain connect to systemd, which enables a unit for every process of root and
+# asks SELinux nothing about it. A daemon in the hands of an attacker would have
+# any program started as root, outside of this domain. The daemon that filters
+# must have no connectto on init_t, and no send_msg over D-Bus either: the
+# second domain below has the connection.
+init_domain(colony_firewalld_t, colony_firewalld_exec_t)
+# The unit has NoNewPrivileges=, and the kernel then changes the domain only
+# with this right. Denied, the daemon stays in init_t, may not open its
+# database, and restarts for ever behind an outbound table that drops
+# everything. A permissive colony_firewalld_t does not help: the denial is
+# about init_t.
+init_nnp_daemon_domain(colony_firewalld_t)
 
 # /etc/colony-firewall/daemon.toml
 type colony_firewall_conf_t;
@@ -94,7 +110,16 @@ systemd_unit_file(colony_firewall_unit_file_t)
 allow colony_firewalld_t self:capability { chown dac_read_search net_admin net_raw sys_ptrace };
 allow colony_firewalld_t self:capability2 { bpf perfmon };
 
-allow colony_firewalld_t self:process { getsched setsched signal_perms };
+# The same look at /proc/<pid>/fd and /proc/<pid>/exe, for a process in a user
+# namespace of its own: Flatpak, bwrap, the sandbox of a browser, a rootless
+# container. The kernel asks for CAP_SYS_PTRACE in that namespace, and SELinux
+# has a class of its own for that. Denied, those programs are <unknown>, and
+# one of them is enough to close every listening program of the same person to
+# other machines, since any of that person's processes could hold the socket.
+allow colony_firewalld_t self:cap_userns sys_ptrace;
+
+# getattr: the daemon looks whether it is in this domain, see systemctl below.
+allow colony_firewalld_t self:process { getattr getsched signal_perms };
 allow colony_firewalld_t self:fifo_file rw_fifo_file_perms;
 allow colony_firewalld_t self:unix_stream_socket create_stream_socket_perms;
 allow colony_firewalld_t self:unix_dgram_socket create_socket_perms;
@@ -113,10 +138,18 @@ allow colony_firewalld_t self:unix_dgram_socket create_socket_perms;
 
 allow colony_firewalld_t self:netlink_netfilter_socket create_socket_perms;
 allow colony_firewalld_t self:rawip_socket create_socket_perms;
-allow colony_firewalld_t self:netlink_socket create_socket_perms;
 
 # sock_diag, the fallback attribution source when the eBPF layer is not up.
 allow colony_firewalld_t self:netlink_tcpdiag_socket { create_socket_perms nlmsg_read };
+
+# The addresses and routes of this computer: whether a peer is on the local
+# network, and which VPN carries an SSH session. Denied, nobody is local and
+# `cfc inbound on` refuses to switch.
+allow colony_firewalld_t self:netlink_route_socket { create_socket_perms nlmsg_read };
+
+# The port of a WireGuard interface. Denied, every UDP port the kernel holds has
+# to be open before `cfc inbound on` takes SSH through WireGuard for safe.
+allow colony_firewalld_t self:netlink_generic_socket create_socket_perms;
 
 kernel_read_network_state(colony_firewalld_t)
 corenet_all_recvfrom_unlabeled(colony_firewalld_t)
@@ -134,7 +167,8 @@ corenet_all_recvfrom_unlabeled(colony_firewalld_t)
 ########################################
 
 allow colony_firewalld_t self:bpf { map_create map_read map_write prog_load prog_run };
-allow colony_firewalld_t self:perf_event { open read write cpu kernel tracepoint };
+# write: before Linux 5.15 a program is attached to its event with an ioctl.
+allow colony_firewalld_t self:perf_event { open write cpu kernel tracepoint };
 
 # BTF and the tracepoint format files: how struct offsets and the exec record
 # layout are resolved at load time, since Rust/aya has no CO-RE relocations.
@@ -149,7 +183,9 @@ optional_policy(`
 	# has to be told, and this is the pair of rules whose absence costs
 	# process tracking while leaving DNS capture working, which is a
 	# confusing way to be broken.
-	allow colony_firewalld_t debugfs_t:dir search_dir_perms;
+	# list, not search: the daemon and the loader take a folder without
+	# entries for a tracefs that is not mounted, so they read it.
+	allow colony_firewalld_t debugfs_t:dir list_dir_perms;
 	allow colony_firewalld_t debugfs_t:file read_file_perms;
 ')
 
@@ -160,7 +196,7 @@ optional_policy(`
 	# Newer policies give tracefs its own type instead of folding it into
 	# debugfs_t. Which of the two applies is a property of the release, not
 	# of this daemon, so both are granted and whichever exists takes effect.
-	allow colony_firewalld_t tracefs_t:dir search_dir_perms;
+	allow colony_firewalld_t tracefs_t:dir list_dir_perms;
 	allow colony_firewalld_t tracefs_t:file read_file_perms;
 ')
 
@@ -170,6 +206,17 @@ optional_policy(`
 fs_search_cgroup_dirs(colony_firewalld_t)
 fs_read_cgroup_files(colony_firewalld_t)
 fs_getattr_cgroup(colony_firewalld_t)
+
+# The unit that holds a listening socket is found by the inode of its cgroup, by
+# a walk of the whole tree. Without it a socket that waits for its service, such
+# as cockpit.socket, counts as SSH on an unknown port, and a new installation
+# never filters incoming connections.
+optional_policy(`
+	gen_require(`
+		type cgroup_t;
+	')
+	allow colony_firewalld_t cgroup_t:dir list_dir_perms;
+')
 
 # bpffs. This is what makes a deny survive `kill -9` on the daemon, so a denial
 # here is the difference between enforcement that outlives the process and
@@ -185,7 +232,7 @@ optional_policy(`
 	# directory and then denied every actual pin into it - a degrade the
 	# daemon reports as quietly as any other.
 	allow colony_firewalld_t bpf_t:dir manage_dir_perms;
-	allow colony_firewalld_t bpf_t:file { manage_file_perms map };
+	allow colony_firewalld_t bpf_t:file manage_file_perms;
 	allow colony_firewalld_t bpf_t:filesystem getattr;
 ')
 
@@ -195,17 +242,19 @@ optional_policy(`
 # check on the same file rather than the only one.
 libs_read_lib_files(colony_firewalld_t)
 
-# nft(8), for two things. Once at start, `flush set` empties the legacy
+# nft(8), for three things. Once at start, `flush set` empties the legacy
 # fast_allow set: Fast Allow was removed, and a 0.4-0.6 daemon that crashed
 # while armed can have left its mark accepted there. Once a minute, `list
-# table` tells `cfc status` whether the filtering table is loaded. Executed in
-# this domain like rpm below rather than transitioning to iptables_t, which may
-# rewrite the whole ruleset. nft then opens a netlink_netfilter socket, already
-# allowed in the filtering group above: it is the socket class NFQUEUE itself
-# lives on.
+# table` tells `cfc status` whether the filtering table is loaded. And with
+# inbound filtering on, `nft -f -` replaces the chain that judges new inbound
+# connections, with a text from a pipe of this domain. Executed in this domain
+# like rpm below rather than transitioning to iptables_t, which may rewrite the
+# whole ruleset. nft then opens a netlink_netfilter socket, already allowed in
+# the filtering group above: it is the socket class NFQUEUE itself lives on.
 #
-# A denial costs the flush (an error in the journal at start) and the probe
-# (`enforcing` keeps its previous answer); filtering itself is unaffected.
+# A denial costs the flush (an error in the journal at start), the probe
+# (`enforcing` keeps its previous answer) and the inbound chain, which then
+# stays as the shipped file has it.
 #
 # Fedora labels /usr/bin/nft iptables_exec_t (RHEL: /usr/sbin/nft); the same
 # type covers both spellings, and the daemon tries both paths.
@@ -214,6 +263,91 @@ optional_policy(`
 		type iptables_exec_t;
 	')
 	can_exec(colony_firewalld_t, iptables_exec_t)
+')
+
+########################################
+#
+# The inbound switch
+#
+# `cfc inbound on` and the app have the daemon drive
+# colony-firewall-nft-inbound.service with systemctl, which talks to systemd
+# over /run/systemd/private; systemd loads the table and writes the links in
+# /etc itself, in its own domain.
+#
+# Whoever has that connection can have any program started as root (see the top
+# of this file), so systemctl gets a domain of its own. The daemon enters it by
+# starting its own executable again, which takes no other command than those the
+# daemon has (`is_known` in systemctl.rs) and then becomes systemctl. The domain
+# may do nothing but talk to systemd, it reads no file that the daemon can
+# write, and the daemon may kill it, not trace it.
+#
+# Only the units of this package can be started, stopped, enabled and disabled
+# there. Enabling one ends in a reload of systemd, which is a permission on
+# init_t and not on a unit.
+#
+# A denial costs the switch, which then puts back what it has changed and says
+# why, and the list of what other machines can reach: it asks systemd for the
+# units of SSH, and nothing is switched on when it does not answer. Filtering
+# that is on already does not depend on it.
+#
+# It also asks what a waiting socket would start (cockpit.socket on a Fedora
+# server), which systemd checks against the label of that unit. Without an
+# answer the socket counts as SSH on an unknown port, and a new installation
+# never filters. So it may ask about every unit, and change none of them.
+#
+# The classes are required by name: they belong to systemd and not to the
+# kernel.
+#
+########################################
+
+type colony_firewall_systemctl_t;
+domain_type(colony_firewall_systemctl_t)
+domain_entry_file(colony_firewall_systemctl_t, colony_firewalld_exec_t)
+role system_r types colony_firewall_systemctl_t;
+domtrans_pattern(colony_firewalld_t, colony_firewalld_exec_t, colony_firewall_systemctl_t)
+# As for the daemon itself: NoNewPrivileges= is inherited.
+allow colony_firewalld_t colony_firewall_systemctl_t:process2 nnp_transition;
+# One that does not answer within 20 seconds.
+allow colony_firewalld_t colony_firewall_systemctl_t:process sigkill;
+
+# The queue of the daemon, which the kernel closes in the new domain.
+dontaudit colony_firewall_systemctl_t colony_firewalld_t:netlink_netfilter_socket { read write };
+
+systemd_exec_systemctl(colony_firewall_systemctl_t)
+init_stream_connect(colony_firewall_systemctl_t)
+
+gen_require(`
+	type init_t;
+	class system { reload status };
+	class service { start stop status reload enable disable };
+')
+allow colony_firewall_systemctl_t init_t:system { reload status };
+allow colony_firewall_systemctl_t colony_firewall_unit_file_t:service { start stop status reload enable disable };
+optional_policy(`
+	gen_require(`
+		attribute systemd_unit_file_type;
+	')
+	allow colony_firewall_systemctl_t systemd_unit_file_type:service status;
+')
+
+# The daemon itself, after `systemctl enable`: syncfs(2) on /etc/systemd/system,
+# or the links are lost in a power cut. It takes an open folder.
+optional_policy(`
+	gen_require(`
+		type systemd_unit_file_t;
+	')
+	allow colony_firewalld_t systemd_unit_file_t:dir list_dir_perms;
+')
+
+# The unit itself runs nft in iptables_t. Besides the shipped rules it loads
+# /var/lib/colony-firewall/inbound-open.nft, which the daemon wrote. Denied,
+# every port is closed after a boot in which the daemon does not start.
+optional_policy(`
+	gen_require(`
+		type iptables_t;
+	')
+	files_search_var_lib(iptables_t)
+	read_files_pattern(iptables_t, colony_firewall_var_lib_t, colony_firewall_var_lib_t)
 ')
 
 ########################################
@@ -239,13 +373,24 @@ kernel_read_net_sysctls(colony_firewalld_t)
 # exec_type covers bin_t and every daemon's entry type; /opt is usr_t. Home
 # and /tmp images are granted by type: userdom_read_user_home_content_files
 # would also open ssh_home_t and every other home content type.
-# shortcut: only the home types below; config_home_t (~/.config: browser
-# profiles, tokens), fusefs_t (AppImage mounts), container storage and
-# /var/lib/flatpak stay denied and resolve to <unknown>; widen after the
-# enforcing-VM run shows which ones carry real programs.
+# /var/lib is where the Flatpaks of the system are, and servers that came
+# without a package. A disk is mounted on mnt_t, and one that is shared with
+# Windows (NTFS, exFAT, FAT) is dosfs_t as a whole.
 corecmd_read_all_executables(colony_firewalld_t)
 files_read_usr_files(colony_firewalld_t)
 files_read_generic_tmp_files(colony_firewalld_t)
+files_read_var_lib_files(colony_firewalld_t)
+files_read_mnt_files(colony_firewalld_t)
+fs_read_dos_files(colony_firewalld_t)
+
+# A disk that was formatted on a system without SELinux, for games for example.
+# The folders too, or no rule can be written for a program on it: the daemon
+# resolves the path of a new rule.
+gen_require(`
+	type unlabeled_t;
+')
+allow colony_firewalld_t unlabeled_t:dir search_dir_perms;
+allow colony_firewalld_t unlabeled_t:file read_file_perms;
 
 optional_policy(`
 	gen_require(`
@@ -254,8 +399,8 @@ optional_policy(`
 	allow colony_firewalld_t { user_home_t home_bin_t user_tmp_t }:file read_file_perms;
 ')
 
-# The gnome module labels ~/.local/share data_home_t (Steam, user Flatpak and
-# JetBrains Toolbox installs), ~/.cache cache_home_t (Playwright browsers) and
+# The gnome module labels ~/.local/share data_home_t (Steam and JetBrains
+# Toolbox installs), ~/.cache cache_home_t (Playwright browsers) and
 # the rest of ~/.local gconf_home_t. A separate block, so a policy without that
 # module keeps the grants above.
 optional_policy(`
@@ -263,6 +408,43 @@ optional_policy(`
 		type data_home_t, cache_home_t, gconf_home_t;
 	')
 	allow colony_firewalld_t { data_home_t cache_home_t gconf_home_t }:file read_file_perms;
+')
+
+# ~/.local/share/flatpak, the Flatpaks one user has installed. The type comes
+# with the package flatpak-selinux.
+optional_policy(`
+	gen_require(`
+		type flatpak_home_t;
+	')
+	allow colony_firewalld_t flatpak_home_t:file read_file_perms;
+')
+
+# What stays denied, although a program can be there: ~/.config, which holds
+# the tokens and the profiles of browsers, a FUSE mount, the storage of
+# containers, /root, which may hold anything of the administrator, and the files
+# whose place says nothing about them (/srv is var_t, a new folder below / is
+# default_t). Such a program is <unknown>. The daemon says so in the journal,
+# once for each path, and dontaudit keeps a listening one from writing four
+# denials a second into the audit log. docs/internals/selinux.md has the way
+# out, another label.
+files_dontaudit_read_default_files(colony_firewalld_t)
+gen_require(`
+	type admin_home_t, var_t, fusefs_t;
+')
+dontaudit colony_firewalld_t { admin_home_t var_t fusefs_t }:file read_file_perms;
+
+optional_policy(`
+	gen_require(`
+		type config_home_t;
+	')
+	dontaudit colony_firewalld_t config_home_t:file read_file_perms;
+')
+
+optional_policy(`
+	gen_require(`
+		type container_file_t, container_ro_file_t;
+	')
+	dontaudit colony_firewalld_t { container_file_t container_ro_file_t }:file read_file_perms;
 ')
 
 ########################################
@@ -274,9 +456,8 @@ optional_policy(`
 # it is a read-only query whose output is parsed here, and a transition would
 # hand the child a domain that can install packages.
 #
-# A denial costs the provenance answer and nothing else - the query fails, the
-# index stays empty, every binary reports as Unpackaged, and the daemon logs
-# one warning. That is the same behaviour as a host with no package database.
+# A denial costs the provenance answer and nothing else: the query fails, a
+# prompt names no package, and the daemon logs a warning.
 #
 ########################################
 
@@ -287,7 +468,15 @@ optional_policy(`
 	')
 	can_exec(colony_firewalld_t, rpm_exec_t)
 	allow colony_firewalld_t rpm_var_lib_t:dir list_dir_perms;
-	allow colony_firewalld_t rpm_var_lib_t:file read_file_perms;
+	# map: while another program has the database open, dnf in the middle of
+	# an upgrade of this package for example, SQLite reads it through a
+	# shared mapping of rpmdb.sqlite-shm.
+	allow colony_firewalld_t rpm_var_lib_t:file { read_file_perms map };
+	# Fedora has moved the database, and /var/lib/rpm is a link.
+	allow colony_firewalld_t rpm_var_lib_t:lnk_file read_lnk_file_perms;
+	# rpm opens the database and its lock for writing first, and reads when
+	# that is refused. ProtectSystem= in the unit refuses it too.
+	dontaudit colony_firewalld_t rpm_var_lib_t:file write;
 ')
 
 ########################################
@@ -316,8 +505,18 @@ libs_search_lib(colony_firewalld_t)
 # CheckAuthorization on org.freedesktop.PolicyKit1. Denied, pause, resume and
 # rule import from the app or tray fail with "system D-Bus is unreachable" or
 # "polkit check failed"; sudo cfc still works.
+#
+# Polkit and the bus, and nobody else there. dbus_system_bus_client would add
+# every service that runs without a confined domain, and one of those may start
+# anything when root asks for it.
 optional_policy(`
-	dbus_system_bus_client(colony_firewalld_t)
+	gen_require(`
+		type system_dbusd_t, system_dbusd_var_run_t;
+		class dbus send_msg;
+	')
+	stream_connect_pattern(colony_firewalld_t, system_dbusd_var_run_t, system_dbusd_var_run_t, system_dbusd_t)
+	allow colony_firewalld_t system_dbusd_t:dbus send_msg;
+	allow system_dbusd_t colony_firewalld_t:dbus send_msg;
 
 	optional_policy(`
 		policykit_dbus_chat(colony_firewalld_t)
@@ -336,31 +535,25 @@ allow colony_firewalld_t colony_firewall_conf_t:dir list_dir_perms;
 manage_dirs_pattern(colony_firewalld_t, colony_firewall_var_lib_t, colony_firewall_var_lib_t)
 manage_files_pattern(colony_firewalld_t, colony_firewall_var_lib_t, colony_firewall_var_lib_t)
 # map is not part of manage_file_perms, and SQLite in WAL mode mmaps the
-# -shm file next to the database. The pragma is advisory (storage.rs tune):
-# denied, the store silently keeps the slow journal mode at debug level -
-# a 2.5x write regression that exists only on the module target platform
-# and never surfaces as an error anywhere.
+# -shm file next to the database when another program had it open before the
+# daemon started (storage.rs tune). Denied, the daemon does not start then.
 allow colony_firewalld_t colony_firewall_var_lib_t:file map;
-files_var_lib_filetrans(colony_firewalld_t, colony_firewall_var_lib_t, { dir file })
 
 manage_dirs_pattern(colony_firewalld_t, colony_firewall_runtime_t, colony_firewall_runtime_t)
 manage_files_pattern(colony_firewalld_t, colony_firewall_runtime_t, colony_firewall_runtime_t)
 manage_sock_files_pattern(colony_firewalld_t, colony_firewall_runtime_t, colony_firewall_runtime_t)
-# Raw statements, not an interface, and the history earns the verbosity.
-# The runtime spelling (files_runtime_filetrans) is an unknown token in both
-# CI containers' devel headers; the pid spelling exists but its deprecation
-# shim leaks a literal file:line into the m4 stream and breaks the parse;
-# and wrapping either in ifdef broke m4's own line counting. Three rounds,
-# three different failures, all inside interface machinery this module does
-# not control. var_run_t is a *type*, aliased across every rename, and raw
-# allow/type_transition statements owe nothing to any header's health.
+# systemd makes both folders (StateDirectory= and RuntimeDirectory= in the unit)
+# and labels them. The daemon creates nothing in /run or /var/lib itself: a file
+# in /run/tmpfiles.d is carried out as root at the next installation of a
+# package.
+#
+# Raw statements, not an interface: the names of those for /run differ between
+# releases, and the deprecated spelling breaks the build. var_run_t is a type,
+# aliased across every rename.
 require {
 	type var_run_t;
 }
-allow colony_firewalld_t var_run_t:dir { getattr search open read write add_name remove_name };
-type_transition colony_firewalld_t var_run_t:dir colony_firewall_runtime_t;
-type_transition colony_firewalld_t var_run_t:file colony_firewall_runtime_t;
-type_transition colony_firewalld_t var_run_t:sock_file colony_firewall_runtime_t;
+allow colony_firewalld_t var_run_t:dir list_dir_perms;
 # /run/colony-firewall-apps/<id>/manifest.json. `cfc applications run` writes
 # it from an admin shell, so it is var_run_t. The packet path reads it to
 # judge a confined tree's flows; denied, every flow of that tree is refused.
@@ -374,12 +567,44 @@ allow colony_firewalld_t var_run_t:file { getattr open read };
 
 logging_send_syslog_msg(colony_firewalld_t)
 init_dontaudit_use_fds(colony_firewalld_t)
+# The output of the daemon goes to the journal over a socket that systemd has
+# opened. Not connectto, see the top of this file.
+gen_require(`
+	type init_t;
+')
+allow colony_firewalld_t init_t:unix_stream_socket { append getattr ioctl read write };
 # Type=notify: READY=1 is sent only once the queue and the socket are bound, so
 # without this the unit never reaches active and systemd restarts it forever.
+# /run/systemd/private, the way to enable a unit, is a socket with the same
+# label. What keeps the daemon out of that one is connectto.
 init_dgram_send(colony_firewalld_t)
+gen_require(`
+	type init_var_run_t;
+')
+write_sock_files_pattern(colony_firewalld_t, init_var_run_t, init_var_run_t)
 miscfiles_read_localization(colony_firewalld_t)
-auth_use_nsswitch(colony_firewalld_t)
 userdom_dontaudit_search_user_home_dirs(colony_firewalld_t)
+
+# The gid of the group that may open the control socket, from /etc/group or from
+# sssd. nsswitch.conf has the lookup go on to systemd, which stays out of reach
+# and would have nothing to add.
+gen_require(`
+	type passwd_file_t;
+')
+allow colony_firewalld_t passwd_file_t:file read_file_perms;
+optional_policy(`
+	sssd_read_public_files(colony_firewalld_t)
+	sssd_stream_connect(colony_firewalld_t)
+')
+optional_policy(`
+	gen_require(`
+		type systemd_userdbd_runtime_t;
+	')
+	dontaudit colony_firewalld_t systemd_userdbd_runtime_t:dir list_dir_perms;
+')
+
+# The names of peers in a prompt, with `[dns] reverse_lookups = true`.
+sysnet_dns_name_resolve(colony_firewalld_t)
 
 ########################################
 #

@@ -2,7 +2,7 @@
   "id": "colony-firewall-control",
   "name": "Colony Firewall Control",
   "version": "0.11.2",
-  "description": "Application-aware outbound firewall for Linux. Per-app prompts, persistent rules, live connection feed.",
+  "description": "Application-aware firewall for Linux. Per-app prompts, persistent rules, live connection feed.",
   "license": "GPL-3.0-or-later",
   "homepage": "https://github.com/Project-Colony/Colony-Firewall-Control",
   "repository": "https://github.com/Project-Colony/Colony-Firewall-Control",
@@ -25,6 +25,9 @@
       ],
       "installPath": "/usr/bin",
       "postInstall": [
+        "test -e /usr/lib/systemd/system/colony-firewalld.service || test -e /var/lib/colony-firewall || { install -d -m 0750 /var/lib/colony-firewall && install -m 0600 /dev/null /var/lib/colony-firewall/new-install; } || true",
+        "test ! -e /var/lib/colony-firewall/rules.db || rm -f /var/lib/colony-firewall/new-install",
+        "grep -qs inbound-open.nft /usr/lib/systemd/system/colony-firewall-nft-inbound.service || rm -f /var/lib/colony-firewall/inbound-open.nft",
         "install -d -m 0755 /etc/colony-firewall",
         "test -f /etc/colony-firewall/daemon.toml || install -m 0644 daemon.toml.sample /etc/colony-firewall/daemon.toml",
         "install -m 0644 colony-firewalld.service /usr/lib/systemd/system/colony-firewalld.service",
@@ -50,6 +53,9 @@
         "nft delete table inet colony_firewall || true",
         "nft delete table inet colony_firewall_inbound || true",
         "rm -rf /sys/fs/bpf/colony-firewall",
+        "rm -f /var/lib/colony-firewall/new-install /var/lib/colony-firewall/inbound-off-reason",
+        "rmdir --ignore-fail-on-non-empty /var/lib/colony-firewall 2>/dev/null || true",
+        "test ! -e /var/lib/colony-firewall || echo \"Your rules and the log of connections stay in /var/lib/colony-firewall. Once you delete that folder, a later installation is a first one again.\"",
         "rm -f /usr/lib/systemd/system/colony-firewall-nft.service /usr/lib/systemd/system/colony-firewall-nft-inbound.service /usr/lib/systemd/system/colony-firewalld.service",
         "rm -f /usr/lib/sysusers.d/colony-firewall.conf",
         "rm -f /usr/share/colony-firewall/nftables-snippet.conf",
@@ -73,6 +79,9 @@
   "optionalDepends": {
     "libnotify": "desktop notifications",
     "libx11": "run the GUI in X11/XWayland sessions",
-    "polkit": "administrator prompt when the app or tray pauses filtering, imports rules or allows every program"
+    "libxcursor": "run the GUI in X11/XWayland sessions",
+    "libxi": "run the GUI in X11/XWayland sessions",
+    "libxkbcommon-x11": "run the GUI in X11/XWayland sessions",
+    "polkit": "administrator prompt when the app or tray pauses filtering, imports rules, allows every program or lets other machines in"
   }
 }

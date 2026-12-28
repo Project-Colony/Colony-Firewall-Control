@@ -10,7 +10,8 @@ use cfc_client::ClientError;
 pub const EXIT_OK: i32 = 0;
 /// Runtime failure: an RPC was refused, a file could not be read, ...
 pub const EXIT_RUNTIME: i32 = 1;
-/// Usage error. Emitted by clap itself, listed here for documentation.
+/// Usage error. Emitted by clap itself, and where only the daemon's answer
+/// tells that an option is missing.
 pub const EXIT_USAGE: i32 = 2;
 /// The thing you named (rule id, prompt id) does not exist.
 pub const EXIT_NOT_FOUND: i32 = 3;
@@ -24,6 +25,9 @@ pub enum CliError {
     Runtime(anyhow::Error),
 
     #[error("{0}")]
+    Usage(String),
+
+    #[error("{0}")]
     NotFound(String),
 
     #[error("{0}")]
@@ -34,6 +38,7 @@ impl CliError {
     pub fn exit_code(&self) -> i32 {
         match self {
             CliError::Runtime(_) => EXIT_RUNTIME,
+            CliError::Usage(_) => EXIT_USAGE,
             CliError::NotFound(_) => EXIT_NOT_FOUND,
             CliError::Unreachable(_) => EXIT_UNREACHABLE,
         }
@@ -41,6 +46,10 @@ impl CliError {
 
     pub fn runtime(msg: impl Into<String>) -> Self {
         CliError::Runtime(anyhow::anyhow!(msg.into()))
+    }
+
+    pub fn usage(msg: impl Into<String>) -> Self {
+        CliError::Usage(msg.into())
     }
 
     pub fn not_found(msg: impl Into<String>) -> Self {
@@ -79,6 +88,7 @@ mod tests {
     #[test]
     fn exit_codes_match_the_documented_contract() {
         assert_eq!(CliError::runtime("boom").exit_code(), 1);
+        assert_eq!(CliError::usage("--from is missing").exit_code(), 2);
         assert_eq!(CliError::not_found("no rule").exit_code(), 3);
         assert_eq!(
             CliError::Unreachable("no socket".into()).exit_code(),

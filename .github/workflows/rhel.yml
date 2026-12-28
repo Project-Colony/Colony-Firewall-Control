@@ -9,8 +9,10 @@
 #      each release. That proves every type and interface it names exists
 #      there - `bpf_t`, `rpm_exec_t`, `stream_connect_pattern` and the rest -
 #      which is the failure mode a policy written away from the platform
-#      actually has. The compiled policy is then queried for the reads that
-#      process attribution needs on program images.
+#      actually has. The compiled policy is then queried for the change into
+#      the domain, for the reads that process attribution needs on program
+#      images, for what the switch for incoming connections needs of systemd,
+#      and for rights that would lead out of the domain.
 #   2. the spec parses and produces a source RPM, with `rpmlint` on top.
 #   3. the package builds, installs and verifies end to end - in a Fedora
 #      container, not on Rocky 9, because the workspace's MSRV is 1.100 and
@@ -20,8 +22,8 @@
 #
 # What is deliberately NOT checked: that the rules are *sufficient*. That needs
 # a running enforcing system with the daemon under load, and no amount of
-# compiling proves it. `docs/internals/selinux.md` says so plainly, and carries
-# the protocol for whoever has such a host.
+# compiling proves it. `docs/internals/selinux.md` says on which systems that
+# was tried, and has the protocol to repeat it after a change of the policy.
 
 name: rhel
 
@@ -90,29 +92,222 @@ jobs:
             xmllint --noout --nonet packaging/linux/org.projectcolony.firewall.policy
           fi
 
-      - name: Attribution can open the images it hashes
-        # The daemon opens /proc/<pid>/exe to hash the image, and SELinux
-        # checks that open against the image's own label. The step installs
-        # the targeted store itself (selinux-policy-devel accepts any store
+      - name: Link the module and read its rules
+        # Installs the targeted store (selinux-policy-devel accepts any store
         # provider), so `semodule -n` can link the module into it and rebuild
         # the binary policy without loading it; sesearch then reads the rules
         # with every interface expanded. Loading and AVC behavior stay
-        # untested, as the header says. The types are the ones
-        # bootstrap-defaults names (chronyd, NetworkManager), plus /opt, home
-        # and /tmp images, and var_run_t for the confined-tree manifests.
+        # untested, as the header says. An optional block whose type is missing
+        # drops out of the module without an error, so the steps below look for
+        # each rule. sesearch takes a second, whatever the question: it is asked
+        # once for each domain, and ask.sh reads the answers.
         run: |
           set -eux
-          dnf -y install setools-console selinux-policy-targeted
+          dnf -y install setools-console selinux-policy-targeted flatpak-selinux
           semodule -n -s targeted -i packaging/selinux/colony_firewall.pp
+          mkdir -p /tmp/rules
           policy="$(ls /etc/selinux/targeted/policy/policy.* | sort -V | tail -n1)"
-          for target in bin_t chronyd_exec_t NetworkManager_exec_t usr_t user_home_t home_bin_t user_tmp_t tmp_t data_home_t cache_home_t gconf_home_t var_run_t; do
+          for source in init_t iptables_t colony_firewalld_t colony_firewall_systemctl_t; do
+            sesearch -A -s "$source" "$policy" > "/tmp/rules/$source"
+            test -s "/tmp/rules/$source"
+          done
+          seinfo -t -x "$policy" > /tmp/rules/types
+          cat > /tmp/rules/ask.sh <<'EOF'
+          set -eu
+          policy="$(ls /etc/selinux/targeted/policy/policy.* | sort -V | tail -n1)"
+          fail() {
+            echo "::error file=packaging/selinux/colony_firewall.te::$1"
+            exit 1
+          }
+          # has SOURCE TARGET CLASS PERMISSION: whether there is a rule, about
+          # the target or about an attribute of it. `[ boolean ]` follows a rule
+          # that holds only while the boolean is on: every domain may map every
+          # file with domain_can_mmap_files, which is off.
+          has() {
+            # type NAME alias { OTHER NAMES }, ATTRIBUTE, ATTRIBUTE;
+            names="$(grep -E "^ *type ([^,;]* )?$2( [^,;]*)?[,;]" /tmp/rules/types \
+              | sed 's/^ *type //; s/ alias [^,;]*//' | tr -d ' ;' | tr ',' '|')"
+            [ -n "$names" ] || return 1
+            grep -v '\[ ' "/tmp/rules/$1" \
+              | grep -E "^allow [^ ]+ ($names):$3 ($4|\{ ([a-z_0-9]+ )*$4 ([a-z_0-9]+ )*\});" > /dev/null
+          }
+          need() {
+            has "$@" || fail "$1 lacks $3:$4 on $2"
+          }
+          # refuse WHAT SOURCE CLASS PERMISSIONS TARGETS: no rule but those about
+          # these targets. PERMISSIONS and TARGETS are regular expressions. A
+          # rule whose source is `domain` holds for every process of the
+          # release, and does not come from this module.
+          refuse() {
+            if grep -E "^allow [^ ]+ [^ ]+:$3 (($4);|\{ ([a-z_0-9]+ )*($4) )" "/tmp/rules/$2" \
+              | grep -vE "^allow (domain [^ ]+|[^ ]+ ($5)):"; then
+              fail "$1"
+            fi
+          }
+          EOF
+
+      - name: Attribution can open the images it hashes
+        # The daemon opens /proc/<pid>/exe to hash the image, and SELinux
+        # checks that open against the image's own label. The types are the ones
+        # bootstrap-defaults names (chronyd, NetworkManager), plus /opt, home
+        # and /tmp images, /var/lib, a mounted disk with and without labels,
+        # and var_run_t for the confined-tree manifests. The type of the
+        # Flatpaks of one user comes with flatpak-selinux, and not with an old
+        # one.
+        run: |
+          . /tmp/rules/ask.sh
+          targets="bin_t chronyd_exec_t NetworkManager_exec_t usr_t user_home_t home_bin_t user_tmp_t tmp_t data_home_t cache_home_t gconf_home_t var_lib_t mnt_t unlabeled_t dosfs_t var_run_t"
+          if seinfo -t "$policy" | grep -qw flatpak_home_t; then
+            targets="$targets flatpak_home_t"
+          fi
+          for target in $targets; do
             for perm in open read; do
-              if ! sesearch -A -s colony_firewalld_t -t "$target" -c file -p "$perm" "$policy" | grep -q allow; then
-                echo "::error file=packaging/selinux/colony_firewall.te::colony_firewalld_t lacks file:$perm on $target"
-                exit 1
-              fi
+              need colony_firewalld_t "$target" file "$perm"
             done
           done
+
+      - name: The daemon gets into its domain, and what it does there works
+        # Without these it does not start, does not filter or names no program.
+        # Some were missing once, and only a system that enforces the policy
+        # showed it.
+        run: |
+          . /tmp/rules/ask.sh
+          # NoNewPrivileges= in the unit.
+          need init_t colony_firewalld_t process transition
+          need init_t colony_firewalld_t process2 nnp_transition
+          # READY=1, the journal, the database, the control socket and its
+          # group. Without most of these the daemon does not start.
+          need colony_firewalld_t init_t unix_dgram_socket sendto
+          need colony_firewalld_t init_var_run_t sock_file write
+          need colony_firewalld_t init_t unix_stream_socket write
+          need colony_firewalld_t colony_firewall_var_lib_t file create
+          need colony_firewalld_t colony_firewall_var_lib_t file map
+          need colony_firewalld_t colony_firewall_runtime_t sock_file create
+          need colony_firewalld_t colony_firewalld_t capability chown
+          need colony_firewalld_t passwd_file_t file read
+          # The filter: the queue, nft and Reject.
+          need colony_firewalld_t colony_firewalld_t netlink_netfilter_socket create
+          need colony_firewalld_t colony_firewalld_t capability net_admin
+          need colony_firewalld_t iptables_exec_t file execute_no_trans
+          need colony_firewalld_t colony_firewalld_t rawip_socket create
+          need colony_firewalld_t colony_firewalld_t capability net_raw
+          # Whose connection it is.
+          need colony_firewalld_t colony_firewalld_t netlink_tcpdiag_socket nlmsg_read
+          need colony_firewalld_t colony_firewalld_t capability dac_read_search
+          need colony_firewalld_t colony_firewalld_t capability sys_ptrace
+          need colony_firewalld_t sshd_t dir search
+          need colony_firewalld_t sshd_t lnk_file read
+          # The eBPF layer, and the pins that outlive the daemon.
+          for perm in map_create map_read map_write prog_load prog_run; do
+            need colony_firewalld_t colony_firewalld_t bpf "$perm"
+          done
+          need colony_firewalld_t colony_firewalld_t capability2 bpf
+          need colony_firewalld_t colony_firewalld_t capability2 perfmon
+          need colony_firewalld_t colony_firewalld_t perf_event tracepoint
+          need colony_firewalld_t bpf_t file create
+          # polkit, for the app and the tray.
+          need colony_firewalld_t system_dbusd_t unix_stream_socket connectto
+          need colony_firewalld_t system_dbusd_t dbus send_msg
+          need colony_firewalld_t policykit_t dbus send_msg
+          # Programs in a user namespace of their own.
+          need colony_firewalld_t colony_firewalld_t cap_userns sys_ptrace
+          # rpm: the link on Fedora, and a database that dnf has open.
+          need colony_firewalld_t rpm_exec_t file execute_no_trans
+          need colony_firewalld_t rpm_var_lib_t dir read
+          need colony_firewalld_t rpm_var_lib_t file read
+          need colony_firewalld_t rpm_var_lib_t lnk_file read
+          need colony_firewalld_t rpm_var_lib_t file map
+          # The path of a new rule for a program on a disk without labels.
+          need colony_firewalld_t unlabeled_t dir search
+          # The tracepoints, by either name of the folder.
+          need colony_firewalld_t debugfs_t dir read
+          if seinfo -t "$policy" | grep -qw tracefs_t; then
+            need colony_firewalld_t tracefs_t dir read
+          fi
+          # Denied on purpose: tokens, keys and password hashes.
+          for target in admin_home_t config_home_t ssh_home_t shadow_t; do
+            if has colony_firewalld_t "$target" file read; then
+              fail "colony_firewalld_t can read $target"
+            fi
+          done
+
+      - name: The inbound switch can reach systemd and its files
+        # systemctl runs in a domain of its own, and the unit it starts runs
+        # nft in iptables_t. Whether systemd asks for anything else only shows
+        # on an enforcing host.
+        run: |
+          . /tmp/rules/ask.sh
+          # The way into that domain, and the look whether there is one.
+          need colony_firewalld_t colony_firewalld_t process getattr
+          need colony_firewalld_t colony_firewall_systemctl_t process transition
+          need colony_firewalld_t colony_firewall_systemctl_t process2 nnp_transition
+          need colony_firewalld_t colony_firewall_systemctl_t process sigkill
+          sesearch -T -s colony_firewalld_t -t colony_firewalld_exec_t -c process "$policy" \
+            | grep colony_firewall_systemctl_t \
+            || fail "the daemon does not change into the domain of systemctl"
+          need colony_firewall_systemctl_t systemd_systemctl_exec_t file execute_no_trans
+          need colony_firewall_systemctl_t init_t unix_stream_socket connectto
+          for perm in start stop status reload enable disable; do
+            need colony_firewall_systemctl_t colony_firewall_unit_file_t service "$perm"
+          done
+          for perm in reload status; do
+            need colony_firewall_systemctl_t init_t system "$perm"
+          done
+          # What a socket unit starts, whoever has labelled it.
+          for target in systemd_unit_file_t sshd_unit_file_t; do
+            need colony_firewall_systemctl_t "$target" service status
+          done
+          # The guard of that unit asks the daemon for its rules, and nobody in
+          # the daemon's domain may connect to it. timeout(1) starts the guard,
+          # so it gets the domain that bin_t has.
+          sesearch -T -s init_t -t bin_t -c process "$policy" \
+            | grep unconfined_service_t \
+            || fail "the guard of the inbound unit runs in another domain than unconfined_service_t"
+          # The daemon itself writes the links to disk.
+          need colony_firewalld_t systemd_unit_file_t dir open
+          # The unit behind a listening socket, and the networks of the host.
+          need colony_firewalld_t cgroup_t dir read
+          need colony_firewalld_t colony_firewalld_t netlink_route_socket nlmsg_read
+          for perm in open read; do
+            need iptables_t colony_firewall_var_lib_t file "$perm"
+          done
+
+      - name: The domain has no way out
+        # systemd enables a unit for every process of root and asks SELinux
+        # nothing about it, so a connection to it is as good as root. Interfaces
+        # such as init_daemon_domain and auth_use_nsswitch bring one along.
+        run: |
+          . /tmp/rules/ask.sh
+          daemon=colony_firewalld_t
+          own="colony_firewall_runtime_t|colony_firewall_var_lib_t|bpf_t"
+          if has $daemon init_t unix_stream_socket connectto; then
+            fail "$daemon can connect to systemd"
+          fi
+          if has $daemon init_t dbus send_msg; then
+            fail "$daemon can talk to systemd over D-Bus"
+          fi
+          refuse "$daemon can talk to others than polkit over D-Bus" \
+            $daemon dbus send_msg "policykit_t|system_dbusd_t"
+          refuse "$daemon may do something to a unit" $daemon service "[a-z]+" none
+          refuse "$daemon may do something to systemd" $daemon system "[a-z_]+" none
+          refuse "$daemon can create files outside of its own folders" \
+            $daemon dir "create|write|add_name" "$own"
+          refuse "$daemon can write files that are not its own" \
+            $daemon file "create|write|append|setattr" "$own|$daemon"
+          refuse "$daemon can change into another domain" \
+            $daemon process "transition|dyntransition" colony_firewall_systemctl_t
+          refuse "$daemon can choose a domain, or trace a process" \
+            $daemon process "setexec|setcurrent|ptrace" none
+          # The domain of systemctl: the units of this package, and no file that
+          # the daemon can write.
+          refuse "systemctl can change the units of others" \
+            colony_firewall_systemctl_t service "start|stop|reload|enable|disable" \
+            colony_firewall_unit_file_t
+          refuse "systemctl can stop the computer or start any program" \
+            colony_firewall_systemctl_t system "start|stop|enable|disable|halt|reboot" none
+          if grep -E ' colony_firewall_(runtime|var_lib)_t:' /tmp/rules/colony_firewall_systemctl_t; then
+            fail "systemctl can use what the daemon has written"
+          fi
 
       - name: Refuse a permissive escape hatch
         # A `permissive colony_firewalld_t` line would make this file look like
@@ -308,6 +503,9 @@ jobs:
         run: |
           set -eux
           getent group colony-firewall
+          # For the first start of the daemon, which never comes in here.
+          test "$(stat -c '%a %U' /var/lib/colony-firewall)" = "750 root"
+          test "$(stat -c '%a %U' /var/lib/colony-firewall/new-install)" = "600 root"
 
       - name: rpm -V is clean
         # Mode, digest, size and mtime of everything packaged. A scriptlet
@@ -331,3 +529,9 @@ jobs:
             /home/builder/rpmbuild/RPMS/**/*.rpm
             /home/builder/rpmbuild/SRPMS/*.rpm
           if-no-files-found: error
+
+      - name: A removal leaves nothing for a later first start
+        run: |
+          set -eux
+          dnf -y remove colony-firewall-control
+          test ! -e /var/lib/colony-firewall

@@ -54,7 +54,10 @@ and asserts that an allowed flow gets HTTP 200, while a denied or unmatched
 one is silently dropped (curl exit 28). It also checks that new flows drop
 before the daemon starts and after it stops on SIGTERM or is killed with
 SIGKILL, that rules survive a restart, that the event log names the deciding
-rule and that new loopback flows still pass with no daemon. The separate
+rule and that new loopback flows still pass with no daemon. For incoming
+connections it loads the shipped file and lets the daemon write its own text and
+the file for the next boot with a real `nft`, then runs the guard script with the
+daemon of the checkout and an open SSH session. The separate
 `smoke` workflow drives a `--dry-run` daemon to cover the gRPC and CLI
 surface.
 
@@ -63,8 +66,21 @@ otherwise need one:
 
 - `crates/cfc-daemon/tests/nftables_snippets.rs` reads both shipped snippets
   and checks the rule properties the daemon relies on but never sees, such
-  as related traffic skipping the queue only as an ICMP error and the
-  inbound table admitting only the DHCPv6 client port.
+  as related traffic skipping the queue only as an ICMP error or, outbound,
+  a bare TCP reset, and the inbound table admitting only the DHCPv6 client
+  port.
+- The switch for incoming connections (`inbound/switch/tests.rs`) runs against
+  stand-ins for `systemctl` and `nft`, in which each step can fail, hang or
+  report a success that is none. `crates/cfc-daemon/tests/lockout_guard.rs` runs
+  the guard script of the inbound unit with a stand-in for the daemon. Nothing
+  in CI switches a real unit.
+- The first start after an installation (`inbound/switch/first_start/tests.rs`)
+  runs once for each of its steps with a crash there, with a power cut there and
+  with an error there, and a second daemon goes on from what is left. The wait
+  for the end of the boot runs on a stopped clock.
+- `scripts/check-first-install.py` runs the install, upgrade and removal scripts
+  of the Arch package, the RPM and the tarball in a scratch root, with stand-ins
+  for `systemctl` and `nft`. Run it as an ordinary user.
 - The unprivileged tests in `crates/cfc/src/confinement` cover the runtime
   tree walk, the peer checks, the gate's systemd service-property
   attestation, the denial controls, the strike count of the running-tree

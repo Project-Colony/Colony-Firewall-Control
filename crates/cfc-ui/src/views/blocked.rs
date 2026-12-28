@@ -1,19 +1,27 @@
 //! The programs the daemon refused although no rule decided them: blocked for
 //! now, not answered in time, or asked about while nothing was listening.
 //! Allow and Block store the rule that settles one of them.
+//!
+//! What other machines were refused here comes after the programs that were
+//! refused the way out: the user's own programs, then the services of the
+//! computer, which nobody is asked about.
 
+use cfc_client::incoming::{filters, is_entry_by_port, temporary_ports};
 use cfc_client::{convert, proto};
 use colony_ui::Palette;
-use iced::widget::{button, column, container, row, scrollable, text::Wrapping, Space};
-use iced::{Element, Length, Padding};
+use iced::widget::{button, column, container, row, scrollable, stack, text::Wrapping, Space};
+use iced::{Color, Element, Length, Padding};
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 
 use crate::app::Message;
 use crate::format;
 use crate::i18n::{t, t_fmt};
 use crate::icons::{self, Icons};
 use crate::theme::{self, sz, ui_text, ui_text_bold};
-use crate::views::prompts::{detail_row, plain, target_label, HOST_MAX_CHARS};
+use crate::views::prompts::{
+    detail_row, peer_note, peer_to_port, plain, target_label, HOST_MAX_CHARS,
+};
 
 /// Height of the last destination: two lines of text, filled or not. In the
 /// 1024 px window, a name that long, an IPv6 address and the note about the
@@ -28,6 +36,9 @@ pub struct ListArgs<'a> {
     /// False for a moment after the rows appeared or moved.
     pub armed: bool,
     pub icons: &'a Icons,
+    /// What happens to incoming connections; `None` from a daemon that lists
+    /// none.
+    pub inbound: Option<&'a proto::InboundStatus>,
 }
 
 pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
@@ -40,13 +51,27 @@ pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
         .spacing(8)
         .into(),
         Some(programs) => {
-            let rows: Vec<Element<'_, Message>> = programs
-                .iter()
-                .map(|p| {
+            let mut rows: Vec<Element<'_, Message>> = Vec::new();
+            // The daemon keeps the list when the filtering ends.
+            let mut warning = args.inbound.and_then(not_refused);
+            let open = args.inbound.is_some_and(is_open);
+            for of_one in programs.chunk_by(|a, b| section(a) == section(b)) {
+                let section = section(&of_one[0]);
+                if section != Section::Outgoing {
+                    rows.extend(warning.take().map(|text| {
+                        container(ui_text(text).size(sz(12)))
+                            .padding(10)
+                            .width(Length::Fill)
+                            .style(theme::banner_warn)
+                            .into()
+                    }));
+                }
+                rows.push(section_title(section));
+                rows.extend(of_one.iter().map(|p| {
                     let armed = args.armed && !args.deciding.contains(&p.id);
-                    program_row(p, args.icons, armed)
-                })
-                .collect();
+                    program_row(p, args.icons, armed, open)
+                }));
+            }
             column![
                 ui_text(t("blocked_intro")).size(sz(11)),
                 scrollable(
@@ -65,6 +90,133 @@ pub fn view(args: ListArgs<'_>) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+/// Whether everybody reaches the programs of the incoming entries.
+fn is_open(inbound: &proto::InboundStatus) -> bool {
+    inbound.state() == proto::InboundState::Off
+}
+
+/// Why the incoming entries may not be refused at this moment.
+fn not_refused(inbound: &proto::InboundStatus) -> Option<&'static str> {
+    match inbound.state() {
+        _ if filters(inbound) => None,
+        proto::InboundState::Off => Some(t("blocked_not_filtered")),
+        _ => Some(t("in_unknown_text")),
+    }
+}
+
+/// The parts of the list, in the order they are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Section {
+    Outgoing,
+    /// Refused to other machines, a program of the user's own.
+    Yours,
+    /// The same, a service of the computer or a port without a program.
+    System,
+}
+
+pub fn section(p: &proto::BlockedProgram) -> Section {
+    if p.direction() != proto::Direction::Inbound {
+        Section::Outgoing
+    } else if p.owner() == proto::ListenerOwner::Self_ {
+        Section::Yours
+    } else {
+        Section::System
+    }
+}
+
+fn section_title<'a>(section: Section) -> Element<'a, Message> {
+    let (title, intro) = match section {
+        Section::Outgoing => ("blocked_section_out", None),
+        Section::Yours => ("blocked_section_in", None),
+        Section::System => ("blocked_section_system", Some("blocked_system_intro")),
+    };
+    column![ui_text_bold(t(title)).size(sz(13))]
+        .extend(intro.map(|intro| ui_text(t(intro)).size(sz(11)).into()))
+        .spacing(2)
+        .into()
+}
+
+/// The name of what another machine reached or can reach. Another person's
+/// program is not named to this user, and the daemon says "unknown" about one
+/// it could not identify. Some sockets no program holds: the kernel opens its
+/// own, as root.
+pub fn receiver_name(process: Option<&proto::ProcessInfo>, owner: proto::ListenerOwner) -> String {
+    let named = process.filter(|p| convert::exe_is_rule_scopable(&p.exe));
+    let uid = process.and_then(|p| p.uid);
+    let is_unknown = process.is_some_and(|p| p.exe == cfc_core::UNKNOWN_EXE);
+    let with_uid = |key| t_fmt(key, &[("uid", &format::uid_label(uid))]);
+    match (named, owner) {
+        (Some(process), _) => convert::process_display(process),
+        (None, proto::ListenerOwner::OtherUser) if !is_unknown => with_uid("receiver_other_user"),
+        (None, _) if uid.unwrap_or(0) == 0 => t("receiver_none").to_string(),
+        (None, _) => with_uid("receiver_unknown"),
+    }
+}
+
+/// The port other machines were refused, as in the last refusal: always the
+/// same one when the answers are about it.
+fn asked_port(p: &proto::BlockedProgram) -> Option<&proto::PromptTarget> {
+    p.targets.first()
+}
+
+/// Whether an Allow for this entry needs an administrator's password.
+pub fn asks_for_admin(p: &proto::BlockedProgram) -> bool {
+    p.direction() == proto::Direction::Inbound
+        && (section(p) != Section::Yours || is_entry_by_port(p, true))
+}
+
+/// What a decision about an incoming entry is about: "/usr/bin/syncthing", or
+/// "port 445 tcp".
+pub fn receiver_label(p: &proto::BlockedProgram, action: proto::Action) -> String {
+    let by_port = is_entry_by_port(p, action == proto::Action::Allow);
+    match asked_port(p).filter(|_| by_port) {
+        Some(target) => {
+            let protocol = convert::protocol_label(target.protocol);
+            let port = format!("{} {protocol}", target.port);
+            t_fmt("blocked_port", &[("port", &port)])
+        }
+        None => path_label(p),
+    }
+}
+
+/// What the user should know before deciding, besides the lines every entry
+/// has.
+fn notes(p: &proto::BlockedProgram, temporary: &RangeInclusive<u32>) -> Vec<String> {
+    if p.direction() != proto::Direction::Inbound {
+        let note = p.cannot_allow_program.then(|| t("blocked_cannot_allow"));
+        return note.into_iter().map(str::to_string).collect();
+    }
+    let Some(target) = asked_port(p) else {
+        return Vec::new();
+    };
+    let port = target.port.to_string();
+    let say = |key| t_fmt(key, &[("port", &port)]);
+    let leftover = p.reason() == proto::BlockedReason::NeverAsked
+        && target.protocol() == proto::Protocol::Udp
+        && temporary.contains(&target.port);
+    let by_port = match (is_entry_by_port(p, false), is_entry_by_port(p, true)) {
+        // The other section says of all its entries that an Allow takes a password.
+        (true, _) if section(p) == Section::Yours => Some("blocked_own_by_port"),
+        (true, _) => Some("blocked_by_port"),
+        (false, true) => Some("prompt_in_allow_by_port"),
+        (false, false) => None,
+    };
+    let leftover = leftover.then_some("blocked_leftover");
+    leftover.into_iter().chain(by_port).map(say).collect()
+}
+
+/// What the height of a row depends on, the same for two rows of one height:
+/// the texts that wrap and those that may be missing, whatever their numbers.
+/// See [`crate::app::App::show_blocked`].
+pub fn shape(p: &proto::BlockedProgram) -> String {
+    let mut texts = notes(p, temporary_ports());
+    if p.direction() == proto::Direction::Inbound {
+        let [why, last, next, _] = detail_lines(p);
+        texts.extend([why, last, next]);
+    }
+    texts.join("\n").replace(|c: char| c.is_ascii_digit(), "0")
 }
 
 /// The program's path, safe to display.
@@ -90,9 +242,12 @@ pub fn detail_lines(p: &proto::BlockedProgram) -> [String; 4] {
         proto::BlockedReason::ForNow => "blocked_reason_for_now",
         proto::BlockedReason::Unanswered => "blocked_reason_unanswered",
         proto::BlockedReason::NoUi => "blocked_reason_no_ui",
+        proto::BlockedReason::NeverAsked => "blocked_reason_never_asked",
+        proto::BlockedReason::OutsideRule => "blocked_reason_outside_rule",
         proto::BlockedReason::Unspecified => "blocked_reason_unspecified",
     });
-    let target = p.targets.first().map_or_else(
+    let inbound = p.direction() == proto::Direction::Inbound;
+    let target = p.targets.first().filter(|_| !inbound).map_or_else(
         || t("unknown").to_string(),
         |target| {
             target_label(&proto::PromptTarget {
@@ -108,75 +263,121 @@ pub fn detail_lines(p: &proto::BlockedProgram) -> [String; 4] {
             &[("reason", reason), ("count", &p.refused.to_string())],
         ),
         t_fmt("blocked_last_time", &[("time", &last)]),
-        if p.quiet_until_unix_ms > 0 {
-            let until = format::format_local_ms(p.quiet_until_unix_ms);
-            t_fmt("blocked_quiet", &[("time", &until)])
-        } else {
-            t("blocked_asks_again").to_string()
+        until_when(p),
+        match p.targets.first().filter(|_| inbound) {
+            Some(peer) => last_peer(peer),
+            None => t_fmt("blocked_last_target", &[("target", &target)]),
         },
-        t_fmt("blocked_last_target", &[("target", &target)]),
     ]
 }
 
+fn until_when(p: &proto::BlockedProgram) -> String {
+    let until = format::format_local_ms(p.quiet_until_unix_ms);
+    let key = match (p.quiet_until_restart, p.quiet_until_unix_ms > 0) {
+        (true, true) => "blocked_quiet_restart",
+        (true, false) => "blocked_quiet_until_restart",
+        (false, true) => "blocked_quiet",
+        (false, false) if p.direction() != proto::Direction::Inbound => "blocked_asks_again",
+        (false, false) => match p.reason() {
+            // A service, or a program whose rule says already who may connect.
+            proto::BlockedReason::NeverAsked | proto::BlockedReason::OutsideRule => {
+                "blocked_never_asks"
+            }
+            _ => "blocked_asks_again_in",
+        },
+    };
+    t_fmt(key, &[("time", &until)])
+}
+
+/// `"Last address: 192.168.1.20, to port 445 tcp (on the local network)"`.
+fn last_peer(peer: &proto::PromptTarget) -> String {
+    format!(
+        "{} {}",
+        peer_to_port("blocked_last_peer", peer),
+        peer_note(peer.peer_is_local, peer.peer_is_guest)
+    )
+}
+
+/// `peer`, a [`last_peer`], in the room that the longest one takes. Another
+/// machine is the last one at each refresh, and whoever knocks chooses when.
+fn in_the_longest<'a>(peer: String) -> Element<'a, Message> {
+    let longest = last_peer(&proto::PromptTarget {
+        ip: "2001:db8:1111:2222:3333:4444:5555:6666".into(),
+        port: 65_535,
+        protocol: proto::Protocol::Tcp as i32,
+        ..Default::default()
+    });
+    let line = |text| ui_text(text).size(sz(11)).wrapping(Wrapping::WordOrGlyph);
+    stack![line(longest).color(Color::TRANSPARENT), line(peer)].into()
+}
+
+/// `open`: nothing filters incoming connections, so an incoming entry says what
+/// was refused before, and not that anything is.
 fn program_row<'a>(
     p: &'a proto::BlockedProgram,
     icons: &Icons,
     armed: bool,
+    open: bool,
 ) -> Element<'a, Message> {
-    let decide = |action| {
-        armed.then(|| Message::DecideBlocked {
-            id: p.id.clone(),
-            action,
+    let inbound = p.direction() == proto::Direction::Inbound;
+    let name = if inbound {
+        receiver_name(p.process.as_ref(), p.owner())
+    } else {
+        let process = p.process.as_ref();
+        process.map_or_else(|| t("unknown").to_string(), convert::process_display)
+    };
+    let [mut why, last, mut next, target] = detail_lines(p);
+    if inbound && open {
+        let count = p.refused.to_string();
+        why = t_fmt("blocked_refused_before", &[("count", &count)]);
+        next = t("blocked_open_now").to_string();
+    }
+    // Cut at the edge rather than wrapped, for the same reason. The lines of
+    // an incoming entry are longer and wrap; what can change how many there
+    // are holds the buttons (see `shape`).
+    let line = |text: String| {
+        ui_text(text).size(sz(11)).wrapping(if inbound {
+            Wrapping::WordOrGlyph
+        } else {
+            Wrapping::None
         })
     };
-    let name = p
-        .process
-        .as_ref()
-        .map_or_else(|| t("unknown").to_string(), convert::process_display);
-    let [why, last, next, target] = detail_lines(p);
-    // Cut at the edge rather than wrapped, for the same reason.
-    let line = |text: String| ui_text(text).size(sz(11)).wrapping(Wrapping::None);
-    let about = column![
-        row![
-            icons::place(vouched_exe(p).and_then(|exe| icons.get(exe)), icons::SIDE),
-            ui_text_bold(name).size(sz(14)),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center),
-        // In a column of its own: a folder's name can be a sentence.
-        detail_row(plain(t("prompt_row_path"), path_label(p))),
-        line(why),
-        line(last),
-        line(next),
+    let target: Element<'a, Message> = if inbound {
+        in_the_longest(target)
+    } else {
         container(line(target).wrapping(Wrapping::WordOrGlyph))
             .height(theme::scaled(TARGET_HEIGHT))
-            .clip(true),
-    ]
-    .extend(p.cannot_allow_program.then(|| {
-        ui_text(t("blocked_cannot_allow"))
-            .size(sz(11))
-            .color(Palette::ERROR())
+            .clip(true)
             .into()
-    }))
+    };
+    // An incoming entry may have no path to show, and may have a service.
+    let process = p.process.as_ref();
+    let has_path = !inbound || process.is_some_and(|p| convert::exe_is_rule_scopable(&p.exe));
+    let path = has_path.then(|| plain(t("prompt_row_path"), path_label(p)));
+    let service = process.map(|p| convert::display_safe(&p.service));
+    let service = service.filter(|service| inbound && !service.is_empty());
+    let service = service.map(|service| plain(t("prompt_row_service"), service));
+    let ink = (!inbound).then(Palette::ERROR);
+    let notes = notes(p, temporary_ports()).into_iter();
+    let about = column![row![
+        icons::place(vouched_exe(p).and_then(|exe| icons.get(exe)), icons::SIDE),
+        ui_text_bold(name).size(sz(14)),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center),]
+    // In a column of its own: a folder's name can be a sentence.
+    .extend(path.into_iter().chain(service).map(detail_row))
+    .push(line(why))
+    .push(line(last))
+    .push(line(next))
+    .push(target)
+    .extend(notes.map(|note| ui_text(note).size(sz(11)).color_maybe(ink).into()))
     .spacing(3);
 
     container(
         column![
             container(about).width(Length::Fill).clip(true),
-            row![
-                Space::new().width(Length::Fill),
-                button(ui_text(t("blocked_allow")).size(sz(12)))
-                    .padding([4, 12])
-                    .on_press_maybe(
-                        decide(proto::Action::Allow).filter(|_| !p.cannot_allow_program)
-                    )
-                    .style(iced::widget::button::success),
-                button(ui_text(t("blocked_block")).size(sz(12)))
-                    .padding([4, 12])
-                    .on_press_maybe(decide(proto::Action::Deny))
-                    .style(iced::widget::button::danger),
-            ]
-            .spacing(8),
+            decisions(p, armed),
         ]
         .spacing(6),
     )
@@ -186,9 +387,377 @@ fn program_row<'a>(
     .into()
 }
 
+/// Allow and Block, or for an incoming entry the three answers of its card.
+fn decisions<'a>(p: &proto::BlockedProgram, armed: bool) -> Element<'a, Message> {
+    use proto::{Action, InboundFrom};
+    type Style = fn(&iced::Theme, button::Status) -> button::Style;
+    let decide = |label: &str, action, inbound_from, can: bool, style: Style| {
+        let press = Message::DecideBlocked {
+            id: p.id.clone(),
+            action,
+            inbound_from,
+        };
+        button(ui_text(t(label)).size(sz(12)))
+            .padding([4, 12])
+            .on_press_maybe((armed && can).then_some(press))
+            .style(style)
+    };
+    let (allow, block) = (Action::Allow, Action::Deny);
+    let (green, red): (Style, Style) = (button::success, button::danger);
+    if p.direction() != proto::Direction::Inbound {
+        let nobody = InboundFrom::Unspecified;
+        return row![
+            Space::new().width(Length::Fill),
+            decide(
+                "blocked_allow",
+                allow,
+                nobody,
+                !p.cannot_allow_program,
+                green
+            ),
+            decide("blocked_block", block, nobody, true, red),
+        ]
+        .spacing(8)
+        .into();
+    }
+    let (local, anywhere) = (InboundFrom::LocalNetwork, InboundFrom::Anywhere);
+    let answers = row![
+        decide("prompt_action_allow_local", allow, local, true, green),
+        decide(
+            "prompt_action_allow_anywhere",
+            allow,
+            anywhere,
+            true,
+            button::warning
+        ),
+        decide("blocked_block", block, anywhere, true, red),
+    ];
+    // Three long labels: in large text the last one goes below.
+    let end = iced::alignment::Horizontal::Right;
+    container(answers.spacing(8).wrap().vertical_spacing(6).align_x(end))
+        .align_right(Length::Fill)
+        .into()
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A program of the user's own that another machine was refused.
+    pub(crate) fn incoming(id: &str) -> proto::BlockedProgram {
+        proto::BlockedProgram {
+            id: id.into(),
+            direction: proto::Direction::Inbound as i32,
+            owner: proto::ListenerOwner::Self_ as i32,
+            process: Some(proto::ProcessInfo {
+                exe: "/usr/bin/syncthing".into(),
+                uid: Some(1000),
+                ..Default::default()
+            }),
+            refused: 3,
+            last_unix_ms: 1_700_000_000_000,
+            targets: vec![proto::PromptTarget {
+                ip: "192.168.1.20".into(),
+                port: 22_000,
+                protocol: proto::Protocol::Tcp as i32,
+                peer_is_local: true,
+                ..Default::default()
+            }],
+            reason: proto::BlockedReason::ForNow as i32,
+            ..Default::default()
+        }
+    }
+
+    /// A service of the computer: its answers are about its port.
+    pub(crate) fn service(id: &str) -> proto::BlockedProgram {
+        let mut p = incoming(id);
+        p.owner = proto::ListenerOwner::System as i32;
+        p.reason = proto::BlockedReason::NeverAsked as i32;
+        p.cannot_allow_program = true;
+        p.cannot_block_program = true;
+        p.process = Some(proto::ProcessInfo {
+            exe: "/usr/bin/smbd".into(),
+            uid: Some(0),
+            service: "smb.service".into(),
+            ..Default::default()
+        });
+        p.targets[0].port = 445;
+        p
+    }
+
+    fn notes_of(p: &proto::BlockedProgram) -> Vec<String> {
+        notes(p, &(32_768..=60_999))
+    }
+
+    #[test]
+    fn an_incoming_row_says_who_knocked_and_until_when_it_is_refused() {
+        let mut p = incoming("a");
+        let [why, _, next, peer] = detail_lines(&p);
+        assert_eq!(why, "Blocked for now. Refusals: 3");
+        assert_eq!(next, "The next connection to it asks again");
+        assert_eq!(
+            peer,
+            "Last address: 192.168.1.20, to port 22000 tcp (on the local network)"
+        );
+        assert_eq!(notes_of(&p), Vec::<String>::new());
+
+        let mut next = |restart, until, reason: proto::BlockedReason| {
+            p.quiet_until_restart = restart;
+            p.quiet_until_unix_ms = until;
+            p.reason = reason as i32;
+            detail_lines(&p)[2].clone()
+        };
+        use proto::BlockedReason::{ForNow, NeverAsked, OutsideRule, Unanswered};
+        let later = 1_700_000_600_000;
+        let both = next(true, later, ForNow);
+        assert!(both.contains("until it restarts, and at least until 2023-11-1"));
+        assert_eq!(
+            next(true, 0, ForNow),
+            "Refused without asking until it restarts"
+        );
+        assert!(next(false, later, Unanswered).starts_with("Refused without asking until 2023"));
+        for never in [NeverAsked, OutsideRule] {
+            assert_eq!(
+                next(false, 0, never),
+                "Colony Firewall does not ask about this one"
+            );
+        }
+    }
+
+    /// The rule of such an answer opens a port for whatever listens there.
+    #[test]
+    fn what_only_a_port_can_allow_is_said_and_logged_as_a_port() {
+        use proto::Action::{Allow, Deny};
+        let own = incoming("a");
+        assert!(!asks_for_admin(&own));
+        assert_eq!(receiver_label(&own, Allow), "/usr/bin/syncthing");
+
+        let mut changing = own;
+        changing.cannot_allow_program = true;
+        assert!(asks_for_admin(&changing));
+        assert_eq!(receiver_label(&changing, Allow), "port 22000 tcp");
+        assert_eq!(receiver_label(&changing, Deny), "/usr/bin/syncthing");
+        assert!(notes_of(&changing)[0].contains("Allow opens port 22000"));
+
+        // Two programs of the user share the port.
+        let mut shared = changing.clone();
+        shared.cannot_block_program = true;
+        assert!(asks_for_admin(&shared));
+        for action in [Allow, Deny] {
+            assert_eq!(receiver_label(&shared, action), "port 22000 tcp");
+        }
+        let note = &notes_of(&shared)[0];
+        assert!(note.starts_with("Several programs share port 22000"));
+        assert!(note.contains("administrator password"), "{note}");
+
+        let smbd = service("b");
+        assert!(asks_for_admin(&smbd));
+        for action in [Allow, Deny] {
+            assert_eq!(receiver_label(&smbd, action), "port 445 tcp");
+        }
+        assert_eq!(
+            notes_of(&smbd),
+            ["Allow and Block are about port 445, whatever program listens there."]
+        );
+
+        // The outgoing entries keep their own words.
+        let mut outgoing = changing;
+        outgoing.direction = proto::Direction::Outbound as i32;
+        assert!(!asks_for_admin(&outgoing));
+        assert_eq!(notes_of(&outgoing), [t("blocked_cannot_allow")]);
+    }
+
+    #[test]
+    fn a_leftover_of_a_call_is_not_called_a_server() {
+        let mut p = incoming("a");
+        p.reason = proto::BlockedReason::NeverAsked as i32;
+        p.targets[0].port = 44_599;
+        assert!(notes_of(&p).is_empty(), "tcp");
+        p.targets[0].protocol = proto::Protocol::Udp as i32;
+        assert!(notes_of(&p)[0].contains("unless you run a server on port 44599"));
+        p.targets[0].port = 5353;
+        assert!(notes_of(&p).is_empty(), "nobody gets this port by chance");
+        assert!(temporary_ports().start() < temporary_ports().end());
+    }
+
+    #[test]
+    fn a_receiver_nobody_may_name_is_said_to_be_one() {
+        use proto::ListenerOwner::{None as Nobody, OtherUser, Self_};
+        let process = |exe: &str| proto::ProcessInfo {
+            exe: exe.into(),
+            uid: Some(1001),
+            ..Default::default()
+        };
+        assert_eq!(
+            receiver_name(Some(&process("")), OtherUser),
+            "A program of another user (uid 1001)"
+        );
+        // A program of this user, or root looks: the search failed.
+        let mut unknown = process(cfc_core::UNKNOWN_EXE);
+        for owner in [Nobody, OtherUser] {
+            assert_eq!(
+                receiver_name(Some(&unknown), owner),
+                "A program that could not be identified (uid 1001)"
+            );
+        }
+        unknown.uid = Some(0);
+        assert!(receiver_name(Some(&unknown), Nobody).contains("WireGuard"));
+        assert!(receiver_name(None, Nobody).contains("WireGuard"));
+        let named = process("/opt/\u{202e}x");
+        assert_eq!(receiver_name(Some(&named), Self_), "\\u{202e}x");
+    }
+
+    #[test]
+    fn an_incoming_row_offers_the_answers_of_its_card() {
+        use proto::Action::{Allow, Deny};
+        use proto::InboundFrom::{Anywhere, LocalNetwork, Unspecified};
+        let sent = |p: &proto::BlockedProgram, armed| {
+            let row = program_row(p, &Icons::default(), armed, false);
+            let mut sent = Vec::new();
+            for message in crate::views::clicks(row, 760.0) {
+                if let Message::DecideBlocked {
+                    action,
+                    inbound_from,
+                    ..
+                } = message
+                {
+                    let answer = (action, inbound_from);
+                    if !sent.contains(&answer) {
+                        sent.push(answer);
+                    }
+                }
+            }
+            sent
+        };
+        for p in [incoming("a"), service("b")] {
+            assert_eq!(sent(&p, false), [], "the rows just moved");
+            let answers = [(Allow, LocalNetwork), (Allow, Anywhere), (Deny, Anywhere)];
+            assert_eq!(sent(&p, true), answers);
+        }
+        let mut outgoing = incoming("c");
+        outgoing.direction = proto::Direction::Outbound as i32;
+        assert_eq!(
+            sent(&outgoing, true),
+            [(Allow, Unspecified), (Deny, Unspecified)]
+        );
+        outgoing.cannot_allow_program = true;
+        assert_eq!(sent(&outgoing, true), [(Deny, Unspecified)]);
+    }
+
+    /// Whoever scans this computer decides who was the last to knock.
+    #[test]
+    fn an_incoming_row_keeps_its_height_whoever_knocks() {
+        let height = |p: &proto::BlockedProgram, width| {
+            let row = program_row(p, &Icons::default(), true, false);
+            crate::views::lay_out(row, width).size().height
+        };
+        let mut p = incoming("a");
+        for width in [300.0, 420.0, 760.0] {
+            p.targets[0].ip = "10.0.0.1".into();
+            let (before, shaped) = (height(&p, width), shape(&p));
+            p.refused = 9;
+            p.last_unix_ms += 86_400_000;
+            p.targets[0].ip = "2001:db8:1111:2222:3333:4444:5555:6666".into();
+            p.targets[0].port = 65_535;
+            p.targets[0].peer_is_local = false;
+            assert_eq!((height(&p, width), shape(&p)), (before, shaped), "{width}");
+            p = incoming("a");
+        }
+        // What can change the height changes the shape.
+        let before = shape(&p);
+        let changes: [fn(&mut proto::BlockedProgram); 4] = [
+            |p| p.refused = 10,
+            |p| p.quiet_until_restart = true,
+            |p| p.reason = proto::BlockedReason::OutsideRule as i32,
+            |p| p.cannot_allow_program = true,
+        ];
+        for change in changes {
+            let mut other = p.clone();
+            change(&mut other);
+            assert_ne!(shape(&other), before);
+        }
+    }
+
+    /// Every text of the incoming entries is whole. Called for every language,
+    /// font and text size.
+    pub(crate) fn check_incoming_rows(case: &str) {
+        let mut quiet = incoming("a");
+        quiet.quiet_until_restart = true;
+        quiet.quiet_until_unix_ms = 1_700_000_600_000;
+        quiet.cannot_allow_program = true;
+        let mut leftover = incoming("b");
+        leftover.reason = proto::BlockedReason::NeverAsked as i32;
+        leftover.targets[0].protocol = proto::Protocol::Udp as i32;
+        leftover.targets[0].port = *temporary_ports().start();
+        let mut nobody = service("d");
+        nobody.owner = proto::ListenerOwner::None as i32;
+        nobody.process = None;
+        nobody.reason = proto::BlockedReason::OutsideRule as i32;
+        let mut shared = incoming("e");
+        shared.reason = proto::BlockedReason::NeverAsked as i32;
+        shared.cannot_allow_program = true;
+        shared.cannot_block_program = true;
+        let programs = [quiet, leftover, shared, service("c"), nobody];
+        for width in crate::views::rooms() {
+            for state in [On, Off, Unknown] {
+                with_list(&programs, state, |list| {
+                    crate::views::check_texts(list, width, case);
+                });
+            }
+        }
+    }
+
+    use proto::InboundState::{DropsAll, Off, On, Unknown};
+
+    /// The list as a daemon in this state gives it, handed to `look`.
+    fn with_list<T>(
+        programs: &[proto::BlockedProgram],
+        state: proto::InboundState,
+        look: impl FnOnce(Element<'_, Message>) -> T,
+    ) -> T {
+        look(view(ListArgs {
+            programs: Some(programs),
+            deciding: &HashSet::new(),
+            armed: true,
+            icons: &Icons::default(),
+            inbound: Some(&proto::InboundStatus {
+                state: state as i32,
+                ..Default::default()
+            }),
+        }))
+    }
+
+    /// The daemon keeps the entries when the filtering is switched off, and
+    /// everybody reaches those programs then.
+    #[test]
+    fn nothing_is_called_refused_while_nothing_is_filtered() {
+        let mut quiet = incoming("a");
+        quiet.quiet_until_restart = true;
+        quiet.quiet_until_unix_ms = 1_700_000_600_000;
+        let programs = [quiet, service("b")];
+        let said = |state| with_list(&programs, state, crate::views::texts);
+        for state in [On, DropsAll] {
+            let said = said(state);
+            assert!(said.contains("Refused without asking until it restarts"));
+            assert!(!said.contains("not filtered"), "{said}");
+        }
+        let off = said(Off);
+        assert!(off.contains("Incoming connections are not filtered"));
+        assert_eq!(off.matches("Not refused now").count(), 2, "{off}");
+        assert_eq!(off.matches("Refusals while it was filtered: 3").count(), 2);
+        for wrong in ["without asking", "Blocked for now", "does not ask"] {
+            assert!(!off.contains(wrong), "{wrong}: {off}");
+        }
+        assert!(said(Unknown).contains("cannot say whether incoming connections are filtered"));
+
+        // What is refused on its way out still is.
+        let mut outgoing = programs[0].clone();
+        outgoing.direction = proto::Direction::Outbound as i32;
+        let programs = [outgoing];
+        let off = with_list(&programs, Off, crate::views::texts);
+        assert!(off.contains("Refused without asking until it restarts"));
+        assert!(!off.contains("not filtered"), "{off}");
+    }
 
     #[test]
     fn a_row_says_why_how_often_and_where_to() {
@@ -206,6 +775,7 @@ mod tests {
                     protocol: proto::Protocol::Tcp as i32,
                     host: "example.com".into(),
                     host_verified: false,
+                    ..Default::default()
                 },
                 proto::PromptTarget::default(),
             ],
@@ -253,6 +823,7 @@ mod tests {
                 protocol: proto::Protocol::Tcp as i32,
                 host,
                 host_verified: false,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -286,7 +857,8 @@ mod tests {
             ..Default::default()
         };
         for width in [420.0, 760.0] {
-            let node = crate::views::lay_out(program_row(&p, &Icons::default(), true), width);
+            let node =
+                crate::views::lay_out(program_row(&p, &Icons::default(), true, false), width);
             let row = iced::advanced::Layout::new(&node).child(0);
             let about = row.child(0).child(0);
             let (path, why) = (about.child(1).child(1), about.child(2));
@@ -306,7 +878,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let node = crate::views::lay_out(program_row(&p, &Icons::default(), true), 416.0);
+        let node = crate::views::lay_out(program_row(&p, &Icons::default(), true, false), 416.0);
         let about = iced::advanced::Layout::new(&node)
             .child(0)
             .child(0)
@@ -326,7 +898,7 @@ mod tests {
         };
         let icons = crate::icons::with("/usr/bin/curl");
         let row = |p: &proto::BlockedProgram, icons: &Icons| {
-            let node = crate::views::lay_out(program_row(p, icons, true), 420.0);
+            let node = crate::views::lay_out(program_row(p, icons, true, false), 420.0);
             let row = iced::advanced::Layout::new(&node);
             let place = row.child(0).child(0).child(0).child(0).child(0);
             let fills = place.child(0).bounds().width == place.bounds().width;
@@ -349,7 +921,7 @@ mod tests {
             ..Default::default()
         };
         let height = |p: &proto::BlockedProgram| {
-            crate::views::lay_out(program_row(p, &Icons::default(), true), 420.0)
+            crate::views::lay_out(program_row(p, &Icons::default(), true, false), 420.0)
                 .size()
                 .height
         };

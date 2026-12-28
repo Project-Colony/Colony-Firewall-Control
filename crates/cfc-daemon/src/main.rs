@@ -11,8 +11,10 @@ use tracing::{info, warn};
 // The daemon's internals live in the library target (`src/lib.rs`) so the
 // integration tests can assemble the same graph this binary does. This file
 // stays the only place that wires them together for real.
+use cfc_daemon::inbound::switch::first_start;
 use cfc_daemon::{
-    config, decision, dns, ebpf, ipc, maintenance, nfqueue, prompts, sd_notify, stats, storage,
+    config, decision, dns, ebpf, inbound, ipc, maintenance, nfqueue, prompts, sd_notify, stats,
+    storage, systemctl,
 };
 
 /// How long `main` waits for the tokio runtime -- in particular its
@@ -24,6 +26,15 @@ use cfc_daemon::{
 /// can never hold the process hostage the way a plain `Runtime` drop
 /// (which waits forever) used to.
 const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// How long the daemon waits, when it stops, for the packet workers to close
+/// their queues. Each looks every few milliseconds; more means one is stuck,
+/// and the process ends all the same.
+const WORKER_STOP_GRACE: Duration = Duration::from_secs(1);
+
+/// How long the daemon waits, when it stops, for the inbound rules it leaves
+/// behind. One nft command gets five seconds.
+const INBOUND_STOP_GRACE: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Parser)]
 #[command(name = "colony-firewalld", version, about)]
@@ -46,6 +57,20 @@ struct Args {
     /// any packets and never emits Live/Prompt events.
     #[arg(long)]
     dry_run: bool,
+
+    /// Do not start. Say whether loading the inbound rules would cut off
+    /// somebody who is connected over SSH: exit code 3 if it would, 0 if not,
+    /// anything else when that could not be found out. Reads the rules from
+    /// the database that --config names; for the script that
+    /// colony-firewall-nft-inbound.service runs first.
+    #[arg(long)]
+    check_inbound: bool,
+
+    /// Not for people. Runs one of the daemon's own commands for systemctl(1),
+    /// a word each time this is given. Under the SELinux policy the daemon may
+    /// not talk to systemd, and starts this file again for it.
+    #[arg(long, hide = true, value_name = "WORD")]
+    systemctl: Vec<String>,
 }
 
 /// Owns the runtime explicitly instead of using `#[tokio::main]`.
@@ -58,6 +83,13 @@ struct Args {
 /// SIGKILLed us. Driving the runtime by hand lets `shutdown_timeout` put a
 /// hard ceiling on that: whatever the worker is doing, the process exits.
 fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    if !args.systemctl.is_empty() {
+        std::process::exit(systemctl::stand_in(&args.systemctl));
+    }
+    if args.check_inbound {
+        std::process::exit(inbound::guard::run(&args.config));
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         // One worker per core is tokio's default and the wrong shape for this
         // daemon. Nothing CPU-bound runs on the runtime: the packet loop is a
@@ -84,21 +116,19 @@ fn main() -> anyhow::Result<()> {
         // `dns.rs` runs its blocking resolver calls here, at most eight at
         // once (`LOOKUP_MAX_IN_FLIGHT`), and rule validation and provenance
         // use the same pool. Nothing should ever need 512 threads at 2 MiB of
-        // stack reservation plus an arena apiece. Sixteen is plenty - the
-        // packet worker permanently occupies one of them - and excess calls
+        // stack reservation plus an arena apiece. Sixteen is plenty - the two
+        // packet workers permanently occupy two of them - and excess calls
         // then queue instead of spawning.
         .max_blocking_threads(16)
         .enable_all()
         .build()
         .context("building tokio runtime")?;
-    let result = runtime.block_on(run());
+    let result = runtime.block_on(run(args));
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
     result
 }
 
-async fn run() -> anyhow::Result<()> {
-    let args = Args::parse();
-
+async fn run(args: Args) -> anyhow::Result<()> {
     let filter = if args.debug {
         "debug"
     } else {
@@ -138,16 +168,36 @@ async fn run() -> anyhow::Result<()> {
     let stats = stats::Stats::new();
     let dns_cache = dns::DnsCache::with_reverse_lookups(cfg.dns.reverse_lookups);
     // Verdict responses flow from the async prompt router back to the
-    // NFQUEUE worker thread over a std channel.
-    let (verdict_tx, verdict_rx) = std::sync::mpsc::channel();
-    let router = prompts::PromptRouter::new(policy.clone(), stats.clone(), verdict_tx);
+    // NFQUEUE worker threads over a std channel each.
+    let (outbound_tx, outbound_rx) = std::sync::mpsc::channel();
+    let (inbound_tx, inbound_rx) = std::sync::mpsc::channel();
+    let workers = prompts::Workers {
+        outbound: outbound_tx,
+        inbound: inbound_tx,
+    };
+    let router = prompts::PromptRouter::new(policy.clone(), stats.clone(), workers);
+    let inbound_prompt_tx = router.spawn_inbound_pump();
     let census = router.census();
-    let blocked = router.spawn_blocked_list();
+    let outbound_blocked = router.spawn_blocked_list();
+    let inbound_blocked = router.spawn_blocked_list();
 
     // Every verdict is persisted by the bounded async event pipeline: the
     // worker queues its refusals into `events` after the verdict, and Allow
     // rows come off the live feed. No packet waits for the database.
     let events = ipc::spawn_event_pipeline(store.clone(), &observed_tx, cfg.events.max_rows);
+
+    // Before the control socket, which changes rules. It writes nothing into
+    // the kernel until it is told which queue inbound connections can go to.
+    let mut inbound_handle = if args.dry_run {
+        tokio::spawn(std::future::pending())
+    } else {
+        inbound::writer::spawn(&engine, cfg.nfqueue.queue_num, events.clone())
+    };
+
+    let switch = (!args.dry_run).then(|| {
+        let first_queue = cfg.nfqueue.queue_num;
+        inbound::Switch::new(engine.clone(), store.clone(), router.clone(), first_queue)
+    });
 
     let (mut ipc_handle, prompt_tx) = ipc::spawn(
         ipc::IpcOptions {
@@ -155,6 +205,7 @@ async fn run() -> anyhow::Result<()> {
             ipc: cfg.ipc.clone(),
             pause_default_secs: cfg.pause.default_secs,
             dry_run: args.dry_run,
+            switch: switch.clone(),
         },
         engine.clone(),
         store.clone(),
@@ -175,8 +226,16 @@ async fn run() -> anyhow::Result<()> {
         nfqueue::spawn(
             &cfg.nfqueue,
             engine.clone(),
-            prompt_tx,
-            verdict_rx,
+            nfqueue::RouterEnds {
+                prompts: prompt_tx,
+                verdicts: outbound_rx,
+                blocked: outbound_blocked,
+            },
+            nfqueue::RouterEnds {
+                prompts: inbound_prompt_tx,
+                verdicts: inbound_rx,
+                blocked: inbound_blocked,
+            },
             observed_tx.clone(),
             stats.clone(),
             events,
@@ -185,15 +244,34 @@ async fn run() -> anyhow::Result<()> {
             // (see below) so the handle has to outlive this call.
             dns_cache.clone(),
             census,
-            blocked,
         )
-        .context("starting NFQUEUE worker")?
+        .context("starting NFQUEUE workers")?
     };
+    if let Some(writer) = engine.inbound_writer() {
+        match nfq.inbound.queue() {
+            Some(_) => writer.queue_bound(),
+            None => writer.queue_failed(),
+        }
+    }
+    if let Some(switch) = &switch {
+        switch.queues_are_open(nfq.inbound.clone());
+    }
 
     let mut flush_handle = maintenance::spawn_hit_flush(engine.clone(), store.clone());
     maintenance::spawn_provenance_warmer();
     maintenance::spawn_nft_presence_probe(stats.clone());
-    maintenance::spawn_watchdog(nfq.last_activity.clone(), args.dry_run);
+    maintenance::spawn_watchdog(nfq.activity.clone(), args.dry_run);
+
+    // Persistent signal streams (not per-iteration futures) so nothing is
+    // dropped and re-registered while the SIGHUP arm of the loop below re-arms
+    // it. SignalKind::interrupt() is Ctrl-C; this daemon is Linux-only.
+    //
+    // Before READY=1: from then on systemd passes a reload on, and a SIGHUP
+    // without a handler ends the process. systemd takes that for a clean end
+    // and does not start it again. The streams keep a signal for the loop.
+    let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT handler")?;
+    let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
+    let mut sighup = signal(SignalKind::hangup()).context("installing SIGHUP handler")?;
 
     // Readiness / failure semantics under Type=notify: READY=1 goes out
     // only after ipc::spawn bound the control socket AND nfqueue::spawn
@@ -204,6 +282,17 @@ async fn run() -> anyhow::Result<()> {
         warn!("sd_notify READY=1 failed: {e}");
     }
     info!(socket = %socket_path.display(), "ready");
+
+    // After READY=1: it looks at sshd, which waits for the network, which waits
+    // for this daemon.
+    if let Some(switch) = &switch {
+        tokio::spawn(switch.clone().finish_installation());
+    } else if first_start::is_to_come() {
+        info!(
+            "--dry-run set: leaving the first start, which filters incoming connections, to the \
+             daemon that colony-firewalld.service starts"
+        );
+    }
 
     // eBPF enrichment. **After READY=1, deliberately.**
     //
@@ -258,13 +347,6 @@ async fn run() -> anyhow::Result<()> {
     // having to go and read the journal.
     ebpf::set_enforcement_level(_ebpf.report.enforcement);
 
-    // Persistent signal streams (not per-iteration futures) so nothing is
-    // dropped and re-registered while the SIGHUP arm re-arms the loop.
-    // SignalKind::interrupt() is Ctrl-C; this daemon is Linux-only.
-    let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT handler")?;
-    let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
-    let mut sighup = signal(SignalKind::hangup()).context("installing SIGHUP handler")?;
-
     // SIGINT (foreground ^C) and SIGTERM (systemd stop) both take the
     // graceful shutdown path below. SIGHUP reloads the shared default
     // policy and re-arms. A crashing task carries its error out of the loop
@@ -284,6 +366,9 @@ async fn run() -> anyhow::Result<()> {
             r = &mut flush_handle => {
                 break r.context("hit-flush task crashed");
             }
+            r = &mut inbound_handle => {
+                break r.context("the task that writes the inbound rules crashed");
+            }
             _ = sigint.recv() => {
                 info!("SIGINT received, flushing hits and shutting down");
                 break Ok(());
@@ -295,16 +380,39 @@ async fn run() -> anyhow::Result<()> {
             _ = sighup.recv() => {
                 info!("SIGHUP received, reloading config");
                 maintenance::reload_policy(&args.config, &policy);
+                if let Some(writer) = engine.inbound_writer() {
+                    writer.rewrite();
+                }
             }
         }
     };
 
-    // First, before any of the slower cleanup: tell the NFQUEUE worker to
-    // leave its loop, so its blocking thread is already on the way out by
-    // the time `main` shuts the runtime down.
-    nfq.request_stop();
-
     let _ = sd_notify::notify(&["STOPPING=1"]);
+    // Before the writer stops, on which a first start in progress would fail
+    // for good.
+    if let Some(switch) = &switch {
+        switch.daemon_stops();
+    }
+    // First, before any of the slower cleanup: the NFQUEUE workers leave their
+    // loops, so their blocking threads are already on the way out by the time
+    // `main` shuts the runtime down.
+    if tokio::time::timeout(WORKER_STOP_GRACE, nfq.stop())
+        .await
+        .is_err()
+    {
+        warn!("a packet worker has not stopped in time");
+    }
+    // Nothing is let in any more, so this is the last word: what a daemon that
+    // is not there leaves open.
+    if let Some(writer) = engine.inbound_writer() {
+        if tokio::time::timeout(INBOUND_STOP_GRACE, writer.stop())
+            .await
+            .is_err()
+        {
+            warn!("the inbound rules for a stopped daemon were not written in time");
+        }
+    }
+
     let deltas = engine.drain_hits();
     if let Err(e) = store.merge_hit_counts(&deltas) {
         tracing::warn!("final hit-count flush failed: {e}");
@@ -319,4 +427,34 @@ async fn run() -> anyhow::Result<()> {
     }
 
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With an option it does not know, the daemon would end with 2, and the
+    /// script takes everything but 3 for "nothing is lost".
+    #[test]
+    fn the_guard_of_the_inbound_unit_asks_for_what_this_program_can_do() {
+        let script = include_str!("../../../scripts/inbound-lockout-guard.sh");
+        let (_, command) = script.split_once(" /usr/bin/colony-firewalld ").unwrap();
+        let (command, _) = command.split_once("\ncode=$?").unwrap();
+        let words = command.split_whitespace().filter(|word| *word != "\\");
+        let args = Args::try_parse_from(["colony-firewalld"].into_iter().chain(words)).unwrap();
+        assert!(args.check_inbound && !args.dry_run);
+        assert_eq!(
+            args.config.to_str(),
+            Some("\"${CFC_CONFIG:-/etc/colony-firewall/daemon.toml}\"")
+        );
+    }
+
+    /// Each word on its own, or clap would take `--` and what follows it.
+    #[test]
+    fn the_words_for_systemctl_arrive_as_they_were_sent() {
+        let words = ["show", "--property=Triggers", "--", "--host=x"];
+        let sent = words.map(|word| format!("--systemctl={word}"));
+        let all = ["colony-firewalld".to_string()].into_iter().chain(sent);
+        assert_eq!(Args::try_parse_from(all).unwrap().systemctl, words);
+    }
 }

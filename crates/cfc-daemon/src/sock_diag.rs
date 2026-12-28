@@ -9,11 +9,16 @@
 //! Byte-order note: nlmsghdr and inet_diag fields are host-endian, but the
 //! sockid ports/addresses are big-endian (network order), matching the
 //! kernel's __be16/__be32 declarations.
+//!
+//! Outbound flows use [`query`]. [`receiver`] and [`listeners`] are the
+//! inbound side: which socket a packet is for, and every socket that can
+//! receive one. [`is_established`] is for both.
 
 use cfc_core::Protocol;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use tracing::trace;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tracing::{debug, trace};
 
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const NLMSG_HDR_LEN: usize = 16;
@@ -21,6 +26,12 @@ const INET_DIAG_REQ_V2_LEN: usize = 56;
 const REQ_LEN: usize = NLMSG_HDR_LEN + INET_DIAG_REQ_V2_LEN;
 /// Fixed part of struct inet_diag_msg (before any attributes).
 const INET_DIAG_MSG_LEN: usize = 72;
+const INET_DIAG_SKV6ONLY: u16 = 11;
+const INET_DIAG_CGROUP_ID: u16 = 21;
+/// The state of a UDP socket that is not connected.
+const TCP_CLOSE: u8 = 7;
+const TCP_LISTEN: u8 = 10;
+const TCP_ESTABLISHED: u8 = 1;
 
 /// Answer to a query. For UDP this identifies one socket on the port, not
 /// the sender; callers must check that one owner holds every socket on the
@@ -34,6 +45,47 @@ pub struct SockInfo {
     /// `None` when the kernel reported the unassigned sentinel.
     pub cookie: Option<u64>,
     pub uid: u32,
+    /// The kernel's `TCP_*` state number. A UDP socket is 1 when connected
+    /// and 7 when not.
+    pub state: u8,
+    /// The interface the socket is bound to, 0 for none.
+    pub device: u32,
+    /// The cgroup the socket was created in: the inode of its directory in
+    /// the unified hierarchy. `None` on a kernel that does not report it.
+    pub cgroup: Option<u64>,
+}
+
+/// Which socket an inbound packet is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    Found(SockInfo),
+    /// The kernel has no socket for this packet.
+    NoSocket,
+    /// The kernel could not say. Never to be read as a closed port.
+    Failed,
+}
+
+/// One socket of a dump; see [`listeners`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalSocket {
+    pub protocol: Protocol,
+    /// An IPv6 socket keeps its IPv6 address here, v4-mapped or not, so the
+    /// address also tells the socket's family.
+    pub local: (IpAddr, u16),
+    pub remote: (IpAddr, u16),
+    pub v6only: bool,
+    pub info: SockInfo,
+}
+
+impl LocalSocket {
+    /// Whether the socket takes packets from anyone: a TCP listener, or a
+    /// UDP socket that is not connected.
+    pub fn is_open(&self) -> bool {
+        match self.protocol {
+            Protocol::Tcp => self.info.state == TCP_LISTEN,
+            _ => self.info.state == TCP_CLOSE,
+        }
+    }
 }
 
 /// Look up the socket for a flow: one request. For TCP it matches the exact
@@ -49,15 +101,7 @@ pub fn query(
     dst_ip: IpAddr,
     dst_port: u16,
 ) -> Option<SockInfo> {
-    let proto_num = match protocol {
-        Protocol::Tcp => libc::IPPROTO_TCP as u8,
-        Protocol::Udp => libc::IPPROTO_UDP as u8,
-        _ => return None,
-    };
-    let family = match src_ip {
-        IpAddr::V4(_) => libc::AF_INET as u8,
-        IpAddr::V6(_) => libc::AF_INET6 as u8,
-    };
+    let (family, proto_num) = codes(protocol, src_ip)?;
 
     // udp_diag feeds the sockid straight into the incoming-packet lookup
     // (`__udp4_lib_lookup(saddr = idiag_src, ..., daddr = idiag_dst)`), so the
@@ -69,7 +113,246 @@ pub fn query(
         Protocol::Udp => ((dst_ip, dst_port), (src_ip, src_port)),
         _ => ((src_ip, src_port), (dst_ip, dst_port)),
     };
-    ask(&build_request(family, proto_num, first, second, next_seq()))
+    let req = build_request(family, proto_num, first, second, next_seq());
+    ask(&req, |reply| parse_response(reply, protocol)).flatten()
+}
+
+/// The family and protocol numbers of a request, `None` for a protocol
+/// without ports.
+fn codes(protocol: Protocol, ip: IpAddr) -> Option<(u8, u8)> {
+    let protocol = match protocol {
+        Protocol::Tcp => libc::IPPROTO_TCP,
+        Protocol::Udp => libc::IPPROTO_UDP,
+        _ => return None,
+    };
+    let family = match ip {
+        IpAddr::V4(_) => libc::AF_INET,
+        IpAddr::V6(_) => libc::AF_INET6,
+    };
+    Some((family as u8, protocol as u8))
+}
+
+/// Whether the last [`listeners`] was answered in full. The kernel says
+/// "no such socket" also when the module that would know is missing, so
+/// without this every open port could read as closed.
+static DIAG_WORKS: AtomicBool = AtomicBool::new(false);
+
+/// Whether an answer of "no such socket" can be believed. False until the
+/// first [`listeners`].
+pub fn diag_works() -> bool {
+    DIAG_WORKS.load(Ordering::Relaxed)
+}
+
+/// The socket that receives a packet from `remote` to `local` that came in
+/// on the interface `indev`: one request, in the packet's own family, which
+/// also finds a dual-stack IPv6 socket for an IPv4 packet.
+///
+/// In a `SO_REUSEPORT` group with a BPF selector the kernel can deliver to
+/// another member than the one named here.
+pub fn receiver(
+    protocol: Protocol,
+    local: (IpAddr, u16),
+    remote: (IpAddr, u16),
+    indev: u32,
+) -> Lookup {
+    let Some((family, proto_num)) = codes(protocol, local.0) else {
+        return Lookup::Failed;
+    };
+    let (first, second) = match protocol {
+        // The other way round for UDP: see `query`.
+        Protocol::Udp => (remote, local),
+        // Not the real remote: a client that reuses a port gets the socket
+        // of its last connection, in TIME_WAIT, with inode 0 and uid 0.
+        _ => (local, (unspecified_like(local.0), 0)),
+    };
+    let mut req = build_request(family, proto_num, first, second, next_seq());
+    // Without the interface, a listener bound to a device or to an fe80::
+    // address looks closed.
+    req[60..64].copy_from_slice(&indev.to_ne_bytes());
+    let reply = ask(&req, |reply| parse_socket(reply, protocol));
+    lookup(reply, diag_works())
+}
+
+/// Whether this computer has an established TCP connection between exactly
+/// these two ends. `device` is the interface the packet uses: without it, a
+/// connection between fe80:: addresses is not found.
+pub fn is_established(local: (IpAddr, u16), remote: (IpAddr, u16), device: u32) -> bool {
+    let Some((family, proto_num)) = codes(Protocol::Tcp, local.0) else {
+        return false;
+    };
+    let mut req = build_request(family, proto_num, local, remote, next_seq());
+    req[60..64].copy_from_slice(&device.to_ne_bytes());
+    // The lookup falls back to a listener on the port, hence the state.
+    let reply = ask(&req, |reply| parse_socket(reply, Protocol::Tcp));
+    matches!(reply, Some(Ok(socket)) if socket.info.state == TCP_ESTABLISHED)
+}
+
+fn unspecified_like(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    }
+}
+
+/// What a reply to [`receiver`] means. `None` is no reply.
+fn lookup(reply: Option<std::io::Result<LocalSocket>>, diag_works: bool) -> Lookup {
+    match reply {
+        // Without an inode or a cookie there is nothing to look for among
+        // the descriptors, and a uid of 0 may only mean "unknown". A TCP
+        // socket that is not a listener takes no new connection.
+        Some(Ok(socket))
+            if socket.info.inode != 0
+                && socket.info.cookie.is_some()
+                && (socket.protocol != Protocol::Tcp || socket.is_open()) =>
+        {
+            Lookup::Found(socket.info)
+        }
+        Some(Err(e)) if diag_works && e.raw_os_error() == Some(libc::ENOENT) => Lookup::NoSocket,
+        _ => Lookup::Failed,
+    }
+}
+
+/// Every TCP listener and every UDP socket of this network namespace, UDP
+/// in all states: a server that connects one socket per client receives on
+/// connected ones.
+///
+/// Four dumps, which also settle [`diag_works`]: a dump, unlike a single
+/// query, tells a missing kernel module from an empty table.
+pub fn listeners() -> std::io::Result<Vec<LocalSocket>> {
+    let mut found = Vec::new();
+    let mut dump_all = || {
+        for ip in [
+            IpAddr::from(Ipv4Addr::UNSPECIFIED),
+            Ipv6Addr::UNSPECIFIED.into(),
+        ] {
+            dump(Protocol::Tcp, ip, 1 << TCP_LISTEN, &mut found)?;
+            dump(Protocol::Udp, ip, u32::MAX, &mut found)?;
+        }
+        Ok(())
+    };
+    let done = dump_all();
+    let worked = DIAG_WORKS.swap(done.is_ok(), Ordering::Relaxed);
+    if let (true, Err(e)) = (worked, &done) {
+        debug!("sock_diag stopped answering: {e}");
+    }
+    done.map(|()| found)
+}
+
+/// Every established TCP connection of this network namespace, whoever opened
+/// it.
+pub fn connections() -> std::io::Result<Vec<LocalSocket>> {
+    let mut found = Vec::new();
+    for ip in [
+        IpAddr::from(Ipv4Addr::UNSPECIFIED),
+        Ipv6Addr::UNSPECIFIED.into(),
+    ] {
+        dump(Protocol::Tcp, ip, 1 << TCP_ESTABLISHED, &mut found)?;
+    }
+    Ok(found)
+}
+
+/// One dump: the sockets of `protocol`, of the family of `any`, whose state
+/// is in the bit mask `states`.
+fn dump(
+    protocol: Protocol,
+    any: IpAddr,
+    states: u32,
+    found: &mut Vec<LocalSocket>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let (family, proto_num) =
+        codes(protocol, any).ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+    let seq = next_seq();
+    let mut req = build_request(family, proto_num, (any, 0), (any, 0), seq);
+    let flags = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
+    req[6..8].copy_from_slice(&flags.to_ne_bytes());
+    req[20..24].copy_from_slice(&states.to_ne_bytes());
+    dump_messages(libc::NETLINK_SOCK_DIAG, &req, seq, &mut |message| {
+        found.push(parse_socket(message, protocol)?);
+        Ok(())
+    })
+}
+
+/// Sends the dump request `req`, numbered `seq`, and gives every message of
+/// the answer to `each`.
+pub(crate) fn dump_messages(
+    netlink: i32,
+    req: &[u8],
+    seq: u32,
+    each: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // A socket of its own: an abandoned dump leaves messages behind.
+    let socket = DiagSocket::open_for(netlink)?;
+    socket.send(req)?;
+    // The kernel fills at most 32 KiB per message of a dump.
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let n = match socket.recv(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            n => n?,
+        };
+        if parse_dump(&buf[..n], seq, each)? {
+            return Ok(());
+        }
+    }
+}
+
+/// Gives the messages in one buffer of a dump to `each`. True at its end.
+fn parse_dump(
+    mut buf: &[u8],
+    seq: u32,
+    each: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    while !buf.is_empty() {
+        let len = message_len(buf).ok_or_else(malformed)?;
+        if reply_seq(buf) != Some(seq) {
+            return Err(malformed());
+        }
+        let kind = u16::from_ne_bytes([buf[4], buf[5]]);
+        if kind == libc::NLMSG_DONE as u16 {
+            // The dump's own result: ENOENT without the module.
+            return match errno(&buf[NLMSG_HDR_LEN..len]) {
+                Some(0) => Ok(true),
+                Some(errno) => Err(std::io::Error::from_raw_os_error(-errno)),
+                None => Err(malformed()),
+            };
+        }
+        each(&buf[..len])?;
+        buf = buf.get((len + 3) & !3..).unwrap_or_default();
+    }
+    Ok(false)
+}
+
+pub(crate) fn malformed() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed netlink message")
+}
+
+/// The length a message states, when the buffer holds all of it.
+fn message_len(buf: &[u8]) -> Option<usize> {
+    let len = u32::from_ne_bytes(buf.get(..4)?.try_into().ok()?) as usize;
+    (NLMSG_HDR_LEN..=buf.len()).contains(&len).then_some(len)
+}
+
+/// The errno a message starts with, as the kernel writes it: negative.
+fn errno(payload: &[u8]) -> Option<i32> {
+    Some(i32::from_ne_bytes(payload.get(..4)?.try_into().ok()?))
+}
+
+/// The value of the first attribute of type `wanted`. Netlink and rtnetlink
+/// attributes have the same layout.
+pub(crate) fn attribute(mut attrs: &[u8], wanted: u16) -> Option<&[u8]> {
+    while attrs.len() >= 4 {
+        let len = u16::from_ne_bytes([attrs[0], attrs[1]]) as usize;
+        let kind = u16::from_ne_bytes([attrs[2], attrs[3]]);
+        if len < 4 || len > attrs.len() {
+            return None;
+        }
+        if kind == wanted {
+            return Some(&attrs[4..len]);
+        }
+        attrs = attrs.get((len + 3) & !3..).unwrap_or_default();
+    }
+    None
 }
 
 thread_local! {
@@ -101,15 +384,16 @@ fn next_seq() -> u32 {
     })
 }
 
-/// One request on this thread's socket, opening it if needed.
+/// One request on this thread's socket, opening it if needed. `parse` gets
+/// the answer, whatever it says; `None` is no answer.
 ///
 /// The socket is discarded on anything but a clean, correctly-sequenced
 /// answer. A socket that timed out may still have that answer queued behind
 /// it, and there is no way to tell how much else is queued with it; throwing
 /// the socket away throws the ambiguity away too, at the cost of one
 /// `socket(2)` on the next call.
-fn ask(req: &[u8; REQ_LEN]) -> Option<SockInfo> {
-    let seq = u32::from_ne_bytes(req[8..12].try_into().ok()?);
+fn ask<T>(req: &[u8; REQ_LEN], parse: impl FnOnce(&[u8]) -> T) -> Option<T> {
+    let seq = reply_seq(req)?;
     DIAG_SOCKET.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
@@ -122,32 +406,12 @@ fn ask(req: &[u8; REQ_LEN]) -> Option<SockInfo> {
             }
         }
         let mut buf = [0u8; 8192];
-        let reply = slot.as_ref().map(|s| match s.exchange(req, seq, &mut buf) {
-            Some(n) => parse_response(&buf[..n], req[17]).map_or(Reply::NotFound, Reply::Found),
-            None => Reply::Desync,
-        });
-        match reply {
-            Some(Reply::Found(info)) => Some(info),
-            // A correctly-sequenced "no such socket". The socket is clean, so
-            // it is kept; the caller falls back to /proc as before.
-            Some(Reply::NotFound) => None,
-            _ => {
-                *slot = None;
-                None
-            }
+        let n = slot.as_ref()?.exchange(req, seq, &mut buf);
+        if n.is_none() {
+            *slot = None;
         }
+        n.map(|n| parse(&buf[..n]))
     })
-}
-
-/// What one round trip produced, split so the caller knows whether the socket
-/// is still trustworthy.
-enum Reply {
-    Found(SockInfo),
-    /// The kernel answered this request and had nothing to report.
-    NotFound,
-    /// Send failed, receive failed, or the answer was to some other request.
-    /// The socket's state is unknown from here.
-    Desync,
 }
 
 /// Serialize nlmsghdr + inet_diag_req_v2 for an exact (non-dump) query.
@@ -200,56 +464,104 @@ fn reply_seq(buf: &[u8]) -> Option<u32> {
         .map(u32::from_ne_bytes)
 }
 
-/// Parse the first netlink message of a reply. Exact (non-dump) queries
-/// answer with a single SOCK_DIAG_BY_FAMILY message or an NLMSG_ERROR.
-fn parse_response(buf: &[u8], protocol: u8) -> Option<SockInfo> {
-    if buf.len() < NLMSG_HDR_LEN {
-        return None;
-    }
-    let msg_len = u32::from_ne_bytes(buf[0..4].try_into().ok()?) as usize;
-    let msg_type = u16::from_ne_bytes(buf[4..6].try_into().ok()?);
-    if msg_type != SOCK_DIAG_BY_FAMILY || msg_len < NLMSG_HDR_LEN || msg_len > buf.len() {
-        // NLMSG_ERROR (no such socket, EPERM, ...) or truncated reply.
-        return None;
-    }
-    let payload = &buf[NLMSG_HDR_LEN..msg_len];
-    if payload.len() < INET_DIAG_MSG_LEN {
-        return None;
-    }
+/// The socket an exact (non-dump) query for an outbound flow found: the
+/// kernel answers with a single SOCK_DIAG_BY_FAMILY message or an
+/// NLMSG_ERROR.
+fn parse_response(buf: &[u8], protocol: Protocol) -> Option<SockInfo> {
+    let info = parse_socket(buf, protocol).ok()?.info;
     // A listener is not the connected socket that emitted an outbound flow.
     // UDP's unconnected state remains valid and is checked by the caller.
-    if protocol == libc::IPPROTO_TCP as u8 && payload[1] == 0x0A {
+    if protocol == Protocol::Tcp && info.state == TCP_LISTEN {
         return None;
     }
-    // struct inet_diag_msg: id.idiag_cookie sits at payload offset 44
-    // (family/state/timer/retrans = 4, sport+dport = 4, src = 16, dst = 16,
-    // if = 4), then expires, rqueue, wqueue, uid at 64, inode at 68. The
-    // kernel stores `sk_cookie` as two native-endian u32s, low half first
-    // (`sock_diag_save_cookie`).
-    let low = u32::from_ne_bytes(payload[44..48].try_into().ok()?);
-    let high = u32::from_ne_bytes(payload[48..52].try_into().ok()?);
-    let cookie_raw = u64::from(high) << 32 | u64::from(low);
-    let cookie = (cookie_raw != 0 && cookie_raw != u64::MAX).then_some(cookie_raw);
-    let uid = u32::from_ne_bytes(payload[64..68].try_into().ok()?);
-    let inode = u32::from_ne_bytes(payload[68..72].try_into().ok()?) as u64;
-    if inode == 0 {
-        return None;
-    }
-    Some(SockInfo { inode, uid, cookie })
+    (info.inode != 0).then_some(info)
 }
 
-/// Owned NETLINK_SOCK_DIAG socket with a short receive timeout.
-struct DiagSocket(OwnedFd);
+/// The first message of a reply as a socket, or the kernel's error (`ENOENT`
+/// for no such socket, `EPERM`...).
+fn parse_socket(buf: &[u8], protocol: Protocol) -> std::io::Result<LocalSocket> {
+    let payload = first_message(buf, SOCK_DIAG_BY_FAMILY)?;
+    inet_diag_msg(payload, protocol).ok_or_else(malformed)
+}
+
+/// The payload of the first message when it is of type `wanted`, or the
+/// error the kernel answered with instead.
+pub(crate) fn first_message(buf: &[u8], wanted: u16) -> std::io::Result<&[u8]> {
+    let len = message_len(buf).ok_or_else(malformed)?;
+    let kind = u16::from_ne_bytes([buf[4], buf[5]]);
+    let payload = &buf[NLMSG_HDR_LEN..len];
+    if kind == NLMSG_ERROR {
+        let errno = errno(payload).ok_or_else(malformed)?;
+        return Err(std::io::Error::from_raw_os_error(-errno));
+    }
+    if kind != wanted {
+        return Err(malformed());
+    }
+    Ok(payload)
+}
+
+/// struct inet_diag_msg: family, state, timer, retrans, then the sockid
+/// (sport, dport, src at 8, dst at 24, if at 40, cookie at 44), expires,
+/// rqueue, wqueue, uid at 64, inode at 68, then the attributes. It does not
+/// say which protocol it is about.
+fn inet_diag_msg(payload: &[u8], protocol: Protocol) -> Option<LocalSocket> {
+    let word = |at: usize| {
+        Some(u32::from_ne_bytes(
+            payload.get(at..at + 4)?.try_into().ok()?,
+        ))
+    };
+    let port = |at: usize| {
+        Some(u16::from_be_bytes(
+            payload.get(at..at + 2)?.try_into().ok()?,
+        ))
+    };
+    let attrs = payload.get(INET_DIAG_MSG_LEN..)?;
+    let v6 = payload[0] == libc::AF_INET6 as u8;
+    let addr = |at: usize| -> Option<IpAddr> {
+        Some(if v6 {
+            <[u8; 16]>::try_from(payload.get(at..at + 16)?).ok()?.into()
+        } else {
+            <[u8; 4]>::try_from(payload.get(at..at + 4)?).ok()?.into()
+        })
+    };
+    // The kernel stores `sk_cookie` as two native-endian u32s, low half
+    // first (`sock_diag_save_cookie`).
+    let cookie = u64::from(word(48)?) << 32 | u64::from(word(44)?);
+    Some(LocalSocket {
+        protocol,
+        local: (addr(8)?, port(4)?),
+        remote: (addr(24)?, port(6)?),
+        v6only: attribute(attrs, INET_DIAG_SKV6ONLY).is_some_and(|v| v.first() == Some(&1)),
+        info: SockInfo {
+            inode: u64::from(word(68)?),
+            cookie: (cookie != 0 && cookie != u64::MAX).then_some(cookie),
+            uid: word(64)?,
+            state: payload[1],
+            device: word(40)?,
+            cgroup: attribute(attrs, INET_DIAG_CGROUP_ID)
+                .and_then(|v| v.try_into().ok())
+                .map(u64::from_ne_bytes),
+        },
+    })
+}
+
+/// Owned netlink socket with a short receive timeout.
+pub(crate) struct DiagSocket(OwnedFd);
 
 impl DiagSocket {
     fn open() -> std::io::Result<Self> {
+        Self::open_for(libc::NETLINK_SOCK_DIAG)
+    }
+
+    /// A socket of another netlink protocol, for a caller outside this module.
+    pub(crate) fn open_for(protocol: i32) -> std::io::Result<Self> {
         // SAFETY: plain socket(2); the return value is checked before use
         // and ownership is transferred to OwnedFd exactly once.
         let fd = unsafe {
             libc::socket(
                 libc::AF_NETLINK,
                 libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                libc::NETLINK_SOCK_DIAG,
+                protocol,
             )
         };
         if fd < 0 {
@@ -279,9 +591,25 @@ impl DiagSocket {
 
     /// Sends `req` and receives its answer into `buf`. `Some(len)` only for
     /// an answer carrying `seq`; `None` means the socket's state is unknown.
-    fn exchange(&self, req: &[u8], seq: u32, buf: &mut [u8]) -> Option<usize> {
-        let fd = self.0.as_raw_fd();
+    pub(crate) fn exchange(&self, req: &[u8], seq: u32, buf: &mut [u8]) -> Option<usize> {
+        let n = match self.send(req).and_then(|()| self.recv(buf)) {
+            Ok(n) => n,
+            Err(e) => {
+                trace!("netlink request failed ({e})");
+                return None;
+            }
+        };
+        // The answer must be to *this* request. Anything else means a previous
+        // request's answer arrived after its timeout, and this socket cannot
+        // be trusted to be at a message boundary any more.
+        if reply_seq(&buf[..n]) != Some(seq) {
+            trace!("netlink answered a different request; discarding the socket");
+            return None;
+        }
+        Some(n)
+    }
 
+    fn send(&self, req: &[u8]) -> std::io::Result<()> {
         // SAFETY: zeroed sockaddr_nl is a valid "to the kernel" address.
         let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
@@ -290,7 +618,7 @@ impl DiagSocket {
         // the address struct outlives the call.
         let sent = unsafe {
             libc::sendto(
-                fd,
+                self.0.as_raw_fd(),
                 req.as_ptr().cast(),
                 req.len(),
                 0,
@@ -299,31 +627,30 @@ impl DiagSocket {
             )
         };
         if sent != req.len() as isize {
-            trace!(
-                "sock_diag send failed ({}); falling back to /proc",
-                std::io::Error::last_os_error()
-            );
-            return None;
+            return Err(std::io::Error::last_os_error());
         }
+        Ok(())
+    }
 
-        // SAFETY: buf is a valid writable buffer of the stated length.
-        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-        if n <= 0 {
-            trace!(
-                "sock_diag recv failed ({}); falling back to /proc",
-                std::io::Error::last_os_error()
-            );
-            return None;
+    /// One buffer of answer. A message longer than `buf` is an error, not a
+    /// shortened answer.
+    fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // SAFETY: buf is a valid writable buffer of the stated length. With
+        // MSG_TRUNC the return value can be larger than it, never what was
+        // written.
+        let n = unsafe {
+            libc::recv(
+                self.0.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_TRUNC,
+            )
+        };
+        match n {
+            n if n < 0 => Err(std::io::Error::last_os_error()),
+            n if n == 0 || n as usize > buf.len() => Err(malformed()),
+            n => Ok(n as usize),
         }
-        let n = n as usize;
-        // The answer must be to *this* request. Anything else means a previous
-        // request's answer arrived after its timeout, and this socket cannot
-        // be trusted to be at a message boundary any more.
-        if reply_seq(&buf[..n]) != Some(seq) {
-            trace!("sock_diag answered a different request; discarding the socket");
-            return None;
-        }
-        Some(n)
     }
 }
 
@@ -398,20 +725,10 @@ fn parse_unix_peer(buf: &[u8], inode: u32) -> std::io::Result<u64> {
     if u32::from_ne_bytes(msg[4..8].try_into().map_err(|_| bad())?) != inode {
         return Err(bad());
     }
-    let mut attrs = &msg[UNIX_DIAG_MSG_LEN..];
-    while attrs.len() >= 4 {
-        let len = u16::from_ne_bytes([attrs[0], attrs[1]]) as usize;
-        let kind = u16::from_ne_bytes([attrs[2], attrs[3]]);
-        if len < 4 || len > attrs.len() {
-            break;
-        }
-        if kind == UNIX_DIAG_PEER && len >= 8 {
-            let peer = u32::from_ne_bytes(attrs[4..8].try_into().map_err(|_| bad())?);
-            if peer != 0 {
-                return Ok(u64::from(peer));
-            }
-        }
-        attrs = &attrs[(len + 3) & !3..];
+    let peer = attribute(&msg[UNIX_DIAG_MSG_LEN..], UNIX_DIAG_PEER)
+        .and_then(|v| Some(u32::from_ne_bytes(v.get(..4)?.try_into().ok()?)));
+    if let Some(peer) = peer.filter(|peer| *peer != 0) {
+        return Ok(u64::from(peer));
     }
     Err(Error::new(ErrorKind::InvalidData, "the socket has no peer"))
 }
@@ -528,11 +845,14 @@ mod tests {
         buf[NLMSG_HDR_LEN + 64..NLMSG_HDR_LEN + 68].copy_from_slice(&1000u32.to_ne_bytes());
         buf[NLMSG_HDR_LEN + 68..NLMSG_HDR_LEN + 72].copy_from_slice(&31337u32.to_ne_bytes());
         assert_eq!(
-            parse_response(&buf, libc::IPPROTO_TCP as u8),
+            parse_response(&buf, Protocol::Tcp),
             Some(SockInfo {
                 inode: 31337,
                 cookie: None,
-                uid: 1000
+                uid: 1000,
+                state: 0,
+                device: 0,
+                cgroup: None,
             })
         );
     }
@@ -547,13 +867,13 @@ mod tests {
         for state in [0x01, 0x02, 0x0A] {
             buf[NLMSG_HDR_LEN + 1] = state;
             assert_eq!(
-                parse_response(&buf, libc::IPPROTO_TCP as u8).map(|i| i.inode),
+                parse_response(&buf, Protocol::Tcp).map(|i| i.inode),
                 (state != 0x0A).then_some(31337)
             );
         }
         buf[NLMSG_HDR_LEN + 1] = 0x07;
         assert_eq!(
-            parse_response(&buf, libc::IPPROTO_UDP as u8).map(|i| i.inode),
+            parse_response(&buf, Protocol::Udp).map(|i| i.inode),
             Some(31337)
         );
     }
@@ -566,19 +886,19 @@ mod tests {
         buf[0..4].copy_from_slice(&len.to_ne_bytes());
         buf[4..6].copy_from_slice(&2u16.to_ne_bytes());
         buf[NLMSG_HDR_LEN..].copy_from_slice(&(-2i32).to_ne_bytes()); // -ENOENT
-        assert_eq!(parse_response(&buf, libc::IPPROTO_TCP as u8), None);
+        assert_eq!(parse_response(&buf, Protocol::Tcp), None);
     }
 
     #[test]
     fn truncated_reply_is_none() {
-        assert_eq!(parse_response(&[0u8; 8], libc::IPPROTO_TCP as u8), None);
+        assert_eq!(parse_response(&[0u8; 8], Protocol::Tcp), None);
         let mut buf = vec![0u8; NLMSG_HDR_LEN + 8];
         let len = buf.len() as u32;
         buf[0..4].copy_from_slice(&len.to_ne_bytes());
         buf[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
-        assert_eq!(parse_response(&buf, libc::IPPROTO_TCP as u8), None);
+        assert_eq!(parse_response(&buf, Protocol::Tcp), None);
         buf[0..4].copy_from_slice(&8u32.to_ne_bytes());
-        assert_eq!(parse_response(&buf, libc::IPPROTO_TCP as u8), None);
+        assert_eq!(parse_response(&buf, Protocol::Tcp), None);
     }
 
     #[test]
@@ -720,14 +1040,313 @@ mod tests {
         buf[NLMSG_HDR_LEN + 48..NLMSG_HDR_LEN + 52].copy_from_slice(&0x0123_4567u32.to_ne_bytes());
         buf[NLMSG_HDR_LEN + 68..NLMSG_HDR_LEN + 72].copy_from_slice(&7u32.to_ne_bytes());
         assert_eq!(
-            parse_response(&buf, libc::IPPROTO_UDP as u8).and_then(|i| i.cookie),
+            parse_response(&buf, Protocol::Udp).and_then(|i| i.cookie),
             Some(0x0123_4567_89ab_cdef)
         );
         // INET_DIAG_NOCOOKIE in both halves is no cookie.
         buf[NLMSG_HDR_LEN + 44..NLMSG_HDR_LEN + 52].copy_from_slice(&[0xFF; 8]);
         assert_eq!(
-            parse_response(&buf, libc::IPPROTO_UDP as u8).and_then(|i| i.cookie),
+            parse_response(&buf, Protocol::Udp).and_then(|i| i.cookie),
             None
         );
+    }
+
+    // -- inbound -----------------------------------------------------------
+
+    /// A sock_diag message about a socket, as `parse_socket` reads it.
+    fn message(state: u8, inode: u32, cookie: u64) -> Vec<u8> {
+        let mut buf = vec![0u8; NLMSG_HDR_LEN + INET_DIAG_MSG_LEN];
+        let len = buf.len() as u32;
+        buf[0..4].copy_from_slice(&len.to_ne_bytes());
+        buf[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+        buf[8..12].copy_from_slice(&7u32.to_ne_bytes());
+        let payload = &mut buf[NLMSG_HDR_LEN..];
+        payload[0] = libc::AF_INET as u8;
+        payload[1] = state;
+        payload[44..52].copy_from_slice(&cookie.to_ne_bytes());
+        payload[68..72].copy_from_slice(&inode.to_ne_bytes());
+        buf
+    }
+
+    /// The message that ends a dump, or an NLMSG_ERROR.
+    fn result(kind: u16, errno: i32) -> Vec<u8> {
+        let mut buf = vec![0u8; NLMSG_HDR_LEN + 4];
+        buf[0..4].copy_from_slice(&20u32.to_ne_bytes());
+        buf[4..6].copy_from_slice(&kind.to_ne_bytes());
+        buf[8..12].copy_from_slice(&7u32.to_ne_bytes());
+        buf[16..20].copy_from_slice(&errno.to_ne_bytes());
+        buf
+    }
+
+    #[test]
+    #[cfg(target_endian = "little")] // the cookie's halves, low first
+    fn only_a_believable_enoent_means_a_closed_port() {
+        let answer = |buf: &[u8], protocol, works| lookup(Some(parse_socket(buf, protocol)), works);
+        let missing = result(NLMSG_ERROR, -libc::ENOENT);
+        assert_eq!(answer(&missing, Protocol::Tcp, true), Lookup::NoSocket);
+        // The kernel gives the same answer when its module is missing.
+        assert_eq!(answer(&missing, Protocol::Tcp, false), Lookup::Failed);
+        let refused = result(NLMSG_ERROR, -libc::EPERM);
+        assert_eq!(answer(&refused, Protocol::Tcp, true), Lookup::Failed);
+        assert_eq!(lookup(None, true), Lookup::Failed, "no answer at all");
+
+        let found = |buf: &[u8], protocol| match answer(buf, protocol, true) {
+            Lookup::Found(info) => Some((info.inode, info.cookie)),
+            Lookup::NoSocket => panic!("an answer is not a closed port"),
+            Lookup::Failed => None,
+        };
+        let listener = message(TCP_LISTEN, 5, 9);
+        assert_eq!(found(&listener, Protocol::Tcp), Some((5, Some(9))));
+        assert_eq!(found(&message(TCP_LISTEN, 0, 9), Protocol::Tcp), None);
+        assert_eq!(found(&message(TCP_LISTEN, 5, 0), Protocol::Tcp), None);
+        assert_eq!(found(&message(1, 5, 9), Protocol::Tcp), None);
+        assert_eq!(found(&message(1, 5, 9), Protocol::Udp), Some((5, Some(9))));
+        assert_eq!(found(&listener[..40], Protocol::Tcp), None, "cut short");
+    }
+
+    #[test]
+    fn a_dump_ends_on_its_own_result() {
+        let read = |buf: &[u8]| {
+            let mut found = 0;
+            parse_dump(buf, 7, &mut |_| {
+                found += 1;
+                Ok(())
+            })
+            .map(|done| (done, found))
+        };
+        let done = libc::NLMSG_DONE as u16;
+        let two = [message(7, 5, 9), message(1, 6, 10)].concat();
+        assert_eq!(read(&two).unwrap(), (false, 2), "more to come");
+        let all = [two.clone(), result(done, 0)].concat();
+        assert_eq!(read(&all).unwrap(), (true, 2));
+        // What a kernel without the module answers: empty, but not complete.
+        let missing = read(&result(done, -libc::ENOENT)).unwrap_err();
+        assert_eq!(missing.raw_os_error(), Some(libc::ENOENT));
+        assert!(read(&two[..two.len() - 1]).is_err(), "cut short");
+        let other = parse_dump(&all, 8, &mut |_| Ok(()));
+        assert!(other.is_err(), "the answer to another request");
+        let refused = parse_dump(&two, 7, &mut |_| Err(malformed()));
+        assert!(refused.is_err(), "a message nobody could read");
+    }
+
+    #[test]
+    fn attributes_are_read_whatever_their_length_says() {
+        let attrs = [5, 0, 8, 0, 1, 0, 0, 0, 6, 0, 21, 0, 7, 8];
+        #[cfg(target_endian = "little")]
+        {
+            assert_eq!(attribute(&attrs, 8), Some(&[1u8][..]));
+            assert_eq!(attribute(&attrs, 21), Some(&[7u8, 8][..]), "no padding");
+        }
+        assert_eq!(attribute(&attrs, 9), None);
+        assert_eq!(attribute(&[0; 8], 0), None, "a length of 0 ends the walk");
+        assert_eq!(attribute(&[255; 6], 65535), None);
+    }
+
+    /// `false`, with a line in the output, where the kernel or the sandbox
+    /// does not answer sock_diag.
+    fn diag_available() -> bool {
+        let works = listeners().is_ok() && diag_works();
+        if !works {
+            eprintln!("skipped: sock_diag unavailable here");
+        }
+        works
+    }
+
+    const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    const LO6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+    fn lo_index() -> u32 {
+        // SAFETY: the C string is terminated and valid for this query.
+        unsafe { libc::if_nametoindex(c"lo".as_ptr()) }
+    }
+
+    fn inode_of(lookup: Lookup) -> Option<u64> {
+        match lookup {
+            Lookup::Found(info) => Some(info.inode),
+            Lookup::NoSocket => None,
+            Lookup::Failed => panic!("the lookup failed"),
+        }
+    }
+
+    fn inode(fd: &impl AsRawFd) -> u64 {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+            .unwrap()
+            .ino()
+    }
+
+    /// A TCP listener with the options a test needs set before the bind.
+    fn listen(addr: SocketAddr, prepare: impl FnOnce(&socket2::Socket)) -> std::net::TcpListener {
+        let domain = socket2::Domain::for_address(addr);
+        let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None).unwrap();
+        prepare(&socket);
+        socket.bind(&addr.into()).unwrap();
+        socket.listen(8).unwrap();
+        socket.into()
+    }
+
+    #[test]
+    fn the_receiver_of_a_tcp_connection_is_its_listener() {
+        if !diag_available() {
+            return;
+        }
+        let listener = listen((LO, 0).into(), |_| ());
+        let port = listener.local_addr().unwrap().port();
+        let to = |remote| inode_of(receiver(Protocol::Tcp, (LO, port), remote, lo_index()));
+        assert_eq!(to((LO, 40000)), Some(inode(&listener)));
+
+        // Neither the accepted socket nor its TIME_WAIT entry stands in for
+        // the listener when the same client port comes back.
+        let client = std::net::TcpStream::connect((LO, port)).unwrap();
+        let peer = client.local_addr().unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert_eq!(to((LO, peer.port())), Some(inode(&listener)));
+        drop(accepted);
+        drop(client);
+        assert_eq!(to((LO, peer.port())), Some(inode(&listener)));
+
+        // Closed, once no child another test has just forked still has it.
+        drop(listener);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while to((LO, 40000)).is_some() {
+            assert!(std::time::Instant::now() < deadline, "still open");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn the_open_connections_are_listed_with_both_their_ends() {
+        if !diag_available() {
+            return;
+        }
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (accepted, _) = server.accept().unwrap();
+        let ends = |s: &std::net::TcpStream| (s.local_addr().unwrap(), s.peer_addr().unwrap());
+        let found = connections().unwrap();
+        for stream in [&client, &accepted] {
+            let (local, remote) = ends(stream);
+            let listed = |s: &&LocalSocket| {
+                s.local == (local.ip(), local.port()) && s.remote == (remote.ip(), remote.port())
+            };
+            assert_eq!(found.iter().filter(listed).count(), 1);
+        }
+        let port = server.local_addr().unwrap().port();
+        assert!(!found.iter().any(|s| s.local.1 == port && s.remote.1 == 0));
+    }
+
+    #[test]
+    fn a_connection_is_established_between_its_two_ends_only() {
+        if !diag_available() {
+            return;
+        }
+        let listener = listen((LO, 0).into(), |_| ());
+        let here = (LO, listener.local_addr().unwrap().port());
+        let client = std::net::TcpStream::connect(here).unwrap();
+        let there = (LO, client.local_addr().unwrap().port());
+        let (accepted, _) = listener.accept().unwrap();
+        let open = |local, remote| is_established(local, remote, lo_index());
+        assert!(open(here, there) && open(there, here), "both ends are ours");
+        // The listener answers for any other port, and is no connection.
+        assert!(!open(here, (LO, 1)));
+        assert!(!open((LO, 1), there));
+        // One side has closed, once no child another test has just forked
+        // still has it: no longer established on either.
+        drop(accepted);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while open(here, there) || open(there, here) {
+            assert!(std::time::Instant::now() < deadline, "still open");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_dual_stack_listener_receives_ipv4_and_a_v6only_one_does_not() {
+        if !diag_available() || std::net::TcpListener::bind((LO6, 0)).is_err() {
+            return;
+        }
+        for v6only in [false, true] {
+            let any = (Ipv6Addr::UNSPECIFIED, 0).into();
+            let listener = listen(any, |s| s.set_only_v6(v6only).unwrap());
+            let port = listener.local_addr().unwrap().port();
+            let to = |ip| inode_of(receiver(Protocol::Tcp, (ip, port), (ip, 40000), lo_index()));
+            assert_eq!(to(LO6), Some(inode(&listener)));
+            assert_eq!(to(LO), (!v6only).then_some(inode(&listener)));
+            let listed = listeners().unwrap();
+            let listed = listed.iter().find(|s| s.info.inode == inode(&listener));
+            let listed = listed.expect("listed");
+            assert_eq!((listed.v6only, listed.is_open()), (v6only, true));
+            assert_eq!(listed.local, (Ipv6Addr::UNSPECIFIED.into(), port));
+        }
+    }
+
+    #[test]
+    fn a_listener_bound_to_a_device_is_found_only_with_its_interface() {
+        if !diag_available() {
+            return;
+        }
+        let listener = listen((LO, 0).into(), |s| {
+            s.bind_device(Some(b"lo")).unwrap();
+        });
+        let port = listener.local_addr().unwrap().port();
+        let to = |indev| receiver(Protocol::Tcp, (LO, port), (LO, 40000), indev);
+        assert_eq!(to(0), Lookup::NoSocket);
+        let Lookup::Found(info) = to(lo_index()) else {
+            panic!("not found with its interface");
+        };
+        assert_eq!((info.inode, info.device), (inode(&listener), lo_index()));
+    }
+
+    #[test]
+    fn the_receiver_of_a_datagram_depends_on_its_sender() {
+        if !diag_available() {
+            return;
+        }
+        // A server that connects one socket per client, both on one port.
+        let bind = |to: Option<SocketAddr>, addr: SocketAddr| -> UdpSocket {
+            let socket =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+            socket.set_reuse_address(true).unwrap();
+            socket.bind(&addr.into()).unwrap();
+            if let Some(to) = to {
+                socket.connect(&to.into()).unwrap();
+            }
+            socket.into()
+        };
+        let open = bind(None, (LO, 0).into());
+        let local = open.local_addr().unwrap();
+        let connected = bind(Some((LO, 9).into()), local);
+        let from = |port| {
+            let local = (LO, local.port());
+            inode_of(receiver(Protocol::Udp, local, (LO, port), lo_index()))
+        };
+        assert_eq!(from(9), Some(inode(&connected)));
+        assert_eq!(from(10), Some(inode(&open)));
+
+        let all = listeners().unwrap();
+        let states: Vec<_> = [&open, &connected]
+            .map(|s| all.iter().find(|l| l.info.inode == inode(s)).unwrap())
+            .map(|l| (l.is_open(), l.remote))
+            .into();
+        let nobody = (Ipv4Addr::UNSPECIFIED.into(), 0);
+        assert_eq!(states, [(true, nobody), (false, (LO, 9))]);
+    }
+
+    #[test]
+    fn a_dump_and_a_query_describe_a_socket_alike() {
+        if !diag_available() {
+            return;
+        }
+        let listener = listen((LO, 0).into(), |_| ());
+        let port = listener.local_addr().unwrap().port();
+        let Lookup::Found(info) = receiver(Protocol::Tcp, (LO, port), (LO, 40000), lo_index())
+        else {
+            panic!("not found");
+        };
+        let listed = listeners().unwrap();
+        let listed = listed.iter().find(|s| s.info.cookie == info.cookie);
+        assert_eq!(listed.map(|s| (s.info, s.local)), Some((info, (LO, port))));
+        // SAFETY: getuid has no preconditions.
+        assert_eq!(info.uid, unsafe { libc::getuid() });
     }
 }

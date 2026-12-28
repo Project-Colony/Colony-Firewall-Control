@@ -172,6 +172,7 @@ fn check_runtime(runtime: &Path, command: &[String]) -> Result<()> {
     ensure!(!command.is_empty(), "an application command is required");
     payload_path(Path::new(&command[0]))?;
     ensure!(runtime.is_absolute(), "runtime must be absolute");
+    open_to_everybody(runtime)?;
     runtime_mounts(runtime, &fs::read_to_string("/proc/self/mountinfo")?)?;
     ensure!(
         fs::canonicalize(runtime)? == runtime,
@@ -179,6 +180,20 @@ fn check_runtime(runtime: &Path, command: &[String]) -> Result<()> {
     );
     sealed_directory(runtime)?;
     runtime_tree(runtime, command, 0)
+}
+
+/// The application gets a uid of its own before bwrap opens the runtime, and
+/// what bwrap says then is not shown.
+fn open_to_everybody(runtime: &Path) -> Result<()> {
+    for dir in runtime.ancestors() {
+        ensure!(
+            fs::symlink_metadata(dir)?.mode() & 0o001 != 0,
+            "the application could not enter {}, because it runs as a user of its own: \
+             put the runtime where every user may go, below /opt for example",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// The runtime's content: `owner`'s sealed directories and regular files,
@@ -750,6 +765,27 @@ mod tests {
         ] {
             assert!(!runtime_kind(owned, mode, directory));
         }
+    }
+
+    /// /var/lib/colony-firewall, for example, is for root alone.
+    #[test]
+    fn a_runtime_in_a_private_folder_is_refused_with_the_reason() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("cfc-runtime-{}", uuid::Uuid::new_v4()));
+        let runtime = root.join("runtimes/example");
+        fs::create_dir_all(&runtime).unwrap();
+        let refusal = |mode| {
+            fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+            let refused = check_runtime(&runtime, &["/app/program".into()]);
+            refused.unwrap_err().to_string()
+        };
+        let open = refusal(0o755);
+        let private = refusal(0o750);
+        fs::remove_dir_all(&root).unwrap();
+        let why = format!("could not enter {},", root.display());
+        assert!(private.contains(&why), "{private}");
+        // Refused all the same: it is empty, and TMPDIR may be private too.
+        assert!(!open.contains(&why), "{open}");
     }
 
     // The walk itself, on a real tree owned by the test user instead of root.

@@ -68,8 +68,10 @@ const LOOKUP_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 const LOOKUP_CACHE_CAP: usize = 1024;
 
-/// Index builds slower than this are unusual enough to warn about (once).
-const SLOW_INDEX_BUILD: Duration = Duration::from_secs(1);
+/// Index builds slower than this are unusual enough to warn about (once). rpm
+/// takes half a second for the 560 packages of a small Fedora server, and a
+/// second when the computer is busy.
+const SLOW_INDEX_BUILD: Duration = Duration::from_secs(10);
 
 /// What a package database knows about one installed file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,26 +148,40 @@ static LOOKUP_CACHE: LazyLock<Mutex<TtlCache<(u64, u64, i64, i64), Option<Packag
 
 /// Picks a backend by which database directory exists.
 ///
-/// Ordered by how much the answer is worth, not alphabetically. pacman and rpm
-/// both record SHA-256 and can therefore say something about the *bytes*; dpkg
-/// records MD5 and can only name the package. On the (unusual but real - think
-/// a converted image, or a container with both trees mounted) host carrying
-/// more than one, preferring a backend that can verify is preferring the answer
-/// that means something.
-///
-/// pacman before rpm only because a host with a pacman database is an Arch
-/// host; nothing else ships one.
+/// pacman first because a host with its database is an Arch host; nothing else
+/// ships one. rpm and dpkg can be installed as tools on a system of the other,
+/// and leave a database there that knows no program. dpkg has a record of
+/// itself only where it installed the system.
 pub fn detect(pacman_root: &Path, rpm_root: &Path, dpkg_root: &Path) -> Option<Box<dyn PackageDb>> {
-    if pacman_root.is_dir() {
+    if is_database(pacman_root) {
         return Some(Box::new(Pacman::new(pacman_root.to_path_buf())));
     }
-    if rpm_root.is_dir() {
-        return Some(Box::new(Rpm::new(rpm_root.to_path_buf())));
-    }
-    if dpkg_root.is_dir() {
+    if is_database(dpkg_root) && dpkg_root.join("dpkg.list").exists() {
         return Some(Box::new(Dpkg::new(dpkg_root.to_path_buf())));
     }
+    if is_database(rpm_root) {
+        return Some(Box::new(Rpm::new(rpm_root.to_path_buf())));
+    }
     None
+}
+
+/// Whether the folder of a package database is there. One that is there and
+/// may not be looked at gets a line in the journal, because no prompt names a
+/// package then: a policy of SELinux that knows /var/lib/rpm as a folder and
+/// not as the link it is on Fedora had that effect.
+fn is_database(root: &Path) -> bool {
+    match std::fs::metadata(root) {
+        Ok(meta) => meta.is_dir(),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    "{} cannot be read ({e}); no program will be shown with its package",
+                    root.display()
+                );
+            }
+            false
+        }
+    }
 }
 
 /// Answers the provenance question for one executable.
@@ -267,9 +283,8 @@ fn cached_lookup(
 
 /// Path -> owning package, plus the database stamp it was built from.
 struct Index {
-    /// mtime of the database root when this index was built. Both package
-    /// managers bump it on install/remove, which is precisely when the
-    /// index goes stale.
+    /// When the database had last changed, as [`IndexCache::stamp`] tells it,
+    /// when this index was built.
     stamp: Option<SystemTime>,
     /// Package identifiers, indexed by the values in `owner`. For pacman
     /// these are directory names (`"curl-8.21.0-1"`), for dpkg the package
@@ -481,14 +496,22 @@ impl IndexCache {
         }
     }
 
-    /// mtime of the database root, or `None` if it cannot be read.
+    /// When the database last changed, or `None` if it cannot be read. pacman
+    /// and dpkg add and remove files in the root at each installation, which
+    /// changes its mtime. rpm writes into the files it has, see
+    /// [`RPM_DB_FILES`].
     ///
     /// `None` compares unequal to any real timestamp, so a database that
     /// becomes unreadable invalidates the index it was built from. Two
     /// consecutive `None`s do compare equal, which is what stops an
     /// unreadable root from rebuilding an empty index on every lookup.
     fn stamp(&self) -> Option<SystemTime> {
-        std::fs::metadata(&self.root).ok()?.modified().ok()
+        let changed = |path: &Path| std::fs::metadata(path).ok()?.modified().ok();
+        let files = RPM_DB_FILES.iter().map(|file| self.root.join(file));
+        files
+            .filter_map(|file| changed(&file))
+            .max()
+            .or_else(|| changed(&self.root))
     }
 
     /// The package owning `exe`, building or rebuilding the index if the
@@ -803,6 +826,16 @@ fn path_hash(path: &Path) -> u64 {
 /// Canonical location of the rpm database directory.
 pub const RPM_DB: &str = "/var/lib/rpm";
 
+/// The files in it that change with every installation: SQLite's, whose write
+/// ahead log holds the last changes until a checkpoint, ndb's and Berkeley
+/// DB's. The folder keeps the time of the day the system was installed.
+const RPM_DB_FILES: [&str; 4] = [
+    "rpmdb.sqlite",
+    "rpmdb.sqlite-wal",
+    "Packages.db",
+    "Packages",
+];
+
 /// Digs an errno out of an error chain.
 ///
 /// Also the eBPF loader's: this module is compiled in every build, the loader
@@ -819,13 +852,12 @@ pub(crate) fn errno_of(err: &anyhow::Error) -> Option<i32> {
 /// length of a transaction, and a query that arrives mid-upgrade waits for it.
 /// Without a bound, a `dnf update` on a slow disk would block whichever thread
 /// is building the index, and every other non-packet lookup waiting on its
-/// lock. Ten seconds
-/// is far past any healthy query on the biggest installs and far short of a
-/// package transaction.
-const RPM_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// lock. A query was seen to take 1 to 2 ms for each package on a fast computer,
+/// so one about 3000 of them on a slow computer still ends in time.
+const RPM_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How often a child's deadline is re-checked while waiting. Small enough
-/// that the deadline means something, large enough not to spin.
+/// The longest pause between two looks at a child that still runs. Small
+/// enough that the deadline means something, large enough not to spin.
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Waits for `child` until `timeout` has passed, then kills and reaps it.
@@ -837,6 +869,8 @@ pub(crate) fn wait_with_deadline(
     timeout: Duration,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     let deadline = Instant::now() + timeout;
+    // An nft command is over in a few milliseconds, and somebody waits for it.
+    let mut pause = Duration::from_millis(1);
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
@@ -846,7 +880,8 @@ pub(crate) fn wait_with_deadline(
             let _ = child.wait();
             return Ok(None);
         }
-        std::thread::sleep(CHILD_POLL_INTERVAL);
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(CHILD_POLL_INTERVAL);
     }
 }
 
@@ -865,7 +900,7 @@ pub(crate) fn wait_with_deadline(
 ///
 /// The cost is a subprocess, so it is spent **once per index generation**, not
 /// once per lookup: a single `rpm -qa` streams every package, path and digest
-/// in one pass, and [`IndexCache`] rebuilds only when `/var/lib/rpm` changes -
+/// in one pass, and [`IndexCache`] rebuilds only when the database changes -
 /// which is to say when something is installed or removed. A per-lookup query
 /// would have been the smaller change and the worse one: every newly-seen
 /// binary would be another process contending for the same database lock.
@@ -911,12 +946,13 @@ impl Rpm {
     /// it reported every binary as unpackaged until the next transaction.
     fn build_index(&self, stamp: Option<SystemTime>) -> Index {
         let mut idx = Index::empty(stamp);
+        let failed = |why: &dyn std::fmt::Display| {
+            warn!("rpm provenance query failed: {why}; retrying on the next index refresh");
+            Index::empty(None)
+        };
         let out = match self.run_query() {
             Ok(out) => out,
-            Err(e) => {
-                warn!("rpm provenance query failed: {e}; retrying on the next index refresh");
-                return Index::empty(None);
-            }
+            Err(e) => return failed(&format_args!("{e:#}")),
         };
         let mut current: Option<(String, u32)> = None;
         for line in out.lines() {
@@ -937,26 +973,31 @@ impl Rpm {
             };
             idx.add_file(id, path, digest);
         }
+        if idx.owner.is_empty() {
+            return failed(&"rpm names no file of any package");
+        }
         idx.shrink()
     }
 
     /// Runs the query with a deadline, killing it if it overruns.
     ///
-    /// One retry on `ETXTBSY`. That errno means someone holds the binary open
-    /// for writing, which for `rpm` means rpm is being upgraded - a transient
-    /// condition where an empty provenance index is a worse answer than waiting
-    /// 50 ms. Found by a test that writes a script and execs it from a
+    /// On `ETXTBSY` it tries again for a second. That errno means someone holds
+    /// the binary open for writing, which for `rpm` means rpm is being upgraded -
+    /// a transient condition where an empty provenance index is a worse answer
+    /// than waiting. Found by a test that writes a script and execs it from a
     /// multi-threaded binary, where another thread's `fork()` briefly inherits
     /// the still-open write fd; the production case is rarer and the remedy is
     /// the same.
     fn run_query(&self) -> anyhow::Result<String> {
-        match self.run_query_once() {
-            Err(e) if errno_of(&e) == Some(libc::ETXTBSY) => {
-                std::thread::sleep(Duration::from_millis(50));
-                self.run_query_once()
+        for _ in 0..20 {
+            match self.run_query_once() {
+                Err(e) if errno_of(&e) == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => return other,
             }
-            other => other,
         }
+        self.run_query_once()
     }
 
     fn run_query_once(&self) -> anyhow::Result<String> {
@@ -968,41 +1009,53 @@ impl Rpm {
             .arg(&self.cache.root)
             .arg("--qf")
             .arg(RPM_QUERY_FORMAT)
-            // Locale affects nothing in this format, but a stray LC_ALL that
-            // makes rpm emit a translated warning on stderr should not end up
-            // parsed as data. stderr is discarded outright for the same reason.
+            // For the error below, which goes to the journal.
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("spawning {}", self.program.display()))?;
 
-        // Read on this thread while the child writes: the output is tens of
-        // megabytes on a full install, which is far past a pipe buffer, so
-        // waiting first and reading after would deadlock.
-        let mut stdout = child.stdout.take().expect("stdout was piped");
-        let reader = std::thread::spawn(move || {
-            let mut buf = String::new();
-            use std::io::Read as _;
-            stdout.read_to_string(&mut buf).map(|_| buf)
-        });
+        // Read while the child writes: the output is tens of megabytes on a
+        // full install, which is far past a pipe buffer, so waiting first and
+        // reading after would deadlock.
+        let stdout = read_aside(child.stdout.take().expect("stdout was piped"));
+        let stderr = read_aside(child.stderr.take().expect("stderr was piped"));
 
-        if wait_with_deadline(&mut child, self.timeout)
-            .context("waiting for rpm")?
-            .is_none()
-        {
+        let Some(status) =
+            wait_with_deadline(&mut child, self.timeout).context("waiting for rpm")?
+        else {
             anyhow::bail!(
                 "rpm did not answer within {:?} (a package transaction may hold \
                  the database); leaving the provenance index empty",
                 self.timeout
             );
+        };
+        let read = |reader: std::thread::JoinHandle<std::io::Result<String>>| {
+            reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("rpm output reader panicked"))?
+                .context("reading rpm output")
+        };
+        // An error can come after part of the list, or with no list at all.
+        if !status.success() {
+            anyhow::bail!("rpm ended with {status}: {}", read(stderr)?.trim());
         }
-        reader
-            .join()
-            .map_err(|_| anyhow::anyhow!("rpm output reader panicked"))?
-            .context("reading rpm output")
+        read(stdout)
     }
+}
+
+/// Reads `pipe` to its end on a thread of its own. File names need not be
+/// UTF-8, and one that is not must not cost the others their package.
+fn read_aside(
+    mut pipe: impl std::io::Read + Send + 'static,
+) -> std::thread::JoinHandle<std::io::Result<String>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        pipe.read_to_end(&mut out)?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    })
 }
 
 /// One line per *file*, not per package.
@@ -1012,11 +1065,14 @@ impl Rpm {
 /// stream that can be parsed without holding a package's file list in memory,
 /// and [`Rpm::build_index`] interns the repeated name once per group.
 ///
+/// `=` is what repeats them. Without it rpm refuses the format for every
+/// package with more than one file, says so on stderr, and ends with code 0.
+///
 /// `%{FILEMODES:perms}` is carried only to drop directories. A directory entry
 /// would otherwise let `/usr/bin` claim ownership of every binary under it -
 /// the same trap the pacman backend avoids by skipping trailing slashes.
 const RPM_QUERY_FORMAT: &str =
-    "[%{NAME} %{VERSION}-%{RELEASE}\t%{FILEMODES:perms}\t%{FILENAMES}\t%{FILEDIGESTS}\n]";
+    "[%{=NAME} %{=VERSION}-%{=RELEASE}\t%{FILEMODES:perms}\t%{FILENAMES}\t%{FILEDIGESTS}\n]";
 
 /// Splits one [`RPM_QUERY_FORMAT`] line into `(package, path, digest)`.
 ///
@@ -1698,7 +1754,7 @@ mod tests {
         std::fs::create_dir_all(&db).unwrap();
         let prog = fake_rpm(tmp.path(), "sleep 30");
         let mut rpm = Rpm::with_program(db, prog);
-        // The shipped ceiling is 10s; there is nothing to learn from spending
+        // The shipped ceiling is far longer; there is nothing to learn from spending
         // it here. What matters is that a deadline exists, is honoured, and is
         // far below the child's own lifetime.
         rpm.timeout = Duration::from_millis(300);
@@ -1738,9 +1794,9 @@ mod tests {
 
         let rpm = Rpm::with_program(db, prog);
         let handle = std::thread::spawn(move || {
-            // Still open for writing when the first attempt runs; released well
-            // inside the 50 ms the retry waits.
-            std::thread::sleep(Duration::from_millis(20));
+            // Still open for writing at the first attempts, and longer than one
+            // wait: a busy computer can hold this thread up as well.
+            std::thread::sleep(Duration::from_millis(120));
             drop(f);
         });
         let out = rpm.run_query();
@@ -1777,6 +1833,75 @@ mod tests {
                 assert_eq!(rpm.lookup(Path::new("/usr/bin/curl")), Err(NotReady));
             });
         });
+    }
+
+    #[test]
+    fn an_rpm_that_fails_or_names_nothing_is_asked_again() {
+        // SELinux refused rpm its database during an upgrade: code 1, and part
+        // of the list or nothing. A format it does not understand: code 0.
+        let some = format!("curl 8.0.1-1\t-rwxr-xr-x\t/usr/bin/curl\t{SHA_CURL}");
+        for body in [
+            format!("echo '{some}'; echo 'error: cannot open' >&2; exit 1"),
+            "echo 'error: incorrect format' >&2".to_string(),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = tmp.path().join("rpmdb");
+            std::fs::create_dir_all(&db).unwrap();
+            let rpm = Rpm::with_program(db, fake_rpm(tmp.path(), &body));
+            assert_eq!(rpm.lookup(Path::new("/usr/bin/curl")), Ok(None), "{body}");
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    mark_datapath_thread();
+                    let later = rpm.lookup(Path::new("/usr/bin/curl"));
+                    assert_eq!(later, Err(NotReady), "{body}");
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn an_installation_changes_the_stamp_of_an_rpm_database() {
+        // SQLite's files stay, and so does the mtime of the folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |name: &str| tmp.path().join(name);
+        std::fs::write(file("rpmdb.sqlite"), "").unwrap();
+        std::fs::write(file("rpmdb.sqlite-wal"), "").unwrap();
+        let cache = IndexCache::new(tmp.path().to_path_buf(), "rpm");
+        let mut last = cache.stamp().expect("a stamp");
+        let folder = std::fs::metadata(tmp.path()).unwrap().modified().unwrap();
+        // The log first, the database itself only at a checkpoint.
+        for (name, after) in [("rpmdb.sqlite-wal", 10), ("rpmdb.sqlite", 20)] {
+            let file = std::fs::File::options().write(true).open(file(name));
+            let then = folder + Duration::from_secs(after);
+            file.unwrap().set_modified(then).unwrap();
+            let now = cache.stamp().unwrap();
+            assert!(now > last, "{name} has changed and the stamp has not");
+            last = now;
+        }
+        let unchanged = std::fs::metadata(tmp.path()).unwrap().modified().unwrap();
+        assert_eq!(unchanged, folder, "the test changed the folder as well");
+    }
+
+    /// The tests above print what `rpm` should print. This one asks it, where
+    /// there is one with a database: in the build of the RPM on Fedora, which
+    /// the workflow `rhel` runs. rpm took the query for malformed until 0.12,
+    /// and every program was "not from a package".
+    #[test]
+    fn the_rpm_of_this_system_names_the_package_of_its_own_program() {
+        let program = Path::new("/usr/bin/rpm");
+        let owner = std::process::Command::new(program)
+            .args(["-qf", "--qf", "%{NAME} "])
+            .arg(program)
+            .output();
+        let Some(owner) = owner.ok().filter(|out| out.status.success()) else {
+            eprintln!("skipped: no rpm here that knows its own package");
+            return;
+        };
+        let owner = String::from_utf8(owner.stdout).unwrap();
+        let found = Rpm::new(PathBuf::from(RPM_DB)).lookup(program).unwrap();
+        let found = found.expect("rpm belongs to a package");
+        assert!(found.package.starts_with(&owner), "{found:?}, not {owner}");
+        assert!(found.sha256.is_some(), "{found:?} has no SHA-256");
     }
 
     #[test]
@@ -1837,7 +1962,7 @@ mod tests {
     }
 
     #[test]
-    fn detection_prefers_a_backend_that_can_verify_and_gives_up_cleanly() {
+    fn detection_asks_the_database_that_installed_the_system() {
         let tmp = tempfile::tempdir().unwrap();
         let pac = tmp.path().join("pacman");
         let rpm = tmp.path().join("rpm");
@@ -1849,17 +1974,16 @@ mod tests {
             "no database anywhere"
         );
 
+        // The package dpkg of Fedora.
         std::fs::create_dir_all(&deb).unwrap();
-        assert_eq!(detect(&none, &none, &deb).map(|d| d.name()), Some("dpkg"));
-
-        // rpm records SHA-256 and dpkg records MD5, so on a host carrying both
-        // trees the one that can say something about the bytes must win.
         std::fs::create_dir_all(&rpm).unwrap();
-        assert_eq!(
-            detect(&none, &rpm, &deb).map(|d| d.name()),
-            Some("rpm"),
-            "rpm wins over dpkg: only one of them can verify"
-        );
+        assert_eq!(detect(&none, &rpm, &deb).map(|d| d.name()), Some("rpm"));
+
+        // The package rpm of Debian, whose empty database would be asked again
+        // every two minutes.
+        std::fs::write(deb.join("dpkg.list"), "/usr/bin/dpkg\n").unwrap();
+        assert_eq!(detect(&none, &rpm, &deb).map(|d| d.name()), Some("dpkg"));
+        assert_eq!(detect(&none, &none, &deb).map(|d| d.name()), Some("dpkg"));
 
         std::fs::create_dir_all(&pac).unwrap();
         assert_eq!(

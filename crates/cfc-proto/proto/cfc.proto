@@ -7,21 +7,22 @@ package cfc.v1;
 // domain socket.
 //
 // Authorization: reading (ListRules, GetStatus, ListEvents,
-// ListBlockedPrograms, the two streams) is open to any peer that can connect.
+// ListBlockedPrograms, ListInbound, the two streams) is open to any peer that
+// can connect.
 // Changes (SubmitVerdict, UpsertRule, DeleteRule, ApplyRules, SetPaused,
-// DecideBlockedProgram) are accepted from root and from the installed Colony
-// Firewall app and tray only; every other peer gets
+// DecideBlockedProgram, SetInbound) are accepted from root and from the
+// installed Colony Firewall app and tray only; every other peer gets
 // PERMISSION_DENIED with the reason. From the app or tray, ApplyRules,
-// SetPaused, and an enabled Allow rule that names no program (written by
-// UpsertRule or by a SubmitVerdict persist_scope) also need a polkit
-// authorization, which may keep the call waiting on a password dialog for
-// up to 120 s.
+// SetPaused, SetInbound, and two kinds of enabled Allow rule also need a
+// polkit authorization, which may keep the call waiting on a password dialog
+// for up to 120 s: one that names no program, and an inbound one that is not
+// limited to the peer's own uid.
 //
 // Limits: a non-root uid may hold 32 connections, 16 subscriptions (the two
-// streams together) and 2 ListEvents calls in flight; all non-root uids
-// together 256 connections, 256 subscriptions and 32 ListEvents calls. Past
-// a limit a subscription or ListEvents call gets RESOURCE_EXHAUSTED and an
-// extra connection is closed. Root and the daemon's own uid take no share.
+// streams together), 2 ListEvents calls and 1 ListInbound call in flight; all
+// non-root uids together 256 connections, 256 subscriptions, 32 ListEvents and
+// 32 ListInbound calls. Past a limit a subscription or such a call gets
+// RESOURCE_EXHAUSTED and an extra connection is closed. Root and the daemon's own uid take no share.
 // The per-uid share protects other users from one uid only: a user who
 // controls several uids can use up the totals. Every connection carries at
 // most 32 concurrent streams and is closed if it sends no HTTP/2 preface
@@ -79,18 +80,43 @@ service Firewall {
   rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
 
   // Programs whose outbound connections were refused although no rule decided
-  // them: blocked for now, not answered in time, or nobody to ask. Kept in
-  // the daemon's memory only. A non-root peer sees its own uid's programs,
-  // root sees all. An entry goes once a rule decides the program.
+  // them: blocked for now, not answered in time, or nobody to ask. Incoming
+  // ones too when the request asks for them. Kept in the daemon's memory
+  // only. A non-root peer sees its own uid's programs, root sees all. An
+  // entry goes once a rule decides the program.
+  //
+  // An incoming connection that only a rule about its port can let in (a
+  // system service, a program that could not be identified) has an entry for
+  // the port, which every peer sees unless it is another person's.
   rpc ListBlockedPrograms(ListBlockedProgramsRequest) returns (ListBlockedProgramsResponse);
 
   // Stores the rule that settles one entry of ListBlockedPrograms, and ends an
   // open prompt about the program. NOT_FOUND for an id that is unknown,
   // already decided, or another user's.
   // FAILED_PRECONDITION, with the reason, when no rule can be stored: the
-  // program has no usable identity for an Allow, or its file has changed
-  // since it was refused.
+  // program has no usable identity for an Allow, its file has changed since
+  // it was refused, or VerdictRequest.inbound_from says no to the answer. The
+  // same while somebody else is answering this entry, which stays listed.
   rpc DecideBlockedProgram(DecideBlockedProgramRequest) returns (DecideBlockedProgramResponse);
+
+  // What other machines can reach on this one: the programs that listen, and
+  // the TCP connections open from outside now. Read from the kernel; a result
+  // is reused for 2 s. A non-root peer sees its own uid's programs in full,
+  // system services by name (see ListenerOwner), and of another person's only
+  // the uid and the ports.
+  // UNIMPLEMENTED from a daemon that cannot list them.
+  rpc ListInbound(ListInboundRequest) returns (ListInboundResponse);
+
+  // Switches the filtering of incoming connections on or off, now and for the
+  // next boots. From the app it needs polkit action
+  // org.projectcolony.firewall.inbound, once for the switch and everything in
+  // `keep`. The daemon reads the listeners and the connections again before it
+  // changes anything. FAILED_PRECONDITION, with nothing changed, when an id of
+  // `keep` is gone or when they could not all be read. When something would
+  // be lost that is not in `accept_loss`, nothing is changed either, and the
+  // answer lists it.
+  // UNIMPLEMENTED from a daemon that has no such switch.
+  rpc SetInbound(SetInboundRequest) returns (SetInboundResponse);
 }
 
 message SubscribeRequest {
@@ -104,6 +130,12 @@ message SubscribeRequest {
   // (`cfc prompts --auto-allow`). While such a subscriber may answer for a
   // user, that user's programs are asked about even during a quiet period.
   bool unattended = 3;
+  // StreamPrompts only: also send prompts about incoming connections, and
+  // count this subscriber as somebody who can answer them. Without it the
+  // subscriber is sent none, and none is held open for it.
+  // INVALID_ARGUMENT together with `unattended`: only a person lets another
+  // machine in.
+  bool inbound = 4;
 }
 
 enum PromptState {
@@ -117,7 +149,9 @@ enum PromptState {
   PROMPT_STATE_RESOLVED = 2;
 }
 
-// A destination a program tried to reach.
+// A destination a program tried to reach. In a prompt or a blocked program
+// about incoming connections: the peer's address, and the port it asked for on
+// this machine.
 message PromptTarget {
   string ip = 1;
   uint32 port = 2;
@@ -125,6 +159,9 @@ message PromptTarget {
   // Diagnostic only, like ConnectionInfo.dst_host.
   string host = 4;
   bool host_verified = 5;
+  // Set only for a peer: see ConnectionInfo.peer_is_local and peer_is_guest.
+  bool peer_is_local = 6;
+  bool peer_is_guest = 7;
 }
 
 message PromptEvent {
@@ -181,6 +218,28 @@ message VerdictRequest {
   // program without asking for StatusResponse.quiet_seconds. Only with a
   // refusal; INVALID_ARGUMENT with ACTION_ALLOW.
   bool keep_quiet = 6;
+  // Only for a prompt about an incoming connection, with DURATION_ALWAYS,
+  // DURATION_SECONDS or DURATION_UNTIL_RESTART: store a rule for the program
+  // of the prompt, for its user, on any port, about these peers. The daemon
+  // writes the scope. INVALID_ARGUMENT with a persist_scope, or for a prompt
+  // about an outgoing connection. A persist_scope for an incoming one must
+  // carry DIRECTION_INBOUND, else INVALID_ARGUMENT. Either way the prompt
+  // stays open.
+  //
+  // With PromptEvent.cannot_allow_program, an Allow is about the protocol and
+  // port of the shown connection instead, whatever program listens there, and
+  // needs polkit action org.projectcolony.firewall.inbound.
+  //
+  // The rule replaces the earlier one stored this way for the same program or
+  // port. A refusal also switches off the enabled inbound Allows for the
+  // program; VerdictResponse.persist_note names them. A rule that lasts longer
+  // than the new one is left alone.
+  //
+  // FAILED_PRECONDITION, with the reason, and the prompt stays open: a refusal
+  // with a time limit that would have to switch off a rule that lasts longer,
+  // and a refusal of a port that a rule opens to some machines, where everybody
+  // else is refused already.
+  InboundFrom inbound_from = 7;
 }
 
 message VerdictResponse {
@@ -199,8 +258,9 @@ message VerdictResponse {
   // Why the rule could not be stored. Empty when nothing went wrong.
   string persist_error = 4;
   // Something true about the rule that WAS stored, worth a line of screen:
-  // today, that it was bound to the binary's hash (and a replaced file will
-  // prompt again). Never a failure - `persist_error` owns those, including a
+  // that it was bound to the binary's hash (and a replaced file will prompt
+  // again), which other rules it replaced or switched off, and which rules
+  // still open a port of a program that was just blocked. Never a failure - `persist_error` owns those, including a
   // promised hash binding that could not be made: then no rule is stored.
   string persist_note = 5;
 }
@@ -227,6 +287,13 @@ message ConnectionInfo {
   // Diagnostic only; forward-confirmed PTR does not authenticate an application hostname.
   string dst_host = 9;
   bool dst_host_verified = 10;
+  // Inbound only: the peer (src_ip) is on the local network, by the same test
+  // as a rule whose src_net is "local". The address is the one in the packet;
+  // nothing has proved it.
+  bool peer_is_local = 11;
+  // Inbound only: the peer is a container or a virtual machine on this
+  // computer.
+  bool peer_is_guest = 12;
 }
 
 message ProcessInfo {
@@ -252,6 +319,10 @@ message ProcessInfo {
   // the database records no digest we could verify against" (dpkg records
   // MD5 only, which we deliberately do not compute).
   Provenance provenance = 10;
+  // The systemd service the process runs in ("sshd.service"), only filled for
+  // incoming connections and listeners. A user names their own services, so it
+  // proves nothing for a process of an ordinary user.
+  string service = 11;
 }
 
 message RuleScope {
@@ -279,6 +350,12 @@ message RuleScope {
   // The packet's SOURCE, i.e. the remote peer on an inbound flow. dst_net
   // cannot express "who may reach us" - inbound the destination is this
   // machine - so these are the inbound equivalents.
+  //
+  // A network, or for an inbound rule one of two words. "local", for an Allow
+  // only: whatever network the packet's interface is on when it arrives.
+  // "any": every address, the internet included. A daemon before 0.12 refuses
+  // both. An inbound Allow that names a program must have a src_net; in a rule
+  // that names neither a program nor a uid, "any" is stored as an empty one.
   string src_net = 14;
   uint32 src_port = 15;
   bool has_src_port = 16;
@@ -310,6 +387,9 @@ message UpsertRuleResponse {
   // Field 2 was `error`, always empty: a failed upsert is an RPC error.
   reserved 2;
   reserved "error";
+  // Something true about the change that the user should know, such as a disk
+  // too full to keep SSH open if the daemon cannot start. Usually empty.
+  string note = 3;
 }
 
 message ApplyRulesRequest {
@@ -319,6 +399,8 @@ message ApplyRulesRequest {
 message ApplyRulesResponse {
   repeated string ids = 1;
   uint32 removed = 2;
+  // As UpsertRuleResponse.note.
+  string note = 3;
 }
 
 message DeleteRuleRequest {
@@ -326,6 +408,8 @@ message DeleteRuleRequest {
 }
 message DeleteRuleResponse {
   bool deleted = 1;
+  // As UpsertRuleResponse.note.
+  string note = 2;
 }
 
 message StatusRequest {}
@@ -393,6 +477,9 @@ message StatusResponse {
   uint64 blocked_programs = 18;
   // One prompt per program. False: a daemon that asks per destination.
   bool groups_prompts = 19;
+
+  // Absent: this daemon cannot say what happens to incoming connections.
+  InboundStatus inbound = 20;
 }
 
 message SetPausedRequest {
@@ -410,6 +497,8 @@ message SetPausedResponse {
 }
 
 // One persisted verdict record (mirrors the daemon's `events` table).
+// Without addresses: packets the kernel let in by itself and nobody recorded.
+// `dst_host` then says how many. See InboundStatus.accepted_unrecorded.
 message Event {
   int64 ts_unix_ms = 1;
   string proto = 2;
@@ -429,6 +518,8 @@ message Event {
   // non-empty id names the rule that could not be decided because the
   // process identity was incomplete.
   string rule_id = 13;
+  // UNSPECIFIED in a row written before 0.12.
+  Direction direction = 14;
 }
 
 message ListEventsRequest {
@@ -457,6 +548,12 @@ enum BlockedReason {
   BLOCKED_REASON_UNANSWERED = 2;
   // Nobody was listening for prompts.
   BLOCKED_REASON_NO_UI = 3;
+  // Inbound: a prompt is never raised for it (a system service, another
+  // person's program, one that could not be identified, a UDP port the kernel
+  // chose).
+  BLOCKED_REASON_NEVER_ASKED = 4;
+  // Inbound: a rule lets some peers reach the program, and this was not one.
+  BLOCKED_REASON_OUTSIDE_RULE = 5;
 }
 
 // A program refused without a rule. See ListBlockedPrograms.
@@ -476,13 +573,27 @@ message BlockedProgram {
   // Until when the program is refused without a question; 0 when it will be
   // asked about at its next connection.
   int64 quiet_until_unix_ms = 9;
-  // No usable identity: only a Deny can be stored.
+  // No usable identity: only a Deny can be stored. In an inbound entry an Allow
+  // is about the port of its targets, which is always the same one then.
   bool cannot_allow_program = 10;
   // The program ran from this path, and only root can change the file there.
   bool path_sealed = 11;
+  // Inbound entries only.
+  ListenerOwner owner = 12;
+  // Refused without a question until the program restarts or a rule is stored,
+  // and in any case until quiet_until_unix_ms.
+  bool quiet_until_restart = 13;
+  // Inbound entries only: a Deny is about that port too, whatever program
+  // listens there. It is a service, no program was found, or several share the
+  // port.
+  bool cannot_block_program = 14;
 }
 
-message ListBlockedProgramsRequest {}
+message ListBlockedProgramsRequest {
+  // Also the entries about incoming connections, which need
+  // DecideBlockedProgramRequest.inbound_from.
+  bool inbound = 1;
+}
 message ListBlockedProgramsResponse {
   // Last refused first.
   repeated BlockedProgram programs = 1;
@@ -495,11 +606,220 @@ message DecideBlockedProgramRequest {
   Duration duration = 3;
   // Exact lifetime when duration is DURATION_SECONDS, at most 30 days.
   uint32 duration_seconds = 4;
+  // Required with ACTION_ALLOW for an inbound entry, else FAILED_PRECONDITION;
+  // INVALID_ARGUMENT for an outbound one. An Allow for a program that is not
+  // the peer's own needs polkit action org.projectcolony.firewall.inbound.
+  InboundFrom inbound_from = 5;
 }
 message DecideBlockedProgramResponse {
   string rule_id = 1;
   // Something true about the rule, as VerdictResponse.persist_note.
   string note = 2;
+}
+
+// Who a rule about incoming connections lets in.
+enum InboundFrom {
+  INBOUND_FROM_UNSPECIFIED = 0;
+  // src_net "local".
+  INBOUND_FROM_LOCAL_NETWORK = 1;
+  // Any address, the internet included: src_net "any" in a rule about a
+  // program, empty in a rule about a port. The only value for a refusal.
+  INBOUND_FROM_ANYWHERE = 2;
+}
+
+// What the kernel does with new incoming connections, read from the chain that
+// is loaded and never from the saved setting.
+enum InboundState {
+  // The kernel could not be asked, or its last answer is over 10 s old.
+  INBOUND_STATE_UNKNOWN = 0;
+  // No chain that filters: this firewall lets everything in.
+  INBOUND_STATE_OFF = 1;
+  // The chain is loaded, drops by default, and this daemon judges its queue.
+  INBOUND_STATE_ON = 2;
+  // The chain is loaded and nothing judges its queue: every new incoming
+  // connection is dropped, except on the ports a rule opens by number.
+  INBOUND_STATE_DROPS_ALL = 3;
+}
+
+// Why the filtering of incoming connections was left off at the installation.
+enum InboundOffReason {
+  INBOUND_OFF_REASON_NONE = 0;
+  // SSH is in use and its port was not found.
+  INBOUND_OFF_REASON_SSH_PORT_UNKNOWN = 1;
+  // SSH may be reached through `off_detail`, a VPN or several, and the rules do
+  // not open its port, or SSH to its addresses.
+  INBOUND_OFF_REASON_TUNNEL = 2;
+  // `off_detail` holds the error.
+  INBOUND_OFF_REASON_FAILED = 3;
+  // The machine had not finished starting after 5 minutes.
+  INBOUND_OFF_REASON_BOOT_NOT_FINISHED = 4;
+}
+
+message InboundStatus {
+  InboundState state = 1;
+  // The saved setting, which the next boot applies. It can differ from
+  // `state`: a load failed, or somebody changed the kernel's rules.
+  bool on_at_boot = 2;
+  // False: it asks about nothing, and a rule that names a program lets nothing
+  // in. `cannot_ask_reason` says why.
+  bool can_ask = 3;
+  // [default_policy] inbound_action.
+  Action unmatched_action = 4;
+  // Inbound entries of ListBlockedPrograms, among those this peer may see, that
+  // probably need the user. They are not in StatusResponse.blocked_programs.
+  uint64 blocked = 5;
+  // The kernel drops connections to closed ports and floods by itself. False:
+  // every packet goes through the daemon.
+  bool kernel_filter = 6;
+  string cannot_ask_reason = 7;
+  // Connections to ports where nothing listens, refused without an entry
+  // anywhere. This counter, over_budget_refused and accepted_unrecorded are
+  // the kernel's: they start again at 0 when its table is loaded anew.
+  uint64 closed_ports_refused = 8;
+  InboundOffReason off_reason = 9;
+  // Other firewalls that may refuse what is allowed here, by name.
+  repeated string other_input_filters = 10;
+  // Packets dropped by the flood limits.
+  uint64 over_budget_refused = 11;
+  // Ports sshd listens on and no rule lets in.
+  repeated uint32 ssh_ports_without_rule = 12;
+  // The interface, or the error, that goes with `off_reason`.
+  string off_detail = 13;
+  // Packets over the flood limits that the kernel accepted by itself, on a
+  // port a rule opens by number. No event says where they came from.
+  uint64 accepted_unrecorded = 14;
+  // Ports sshd listens on that a rule lets in, but that the kernel does not
+  // keep open while the daemon is down or flooded.
+  repeated uint32 ssh_ports_unprotected = 15;
+}
+
+enum ListenerOwner {
+  LISTENER_OWNER_UNSPECIFIED = 0;
+  // A program of the peer's own uid.
+  LISTENER_OWNER_SELF = 1;
+  // A system service: a uid below 1000 or one systemd made up for the service
+  // (DynamicUser). Its process holds exe, uid, service and package only.
+  LISTENER_OWNER_SYSTEM = 2;
+  // Another person's program. Its process holds the uid only.
+  LISTENER_OWNER_OTHER_USER = 3;
+  // No process holds the socket: the kernel does (WireGuard, NFS), or it could
+  // not be found.
+  LISTENER_OWNER_NONE = 4;
+}
+
+message ListInboundRequest {}
+message ListInboundResponse {
+  // Sockets bound to loopback are left out.
+  repeated InboundListener listeners = 1;
+  // At most 500, those of SSH first.
+  repeated InboundSession sessions = 2;
+  // Something could not be read, so more may listen. SetInbound(on) refuses.
+  bool incomplete = 3;
+  // What switching on would cost with the stored rules and the listeners kept
+  // as `suggested`. SetInbound answers for the ones really kept.
+  repeated InboundLoss losses = 4;
+}
+
+// One program that listens, or one port no program could be named for. The
+// temporary ports of the second kind share an entry, and so do all of them when
+// one uid has more than 64.
+message InboundListener {
+  // Stands for this program with these ports, except those that are
+  // maybe_temporary, and for `by_port`. Another one once any of it changes, or
+  // the daemon restarts.
+  string id = 1;
+  ProcessInfo process = 2;
+  ListenerOwner owner = 3;
+  repeated ListeningPort ports = 4;
+  // Keeping it open stores one rule per port, whatever program listens there:
+  // for SSH, a socket systemd holds, and a program that cannot be named.
+  bool by_port = 5;
+  // Whom the rules let in already.
+  InboundFrom allowed_from = 6;
+  // What to propose: ANYWHERE for SSH, LOCAL_NETWORK for UDP port 5353,
+  // UNSPECIFIED for everything else.
+  InboundFrom suggested = 7;
+  // `allowed_from` holds for now: its rule ends, or SSH or a VPN comes in here
+  // and the rule needs the daemon, as every rule does that is not about a
+  // protocol, a port and a source alone. In
+  // SetInboundRequest.keep, with the same `allowed_from`, this entry gets a
+  // rule that stays.
+  bool allowed_for_now = 8;
+}
+message ListeningPort {
+  Protocol protocol = 1;
+  uint32 port = 2;
+  // A UDP port in the range the kernel hands out by itself, so it probably
+  // belongs to a client and is gone soon.
+  bool maybe_temporary = 3;
+}
+
+// A TCP connection another machine opened to this one.
+message InboundSession {
+  string peer_ip = 1;
+  uint32 peer_port = 2;
+  bool peer_is_local = 3;
+  // On this machine.
+  uint32 port = 4;
+  // Of the program that listens there; empty when nothing does any more.
+  string listener_id = 5;
+}
+
+enum InboundLossKind {
+  INBOUND_LOSS_KIND_UNSPECIFIED = 0;
+  // Somebody is connected to SSH on `port`, and no rule would let them in
+  // again. Without a port: SSH is in use, and nothing listens for it that other
+  // machines can reach, so nobody knows which port to keep open.
+  INBOUND_LOSS_KIND_SSH_PORT = 1;
+  // SSH may be reached through `interface`, and the rules do not open its port,
+  // or SSH to its addresses. A VPN interface, a VPN server, or a program that
+  // passes SSH on, such as sslh.
+  INBOUND_LOSS_KIND_TUNNEL = 2;
+}
+
+// A way into this machine that filtering would close. The open sessions stay
+// up; a new one is refused.
+message InboundLoss {
+  // For SetInboundRequest.accept_loss.
+  string id = 1;
+  InboundLossKind kind = 2;
+  // INBOUND_LOSS_KIND_SSH_PORT; 0 when it was not found.
+  uint32 port = 3;
+  // INBOUND_LOSS_KIND_TUNNEL.
+  string interface = 4;
+  // How many SSH sessions use it now; may be 0 for a tunnel, and for a port
+  // that is missing in SetInboundRequest.shown_tcp_ports.
+  uint32 sessions = 5;
+}
+
+message SetInboundRequest {
+  bool on = 1;
+  // With `on`: what stays reachable. Lasting rules, stored before the first
+  // connection is filtered.
+  repeated KeepOpen keep = 2;
+  // With `on`: InboundLoss.id of each loss the user agrees to.
+  repeated string accept_loss = 3;
+  // With `on`: the TCP ports of the list the choice was made from. A port of
+  // SSH that is not here and that no rule lets anybody in on is a loss of its
+  // own: sshd was started since, and nobody has seen that it closes.
+  repeated uint32 shown_tcp_ports = 4;
+}
+message KeepOpen {
+  // InboundListener.id.
+  string listener_id = 1;
+  InboundFrom from = 2;
+  // InboundListener.ports, as they were shown. Of an entry with `by_port`, a
+  // port that is maybe_temporary gets a rule only when it is here and still
+  // listens: nobody has agreed to the others.
+  repeated ListeningPort ports = 3;
+}
+message SetInboundResponse {
+  // Read from the kernel after the change, or as it was when `losses` is not
+  // empty.
+  InboundStatus inbound = 1;
+  repeated string rule_ids = 2;
+  // Not empty: nothing was changed, because these are not in `accept_loss`.
+  repeated InboundLoss losses = 3;
 }
 
 enum Action {

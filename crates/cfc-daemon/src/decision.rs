@@ -44,8 +44,10 @@ struct EngineInner {
     /// Serializes every write that touches both the store and these rules.
     /// See [`Engine::lock_mutations`].
     mutations: Mutex<()>,
-    /// Woken after every rule-set change; see [`Engine::rules_changed`].
-    changed: tokio::sync::Notify,
+    /// Counts the rule-set changes; see [`Engine::changes`].
+    changes: tokio::sync::watch::Sender<u64>,
+    /// See [`Engine::inbound_writer`].
+    inbound_writer: std::sync::OnceLock<crate::inbound::Writer>,
 }
 
 pub enum Decision {
@@ -78,7 +80,8 @@ impl Engine {
                 hits: Mutex::new(HashMap::new()),
                 on_change: RwLock::new(None),
                 mutations: Mutex::new(()),
-                changed: tokio::sync::Notify::new(),
+                changes: tokio::sync::watch::Sender::new(0),
+                inbound_writer: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -110,8 +113,8 @@ impl Engine {
 
     /// Tells the in-kernel layer that time has moved past a rule's deadline.
     ///
-    /// The kernel's rule table is rebuilt on `upsert_rule` and `remove_rule`,
-    /// and wall-clock expiry is neither. Without this a `deny --for 1h` stays
+    /// The kernel's rule table is rebuilt after every change of a rule, and a
+    /// deadline that passes changes none. Without this a `deny --for 1h` stays
     /// compiled past its deadline: the packet path is unaffected - `lookup` is
     /// passed the time and skips expired rules - but the kernel would go on
     /// refusing on its own, which overstates the denial and, worse, keeps doing
@@ -142,15 +145,30 @@ impl Engine {
         if let Some(f) = self.inner.on_change.read().as_ref() {
             f();
         }
-        self.inner.changed.notify_one();
+        self.inner.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// Resolves after the next rule-set change, or at once if one happened
-    /// since the last call. For one waiter: the daemon's expiry scheduler,
-    /// which must re-read [`Self::next_expiry_unix_ms`] when a rule with a
-    /// nearer deadline arrives.
-    pub async fn rules_changed(&self) {
-        self.inner.changed.notified().await;
+    /// A counter that moves after every rule-set change. Each caller gets a
+    /// receiver of its own, so each sees every change, or the last of several
+    /// that came together: the expiry scheduler, which must read
+    /// [`Self::next_expiry_unix_ms`] again when a rule with a nearer deadline
+    /// arrives, and the writer of the inbound kernel rules.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.changes.subscribe()
+    }
+
+    /// The task that writes the inbound rules into the kernel. `None` in a
+    /// dry run, which writes none. Kept here because every change of a rule
+    /// has to go past it: see [`crate::rule_change`].
+    pub fn inbound_writer(&self) -> Option<&crate::inbound::Writer> {
+        self.inner.inbound_writer.get()
+    }
+
+    /// Sets [`Self::inbound_writer`], once.
+    pub(crate) fn attach_inbound_writer(&self, writer: crate::inbound::Writer) {
+        if self.inner.inbound_writer.set(writer).is_err() {
+            tracing::error!("a second writer of the inbound rules was started and is ignored");
+        }
     }
 
     /// The earliest deadline among the loaded `Duration::Seconds` rules,
@@ -189,9 +207,46 @@ impl Engine {
     /// apply the answer: a parked packet released with the user's verdict
     /// must not credit the rule it did not follow.
     pub fn peek(&self, conn: &Connection, proc: &Process) -> Decision {
+        self.peek_among(conn, proc, |_| true)
+    }
+
+    /// Whether an inbound Allow for this program would let the connection in
+    /// from another address. See [`RuleSet::admits_other_peers`].
+    pub fn admits_other_peers(&self, conn: &Connection, proc: &Process) -> bool {
+        self.admits_others(conn, proc, |rule| rule.scope.names_program())
+    }
+
+    /// The same for an inbound Allow that opens the port by its number,
+    /// whatever program listens there.
+    pub fn opens_port_to_others(&self, conn: &Connection) -> bool {
+        self.admits_others(conn, &Process::unknown(0), |rule| {
+            rule.scope.dst_port.is_some() && !rule.scope.names_owner()
+        })
+    }
+
+    fn admits_others(
+        &self,
+        conn: &Connection,
+        proc: &Process,
+        considered: impl Fn(&Rule) -> bool,
+    ) -> bool {
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let rules = self.inner.rules.read();
-        let (undecided, may_refuse) = match rules.lookup(conn, proc, now_unix_ms) {
+        rules.admits_other_peers(conn, proc, now_unix_ms, considered)
+    }
+
+    /// [`Self::peek`] among the rules `considered` keeps. See
+    /// [`RuleSet::lookup_among`].
+    pub fn peek_among(
+        &self,
+        conn: &Connection,
+        proc: &Process,
+        considered: impl Fn(&Rule) -> bool,
+    ) -> Decision {
+        let now_unix_ms = chrono::Utc::now().timestamp_millis();
+        let rules = self.inner.rules.read();
+        let (undecided, may_refuse) = match rules.lookup_among(conn, proc, now_unix_ms, considered)
+        {
             // Verbatim: a Reject rule must reach the datapath as Reject so
             // the refusal is actually injected, not silently downgraded.
             cfc_core::rule::Match::Rule(r) => {
@@ -275,10 +330,10 @@ impl Engine {
         {
             // An inbound rule cannot apply to `connect()`, which is outbound
             // by definition. Skip it rather than abstaining, and the
-            // difference is not academic: an inbound rule names a port and a
-            // source, never an executable, so `matches_process` says yes to
-            // *every* process on the machine. Abstaining on it therefore
-            // switched off in-kernel enforcement machine-wide.
+            // difference is not academic: an inbound rule about a port names
+            // no executable, so `matches_process` says yes to *every*
+            // process on the machine. Abstaining on it therefore switched
+            // off in-kernel enforcement machine-wide.
             //
             // Measured, because it was not theoretical: with the shipped
             // `inbound` bundle installed, a plain `deny --exe <path>` rule
@@ -363,6 +418,8 @@ impl Engine {
     /// A synthetic process with no uid cannot decide a uid-scoped rule.
     /// Excluding every executable such a rule could touch preserves the
     /// per-user decision in the packet path, where the uid is available.
+    /// Inbound rules are left out, as in [`Self::process_wide_action`]: one
+    /// that names a uid would otherwise lift a refusal about `connect()`.
     ///
     /// Returns owned paths and evaluates nothing under the lock: the caller
     /// re-enters through `process_wide_action`, which takes its own read lock,
@@ -376,6 +433,7 @@ impl Engine {
                 .rules
                 .iter()
                 .filter(|r| r.enabled && !r.is_expired(now_unix_ms))
+                .filter(|r| r.scope.direction != Some(cfc_core::Direction::Inbound))
         };
 
         // A uid-scoped rule with no executable can apply to anything.
@@ -486,6 +544,9 @@ impl Engine {
         self.notify_changed();
     }
 
+    /// One rule more, without the store and the kernel. Everything but a test
+    /// changes rules through [`crate::rule_change`].
+    #[cfg(test)]
     pub fn upsert_rule(&self, rule: Rule) {
         {
             let mut rs = self.inner.rules.write();
@@ -502,6 +563,8 @@ impl Engine {
         self.notify_changed();
     }
 
+    /// One rule less; see [`Self::upsert_rule`].
+    #[cfg(test)]
     pub fn remove_rule(&self, id: uuid::Uuid) {
         self.inner.rules.write().rules.retain(|r| r.id != id);
         self.notify_changed();
@@ -972,6 +1035,28 @@ mod tests {
             Some(Action::Deny),
             "an inbound rule must be skipped by the connect hooks, not abstained on"
         );
+    }
+
+    /// An inbound rule names a uid, which outbound means "leave this program,
+    /// or every program, to the packet path".
+    #[test]
+    fn an_inbound_rule_does_not_empty_the_kernel_table() {
+        let curl = PathBuf::from("/usr/bin/curl");
+        let mut program_in = RuleScope::any();
+        program_in.direction = Some(cfc_core::Direction::Inbound);
+        program_in.exe_path = Some(curl.clone());
+        program_in.uid = Some(1000);
+        program_in.src_net = Some(cfc_core::SrcNet::Local);
+        let mut user_in = program_in.clone();
+        user_in.exe_path = None;
+        for inbound in [program_in, user_in] {
+            let engine = engine_with(vec![
+                exe_rule("deny-curl", "/usr/bin/curl", Action::Deny),
+                Rule::new("in".to_string(), Action::Allow, inbound),
+            ]);
+            let compilable = engine.compilable_exe_paths().expect("compilable");
+            assert_eq!(compilable, std::collections::BTreeSet::from([curl.clone()]));
+        }
     }
 
     /// ...and skipping it must not turn an inbound rule into an outbound one.

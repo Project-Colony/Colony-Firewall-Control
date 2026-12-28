@@ -14,13 +14,15 @@
 //!    (root-only) and keeps running, so a root CLI still works.
 //!
 //! 2. **Per-RPC peer identity.** Reading (status, rules, the live feed,
-//!    the event log, receiving prompts) is open to every peer that could
-//!    connect. In the live feed and the event log a non-root peer sees its
-//!    own uid's flows in full and other flows without what the kernel hides
-//!    from it ([`convert::redact_connection_event`]).
+//!    the event log, what listens here, receiving prompts) is open to every
+//!    peer that could connect. In the live feed and the event log a non-root
+//!    peer sees its own uid's flows in full and other flows without what the
+//!    kernel hides from it ([`convert::redact_connection_event`]). The lists
+//!    about incoming connections also name the services of the system
+//!    ([`Viewer::show`]).
 //!    Changing the firewall (answering a prompt, settling a blocked program,
-//!    writing or deleting rules, pause and resume, importing rules) is open
-//!    to:
+//!    writing or deleting rules, pause and resume, importing rules, switching
+//!    the filtering of incoming connections) is open to:
 //!    - **root**, and the daemon's own uid (root in production; a process
 //!      with the daemon's uid could ptrace it anyway);
 //!    - **the official app and tray**: a proved member of the group (the
@@ -32,11 +34,12 @@
 //!      file from outside sealed directories. `require_group = false` waives the group proof for
 //!      official clients only.
 //!
-//!    Pause, resume and `ApplyRules` change the whole firewall at once, and
-//!    an Allow rule that names no program opens it for every program, so an
+//!    Pause, resume, `ApplyRules` and `SetInbound` change the whole firewall
+//!    at once, an Allow rule that names no program opens it for every program,
+//!    and an inbound one can open a program that is not the user's, so an
 //!    official client also needs a polkit authorization for them
-//!    ([`crate::polkit`]); root does not. Answering a prompt and editing a
-//!    rule that names a program (or denies) never ask for a password.
+//!    ([`crate::polkit`]); root does not. Answering a prompt and editing any
+//!    other rule never ask for a password.
 //!
 //!    Every other peer is read-only: its change RPCs get PERMISSION_DENIED
 //!    with the reason, its prompt subscription does not count as a UI (so
@@ -54,7 +57,7 @@
 //! Prompts travel on one broadcast, but they are *addressed*. Two steps:
 //!
 //! 1. **Delivery is uid-scoped.** Each subscriber stream drops events it is
-//!    not entitled to see ([`should_deliver`]): a prompt goes to the
+//!    not entitled to see ([`FeedEvent::is_for`]): a prompt goes to the
 //!    session that owns the process it is about, plus root (which sees
 //!    everything). A flow with no socket owner (an in-kernel client) goes to
 //!    root only. So another user's UI never even learns the prompt id.
@@ -68,12 +71,13 @@
 //! every prompt, so every subscriber was in every audience. Step 1 is what
 //! makes the recorded audience mean "the sessions this prompt was for".
 
-use crate::blocked::{Entry, Viewer};
+use crate::blocked::{Entry, Unavailable, Viewer};
 use crate::config::IpcConfig;
 use crate::convert;
 use crate::decision::{Engine, SharedPolicy};
 use crate::nfqueue::{ObservedConnection, PromptRequest, PromptTx};
-use crate::prompts::{resolved_event, should_deliver, FeedEvent, PromptRouter, PromptSubscription};
+use crate::prompts::{resolved_event, FeedEvent, PromptRouter, PromptSubscription};
+use crate::rule_change::{self, Change, Changed};
 use crate::stats::Stats;
 use crate::storage::{EventFilter, EventRow, RuleStore};
 use anyhow::Context;
@@ -95,6 +99,9 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 mod answer;
+mod incoming;
+mod list_inbound;
+mod switch;
 
 /// Validates a rule's explicit executable target without blocking IPC.
 ///
@@ -114,7 +121,8 @@ mod answer;
 /// `PrivateTmp` an alias in `/home` or `/tmp` looks like a target that is not
 /// installed yet and is accepted. The CLI and GUI run the same check in the
 /// caller's namespace first. The stored path is still matched literally, so
-/// such a rule never applies to the alias's target.
+/// such a rule never applies to the alias's target. They also say when the
+/// target does not exist, which the daemon cannot know about those paths.
 async fn resolve_exe_off_thread(scope: &mut cfc_core::RuleScope) -> Result<(), Status> {
     let Some(current) = scope.exe_path.clone() else {
         return Ok(());
@@ -127,9 +135,6 @@ async fn resolve_exe_off_thread(scope: &mut cfc_core::RuleScope) -> Result<(), S
             ))
         })?
         .map_err(Status::invalid_argument)?;
-    if let Some(note) = outcome.note() {
-        info!("rule exe path: {note}");
-    }
     scope.exe_path = Some(outcome.into_path());
     Ok(())
 }
@@ -168,6 +173,12 @@ fn refuse_timed_to_always(
     Ok(())
 }
 
+/// Changes the rules, with a failure as the client gets it.
+fn change_rules(engine: &Engine, store: &RuleStore, change: Change) -> Result<Changed, Status> {
+    let failed = |e| Status::internal(rule_change::refusal(&e));
+    rule_change::apply(engine, store, change).map_err(failed)
+}
+
 /// Logs a rule write the daemon refused, with its reason.
 ///
 /// Without it the journal held only successful writes and authorization
@@ -185,16 +196,31 @@ fn log_refusal(rpc: &'static str, peer: PeerId, status: &Status) {
     );
 }
 
-/// An enabled Allow that names no program: wherever it matches, every
-/// program gets through without a prompt, which is a pause for that much of
-/// the traffic. One `allow --protocol tcp` is most of one.
-fn opens_for_every_program(rule: &cfc_core::Rule) -> bool {
-    rule.enabled && rule.action == cfc_core::Action::Allow && !rule.scope.names_program()
+/// The polkit action an official client run by `uid` must have authorized
+/// before `rule` is stored, or `None`.
+///
+/// Outbound, an enabled Allow that names no program: wherever it matches,
+/// every program gets through without a prompt, which is a pause for that much
+/// of the traffic. One `allow --protocol tcp` is most of one.
+///
+/// Inbound, any enabled Allow but one about a program of the user's own: it
+/// opens a system service, or whatever listens on a port, to other machines.
+fn password_for(rule: &cfc_core::Rule, uid: u32) -> Option<&'static str> {
+    if !rule.enabled || rule.action != cfc_core::Action::Allow {
+        return None;
+    }
+    let scope = &rule.scope;
+    if scope.direction == Some(cfc_core::Direction::Inbound) {
+        let own_program = scope.names_program() && scope.uid == Some(uid);
+        (!own_program).then_some(crate::polkit::INBOUND)
+    } else {
+        (!scope.names_program()).then_some(crate::polkit::GENERIC_ALLOW)
+    }
 }
 
 /// Pins a prompt's Allow to the prompted image when the prompt promised a
 /// hash binding; `Ok(true)` when it did. An Allow that names no program is
-/// not about the image: [`opens_for_every_program`] gates it instead.
+/// not about the image: [`password_for`] gates it instead.
 fn bind_prompt_allow(
     rule: &mut cfc_core::Rule,
     binding: &crate::prompts::PromptBinding,
@@ -231,7 +257,8 @@ use cfc_proto::v1::{
     ApplyRulesRequest, ApplyRulesResponse, ConnectionEvent, DecideBlockedProgramRequest,
     DecideBlockedProgramResponse, DeleteRuleRequest, DeleteRuleResponse,
     ListBlockedProgramsRequest, ListBlockedProgramsResponse, ListEventsRequest, ListEventsResponse,
-    ListRulesRequest, ListRulesResponse, PromptEvent, PromptState, RuleInfo, SetPausedRequest,
+    ListInboundRequest, ListInboundResponse, ListRulesRequest, ListRulesResponse, PromptEvent,
+    PromptState, RuleInfo, SetInboundRequest, SetInboundResponse, SetPausedRequest,
     SetPausedResponse, StatusRequest, StatusResponse, SubscribeRequest, UpsertRuleRequest,
     UpsertRuleResponse, VerdictRequest, VerdictResponse,
 };
@@ -741,6 +768,8 @@ struct PromptStream {
     /// The client follows its prompts to their end
     /// (`SubscribeRequest.updates`). Otherwise it gets one event per prompt.
     updates: bool,
+    /// The client can show incoming connections (`SubscribeRequest.inbound`).
+    inbound: bool,
     /// The control check to repeat and when it last passed; `None` for a
     /// read-only stream.
     recheck: Option<(Control, Option<std::time::Instant>)>,
@@ -811,13 +840,14 @@ impl PromptStream {
 
     /// Hands `event` to the client when this peer may see it and it is news
     /// to it. `Break` ends the stream.
-    async fn offer(&mut self, FeedEvent { owner, mut event }: FeedEvent) -> ControlFlow<()> {
+    async fn offer(&mut self, event: FeedEvent) -> ControlFlow<()> {
         // Addressing: the feed is shared, this stream is not. Skip prompts
         // about another session's process, so this peer never learns the id
         // and never enters the prompt's audience.
-        if !should_deliver(owner, self.peer.uid) {
+        if !event.is_for(self.peer.uid, self.inbound) {
             return ControlFlow::Continue(());
         }
+        let FeedEvent { mut event, .. } = event;
         // The router's ids are always numeric.
         let Ok(id) = event.prompt_id.parse::<u64>() else {
             return ControlFlow::Continue(());
@@ -949,6 +979,11 @@ struct FirewallService {
     resume_at_ms: Arc<AtomicI64>,
     pause_default_secs: u64,
     dry_run: bool,
+    /// Reads who listens on this machine.
+    inbound: list_inbound::Lists,
+    /// `None` for a daemon that filters nothing.
+    switch: Option<crate::inbound::Switch>,
+    readings: switch::Readings,
 }
 
 impl FirewallService {
@@ -1028,8 +1063,8 @@ impl FirewallService {
             .rule
             .ok_or_else(|| Status::invalid_argument("rule required"))?;
         let mut rule = convert::rule_from_pb(&proto).map_err(Status::invalid_argument)?;
-        if self.needs_password(peer, &rule) {
-            self.ask_password(peer)
+        if let Some(action) = self.needs_password(peer, &rule) {
+            self.ask_password(peer, action)
                 .await
                 .map_err(Status::permission_denied)?;
         }
@@ -1038,16 +1073,15 @@ impl FirewallService {
         if !keeps_stored_exe(&self.engine.snapshot(), &rule) {
             resolve_exe_off_thread(&mut rule.scope).await?;
         }
-        self.mutate(move |engine, store| {
+        let before = self.engine.snapshot();
+        let write = self.mutate(move |engine, store| {
             // hit_count and created_at belong to the daemon: a client editing
             // a rule must not be able to rewrite its history, deliberately or
             // (as every read-modify-write client did) by echoing back a count
             // that already included an unflushed delta.
             refuse_timed_to_always(&engine.snapshot(), &rule)?;
             engine.preserve_server_owned(&mut rule);
-            store
-                .upsert(&rule)
-                .map_err(|e| Status::internal(format!("storage: {e}")))?;
+            let note = change_rules(engine, store, Change::Upsert(vec![rule.clone()]))?.note;
             let id = rule.id.to_string();
             info!(
                 rpc = "UpsertRule",
@@ -1060,10 +1094,11 @@ impl FirewallService {
                 outcome = "ok",
                 "rule upserted"
             );
-            engine.upsert_rule(rule);
-            Ok(UpsertRuleResponse { id })
-        })
-        .await
+            Ok(UpsertRuleResponse { id, note })
+        });
+        let mut reply = write.await?;
+        self.add_what_closes(&before, &mut reply.note).await;
+        Ok(reply)
     }
 
     async fn apply_rules_checked(
@@ -1088,16 +1123,19 @@ impl FirewallService {
             pending.push(rule);
         }
         let replace = req.replace;
-        self.mutate(move |engine, store| {
+        let write = self.mutate(move |engine, store| {
             let existing = engine.snapshot();
             for rule in &mut pending {
                 refuse_timed_to_always(&existing, rule)?;
                 engine.preserve_server_owned(rule);
             }
-            let removed = store
-                .apply_rules(&pending, replace)
-                .map_err(|e| Status::internal(format!("storage: {e}")))?;
             let assigned: Vec<String> = pending.iter().map(|rule| rule.id.to_string()).collect();
+            let change = if replace {
+                Change::Replace(pending)
+            } else {
+                Change::Upsert(pending)
+            };
+            let Changed { removed, note } = change_rules(engine, store, change)?;
             info!(
                 rpc = "ApplyRules",
                 peer_uid = peer.uid,
@@ -1109,20 +1147,15 @@ impl FirewallService {
                 outcome = "ok",
                 "rules applied"
             );
-            let mut final_rules = if replace {
-                Vec::new()
-            } else {
-                engine.snapshot().rules
-            };
-            final_rules.retain(|rule| !ids.contains(&rule.id));
-            final_rules.extend(pending);
-            engine.replace_rules(final_rules);
             Ok(ApplyRulesResponse {
                 ids: assigned,
                 removed: u32::try_from(removed).unwrap_or(u32::MAX),
+                note,
             })
-        })
-        .await
+        });
+        let mut reply = write.await?;
+        self.add_what_closes(&stored, &mut reply.note).await;
+        Ok(reply)
     }
 
     /// Runs a rule-set change on the blocking pool, under the engine's
@@ -1145,19 +1178,18 @@ impl FirewallService {
         .map_err(|error| Status::internal(format!("rule write worker failed: {error}")))?
     }
 
-    /// From the app or tray, an Allow that applies to every program needs
-    /// polkit's [`crate::polkit::GENERIC_ALLOW`]; root never does.
-    fn needs_password(&self, peer: PeerId, rule: &cfc_core::Rule) -> bool {
-        opens_for_every_program(rule)
-            && gate(peer.uid, self.control.own_uid, true) != Gate::Privileged
+    /// The polkit action `peer` needs to store `rule`: [`password_for`] from
+    /// the app or tray, nothing from root.
+    fn needs_password(&self, peer: PeerId, rule: &cfc_core::Rule) -> Option<&'static str> {
+        password_for(rule, peer.uid).filter(|_| !privileged(peer.uid, self.control.own_uid))
     }
 
     /// Asks polkit for it. `Err` is the reason to show.
     fn ask_password(
         &self,
         peer: PeerId,
+        action: &'static str,
     ) -> futures::future::BoxFuture<'static, Result<(), String>> {
-        let action = crate::polkit::GENERIC_ALLOW;
         let asked = (self.polkit)(peer, action);
         Box::pin(async move {
             asked
@@ -1183,6 +1215,12 @@ impl Firewall for FirewallService {
             .authorize(&req, "StreamPrompts", Access::ReadOnly)
             .await?;
         let options = req.into_inner();
+        if options.unattended && options.inbound {
+            return Err(Status::invalid_argument(
+                "only a person lets another machine in: `unattended` and `inbound` cannot \
+                 be set together",
+            ));
+        }
         let slot = self.stream_slot(peer)?;
         // Every peer is shown the prompts addressed to it; only one that may
         // answer them is counted as a UI and enters their audience.
@@ -1201,13 +1239,12 @@ impl Firewall for FirewallService {
         let (tx, rx) = mpsc::channel(64);
         // Subscribed before the replay reads the pending set, so a prompt
         // enqueued in between arrives one way or the other.
-        let sub = self
-            .router
-            .subscribe_as(peer.uid, answering, options.unattended);
+        let sub = self.router.subscribe_as(peer.uid, answering, options);
         let stream = PromptStream {
             peer,
             answering,
             updates: options.updates,
+            inbound: options.inbound,
             // Asked again before prompts: an upgrade replaces the binary
             // under a running app or tray, whose answers are then refused.
             // Left counted as a UI, it would hold every prompt for the full
@@ -1252,9 +1289,11 @@ impl Firewall for FirewallService {
         req: Request<UpsertRuleRequest>,
     ) -> Result<Response<UpsertRuleResponse>, Status> {
         let peer = self.authorize(&req, "UpsertRule", Access::Control).await?;
+        let named = incoming::programs_named(req.get_ref().rule.as_slice());
         self.upsert_rule_checked(peer, req.into_inner())
             .await
             .map(Response::new)
+            .inspect(|_| self.end_not_now(named))
             .inspect_err(|status| log_refusal("UpsertRule", peer, status))
     }
 
@@ -1269,9 +1308,11 @@ impl Firewall for FirewallService {
                 Access::Elevated(crate::polkit::IMPORT_RULES),
             )
             .await?;
+        let named = incoming::programs_named(&req.get_ref().rules);
         self.apply_rules_checked(peer, req.into_inner())
             .await
             .map(Response::new)
+            .inspect(|_| self.end_not_now(named))
             .inspect_err(|status| log_refusal("ApplyRules", peer, status))
     }
 
@@ -1283,14 +1324,11 @@ impl Firewall for FirewallService {
         let id_str = req.into_inner().id;
         let id = uuid::Uuid::parse_str(&id_str)
             .map_err(|e| Status::invalid_argument(format!("bad uuid: {e}")))?;
-        let deleted = self
+        let before = self.engine.snapshot();
+        let (deleted, mut note) = self
             .mutate(move |engine, store| {
-                let deleted = store
-                    .delete(id)
-                    .map_err(|e| Status::internal(format!("storage: {e}")))?;
-                if deleted {
-                    engine.remove_rule(id);
-                }
+                let Changed { removed, note } = change_rules(engine, store, Change::Delete(id))?;
+                let deleted = removed > 0;
                 // Logged with the write: a client that hangs up now drops the
                 // handler, not this blocking task.
                 info!(
@@ -1301,10 +1339,12 @@ impl Firewall for FirewallService {
                     outcome = if deleted { "deleted" } else { "not-found" },
                     "rule delete"
                 );
-                Ok(deleted)
+                Ok((deleted, note))
             })
-            .await?;
-        Ok(Response::new(DeleteRuleResponse { deleted }))
+            .await
+            .inspect_err(|status| log_refusal("DeleteRule", peer, status))?;
+        self.add_what_closes(&before, &mut note).await;
+        Ok(Response::new(DeleteRuleResponse { deleted, note }))
     }
 
     type StreamConnectionsStream =
@@ -1365,8 +1405,10 @@ impl Firewall for FirewallService {
         let peer = self
             .authorize(&req, "ListBlockedPrograms", Access::ReadOnly)
             .await?;
+        let (viewer, inbound) = (self.viewer(peer), req.get_ref().inbound);
+        let blocked = self.router.blocked();
         Ok(Response::new(ListBlockedProgramsResponse {
-            programs: self.router.blocked().list(self.viewer(peer), &self.engine),
+            programs: blocked.list(viewer, &self.engine, inbound),
         }))
     }
 
@@ -1423,7 +1465,25 @@ impl Firewall for FirewallService {
             quiet_seconds: policy.quiet_secs,
             blocked_programs: self.router.blocked().count(self.viewer(peer), &self.engine) as u64,
             groups_prompts: true,
+            inbound: self.inbound_status(peer).await,
         }))
+    }
+
+    async fn list_inbound(
+        &self,
+        req: Request<ListInboundRequest>,
+    ) -> Result<Response<ListInboundResponse>, Status> {
+        let peer = self
+            .authorize(&req, "ListInbound", Access::ReadOnly)
+            .await?;
+        self.list_reachable(peer).await.map(Response::new)
+    }
+
+    async fn set_inbound(
+        &self,
+        req: Request<SetInboundRequest>,
+    ) -> Result<Response<SetInboundResponse>, Status> {
+        self.switch_inbound(req).await.map(Response::new)
     }
 
     async fn set_paused(
@@ -1635,11 +1695,10 @@ fn enforcing_heuristic(
         // removed under a running daemon.
         TablePresence::Present => true,
         // Also evidence, but only once the machine has had time to load it.
-        // The shipped unit ordering starts this daemon *first* and
-        // `colony-firewall-nft.service` after it, so an absent table is the
-        // expected state for the first moments of every boot - and saying
-        // "not enforcing" then would be a false alarm on every start, in the
-        // field people are told to read.
+        // The shipped units load the table before this daemon starts. Somebody
+        // who starts the two by hand can do it the other way round, and "not
+        // enforcing" would then be a false alarm in the field people are told
+        // to read.
         TablePresence::Absent => starting,
         // The probe has not run yet, or could not run at all - no nft binary,
         // no permission, the transaction lock held. Fall back to what the
@@ -1678,9 +1737,15 @@ fn event_query_from_pb(req: &ListEventsRequest) -> Result<(u32, u32, EventFilter
 /// not exist (the common "sysusers fragment not installed" case), `Err` for
 /// a genuine lookup failure. Never panics.
 fn resolve_group_gid(name: &str) -> Result<Option<u32>, String> {
-    match nix::unistd::Group::from_name(name) {
+    gid_of(nix::unistd::Group::from_name(name))
+}
+
+fn gid_of(found: nix::Result<Option<nix::unistd::Group>>) -> Result<Option<u32>, String> {
+    match found {
         Ok(Some(g)) => Ok(Some(g.gid.as_raw())),
-        Ok(None) => Ok(None),
+        // A name that /etc/group does not have is looked up with systemd next,
+        // and the SELinux policy keeps the daemon away from that.
+        Ok(None) | Err(nix::errno::Errno::EACCES) => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -1770,7 +1835,9 @@ fn secure_socket(path: &Path, ipc: &IpcConfig) -> SocketAuth {
 /// mutex or a full disk costs audit rows - counted and logged - and never
 /// stalls or ends the datapath. Refusals are also logged to the journal as
 /// "connection blocked", one line each up to a per-second budget and counted
-/// past it (see `nfqueue::REFUSAL_LINES_PER_WINDOW`).
+/// past it (see `nfqueue::REFUSAL_LINES_PER_WINDOW`). Of incoming connections
+/// only those within a budget get here at all
+/// (`nfqueue::INCOMING_REFUSED_PER_WINDOW`).
 #[derive(Clone)]
 pub struct EventSink {
     tx: mpsc::Sender<EventRow>,
@@ -1942,6 +2009,8 @@ pub struct IpcOptions {
     /// Whether the daemon was started with `--dry-run` (affects the
     /// `enforcing` field in status).
     pub dry_run: bool,
+    /// The switch for incoming connections; `None` under `--dry-run`.
+    pub switch: Option<crate::inbound::Switch>,
 }
 
 pub async fn spawn(
@@ -2028,6 +2097,9 @@ pub async fn spawn(
         resume_at_ms: Arc::new(AtomicI64::new(0)),
         pause_default_secs: opts.pause_default_secs,
         dry_run: opts.dry_run,
+        inbound: list_inbound::Lists::new(Arc::new(crate::reachable::System)),
+        switch: opts.switch,
+        readings: switch::Readings::default(),
     };
 
     info!(socket = %socket_path.display(), "IPC listening");

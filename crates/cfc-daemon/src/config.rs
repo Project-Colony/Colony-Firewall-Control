@@ -196,7 +196,9 @@ impl Profile {
     /// The outbound table cannot lock an operator out of a remote machine: it
     /// queues only `ct state new` and connections a conntrack helper expected,
     /// so an inbound SSH session's replies are `ct state established` and are
-    /// never queued. While the
+    /// never queued. A session older than the tables is new to a kernel that
+    /// did not track connections before them; the daemon then recognises it by
+    /// its established socket. While the
     /// daemon runs, new loopback flows follow explicit policy and unmatched
     /// local IPC is allowed without prompting; while no daemon listens, the
     /// snippet's `bypass` on `lo` allows them. Rules can still be added with `cfc` from that
@@ -204,10 +206,12 @@ impl Profile {
     /// outbound traffic - package updates, NTP, backups - is denied until
     /// rules exist for it.
     ///
-    /// The *inbound* table can, which is why it is a separate opt-in unit with
-    /// an `ExecStartPre` lockout guard rather than something an upgrade turns
-    /// on. Once it is loaded, `inbound_action` below applies to every new
-    /// inbound flow that no rule admits - including the next SSH connection.
+    /// The *inbound* table can, which is why it is in a unit of its own that
+    /// an upgrade never switches on, with an `ExecStartPre` lockout guard. The
+    /// daemon loads it for `cfc inbound on` and at its first start after a
+    /// first installation, with a rule for SSH. Once it is loaded,
+    /// `inbound_action` below applies to every new inbound flow that no rule
+    /// admits - including the next SSH connection.
     /// See `packaging/systemd/nftables-inbound.conf`.
     pub fn policy(self) -> DefaultPolicy {
         match self {

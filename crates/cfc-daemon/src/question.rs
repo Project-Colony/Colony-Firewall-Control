@@ -5,10 +5,12 @@
 //! router ([`crate::prompts`]) both speak. The worker decides who joins a
 //! question and holds the packets; the router shows it and hears the answer.
 
-use cfc_core::{Connection, Process, Protocol, Verdict};
+use crate::confinement::DYNAMIC_UIDS;
+use cfc_core::{Action, Connection, Direction, Process, Protocol, Verdict, VerdictSource};
 use cfc_proto::v1 as pb;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -31,8 +33,57 @@ pub(crate) fn socket_tuple(conn: &Connection) -> SocketTuple {
 /// prompt, and share a quiet period and an entry in the blocked list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProgramKey {
+    /// A program that may connect out is not one that may be reached. It also
+    /// says which packet worker holds what waits.
+    pub direction: Direction,
     pub uid: Option<u32>,
     pub origin: Origin,
+}
+
+impl ProgramKey {
+    /// The key of what a refused incoming connection reached when only a rule
+    /// about its port could let it in. The same for every service, so a port
+    /// has one entry in the blocked list. What belongs to a person keeps its
+    /// uid: nobody else is told about it.
+    pub fn of_port(conn: &Connection) -> Self {
+        Self {
+            direction: Direction::Inbound,
+            uid: conn.uid.filter(|uid| is_person(*uid)),
+            origin: Origin::Port {
+                protocol: conn.protocol,
+                port: conn.dst_port,
+            },
+        }
+    }
+
+    /// The key of the program's quiet period. For incoming connections it has
+    /// neither the digest nor the process: a program built again or started
+    /// again is still the one the user has answered about.
+    pub fn quiet_key(&self) -> Cow<'_, Self> {
+        match &self.origin {
+            Origin::Image { path, .. } | Origin::Process { path, .. }
+                if self.direction == Direction::Inbound =>
+            {
+                Cow::Owned(Self {
+                    origin: Origin::Image {
+                        path: path.clone(),
+                        sha256: None,
+                    },
+                    ..*self
+                })
+            }
+            _ => Cow::Borrowed(self),
+        }
+    }
+}
+
+/// Whether `uid` is a person's: neither a system service, nor one systemd
+/// made up for a service, nor nobody. Only a person is asked about incoming
+/// connections.
+pub fn is_person(uid: u32) -> bool {
+    const FIRST_PERSON: u32 = 1000;
+    const NOBODY: u32 = 65534;
+    uid >= FIRST_PERSON && !DYNAMIC_UIDS.contains(&uid) && uid != NOBODY
 }
 
 /// How well the program is known, best first.
@@ -58,6 +109,9 @@ pub enum Origin {
         dst_port: u16,
         protocol: Protocol,
     },
+    /// One of our ports. For the blocked list only, never asked about: see
+    /// [`ProgramKey::of_port`].
+    Port { protocol: Protocol, port: u16 },
 }
 
 /// What "this connection only" covers.
@@ -67,7 +121,8 @@ pub enum Origin {
 /// parallel connections of one process are answered together. A second
 /// process of the same image shares the question but not this key: the prompt
 /// showed one process, and the user never saw the other. For an unknown
-/// process: that exact 5-tuple.
+/// process, and for every incoming connection: that exact 5-tuple. One address
+/// can stand for many people.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FlowKey {
     pub program: ProgramKey,
@@ -103,10 +158,12 @@ impl FlowKey {
         };
         Self {
             program: ProgramKey {
+                direction: conn.direction,
                 uid: proc.uid,
                 origin,
             },
-            source: process.is_none().then_some((conn.src_ip, conn.src_port)),
+            source: (process.is_none() || conn.direction == Direction::Inbound)
+                .then_some((conn.src_ip, conn.src_port)),
             process,
             dst_ip: conn.dst_ip,
             dst_port: conn.dst_port,
@@ -132,14 +189,17 @@ fn is_known_image(proc: &Process) -> bool {
                 && cfc_core::exe_path::is_root_sealed_image(&proc.exe).unwrap_or(false))
 }
 
-/// Where a flow was going, for display.
+/// Where a flow was going, for display. For an inbound flow, who called and on
+/// which of our ports.
 #[derive(Debug, Clone)]
 pub struct Target {
-    ip: IpAddr,
-    port: u16,
-    protocol: Protocol,
+    pub(crate) ip: IpAddr,
+    pub(crate) port: u16,
+    pub(crate) protocol: Protocol,
     host: Option<String>,
     host_verified: bool,
+    peer_is_local: bool,
+    peer_is_guest: bool,
 }
 
 /// How many recent destinations a question or a blocked program lists.
@@ -147,12 +207,16 @@ pub const MAX_TARGETS: usize = 5;
 
 impl Target {
     pub fn of(conn: &Connection) -> Self {
+        let inbound = conn.direction == Direction::Inbound;
         Self {
-            ip: conn.dst_ip,
+            ip: if inbound { conn.src_ip } else { conn.dst_ip },
             port: conn.dst_port,
             protocol: conn.protocol,
-            host: conn.dst_host.clone(),
-            host_verified: conn.dst_host_verified,
+            // Inbound it is a name for this machine.
+            host: conn.dst_host.clone().filter(|_| !inbound),
+            host_verified: conn.dst_host_verified && !inbound,
+            peer_is_local: conn.src_local,
+            peer_is_guest: conn.src_guest,
         }
     }
 
@@ -174,6 +238,8 @@ impl Target {
             protocol: crate::convert::protocol_to_pb(self.protocol) as i32,
             host: self.host.clone().unwrap_or_default(),
             host_verified: self.host_verified,
+            peer_is_local: self.peer_is_local,
+            peer_is_guest: self.peer_is_guest,
         }
     }
 }
@@ -367,6 +433,31 @@ impl PromptOutcome {
     pub fn closes(&self) -> bool {
         !matches!(self, Self::AnswerShown(_))
     }
+
+    /// The same end for incoming connections, which only a rule or the user's
+    /// own click lets in: any other Allow becomes a refusal. The packet worker
+    /// applies this whatever the router has chosen.
+    pub fn closed(self) -> Self {
+        let close = |verdict: Verdict| match verdict.source {
+            VerdictSource::DefaultPolicy if verdict.action == Action::Allow => {
+                Verdict::from_policy(Action::Deny)
+            }
+            _ => verdict,
+        };
+        match self {
+            Self::AnswerShown(v) => Self::AnswerShown(close(v)),
+            Self::ReleaseShown(v) => Self::ReleaseShown(close(v)),
+            Self::Rejudge { shown } => Self::Rejudge {
+                shown: shown.map(close),
+            },
+            Self::RefuseAll { verdict, quiet } => Self::RefuseAll {
+                verdict: close(verdict),
+                quiet,
+            },
+            Self::TimedOut(v) => Self::TimedOut(close(v)),
+            Self::NoUi(v) => Self::NoUi(close(v)),
+        }
+    }
 }
 
 /// What the router tells the worker.
@@ -388,7 +479,6 @@ pub enum RouterMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cfc_core::Direction;
     use std::net::Ipv4Addr;
 
     fn conn(last_octet: u8, src_port: u16) -> Connection {
@@ -439,6 +529,136 @@ mod tests {
         );
         assert_eq!(event.process_count, 2);
         assert_eq!(event.command_lines, ["python3 pip", "python3 x.py"]);
+    }
+
+    #[test]
+    fn a_target_of_an_inbound_flow_is_the_caller_and_our_port() {
+        let mut call = Connection {
+            direction: Direction::Inbound,
+            src_local: true,
+            ..conn(1, 40_000)
+        }
+        .with_host_verified("me.example", true);
+        call.src_guest = true;
+        let target = Target::of(&call).to_pb();
+        assert_eq!((target.ip.as_str(), target.port), ("10.0.0.1", 443));
+        assert_eq!((target.host.as_str(), target.host_verified), ("", false));
+        assert!(target.peer_is_local && target.peer_is_guest);
+    }
+
+    #[test]
+    fn both_directions_of_a_program_are_two_questions() {
+        let out = conn(1, 40_000);
+        let call = Connection {
+            direction: Direction::Inbound,
+            ..out.clone()
+        };
+        let python = python(1, "http.server");
+        let key = |conn: &Connection| FlowKey::for_flow(conn, &python);
+        assert_ne!(key(&out).program, key(&call).program);
+
+        // "This connection" is one connection when somebody calls us.
+        let again = conn(1, 40_001);
+        let called_again = Connection {
+            direction: Direction::Inbound,
+            ..again.clone()
+        };
+        assert_eq!(key(&out), key(&again));
+        assert_ne!(key(&call), key(&called_again));
+        assert_eq!(key(&call).program, key(&called_again).program);
+    }
+
+    #[test]
+    fn a_program_built_again_keeps_its_quiet_period_only_inbound() {
+        let digest = |direction, sha: &str| {
+            let conn = Connection {
+                direction,
+                ..conn(1, 1)
+            };
+            let process = Process {
+                sha256: Some(sha.repeat(32)),
+                ..python(1, "x.py")
+            };
+            FlowKey::for_flow(&conn, &process).program
+        };
+        let inbound = |sha| digest(Direction::Inbound, sha);
+        assert_ne!(inbound("aa"), inbound("bb"));
+        assert_eq!(inbound("aa").quiet_key(), inbound("bb").quiet_key());
+        let outbound = digest(Direction::Outbound, "aa");
+        assert_eq!(*outbound.quiet_key(), outbound);
+
+        // One with a process of its own, and the same path elsewhere.
+        let path = PathBuf::from("/usr/bin/python3");
+        let process = ProgramKey {
+            origin: Origin::Process {
+                path: path.clone(),
+                pid: 9,
+                started_at: DateTime::UNIX_EPOCH,
+            },
+            ..inbound("aa")
+        };
+        assert_eq!(process.quiet_key(), inbound("aa").quiet_key());
+        let other_user = ProgramKey {
+            uid: Some(1001),
+            ..inbound("aa")
+        };
+        assert_ne!(other_user.quiet_key(), inbound("aa").quiet_key());
+    }
+
+    #[test]
+    fn services_and_nobody_are_no_person() {
+        for uid in [1000, 1001, 60_000, 65_533, 65_535, 100_000] {
+            assert_eq!(is_person(uid), !DYNAMIC_UIDS.contains(&uid), "{uid}");
+        }
+        assert!(is_person(1000) && is_person(100_000));
+        for uid in [0, 33, 999, 61_184, 65_519, 65_534] {
+            assert!(!is_person(uid), "{uid}");
+        }
+    }
+
+    #[test]
+    fn only_a_rule_or_a_click_lets_anybody_in() {
+        use PromptOutcome::*;
+        let policy = Verdict::from_policy(Action::Allow);
+        let deny = Verdict::from_policy(Action::Deny);
+        for (outcome, closed) in [
+            (NoUi(policy), NoUi(deny)),
+            (TimedOut(policy), TimedOut(deny)),
+            (ReleaseShown(policy), ReleaseShown(deny)),
+            (AnswerShown(policy), AnswerShown(deny)),
+            (
+                Rejudge {
+                    shown: Some(policy),
+                },
+                Rejudge { shown: Some(deny) },
+            ),
+            (
+                RefuseAll {
+                    verdict: policy,
+                    quiet: true,
+                },
+                RefuseAll {
+                    verdict: deny,
+                    quiet: true,
+                },
+            ),
+        ] {
+            assert_eq!(outcome.closed(), closed);
+        }
+        let click = Verdict {
+            action: Action::Allow,
+            source: VerdictSource::UserPrompt,
+        };
+        let rule = Verdict::from_rule(Action::Allow, uuid::Uuid::new_v4());
+        let reject = Verdict::from_policy(Action::Reject);
+        for verdict in [click, rule, reject] {
+            assert_eq!(ReleaseShown(verdict).closed(), ReleaseShown(verdict));
+        }
+        assert_eq!(
+            Rejudge { shown: None }.closed(),
+            Rejudge { shown: None },
+            "the rules decide"
+        );
     }
 
     #[test]

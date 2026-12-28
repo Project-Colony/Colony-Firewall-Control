@@ -5,7 +5,7 @@
 //! says that no ordinary user can replace that file. Desktop entries and
 //! icons are read from system directories only: an entry in a home directory
 //! can claim any program. A program that nothing here identifies for certain
-//! has no icon, and the caller shows its neutral symbol.
+//! has no icon, and the caller shows the app's own.
 
 use crate::proto;
 use cfc_core::exe_path::{dir_is_sealed, file_is_sealed};

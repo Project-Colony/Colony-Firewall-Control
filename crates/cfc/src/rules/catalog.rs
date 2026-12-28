@@ -38,10 +38,10 @@ pub(super) struct BundleRule {
     pub(super) name: &'static str,
     /// Absolute paths to try, in order. First one that exists wins.
     ///
-    /// Empty for an inbound entry: inbound rules are about ports and peers,
-    /// not about which program happens to be listening. Requiring an exe there
-    /// would also make the rule stop working the day the service is replaced -
-    /// exactly when you least want your SSH rule to evaporate.
+    /// Empty for an inbound entry, which is about a port and its peers. A rule
+    /// that names a program would stop working the day the service is replaced,
+    /// exactly when you least want your SSH rule to evaporate, and the kernel
+    /// keeps only ports opened by number open while the daemon is down.
     pub(super) exe_candidates: &'static [&'static str],
     pub(super) dst_port: Option<u16>,
     pub(super) protocol: Option<proto::Protocol>,
@@ -143,10 +143,9 @@ pub(super) struct Bundle {
 
 /// Every bundle this build knows about.
 ///
-/// `system` is byte-for-byte the set `bootstrap-defaults` has always
-/// installed - same twelve rule names, same ports - so that command keeps
-/// working and existing installs see no change. What it gains is alternative
-/// paths for distributions that put these binaries elsewhere.
+/// `system` holds the twelve rules `bootstrap-defaults` has always installed,
+/// with the same names and ports, so that command keeps working and adds none
+/// of them a second time. dnf, apt and avahi came later.
 pub(super) fn bundles() -> Vec<Bundle> {
     use proto::Protocol::{Tcp, Udp};
     vec![
@@ -183,6 +182,34 @@ pub(super) fn bundles() -> Vec<Bundle> {
                 // Package managers - HTTPS mirrors.
                 BundleRule::program("default-pacman-https", &["/usr/bin/pacman"], 443, Some(Tcp)),
                 BundleRule::program("default-paru-https", &["/usr/bin/paru"], 443, Some(Tcp)),
+                BundleRule::program(
+                    "default-dnf-https",
+                    &["/usr/bin/dnf", "/usr/bin/dnf5"],
+                    443,
+                    Some(Tcp),
+                ),
+                // The two of `updates`, which says why.
+                BundleRule::program(
+                    "default-apt-https",
+                    &["/usr/lib/apt/methods/https"],
+                    443,
+                    Some(Tcp),
+                ),
+                BundleRule::program(
+                    "default-apt-http",
+                    &["/usr/lib/apt/methods/http"],
+                    80,
+                    Some(Tcp),
+                ),
+                // What it answers a question for a .local name with goes out to
+                // a group address, which is a connection of its own. The rule
+                // `inbound-mdns` only lets the question in.
+                BundleRule::program(
+                    "default-avahi-mdns",
+                    &["/usr/bin/avahi-daemon", "/usr/sbin/avahi-daemon"],
+                    5353,
+                    Some(Udp),
+                ),
                 // SSH client.
                 BundleRule::program("default-ssh-client", &["/usr/bin/ssh"], 22, Some(Tcp)),
                 // DHCP clients. The units are ordered Before=network-pre.target,
@@ -238,7 +265,7 @@ pub(super) fn bundles() -> Vec<Bundle> {
         },
         Bundle {
             name: "updates",
-            summary: "package managers beyond pacman/paru, which are in `system`",
+            summary: "flatpak, yay, and (as in `system`) apt and dnf",
             rules: vec![
                 // apt-get hands the fetch to its method helpers.
                 BundleRule::program(
@@ -300,10 +327,10 @@ pub(super) fn bundles() -> Vec<Bundle> {
                 ),
             ],
         },
-        // The only bundle whose entries name no executable, because inbound
-        // rules are about ports and peers. Tying "SSH may reach me" to a
-        // particular sshd binary would make the rule evaporate the day the
-        // service is replaced - precisely when you least want it to.
+        // The only bundle whose entries name no executable. Tying "SSH may
+        // reach me" to a particular sshd binary would make the rule evaporate
+        // the day the service is replaced - precisely when you least want it
+        // to - and would close SSH whenever the daemon is down.
         //
         // Everything here is scoped to private networks. A bundle that opened
         // a port to the whole internet would be the wrong kind of convenient,
@@ -312,10 +339,10 @@ pub(super) fn bundles() -> Vec<Bundle> {
             name: "inbound",
             summary: "the inbound traffic a machine on a home or office LAN normally needs",
             rules: vec![
-                // Nothing gets in without a rule, so SSH needs one before the
-                // inbound chain is worth enabling. LAN-scoped: this is the
-                // rule that stops you locking yourself out, not an invitation
-                // to the internet.
+                // sshd is root's, and nobody is asked about a service: without
+                // a rule SSH is closed once inbound is filtered. LAN-scoped:
+                // this is the rule that stops you locking yourself out, not an
+                // invitation to the internet.
                 BundleRule::inbound("inbound-ssh-lan", 22, Tcp, "192.168.0.0/16"),
                 // mDNS and LLMNR: how `.local` names resolve, and how printers,
                 // speakers and phones announce themselves. Denying these is
@@ -323,9 +350,11 @@ pub(super) fn bundles() -> Vec<Bundle> {
                 // the firewall - the symptom is a device that "sometimes"
                 // disappears.
                 // DHCP replies arrive at the client's port 68 from the server.
-                // Without this a lease renewal fails and the machine loses its
-                // address on a timer measured in hours - the slowest possible
-                // way to discover a firewall rule is missing.
+                // The kernel lets them in by itself since 0.12. These entries
+                // stay for a return to an older daemon, where a lease renewal
+                // fails without them and the machine loses its address on a
+                // timer measured in hours - the slowest possible way to
+                // discover a firewall rule is missing.
                 // One entry per private range, because `src_net` holds one
                 // CIDR and an unscoped entry is not "the LAN" - it is the
                 // internet. These three ports were shipped with `src_net: None`

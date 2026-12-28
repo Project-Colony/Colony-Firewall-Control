@@ -9,8 +9,7 @@ post_install() {
        (colony-firewall-nft loads 'table inet colony_firewall'; it is
         fail-closed while loaded, except new loopback flows, and survives
         daemon restarts/stops. To remove filtering, run
-        'systemctl disable --now colony-firewalld colony-firewall-nft',
-        adding colony-firewall-nft-inbound if you enabled inbound filtering;
+        'systemctl disable --now colony-firewall-nft-inbound colony-firewall-nft colony-firewalld';
         a plain stop also stops NetworkManager/systemd-networkd.)
 
     2. Seed sensible default rules right away (until they exist, unmatched
@@ -23,20 +22,62 @@ post_install() {
        then log out/in. The 'colony-firewall' group is created by
        systemd-sysusers from /usr/lib/sysusers.d/colony-firewall.conf
        (applied automatically by the pacman sysusers hook). Changes come
-       from the app and tray (pause, resume and rule import ask for an
-       administrator password through polkit) or from sudo cfc; any other
-       program of yours, including cfc without sudo, is read-only.
+       from the app and tray (pause, resume, rule import and the switch for
+       incoming connections ask for an administrator password through
+       polkit) or from sudo cfc; any other program of yours, including cfc
+       without sudo, is read-only.
 
 ==> The GUI autostarts for all desktop users via
     /etc/xdg/autostart/colony-firewall.desktop; per-user opt-out: copy it
     to ~/.config/autostart/ and set Hidden=true.
 ==> Config: /etc/colony-firewall/daemon.toml (kept on upgrades).
 EOF
+    # The daemon switches the filtering of incoming connections on at its first
+    # start when it finds this file. Not where the package has been before: its
+    # rules may still be there, and nobody expects a server to close.
+    if [ ! -e /var/lib/colony-firewall ] &&
+        install -d -m 0750 /var/lib/colony-firewall &&
+        install -m 0600 /dev/null /var/lib/colony-firewall/new-install; then
+        cat <<'EOF'
+==> Incoming connections: from the first start of the daemon on, only SSH and
+    .local names get in. A server on this machine stops answering until you
+    allow it, in the app or with
+           sudo cfc inbound on --keep NAME=anywhere
+    To leave incoming connections open, delete this file before the first
+    start:
+           /var/lib/colony-firewall/new-install
+EOF
+    else
+        cat <<'EOF'
+==> Incoming connections are not filtered. To filter them:
+           sudo cfc inbound on
+EOF
+    fi
+}
+
+pre_upgrade() {
+    # The unit of 0.11 and before does not load this file, and the daemon that
+    # goes with it does not write it. One that is there is from before a return
+    # to that version, and the new unit would open the ports of rules that are
+    # gone since.
+    grep -qs inbound-open.nft /usr/lib/systemd/system/colony-firewall-nft-inbound.service ||
+        rm -f /var/lib/colony-firewall/inbound-open.nft
 }
 
 post_upgrade() {
-    # Refresh active units only; inbound remains opt-in. ExecReload applies
-    # the new snippet atomically and removes old Fast Allow acceptance.
+    # Left by an installation whose daemon never used it. One has run here since
+    # when there are rules, that of 0.11 after a return to it for example, and
+    # its next start is not a first one.
+    if [ -e /var/lib/colony-firewall/new-install ] && [ -e /var/lib/colony-firewall/rules.db ]; then
+        rm -f /var/lib/colony-firewall/new-install
+        cat <<'EOF'
+==> Incoming connections are not filtered. To filter them:
+           sudo cfc inbound on
+EOF
+    fi
+    # Refresh active units only: an upgrade switches inbound filtering neither
+    # on nor off. ExecReload applies the new snippet atomically and removes old
+    # Fast Allow acceptance.
     systemctl daemon-reload
     # Recreate native network-manager dependencies for enabled nft units. Never
     # reenable the daemon: its Also= would enable an nft unit the admin
@@ -77,7 +118,7 @@ pre_remove() {
     # package on a host where the inbound chain had been enabled left
     # 'table inet colony_firewall_inbound' loaded with nothing left to manage
     # it - on a machine reached over the network, exactly the lockout that
-    # keeping inbound in its own opt-in unit was meant to avoid. The tarball
+    # keeping inbound in its own unit was meant to avoid. The tarball
     # manifest (packaging/tarball-manifest.json) has always taken both down;
     # this is the pacman side catching up.
     systemctl disable --now \
@@ -96,4 +137,14 @@ pre_remove() {
     # A distribution that ships one separately (Arch Colony does) leaves pins
     # behind that this would otherwise orphan.
     rm -rf /sys/fs/bpf/colony-firewall
+
+    # What the installation has left to do and to say. The rules stay, and a
+    # folder that holds nothing else goes: a later installation is a first one
+    # again.
+    rm -f /var/lib/colony-firewall/new-install /var/lib/colony-firewall/inbound-off-reason
+    rmdir --ignore-fail-on-non-empty /var/lib/colony-firewall 2>/dev/null || true
+    [ ! -e /var/lib/colony-firewall ] || cat <<'EOF'
+==> Your rules and the log of connections stay in /var/lib/colony-firewall.
+    Once you delete that folder, a later installation is a first one again.
+EOF
 }

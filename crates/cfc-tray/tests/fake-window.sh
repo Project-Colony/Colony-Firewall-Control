@@ -40,7 +40,7 @@ leaves-once)
     ;;
 opens)
     echo "a line of a later version"
-    echo open
+    echo open a token
     hold 1
     ;;
 follows-the-tray) exec cat ;;

@@ -5,6 +5,18 @@ use cfc_client::proto;
 
 use crate::format;
 use crate::i18n::{t, t_fmt};
+use crate::views::prompts::{is_by_port, PromptAction};
+
+/// Who may connect, in a rule about incoming connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The network the connection comes in on. For an Allow only.
+    Local,
+    /// Any address, the internet included.
+    Anywhere,
+    /// The address or network in [`RuleEditor::src_net`].
+    Net,
+}
 
 #[derive(Debug, Clone)]
 pub struct RuleEditor {
@@ -22,6 +34,10 @@ pub struct RuleEditor {
     pub exe: String,
     pub dst_host: String,
     pub dst_net: String,
+    /// For a rule about incoming connections (see [`Self::is_inbound`]), in
+    /// place of the destination, which is this computer.
+    pub source: Source,
+    pub src_net: String,
     pub dst_port: String,
     pub protocol: Option<proto::Protocol>,
     pub validation: Option<String>,
@@ -126,6 +142,8 @@ impl Default for RuleEditor {
             exe: String::new(),
             dst_host: String::new(),
             dst_net: String::new(),
+            source: Source::Anywhere,
+            src_net: String::new(),
             dst_port: String::new(),
             protocol: None,
             validation: None,
@@ -159,8 +177,85 @@ impl RuleEditor {
         }
     }
 
+    pub fn is_inbound(&self) -> bool {
+        self.carried_scope.has_direction
+            && self.carried_scope.direction() == proto::Direction::Inbound
+    }
+
+    /// Whether Save lets another machine in, for a while or for good.
+    pub fn lets_a_machine_in(&self) -> bool {
+        self.is_inbound() && self.action == proto::Action::Allow && self.enabled
+    }
+
+    /// Who may connect, as shown. The daemon takes `local` on an Allow only:
+    /// a refusal made from such an Allow covers every peer.
+    pub fn shown_source(&self) -> Source {
+        match self.source {
+            Source::Local if self.action != proto::Action::Allow => Source::Anywhere,
+            source => source,
+        }
+    }
+
+    /// The source a save with `exe` stores. "Anywhere" is the word `any` only
+    /// where the daemon wants it said, in an Allow that names a program. In a
+    /// rule about a port it is an empty source, which a daemon before 0.12
+    /// reads too.
+    fn saved_src_net(&self, exe: &str) -> Result<String, String> {
+        if !self.is_inbound() {
+            return Ok(self.carried_scope.src_net.clone());
+        }
+        let names_program = !exe.is_empty() || !self.saved_digest(exe).is_empty();
+        Ok(match self.shown_source() {
+            Source::Local => "local".to_string(),
+            Source::Anywhere if names_program && self.action == proto::Action::Allow => {
+                "any".to_string()
+            }
+            Source::Anywhere => String::new(),
+            Source::Net => {
+                let typed = self.src_net.trim();
+                let one = format::host_cidr(typed);
+                let net = if one.is_empty() { typed } else { &one };
+                net.parse::<ipnet::IpNet>()
+                    .map_err(|e| t_fmt("error_src_net", &[("error", &e.to_string())]))?;
+                net.to_string()
+            }
+        })
+    }
+
+    /// The uid a save with `exe` stores, if any. The daemon takes no incoming
+    /// rule about a program without one. The buttons of a card name the user's
+    /// own; so does a program typed here.
+    fn saved_uid(&self, exe: &str) -> Option<u32> {
+        let carried = &self.carried_scope;
+        if self.is_inbound() && !exe.is_empty() && !carried.has_uid {
+            return Some(cfc_client::own_uid());
+        }
+        carried.has_uid.then_some(carried.uid)
+    }
+
+    /// What a save stores that no field shows, for the notice that says so.
+    pub fn kept_scope(&self) -> proto::RuleScope {
+        let uid = self.saved_uid(self.exe.trim());
+        let mut kept = proto::RuleScope {
+            exe_sha256: self.saved_digest(&self.exe),
+            uid: uid.unwrap_or_default(),
+            has_uid: uid.is_some(),
+            ..self.carried_scope.clone()
+        };
+        if self.is_inbound() {
+            kept.src_net.clear();
+        }
+        kept
+    }
+
     pub fn from_existing(rule: &proto::RuleInfo) -> Self {
         let scope = rule.scope.as_ref();
+        let src_net = scope.map_or("", |s| s.src_net.as_str());
+        let source = match src_net {
+            "local" => Source::Local,
+            "" | "any" => Source::Anywhere,
+            _ => Source::Net,
+        };
         let protocol = scope
             .and_then(|s| s.has_protocol.then_some(s.protocol))
             .and_then(|p| proto::Protocol::try_from(p).ok())
@@ -177,6 +272,12 @@ impl RuleEditor {
             exe: scope.map(|s| s.exe_path.clone()).unwrap_or_default(),
             dst_host: scope.map(|s| s.dst_host.clone()).unwrap_or_default(),
             dst_net: scope.map(|s| s.dst_net.clone()).unwrap_or_default(),
+            source,
+            src_net: if source == Source::Net {
+                src_net.to_string()
+            } else {
+                String::new()
+            },
             dst_port: scope
                 .and_then(|s| s.has_dst_port.then_some(s.dst_port))
                 .map(|p| p.to_string())
@@ -207,6 +308,11 @@ impl RuleEditor {
             .as_ref()
             .map(|p| p.exe.as_str())
             .unwrap_or_default();
+        // As the buttons do: what no lasting Allow can name is opened by its
+        // port, whatever program listens there.
+        let by_port = is_by_port(PromptAction::AllowLocal, ev);
+        let uid = ev.process.as_ref().and_then(|p| p.uid);
+        let uid = uid.filter(|_| !by_port);
         let (src_ip, dst_ip, dst_port, protocol, direction) = match ev.connection.as_ref() {
             Some(c) => (
                 c.src_ip.as_str(),
@@ -217,7 +323,11 @@ impl RuleEditor {
             ),
             None => ("", "", 0, 0, 0),
         };
-        let mut editor = Self::from_observed(exe, src_ip, dst_ip, dst_port, protocol, direction);
+        let mut editor =
+            Self::from_observed(exe, uid, src_ip, dst_ip, dst_port, protocol, direction);
+        if ev.connection.as_ref().is_some_and(|c| c.peer_is_local) {
+            editor.source = Source::Local;
+        }
         editor.prompt_id = Some(ev.prompt_id.clone());
         editor.prompt_hash_required = ev.binds_to_hash;
         if ev.binds_to_hash {
@@ -258,11 +368,12 @@ impl RuleEditor {
     /// An inbound flow keeps its direction (without it the rule would be an
     /// outbound one to our own address) and pins the one peer seen as its
     /// source. Inbound, the destination is this machine, which the daemon
-    /// refuses as a scope, and the editor has no source field: a seed on our
-    /// own address could not be saved, and clearing it opened the port to
-    /// every peer.
+    /// refuses as a scope. A rule there names a program together with `uid`,
+    /// the user it runs as, or not at all: with a daemon before 0.12 no
+    /// inbound flow has either.
     pub fn from_observed(
         exe: &str,
+        uid: Option<u32>,
         src_ip: &str,
         dst_ip: &str,
         dst_port: u32,
@@ -273,8 +384,9 @@ impl RuleEditor {
             .ok()
             .filter(|p| !matches!(p, proto::Protocol::Unspecified));
         let inbound = direction == proto::Direction::Inbound as i32;
-        // Inbound flows are never attributed to a program.
-        let scopable = !inbound && cfc_client::convert::exe_is_rule_scopable(exe);
+        let uid = uid.filter(|_| inbound);
+        let scopable =
+            cfc_client::convert::exe_is_rule_scopable(exe) && (!inbound || uid.is_some());
         Self {
             name: String::new(),
             exe: if scopable {
@@ -294,14 +406,21 @@ impl RuleEditor {
                 dst_port.to_string()
             },
             protocol,
+            source: if inbound {
+                Source::Net
+            } else {
+                Source::Anywhere
+            },
+            src_net: if inbound {
+                format::host_cidr(src_ip)
+            } else {
+                String::new()
+            },
             carried_scope: proto::RuleScope {
                 direction: if inbound { direction } else { 0 },
                 has_direction: inbound,
-                src_net: if inbound {
-                    format::host_cidr(src_ip)
-                } else {
-                    String::new()
-                },
+                uid: uid.filter(|_| scopable).unwrap_or_default(),
+                has_uid: uid.is_some() && scopable,
                 ..Default::default()
             },
             ..Self::default()
@@ -309,13 +428,15 @@ impl RuleEditor {
     }
 }
 
+/// `"allow /usr/bin/curl -> *:443 tcp"`: a rule on one line of text.
+pub fn saved_rule_summary(rule: &proto::RuleInfo) -> String {
+    let action = format::action_label(rule.action);
+    format!("{action} {}", format::rule_scope(rule))
+}
+
 /// `"rule saved: allow /usr/bin/curl -> *:443 tcp, always"`.
 pub fn saved_rule_line(rule: &proto::RuleInfo) -> String {
-    use cfc_client::convert;
-    let summary = convert::rule_summary(rule)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let summary = saved_rule_summary(rule);
     let key = if rule.enabled {
         "log_rule_saved"
     } else {
@@ -388,17 +509,32 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
     // everything. Carried predicates count: a uid-only rule created from
     // the CLI is narrow, and refusing to save it would make it uneditable.
     // A digest the save drops does not count (the exe is empty by then).
+    // Nor does the direction of an incoming rule: with nothing else it would
+    // open every port to everybody.
+    let inbound = ed.is_inbound();
     let scope_empty = ed.exe.trim().is_empty()
         && ed.dst_host.trim().is_empty()
         && dst_net.is_empty()
         && dst_port.is_none()
         && ed.protocol.is_none()
+        && (!inbound || ed.shown_source() == Source::Anywhere)
         && !hidden_scope_is_set(&proto::RuleScope {
             exe_sha256: ed.saved_digest(""),
+            has_direction: ed.carried_scope.has_direction && !inbound,
+            src_net: if inbound {
+                String::new()
+            } else {
+                ed.carried_scope.src_net.clone()
+            },
             ..ed.carried_scope.clone()
         });
     if scope_empty {
-        return Err(t("error_scope_empty").into());
+        return Err(t(if inbound {
+            "error_scope_empty_in"
+        } else {
+            "error_scope_empty"
+        })
+        .into());
     }
 
     // Validate in the user's namespace as well as the daemon's: ProtectHome
@@ -445,8 +581,12 @@ pub fn build_rule_from_editor(ed: &RuleEditor) -> Result<proto::RuleInfo, String
     // Every field this form shows is rebuilt from it; everything else is
     // carried, so a predicate the editor cannot show is never dropped and the
     // rule never widens on save.
+    let uid = ed.saved_uid(&exe);
     let scope = proto::RuleScope {
         exe_sha256: ed.saved_digest(&exe),
+        src_net: ed.saved_src_net(&exe)?,
+        uid: uid.unwrap_or_default(),
+        has_uid: uid.is_some(),
         exe_path: exe,
         dst_host: ed.dst_host.trim().to_string(),
         dst_net: dst_net.to_string(),
@@ -486,6 +626,7 @@ pub fn prompt_answer(
         duration_seconds: ed.duration_seconds,
         persist_scope: scope,
         keep_quiet: false,
+        ..Default::default()
     }
 }
 
@@ -530,7 +671,12 @@ pub fn scope_covers_prompt(scope: &proto::RuleScope, ev: &proto::PromptEvent) ->
         && (!scope.has_uid || process.uid == Some(scope.uid))
         && scope.dst_host.is_empty()
         && rule_direction == flow_direction
-        && in_net(&scope.src_net, &conn.src_ip)
+        && match scope.src_net.as_str() {
+            // The daemon's own judgment of this address.
+            "local" => conn.peer_is_local,
+            "any" => true,
+            net => in_net(net, &conn.src_ip),
+        }
         && (!scope.has_src_port || scope.src_port == conn.src_port)
         && in_net(&scope.dst_net, &conn.dst_ip)
         && (!scope.has_dst_port || scope.dst_port == conn.dst_port)
@@ -664,7 +810,7 @@ pub(crate) mod tests {
 
     #[test]
     fn observed_seed_scopes_by_program_or_pins_the_endpoint_without_one() {
-        let ed = RuleEditor::from_observed("/bin/x", "", "1.2.3.4", 443, 1, 0);
+        let ed = RuleEditor::from_observed("/bin/x", None, "", "1.2.3.4", 443, 1, 0);
         assert_eq!(ed.exe, "/bin/x");
         assert!(ed.dst_host.is_empty());
         assert!(
@@ -674,7 +820,7 @@ pub(crate) mod tests {
         assert_eq!(ed.dst_port, "443");
 
         for exe in [cfc_client::convert::UNKNOWN_EXE, ""] {
-            let ed = RuleEditor::from_observed(exe, "", "2001:db8::1", 0, 0, 0);
+            let ed = RuleEditor::from_observed(exe, None, "", "2001:db8::1", 0, 0, 0);
             assert!(ed.exe.is_empty(), "{exe:?} is never seeded");
             assert_eq!(ed.dst_net, "2001:db8::1/128");
             assert!(ed.dst_port.is_empty());
@@ -686,6 +832,7 @@ pub(crate) mod tests {
         let inbound = proto::Direction::Inbound as i32;
         let ed = RuleEditor::from_observed(
             cfc_client::convert::UNKNOWN_EXE,
+            None,
             "192.168.1.20",
             "10.0.0.2",
             8384,
@@ -780,6 +927,35 @@ pub(crate) mod tests {
         assert_eq!(scope.dst_port, 8443, "the intended edit still applies");
     }
 
+    /// The daemon takes `local` on an Allow only.
+    #[test]
+    fn an_allow_from_local_can_be_turned_into_a_refusal_of_every_peer() {
+        let mut rule = existing_rule();
+        rule.action = proto::Action::Allow as i32;
+        let scope = rule.scope.as_mut().unwrap();
+        scope.direction = proto::Direction::Inbound as i32;
+        scope.has_direction = true;
+        scope.uid = 1000;
+        scope.has_uid = true;
+        scope.src_net = "local".into();
+        let mut ed = RuleEditor::from_existing(&rule);
+        let saved = |ed: &RuleEditor| build_rule_from_editor(ed).unwrap().scope.unwrap();
+        assert_eq!(saved(&ed).src_net, "local");
+        for refusal in [proto::Action::Deny, proto::Action::Reject] {
+            ed.action = refusal;
+            let scope = saved(&ed);
+            assert_eq!(scope.src_net, "");
+            assert!(scope.has_uid && scope.has_direction, "nothing else goes");
+        }
+        // A network is kept, and so is `local` when the user changes back.
+        ed.source = Source::Net;
+        ed.src_net = "10.0.0.0/8".into();
+        assert_eq!(saved(&ed).src_net, "10.0.0.0/8");
+        ed.source = Source::Local;
+        ed.action = proto::Action::Allow;
+        assert_eq!(saved(&ed).src_net, "local");
+    }
+
     #[test]
     fn a_rule_scoped_only_by_hidden_predicates_is_still_editable() {
         // Validation must count carried predicates, else a uid-only rule
@@ -872,7 +1048,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_rule_seeded_from_an_observed_flow_is_new() {
-        let ed = RuleEditor::from_observed("/bin/x", "", "1.2.3.4", 443, 1, 0);
+        let ed = RuleEditor::from_observed("/bin/x", None, "", "1.2.3.4", 443, 1, 0);
         assert_eq!(ed.created_at_unix_ms, 0);
         assert_eq!(ed.hit_count, 0);
         assert!(ed.enabled);
@@ -915,6 +1091,141 @@ pub(crate) mod tests {
             undecided_rule_id: String::new(),
             ..Default::default()
         }
+    }
+
+    use crate::views::prompts::tests::inbound_event;
+
+    fn saved_scope(ed: &RuleEditor) -> proto::RuleScope {
+        build_rule_from_editor(ed).unwrap().scope.unwrap()
+    }
+
+    /// The daemon refuses an inbound rule about a program that does not name
+    /// its user and, as an Allow, who may connect.
+    #[test]
+    fn customizing_an_incoming_prompt_opens_on_its_program_port_and_network() {
+        let ev = inbound_event();
+        let ed = RuleEditor::from_prompt(&ev);
+        assert!(ed.is_inbound() && ed.lets_a_machine_in());
+        let scope = saved_scope(&ed);
+        assert_eq!(scope.exe_path, "/usr/bin/syncthing");
+        assert_eq!((scope.has_uid, scope.uid), (true, 1000));
+        assert_eq!(scope.direction(), proto::Direction::Inbound);
+        assert_eq!((scope.src_net.as_str(), scope.dst_port), ("local", 22_000));
+        assert!(scope.dst_net.is_empty() && !scope.has_src_port);
+        assert!(scope_covers_prompt(&scope, &ev));
+
+        // From elsewhere: the one address, never everybody.
+        let mut outside = ev.clone();
+        let connection = outside.connection.as_mut().unwrap();
+        connection.peer_is_local = false;
+        connection.src_ip = "2001:db8::7".into();
+        let mut ed = RuleEditor::from_prompt(&outside);
+        assert_eq!(saved_scope(&ed).src_net, "2001:db8::7/128");
+        assert!(scope_covers_prompt(&saved_scope(&ed), &outside));
+        ed.source = Source::Local;
+        assert!(!scope_covers_prompt(&saved_scope(&ed), &outside));
+        ed.source = Source::Anywhere;
+        assert_eq!(saved_scope(&ed).src_net, "any");
+        assert!(scope_covers_prompt(&saved_scope(&ed), &outside));
+        assert!(!scope_covers_prompt(&saved_scope(&ed), &prompt_event()));
+
+        // What no lasting Allow can name is opened by its port.
+        let mut nameless = ev;
+        nameless.cannot_allow_program = true;
+        nameless.binds_to_hash = true;
+        let mut ed = RuleEditor::from_prompt(&nameless);
+        assert_eq!(ed.duration, proto::Duration::Always);
+        let scope = saved_scope(&ed);
+        assert!(scope.exe_path.is_empty() && scope.exe_sha256.is_empty() && !scope.has_uid);
+        assert_eq!((scope.src_net.as_str(), scope.dst_port), ("local", 22_000));
+        assert!(scope_covers_prompt(&scope, &nameless));
+        ed.source = Source::Anywhere;
+        assert_eq!(
+            saved_scope(&ed).src_net,
+            "",
+            "a daemon before 0.12 reads it"
+        );
+    }
+
+    #[test]
+    fn who_may_connect_is_read_back_as_it_was_stored() {
+        let stored = |src_net: &str, action: proto::Action| {
+            let mut rule = existing_rule();
+            rule.action = action as i32;
+            let scope = rule.scope.as_mut().unwrap();
+            scope.direction = proto::Direction::Inbound as i32;
+            scope.has_direction = true;
+            scope.has_uid = true;
+            scope.uid = 1000;
+            scope.src_net = src_net.into();
+            rule
+        };
+        use proto::Action::{Allow, Deny};
+        for (src_net, action, shown) in [
+            ("local", Allow, Source::Local),
+            ("any", Allow, Source::Anywhere),
+            ("", Deny, Source::Anywhere),
+            ("10.0.0.0/8", Allow, Source::Net),
+            ("10.0.0.0/8", Deny, Source::Net),
+        ] {
+            let rule = stored(src_net, action);
+            let ed = RuleEditor::from_existing(&rule);
+            assert_eq!(ed.shown_source(), shown);
+            assert_eq!(build_rule_from_editor(&ed).unwrap(), rule);
+            assert!(ed.kept_scope().src_net.is_empty(), "it has a field");
+        }
+        // A source of an outgoing rule has none.
+        let mut outgoing = stored("10.0.0.0/8", Allow);
+        outgoing.scope.as_mut().unwrap().has_direction = false;
+        let ed = RuleEditor::from_existing(&outgoing);
+        assert_eq!(ed.kept_scope().src_net, "10.0.0.0/8");
+        assert_eq!(saved_scope(&ed).src_net, "10.0.0.0/8");
+    }
+
+    #[test]
+    fn an_address_typed_as_the_source_becomes_a_network() {
+        let mut ed = RuleEditor::from_prompt(&inbound_event());
+        ed.source = Source::Net;
+        for (typed, stored) in [
+            (" 192.168.1.20 ", "192.168.1.20/32"),
+            ("fe80::1", "fe80::1/128"),
+            ("192.168.1.0/24", "192.168.1.0/24"),
+        ] {
+            ed.src_net = typed.into();
+            assert_eq!(saved_scope(&ed).src_net, stored);
+        }
+        for wrong in ["", "home", "local"] {
+            ed.src_net = wrong.into();
+            let error = build_rule_from_editor(&ed).unwrap_err();
+            assert!(error.contains("network invalid"), "{wrong}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_program_typed_into_an_incoming_rule_is_the_users_own() {
+        let mut ev = inbound_event();
+        ev.cannot_allow_program = true;
+        let mut ed = RuleEditor::from_prompt(&ev);
+        assert!(!ed.kept_scope().has_uid);
+        ed.exe = "/usr/bin/cfc-test-app".into();
+        let scope = saved_scope(&ed);
+        assert_eq!((scope.has_uid, scope.uid), (true, cfc_client::own_uid()));
+        assert_eq!(ed.kept_scope().uid, scope.uid, "and the form says so");
+    }
+
+    /// Its direction alone is no restriction: everybody would reach every port.
+    #[test]
+    fn an_incoming_rule_for_everybody_and_everything_is_refused() {
+        let mut ed = RuleEditor::from_prompt(&inbound_event());
+        ed.carried_scope.has_uid = false;
+        ed.exe.clear();
+        ed.dst_port.clear();
+        ed.protocol = None;
+        ed.source = Source::Anywhere;
+        let error = build_rule_from_editor(&ed).unwrap_err();
+        assert!(error.contains("who may connect"), "{error}");
+        ed.dst_port = "22".into();
+        assert!(build_rule_from_editor(&ed).is_ok());
     }
 
     /// Customize is the only way to a lasting answer for a program nobody

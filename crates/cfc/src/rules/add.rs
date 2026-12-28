@@ -28,16 +28,27 @@ pub struct AddArgs {
     /// all of them. Admitting traffic into this machine needs `--direction in`,
     /// always.
     ///
-    /// Inbound rules are how you authorise traffic *into* this machine:
-    /// nothing gets in without one. Note that inbound, `--dst-port` is the
-    /// port on THIS host and `--src-net` is the peer - `--dst-net` is refused,
-    /// because inbound the destination is you.
+    /// Inbound rules count once incoming connections are filtered
+    /// (`cfc inbound`). Note that inbound, `--dst-port` is the port on THIS
+    /// host and `--src-net` is the peer - `--dst-net` is refused, because
+    /// inbound the destination is you. With `--exe`, an inbound rule also needs
+    /// `--uid`, and to allow, `--src-net`. A rule with `--protocol` and
+    /// `--dst-port` and no program keeps the port open while the daemon is
+    /// down, which one with `--exe` does not. Ping has no program and no port:
+    /// `--protocol icmp`.
     #[arg(long, value_enum)]
     pub direction: Option<DirectionArg>,
 
     /// Match flows whose source IP falls in this CIDR.
     ///
-    /// The inbound counterpart of --dst-net: "who may reach us".
+    /// The inbound counterpart of --dst-net: "who may reach us". Inbound it
+    /// also takes two words: `local`, the network this machine is on when the
+    /// packet arrives (to allow only; Wi-Fi or cable, without VPNs, and the
+    /// virtual machines and containers of this computer), and `any`, the
+    /// internet included.
+    /// Neither word makes a rule more specific, as a network does: beside a
+    /// refusal of the same port, `local` lets nobody in. Name the network
+    /// there.
     #[arg(long = "src-net")]
     pub src_net: Option<String>,
 
@@ -178,8 +189,8 @@ pub async fn add(client: &mut Client, args: AddArgs, format: OutputFormat) -> Cl
             .with_context(|| format!("--dst-net {net} is not a valid CIDR"))?;
     }
     if let Some(net) = &args.src_net {
-        net.parse::<ipnet::IpNet>()
-            .with_context(|| format!("--src-net {net} is not a valid CIDR"))?;
+        net.parse::<cfc_core::SrcNet>()
+            .with_context(|| format!("--src-net {net} is not a valid CIDR, `local` or `any`"))?;
     }
     // Caught here as well as at the daemon, so the message can name the flag
     // the user typed rather than the wire field.
@@ -192,20 +203,22 @@ pub async fn add(client: &mut Client, args: AddArgs, format: OutputFormat) -> Cl
             )
             .into());
         }
-        // Same class of trap, different predicate: inbound flows are never
-        // attributed to a program (the daemon's resolver refuses to try), so
-        // a program-scoped inbound rule lists, ranks, and never fires - and
-        // an allow that silently admits nothing invites its author to widen
-        // it. The daemon refuses this too; caught here so the message can
-        // name the flags.
-        if args.exe.is_some() || args.pin_hash || args.sha256.is_some() {
-            return Err(anyhow::anyhow!(
-                "--exe, --pin-hash and --sha256 cannot be combined with \
-                 --direction in: inbound flows cannot be attributed to a \
-                 program, so the rule would never fire. Scope inbound rules \
-                 with --src-net and --dst-port instead."
-            )
-            .into());
+        // clap lets --pin-hash and --sha256 through only with --exe.
+        if args.exe.is_some() {
+            if args.uid.is_none() {
+                return Err(anyhow::anyhow!(
+                    "--direction in with --exe also needs --uid: say whose copy of the \
+                     program the rule is about"
+                )
+                .into());
+            }
+            if matches!(args.action, ActionArg::Allow) && args.src_net.is_none() {
+                return Err(anyhow::anyhow!(
+                    "--direction in with --exe also needs --src-net to allow: `local` for \
+                     the local network, `any` for anywhere, or a network"
+                )
+                .into());
+            }
         }
     }
 
@@ -283,11 +296,14 @@ pub async fn add(client: &mut Client, args: AddArgs, format: OutputFormat) -> Cl
         hit_count: 0,
     };
 
-    let id = client.upsert_rule(rule).await?;
+    let proto::UpsertRuleResponse { id, note } = client.upsert_rule(rule).await?;
     if format.is_json() {
-        return output::print_json(&serde_json::json!({ "id": id, "name": name }));
+        return output::print_json(&serde_json::json!({
+            "id": id, "name": name, "note": output::opt(&note),
+        }));
     }
     println!("added rule {id}");
+    output::print_note(&note);
     Ok(())
 }
 

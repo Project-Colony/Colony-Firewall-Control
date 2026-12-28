@@ -16,9 +16,10 @@ use tower::service_fn;
 pub mod app_icon;
 pub mod asking;
 pub mod convert;
+pub mod incoming;
 
 pub use cfc_proto::v1 as proto;
-pub use cfc_proto::{PROMPT_NOT_DELIVERED_DENIAL, READ_ONLY_DENIAL};
+pub use cfc_proto::{OFF_UNTIL_BOOT, PROMPT_NOT_DELIVERED_DENIAL, READ_ONLY_DENIAL};
 
 /// Control socket for the app and tray: `$CFC_SOCKET` when set and not
 /// empty, else [`cfc_proto::DEFAULT_SOCKET_PATH`]. The CLI has `--socket`
@@ -98,6 +99,33 @@ impl From<tonic::Status> for ClientError {
 }
 
 impl ClientError {
+    /// True when the daemon does not know the call: it is older than this
+    /// client.
+    pub fn is_unimplemented(&self) -> bool {
+        matches!(self, ClientError::Rpc(status) if status.code() == tonic::Code::Unimplemented)
+    }
+
+    /// Why the daemon refused what was asked and changed nothing, when another
+    /// answer or another moment may do (FAILED_PRECONDITION). Display-safe.
+    pub fn refused_because(&self) -> Option<String> {
+        match self {
+            ClientError::Rpc(status) if status.code() == tonic::Code::FailedPrecondition => {
+                Some(convert::display_safe(status.message()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Why the next boot may filter incoming connections again, when switching
+    /// that off has worked for now only. Display-safe.
+    pub fn off_until_boot(&self) -> Option<String> {
+        let ClientError::Rpc(status) = self else {
+            return None;
+        };
+        let reason = status.message().strip_prefix(OFF_UNTIL_BOOT);
+        reason.map(convert::display_safe)
+    }
+
     /// True when the daemon could not be reached at all, as opposed to the
     /// daemon answering with an error. Callers use this to distinguish
     /// "not running / no access" from "your request was bad".
@@ -198,9 +226,9 @@ impl Client {
         Self::connect_with_timeout(socket_path, REQUEST_TIMEOUT).await
     }
 
-    /// Connects for a request that may wait on an administrator password
-    /// (pause, resume, import, an Allow rule for every program): the daemon
-    /// asks polkit and polkit asks the user.
+    /// Connects for a request that changes rules, or that may wait on an
+    /// administrator password (pause, resume, import, an Allow rule for every
+    /// program): the daemon asks polkit and polkit asks the user.
     pub async fn connect_interactive(socket_path: impl AsRef<Path>) -> Result<Self, ClientError> {
         Self::connect_with_timeout(socket_path, INTERACTIVE_TIMEOUT).await
     }
@@ -246,32 +274,42 @@ impl Client {
         Ok(resp.into_inner().rules)
     }
 
-    pub async fn upsert_rule(&mut self, rule: proto::RuleInfo) -> Result<String, ClientError> {
-        let resp = self
-            .inner
-            .upsert_rule(proto::UpsertRuleRequest { rule: Some(rule) })
-            .await?;
-        Ok(resp.into_inner().id)
+    /// Stores one rule. As every call that changes rules, for a client of
+    /// [`Self::connect_interactive`]: the daemon closes a port in the kernel
+    /// first, which can take it longer than an ordinary call waits, and its
+    /// refusal must not be lost. The note is display-safe.
+    pub async fn upsert_rule(
+        &mut self,
+        rule: proto::RuleInfo,
+    ) -> Result<proto::UpsertRuleResponse, ClientError> {
+        let req = proto::UpsertRuleRequest { rule: Some(rule) };
+        let mut resp = self.inner.upsert_rule(req).await?.into_inner();
+        resp.note = convert::display_safe(&resp.note);
+        Ok(resp)
     }
 
+    /// Stores several rules, or replaces all of them. See
+    /// [`Self::upsert_rule`].
     pub async fn apply_rules(
         &mut self,
         rules: Vec<proto::RuleInfo>,
         replace: bool,
     ) -> Result<proto::ApplyRulesResponse, ClientError> {
-        Ok(self
-            .inner
-            .apply_rules(proto::ApplyRulesRequest { rules, replace })
-            .await?
-            .into_inner())
+        let req = proto::ApplyRulesRequest { rules, replace };
+        let mut resp = self.inner.apply_rules(req).await?.into_inner();
+        resp.note = convert::display_safe(&resp.note);
+        Ok(resp)
     }
 
-    pub async fn delete_rule(&mut self, id: &str) -> Result<bool, ClientError> {
-        let resp = self
-            .inner
-            .delete_rule(proto::DeleteRuleRequest { id: id.to_string() })
-            .await?;
-        Ok(resp.into_inner().deleted)
+    /// Deletes a rule. See [`Self::upsert_rule`].
+    pub async fn delete_rule(
+        &mut self,
+        id: &str,
+    ) -> Result<proto::DeleteRuleResponse, ClientError> {
+        let req = proto::DeleteRuleRequest { id: id.to_string() };
+        let mut resp = self.inner.delete_rule(req).await?.into_inner();
+        resp.note = convert::display_safe(&resp.note);
+        Ok(resp)
     }
 
     /// Queries the persisted verdict log, newest first. The daemon owns
@@ -329,7 +367,8 @@ impl Client {
         &mut self,
         req: proto::VerdictRequest,
     ) -> Result<VerdictOutcome, ClientError> {
-        let wanted_rule = req.persist_scope.is_some();
+        let wanted_rule = req.persist_scope.is_some()
+            || req.inbound_from != proto::InboundFrom::Unspecified as i32;
         let resp = self.inner.submit_verdict(req).await?.into_inner();
         let said_something = !resp.persisted_rule_id.is_empty() || !resp.persist_error.is_empty();
         Ok(VerdictOutcome {
@@ -351,15 +390,37 @@ impl Client {
     }
 
     /// The programs refused without a rule that this peer may see, last
-    /// refused first.
+    /// refused first. `inbound`: also what other machines were refused, which
+    /// only a client that can send `inbound_from` may offer to settle.
     pub async fn list_blocked_programs(
         &mut self,
+        inbound: bool,
     ) -> Result<Vec<proto::BlockedProgram>, ClientError> {
         let resp = self
             .inner
-            .list_blocked_programs(proto::ListBlockedProgramsRequest {})
+            .list_blocked_programs(proto::ListBlockedProgramsRequest { inbound })
             .await?;
         Ok(resp.into_inner().programs)
+    }
+
+    /// What other machines can reach on this one, read from the kernel at each
+    /// call. A daemon older than 0.12 answers UNIMPLEMENTED.
+    pub async fn list_inbound(&mut self) -> Result<proto::ListInboundResponse, ClientError> {
+        let resp = self
+            .inner
+            .list_inbound(proto::ListInboundRequest {})
+            .await?;
+        Ok(resp.into_inner())
+    }
+
+    /// Switches the filtering of incoming connections on or off. It asks for a
+    /// password, so it needs [`Self::connect_interactive`]. An answer that
+    /// lists `losses` changed nothing.
+    pub async fn set_inbound(
+        &mut self,
+        req: proto::SetInboundRequest,
+    ) -> Result<proto::SetInboundResponse, ClientError> {
+        Ok(self.inner.set_inbound(req).await?.into_inner())
     }
 
     /// Stores the rule that settles one entry of
@@ -431,6 +492,13 @@ pub fn seal_official_process() -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// The uid the daemon sees for this process. Not from `/proc/self`, whose
+/// files belong to root once [`seal_official_process`] has run.
+pub fn own_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
 }
 
 fn close_inherited_fds() -> std::io::Result<()> {
@@ -759,13 +827,16 @@ mod tests {
 
         // A socket file nobody listens on, as a killed daemon leaves it.
         let stale = dir.join("stale.sock");
-        drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+        let listener = std::os::unix::net::UnixListener::bind(&stale).unwrap();
+        // Ends the copies too: a test beside this one that forks at this moment
+        // holds one, and closing ours alone would leave somebody listening.
+        let listener: std::os::unix::net::UnixStream = std::os::fd::OwnedFd::from(listener).into();
+        listener.shutdown(std::net::Shutdown::Both).unwrap();
         let err = Client::connect(&stale).await.err().unwrap();
         assert!(matches!(err, ClientError::StaleSocket { .. }), "{err:?}");
 
         // Root ignores the mode bits, so EACCES only shows up for other users.
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } != 0 {
+        if own_uid() != 0 {
             use std::os::unix::fs::PermissionsExt as _;
             let locked = dir.join("locked.sock");
             let _listener = std::os::unix::net::UnixListener::bind(&locked).unwrap();
@@ -927,6 +998,18 @@ mod tests {
                 &self,
                 _: Request<proto::DecideBlockedProgramRequest>,
             ) -> Result<Response<proto::DecideBlockedProgramResponse>, Status> {
+                unreachable!()
+            }
+            async fn list_inbound(
+                &self,
+                _: Request<proto::ListInboundRequest>,
+            ) -> Result<Response<proto::ListInboundResponse>, Status> {
+                unreachable!()
+            }
+            async fn set_inbound(
+                &self,
+                _: Request<proto::SetInboundRequest>,
+            ) -> Result<Response<proto::SetInboundResponse>, Status> {
                 unreachable!()
             }
         }

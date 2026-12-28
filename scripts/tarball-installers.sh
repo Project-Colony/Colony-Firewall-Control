@@ -21,6 +21,23 @@ PLATFORM=linux-x86_64
     jq -er --arg p "${PLATFORM}" '.platforms[$p]
         | "install -m 0755 \(.binaries | join(" ")) \(.installPath)/", .postInstall[]' "${MANIFEST}"
     printf 'echo "Installed. Enable enforcement as described under First run in first-run.md."\n'
+    printf 'echo "After an upgrade, restart the daemon: systemctl restart colony-firewalld"\n'
+    # The first line of postInstall has left the file on a new computer, for
+    # the first start of the daemon.
+    cat <<'SH'
+if [ -e /var/lib/colony-firewall/new-install ]; then
+    cat <<'EOF'
+Incoming connections: from the first start of the daemon on, only SSH and .local
+names get in. A server on this machine stops answering until you allow it, in
+the app or with
+    sudo cfc inbound on --keep NAME=anywhere
+To leave incoming connections open, delete this file before the first start:
+/var/lib/colony-firewall/new-install
+EOF
+elif ! systemctl is-enabled --quiet colony-firewall-nft-inbound.service; then
+    echo "Incoming connections are not filtered. To filter them: sudo cfc inbound on"
+fi
+SH
 } >"${STAGE}/install.sh"
 
 {

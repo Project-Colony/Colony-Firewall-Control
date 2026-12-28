@@ -141,8 +141,13 @@ fn classify_load(err: &anyhow::Error) -> Degrade {
     }
 }
 
-/// Classifies a failure from `prog.load()`, which is where `BPF_PROG_LOAD`
-/// actually runs and therefore where the verifier actually speaks.
+/// The context of every failure of `prog.load()`.
+pub(super) const LOADING: &str = "verifier rejected the program";
+
+/// Classifies a failure to load or to attach a program. `prog.load()` is where
+/// `BPF_PROG_LOAD` actually runs and therefore where the verifier actually
+/// speaks. A failure without [`LOADING`] comes after that and is not its word:
+/// what refuses an attach is a missing right, on tracefs for example.
 ///
 /// The important difference from [`classify_load`]: `BPF_PROG_LOAD` answers
 /// **`EACCES` when the verifier rejects the program** and `EPERM` when the
@@ -150,6 +155,9 @@ fn classify_load(err: &anyhow::Error) -> Degrade {
 /// meeting a newer kernel under "this container has no CAP_BPF" and hide the
 /// single most interesting failure this project can have.
 fn classify_verify(err: &anyhow::Error) -> Degrade {
+    if !err.chain().any(|cause| cause.to_string() == LOADING) {
+        return classify_load(err);
+    }
     match errno_of(err) {
         Some(libc::EACCES | libc::E2BIG) => Degrade::Rejected,
         Some(libc::EPERM) => Degrade::NotPermitted,
@@ -964,6 +972,15 @@ fn record_attach(
     }
 }
 
+/// The reason a tracepoint was not attached. aya says "tracefs not found" also
+/// when tracefs is there and may not be read, and leaves out the errno.
+fn why_not_attached(from_aya: anyhow::Error, refused: Option<std::io::Error>) -> anyhow::Error {
+    match refused {
+        Some(refused) => anyhow::Error::new(refused).context("tracefs cannot be read"),
+        None => from_aya,
+    }
+}
+
 /// Returns the instruction count the verifier walked, when the kernel reports
 /// it (>= 5.16).
 fn attach_tracepoint(
@@ -981,10 +998,11 @@ fn attach_tracepoint(
         .with_context(|| format!("`{name}` is not a tracepoint program"))?;
     // This, not `EbpfLoader::load`, is where BPF_PROG_LOAD runs and where the
     // verifier speaks. Classification of the error belongs to the caller.
-    prog.load().context("verifier rejected the program")?;
+    prog.load().context(LOADING)?;
     let insns = verifier_cost(name, prog.info());
     let id = prog
         .attach(category, event)
+        .map_err(|e| why_not_attached(e.into(), tracefs::refused()))
         .with_context(|| format!("attaching to {category}:{event}"))?;
 
     let Some(pin) = pin else {
@@ -1118,7 +1136,7 @@ fn attach_dns(bpf: &mut Ebpf) -> anyhow::Result<Option<u32>> {
         .ok_or_else(|| anyhow!("no program named `{PROG_DNS}` in the object"))?
         .try_into()
         .with_context(|| format!("`{PROG_DNS}` is not a cgroup_skb program"))?;
-    prog.load().context("verifier rejected the program")?;
+    prog.load().context(LOADING)?;
     let insns = verifier_cost(PROG_DNS, prog.info());
     // The mode claims nothing: aya attaches through `bpf_link_create`, and
     // the kernel stacks cgroup links whatever the mode says. The link is this
@@ -1385,6 +1403,27 @@ mod tests {
         assert!(entered.recv_timeout(Duration::from_millis(200)).is_err());
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         task.abort();
+    }
+
+    #[test]
+    fn an_attach_that_selinux_refuses_is_not_the_verifiers_word() {
+        let refused = || std::io::Error::from_raw_os_error(libc::EACCES);
+        let from_aya = || anyhow!("tracefs not found");
+        let attach = |refused| {
+            let why = why_not_attached(from_aya(), refused);
+            why.context("attaching to sched:sched_process_exec")
+        };
+        let denied = attach(Some(refused()));
+        assert_eq!(classify_verify(&denied), Degrade::NotPermitted);
+        assert!(
+            format!("{denied:#}").contains("tracefs cannot be read: Permission denied"),
+            "{denied:#}"
+        );
+        assert_eq!(classify_verify(&attach(None)), Degrade::Other);
+
+        // The same errno from the load is what the verifier answers.
+        let rejected = anyhow::Error::new(refused()).context(LOADING);
+        assert_eq!(classify_verify(&rejected), Degrade::Rejected);
     }
 
     #[test]

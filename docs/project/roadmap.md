@@ -198,6 +198,20 @@ end to end on kernel 7.1.8.
 - [x] Persistent verdict log (`cfc log`)
 - [ ] Publish to the AUR
 
+## Phase 6 - Incoming connections [done]
+
+- [x] A queue and a worker of their own, so that a flood of incoming
+      connections does not hold up the outgoing ones
+- [x] The program behind a listening socket, found through `sock_diag` and
+      `/proc/*/fd` on a thread of its own
+- [x] One question per program and user, answered for the local network or for
+      any address
+- [x] Closed ports and floods stopped in the kernel, and ports opened by number
+      kept open while the daemon is down
+- [x] The switch in the app and `cfc inbound`, with a check of SSH and VPNs
+      before it closes anything
+- [x] On from the first start of a new install, with SSH kept open
+
 ## Open work
 
 Found by using it, ordered by what would change the most.
@@ -232,27 +246,17 @@ Found by using it, ordered by what would change the most.
       and `BPF_LINK_DETACH` would lift them; a link with no pin needs
       `BPF_LINK_GET_FD_BY_ID` and so `CAP_SYS_ADMIN`, which the unit does not
       grant. Today an error in the journal is the only sign.
-- [ ] **Run the SELinux policy on an enforcing host.** It compiles against
-      the real `selinux-policy-devel` of Rocky 9 and Fedora, which proves
-      every type and interface it names exists there, not that its rules are
-      sufficient. The [validation protocol](../internals/selinux.md#validating-the-policy-on-an-enforcing-host)
+- [ ] **Run the SELinux policy on Rocky 9 or RHEL.** On Fedora 45 it was tried
+      with SELinux enforcing ([what that covered](../internals/selinux.md#status)).
+      For Rocky 9 it only compiles, which proves that every type and
+      interface it names exists there, not that its rules are sufficient. The
+      [validation protocol](../internals/selinux.md#validating-the-policy-on-an-enforcing-host)
       is ready for whoever has an enforcing VM.
 - [ ] **Build the RPM on Rocky 9 itself.** The `rhel` workflow builds,
       installs and verifies the package in a Fedora container. Rocky 9's own
       path, the `rust-toolset` module (its default repositories stop short of
       the 1.100 MSRV), is untried, so "the deployment target can build this
       package" is still an assumption.
-- [ ] **Watch package provenance inside the unit's sandbox.** The rpm
-      backend runs `rpm -qa` as a child of the daemon, under its
-      `SystemCallFilter`, `ProtectSystem=strict` and
-      `MemoryDenyWriteExecute`. It degrades safely (a warning and an empty
-      index) but has not been observed working there.
-- [ ] **Confirm the tray icon fallback on quickshell/Noctalia.** Without the
-      installed theme icon, the tray writes its SVG under
-      `$XDG_RUNTIME_DIR/cfc-tray/icons` and exports it through
-      `IconThemePath`. That is unit-tested, but nobody has yet watched
-      quickshell/Noctalia, the host that showed a placeholder, render it on a
-      machine without the package.
 - [ ] **Decide how the AUR package gets the eBPF object.** On Arch `rustup`
       conflicts with `rust`, so `-Z build-std` fails inside `makepkg` and an
       AUR install runs on `sock_diag` + `/proc`. The ways out: leave it (the

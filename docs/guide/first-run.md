@@ -52,7 +52,9 @@ sudo install -Dm644 packaging/linux/colony-firewall-tray-autostart.desktop \
      /etc/xdg/autostart/colony-firewall-tray.desktop
 
 # polkit actions the daemon asks about when the app or tray pauses,
-# resumes, imports rules or saves an Allow rule that names no program.
+# resumes, imports rules, saves an Allow rule that names no program, lets
+# other machines in beyond your own programs or switches the filtering of
+# incoming connections.
 # Without it those requests are refused (see Who can change what in
 # quick-start.md).
 sudo install -Dm644 packaging/linux/org.projectcolony.firewall.policy \
@@ -74,6 +76,15 @@ cargo xtask build-ebpf
 sudo install -Dm644 "$(cargo xtask ebpf-path)" \
      /usr/lib/colony-firewall/cfc-ebpf.o
 
+# Only on a computer that never had Colony Firewall: filter incoming
+# connections from the first start. SSH stays open when it is in use, and any
+# other server stops answering until you allow it (see docs/guide/incoming.md).
+# Skip it to keep incoming connections open.
+[ -e /var/lib/colony-firewall ] || {
+     sudo install -d -m750 /var/lib/colony-firewall
+     sudo install -m600 /dev/null /var/lib/colony-firewall/new-install
+}
+
 sudo systemctl daemon-reload
 
 # The control socket is root:colony-firewall 0660. Join the group, then
@@ -86,7 +97,9 @@ sudo usermod -aG colony-firewall "$USER"
 
 On RHEL, Rocky, AlmaLinux or Fedora, where SELinux is enforcing, also load
 the policy module from [packaging/selinux](../internals/selinux.md)
-before the first start: without it the daemon cannot bind NFQUEUE.
+before the first start. It confines the daemon, within
+[limits](../internals/selinux.md#what-an-attacker-in-the-daemon-can-do). Without it the
+daemon works, and runs unconfined.
 
 Then enable the daemon and enforcement as described in [First run](#first-run).
 
@@ -96,8 +109,22 @@ A fresh install has **zero rules**: once enforcement is on, every program
 that opens a remote outbound connection raises a prompt (or falls back to the
 profile default). Do these three things, in order:
 
-**1. Enable enforcement persistently.** A companion unit loads the
-nftables ruleset at boot and removes it on stop:
+**1. Enable enforcement persistently.** On a computer that never had Colony
+Firewall, this start also filters incoming connections: only SSH and `.local`
+names get in, and a web server, Samba or any other server here stops answering
+other machines until you allow it, in the app or with a command such as
+`sudo cfc inbound on --keep nginx=anywhere`. To keep incoming connections open, run
+this first:
+
+```sh
+sudo rm -f /var/lib/colony-firewall/new-install
+```
+
+[New installs and upgrades](incoming.md#new-installs-and-upgrades) has the cases
+in which the first start leaves them open by itself.
+
+A companion unit loads the nftables ruleset for outgoing connections at boot and
+removes it on stop:
 
 ```sh
 sudo systemctl enable --now colony-firewalld.service colony-firewall-nft.service
@@ -121,11 +148,12 @@ sudo cfc rules bootstrap-defaults   # same as: cfc rules bundle add system
 rules and the logs, but only root, or the installed Colony Firewall app and
 tray, can change the firewall.)
 
-This installs twelve allow rules - systemd-resolved DNS (:53),
-systemd-timesyncd and chronyd NTP (:123/udp), the DHCP clients (dhcpcd,
-NetworkManager and systemd-networkd, :67 and :547/udp), pacman and paru
-HTTPS mirrors (:443/tcp), and the SSH client (:22/tcp) - and is
-idempotent (rules it installed are skipped, as are identical same-named
+This installs up to sixteen allow rules, for the programs installed here -
+systemd-resolved DNS (:53), systemd-timesyncd and chronyd NTP (:123/udp), the
+DHCP clients (dhcpcd, NetworkManager and systemd-networkd, :67 and :547/udp),
+the mirrors of pacman, paru, dnf and apt (:443/tcp, and :80/tcp for apt), the
+SSH client (:22/tcp), and what avahi-daemon answers for `.local` names
+(:5353/udp) - and is idempotent (rules it installed are skipped, as are identical same-named
 rules seeded before 0.7.0, which `bundle remove` also removes; a different rule with one of its names stops it
 before anything changes; `--dry-run` previews). **Do not skip this step.** No profile allows unmatched remote flows
 on its own. With no rules and no UI connected, unmatched queued remote
@@ -190,9 +218,11 @@ refuses its first answer (`read-only access: ...`), and it only watches from
 then on. The daemon never counts it as a UI, so `no_ui_action` keeps
 applying.
 
-This does not refuse inbound SSH: the ruleset hooks `output` and queues
+The outbound ruleset does not refuse inbound SSH: it hooks `output` and queues
 only new connections (and those a conntrack helper expects), so an inbound
-SSH session's replies are `ct state established` and are never queued.
+SSH session's replies are `ct state established` and are never queued. When the
+first start of a new install has switched the filtering of incoming connections
+on, SSH has a rule of its own if it is in use; see [SSH](incoming.md#ssh).
 Outbound lookups the login itself makes (reverse DNS, LDAP or Kerberos from
 `sshd`'s PAM stack) are new flows and are judged like any other; see
 [troubleshooting](troubleshooting.md#testing-over-ssh-without-locking-yourself-out).
@@ -212,16 +242,15 @@ While the inbound unit is enabled, it starts the daemon at boot, and the
 daemon loads the outbound table even when both other units are disabled.
 With the eBPF layer up, pinned in-kernel denials outlive all three units; see
 [troubleshooting](troubleshooting.md#daemon-restarts-and-rule-upgrades).
-Inbound stays opt-in. Its lockout guard reads saved SQLite rules without a
-running daemon; a start it refuses leaves the unit enabled, so it loads at
-the next boot unless you disable it. With inbound
-enabled, ping and other ICMP requests need a rule like any other inbound
-flow, so allow your monitoring hosts:
+The daemon switches the inbound unit on by itself once, at the first start of a
+new install; after that it is switched in the app or with `cfc inbound` (see
+[Incoming connections](incoming.md)). While it is on, ping and other ICMP
+requests need a rule, so allow your monitoring hosts:
 `sudo cfc rules add --direction in --action allow --protocol icmp --src-net <monitor> --name monitoring`.
-The inbound table admits UDP 546 from link-local peers (the DHCPv6 client
-port) without a rule, but not UDP 547: a host that runs a DHCPv6 server or
-relay (dnsmasq, kea) needs an inbound rule for UDP 547 from its link-local
-clients.
+The inbound table admits DHCP answers without a rule (UDP 68, and UDP 546 from
+link-local peers), but not UDP 547 except from the bridges of libvirt, LXC,
+Incus and Waydroid: a host that runs a DHCPv6 server or relay (dnsmasq, kea) for
+other machines needs an inbound rule for UDP 547 from its link-local clients.
 
 This contract covers systemd-managed NetworkManager and systemd-networkd
 after enforcement is enabled. It does not cover networking configured in an
@@ -233,7 +262,7 @@ managers, or a later external ruleset flush. Early unmatched flows use
 including connections a conntrack helper expects (FTP data, SIP media);
 established traffic, and ICMP errors about it, keep the flow's
 authorization.
-With inbound filtering off (the default) a connection a remote peer opens is
+While incoming connections are not filtered, one that a remote peer opens is
 never judged at all, so a program that outbound rules deny still answers on
 any port it listens on.
 Passed or inherited sockets are not reauthorized for each sending executable.
@@ -258,7 +287,8 @@ A hash-pinned rule naming one cannot be decided, so its flows are prompted
 (or take `no_ui_action` with no UI connected), and outside a root-sealed
 path the daemon has confirmed to name the running image, a lasting Allow
 for one cannot be saved. Each of its processes then gets a prompt of its own,
-and an Allow there covers one destination of that process. See
+and an Allow there covers one destination of that process. When another machine
+connects to one, an Allow opens the port and not the program. See
 [hardening](hardening.md#rule-design-principles).
 The complete list of non-goals is in
 [hardening](hardening.md#what-this-firewall-does-not-protect-against).
@@ -273,13 +303,20 @@ Then confirm it is really filtering:
 cfc status     # "enforcing yes", and it warns on stderr when it is not
 ```
 
+That line is about outgoing connections. The line `inbound` is about incoming
+ones: `filtered`, or `NOT filtered` with the reason when the first start left
+them open. After the first boot of a new install it changes only a minute after
+the boot has finished, so look again then.
+
 > **WARNING - remote / SSH machines:** the shipped nftables snippet is
 > fail-closed for everything except new loopback flows, which are allowed
 > while no daemon listens. If the daemon is down while the rule is loaded,
 > **all new non-loopback outbound connections drop**. Inbound SSH still
 > connects, but a login that needs the network (LDAP, Kerberos, reverse DNS)
-> can fail, and the opt-in inbound table drops new SSH sessions outright
-> while the daemon is down. Read
+> can fail. On a new install every other server stops answering at the first
+> start (see step 1). While incoming connections are filtered, a new SSH session
+> gets in with the daemon down only when a lasting rule opens the port by its
+> protocol and number, which is the kind of rule that is stored for SSH. Read
 > [troubleshooting](troubleshooting.md#testing-over-ssh-without-locking-yourself-out) -
 > specifically the dead-man's switch - *before* enabling enforcement
 > remotely.
@@ -358,12 +395,14 @@ Prepare an administrator-owned runtime containing the executable and all its
 dependencies as regular files and directories. Every entry must be owned by
 root and must not be writable by another account. Symlinks, special files and
 nested mounts are rejected. The runtime must contain empty `dev`, `proc`,
-`sys`, `tmp`, `run` and `home` directories. For a statically linked program:
+`sys`, `tmp`, `run` and `home` directories. The application runs as a user of its
+own, so every folder above the runtime must be one that all users may enter, which
+`/var/lib/colony-firewall` is not. For a statically linked program:
 
 ```sh
-sudo install -d -m755 /var/lib/colony-firewall/runtimes/example/{app,dev,proc,sys,tmp,run,home}
-sudo install -m755 /path/to/static-program /var/lib/colony-firewall/runtimes/example/app/program
-sudo cfc applications run --runtime /var/lib/colony-firewall/runtimes/example -- /app/program
+sudo install -d -m755 /opt/cfc-runtimes/example/{app,dev,proc,sys,tmp,run,home}
+sudo install -m755 /path/to/static-program /opt/cfc-runtimes/example/app/program
+sudo cfc applications run --runtime /opt/cfc-runtimes/example -- /app/program
 ```
 
 Covering mounts must use a supported local filesystem: ext2/3/4, XFS, Btrfs,
@@ -401,7 +440,9 @@ that endpoint, including any remote relay it provides. Trusted host root,
 the operating system and kernel vulnerabilities are outside this boundary.
 
 The tree shares the host network namespace. An approved peer may also
-connect in to anything the tree listens on, a listener takes the port from
-the whole host, and `/proc/net` shows the host's sockets and connections.
+connect in to anything the tree listens on, and nobody is asked about it when
+incoming connections are filtered: the manifest decides there too. A listener
+takes the port from the whole host, and `/proc/net` shows the host's sockets and
+connections.
 Nor is the tree resource-isolated: memory, including its tmpfs directories,
 is not capped, and only systemd's default `TasksMax` bounds its processes.

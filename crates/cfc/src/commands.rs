@@ -3,7 +3,7 @@
 
 use crate::error::{self, CliResult};
 use crate::output::{self, OutputFormat};
-use crate::{blocked, confinement, events, humantime, live, prompts, rules, status};
+use crate::{blocked, confinement, events, humantime, inbound, live, prompts, rules, status};
 use anyhow::Context;
 use cfc_client::Client;
 use clap::{CommandFactory, Parser, Subcommand};
@@ -15,20 +15,21 @@ Control the Colony Firewall daemon.
 
 Exit codes:
   0  success
-  1  runtime or RPC error (including an ambiguous rule reference)
-  2  usage error (bad flags or arguments)
-  3  not found (no rule or blocked program matches the given id, id prefix or
-     name)
+  1  runtime or RPC error (including an ambiguous rule reference, and an
+     answer of no)
+  2  usage error (bad or missing flags or arguments)
+  3  not found (no rule, blocked program or listening program matches the
+     given id, id prefix, name or port)
   4  daemon unreachable (not running, stale socket, or no socket permission)
 
 Anywhere a rule id is accepted you may also pass a unique id prefix or the
 rule's name.
 
 Changing the firewall (adding, editing, removing or importing rules, pause and
-resume, answering prompts, settling a blocked program) needs root: run cfc
-with sudo, or use the Colony Firewall app or tray. As a regular user cfc is
-read-only and the daemon answers a change with the reason it refused it
-(exit 1).";
+resume, answering prompts, settling a blocked program, switching the filtering
+of incoming connections) needs root: run cfc with sudo, or use the Colony
+Firewall app or tray. As a regular user cfc is read-only and the daemon answers
+a change with the reason it refused it (exit 1).";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -99,19 +100,34 @@ enum Command {
     /// about next. "Block for now" refuses everything that waits and raises
     /// no prompt about the program for the daemon's quiet period
     /// (`cfc status` shows it); `cfc blocked` lists such programs. When the
-    /// daemon cannot tell which program asks, both the prompt and "block for
-    /// now" are about one destination, and `cfc blocked` does not list it.
+    /// daemon finds no process for a connection, nobody is asked and it is
+    /// refused; `cfc log` shows it.
+    ///
+    /// When another machine connects to a program here, the prompt says who
+    /// connects and to which port. After a comes who is let in: 1=this
+    /// connection only, 2=the local network (Wi-Fi or cable, without VPNs, and
+    /// the virtual machines and containers of this computer), 3=anywhere. The
+    /// last two store a rule for the program on all its ports,
+    /// or for the port when no rule can name the program. After d or r, 3
+    /// stores a rule that refuses everybody. What b blocks stays blocked until
+    /// the program restarts, and for the quiet period at least. No answer is a
+    /// refusal, whatever the policy says about outgoing connections.
     ///
     /// On a terminal each key takes effect immediately, except in the first
     /// second of a prompt that follows a "b" or a prompt that ended by
     /// itself: keys are ignored then, because they may have been meant for
     /// the one before. When stdin is a pipe there is no raw mode, so answers
-    /// are read a line at a time and must be confirmed with Enter.
+    /// are read a line at a time and must be confirmed with Enter. They are
+    /// for outgoing connections only: incoming ones are asked about on a
+    /// terminal, for the keys and for the screen.
     ///
     /// With --json no questions are asked: prompts are printed as NDJSON and
     /// only --auto-allow / --auto-deny answer them. Without those, a line
     /// with "event":"updated" repeats a prompt that more connections joined,
     /// and one with "event":"resolved" says a prompt is over.
+    ///
+    /// --auto-allow, --auto-deny and --json never answer about an incoming
+    /// connection and are not asked: with nobody else to ask, it is refused.
     Prompts(prompts::PromptArgs),
     /// List the programs refused without a rule, and settle one.
     ///
@@ -126,9 +142,26 @@ enum Command {
     /// quiet period and its open prompt. A program marked "block only" cannot
     /// be allowed here: its file could not be identified, so allow its
     /// connections one at a time when it asks.
+    ///
+    /// An entry marked "in" is about other machines that were refused here.
+    /// System services are among them, which are never asked about. Allowing
+    /// one takes `--from local` or `--from anywhere`. Where the list says "by
+    /// port", the rule is about that port, whatever program listens there.
     Blocked {
         #[command(subcommand)]
         cmd: Option<blocked::BlockedCmd>,
+    },
+    /// Show what other machines can reach here, and switch the filtering of
+    /// incoming connections.
+    ///
+    /// Without a subcommand: whether they are filtered, as the kernel says,
+    /// what listens for other machines and whom your rules let in, who is
+    /// connected now, and what stays open without a rule. A regular user sees
+    /// its own programs in full, services by name, and of another person's
+    /// programs the ports only.
+    Inbound {
+        #[command(subcommand)]
+        cmd: Option<inbound::InboundCmd>,
     },
     /// Stream live connections to the terminal.
     Live {
@@ -140,10 +173,14 @@ enum Command {
         #[command(flatten)]
         filters: live::LiveFilters,
     },
-    /// Query the persisted verdict log ("what did this app contact?").
+    /// Query the persisted verdict log ("what did this app contact?", and who
+    /// connected to it).
     Log(events::LogArgs),
-    /// Temporarily allow all flows (needs sudo; the app and tray ask for an
+    /// Stop asking for a while (needs sudo; the app and tray ask for an
     /// administrator password instead).
+    ///
+    /// Outgoing connections that no rule decides go through meanwhile. Your
+    /// rules still apply, and a pause opens nothing to other machines.
     Pause {
         /// How long to stay paused, e.g. 30m, 2h, at least 1s. Omitted
         /// means the daemon's configured default; the daemon clamps the
@@ -228,7 +265,8 @@ enum RulesCmd {
     },
     /// Install a small set of sensible starter rules (needs sudo): system DNS, NTP
     /// (timesyncd/chrony), DHCP clients (dhcpcd/NetworkManager/networkd),
-    /// pacman/paru HTTPS, and the SSH client.
+    /// package managers (pacman, paru, dnf, apt), the SSH client, and the
+    /// answers of avahi-daemon for .local names.
     BootstrapDefaults {
         /// List what would be installed without writing anything.
         #[arg(long)]
@@ -239,10 +277,10 @@ enum RulesCmd {
     /// Every outbound rule in a bundle names an executable - there is no way
     /// to write "allow tcp/443" here, because a payload phoning home uses 443
     /// exactly like a browser does and a port-shaped rule cannot tell them
-    /// apart. Inbound entries are the exception, and not a loophole: the
-    /// connection arrives before any process has accepted it, so there is no
-    /// executable to name and the port itself is the narrowing predicate. An
-    /// inbound entry with neither is refused.
+    /// apart. Inbound entries name a port and a private network instead: a
+    /// port opened by its number stays open while the daemon is down, which is
+    /// what SSH needs, and keeps working when another program takes over the
+    /// service. An inbound entry without a port is refused.
     ///
     /// Entries whose program is not installed on this machine are skipped and
     /// reported, so "4 added, 3 skipped" is a normal outcome.
@@ -369,8 +407,25 @@ async fn run(cli: Cli) -> CliResult {
         } => live::run_follow(&socket, filters, format).await,
         // The daemon may take 10 s to read the program's file and 10 s more
         // to write the rule: past the ordinary 5 s deadline, a rule it did
-        // store would be reported as a failure.
-        cmd @ (Command::Blocked { cmd: Some(_) } | Command::Prompts(_)) => {
+        // store would be reported as a failure. So would a rule that it
+        // removes, or refuses to, once the kernel has answered.
+        // Naming what listens can take the daemon longer than 5 s as well, and
+        // the switch waits for systemd.
+        cmd @ (Command::Blocked { cmd: Some(_) }
+        | Command::Inbound { .. }
+        | Command::Prompts(_)
+        | Command::Rules {
+            cmd:
+                RulesCmd::Add(_)
+                | RulesCmd::Remove { .. }
+                | RulesCmd::Toggle { .. }
+                | RulesCmd::Enable { .. }
+                | RulesCmd::Disable { .. }
+                | RulesCmd::Import { .. }
+                | RulesCmd::ImportOpensnitch { .. }
+                | RulesCmd::Bundle { .. }
+                | RulesCmd::BootstrapDefaults { .. },
+        }) => {
             let mut client = Client::connect_interactive(&socket).await?;
             dispatch(cmd, &mut client, &socket, format).await
         }
@@ -423,6 +478,8 @@ async fn dispatch(
         Command::Prompts(args) => prompts::run(socket, client, args, format).await,
         Command::Blocked { cmd: None } => blocked::list(client, format).await,
         Command::Blocked { cmd: Some(cmd) } => blocked::decide(client, cmd, format).await,
+        Command::Inbound { cmd: None } => inbound::show(client, format).await,
+        Command::Inbound { cmd: Some(cmd) } => inbound::switch(client, cmd, format).await,
         Command::Live { filters, .. } => live::run_once(client, filters, format).await,
         Command::Log(args) => events::run(client, args, format).await,
         Command::Pause { duration } => status::cmd_pause(client, duration, format).await,
@@ -547,6 +604,8 @@ mod tests {
             &["allow", "1f0a"][..],
             &["block", "1f0a", "--for", "2h"],
             &["allow", "1f0a", "--duration", "until-restart"],
+            &["allow", "1f0a", "--from", "local"],
+            &["allow", "1f0a", "--from", "anywhere", "--for", "2h"],
         ] {
             assert!(parse(good).is_ok(), "{good:?}");
         }
@@ -556,6 +615,35 @@ mod tests {
             &["allow", "1f0a", "--for", "31d"],
             &["allow", "1f0a", "--duration", "once"],
             &["block", "1f0a", "--duration", "always", "--for", "1h"],
+            &["allow", "1f0a", "--from", "192.168.1.0/24"],
+            // A refusal is for everybody.
+            &["block", "1f0a", "--from", "local"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn inbound_takes_what_stays_open_by_port_or_by_name() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["cfc", "inbound"].iter().chain(args)).map(|cli| cli.cmd)
+        };
+        assert!(matches!(parse(&[]), Ok(Command::Inbound { cmd: None })));
+        for good in [
+            &["on"][..],
+            &["on", "--keep", "22", "--keep", "jellyfin=anywhere", "--yes"],
+            &["on", "--no-default-keep", "--accept-loss", "ssh-22", "-y"],
+            &["off"],
+        ] {
+            assert!(parse(good).is_ok(), "{good:?}");
+        }
+        for bad in [
+            &["on", "--keep", "0"][..],
+            &["on", "--keep", "99999"],
+            &["on", "--keep", "22=everybody"],
+            &["on", "--keep", "=local"],
+            &["on", "--keep", ""],
+            &["off", "--keep", "22"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

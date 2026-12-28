@@ -355,7 +355,7 @@ pub fn mount_holding(mountinfo: &str, path: &Path) -> Option<Mount> {
 
 /// A mount point as `mountinfo` prints it, with space, tab, newline and
 /// backslash written as three-digit octal escapes.
-fn unescape_mount_field(field: &str) -> PathBuf {
+pub fn unescape_mount_field(field: &str) -> PathBuf {
     use std::os::unix::ffi::OsStringExt as _;
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

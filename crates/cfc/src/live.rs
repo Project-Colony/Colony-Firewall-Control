@@ -21,7 +21,8 @@ pub struct LiveFilters {
     #[arg(long)]
     pub pid: Option<u32>,
 
-    /// Only flows to this destination port.
+    /// Only flows to this destination port; for an incoming connection, the
+    /// port on this machine.
     #[arg(long = "dst-port")]
     pub dst_port: Option<u16>,
 
@@ -99,13 +100,28 @@ pub fn matches(f: &LiveFilters, ev: &proto::ConnectionEvent) -> bool {
 /// daemon confirmed one, the literal IP otherwise. A name seen only in a DNS
 /// answer can be planted, and a marker after it would not survive the
 /// column's truncation, so it is left to `--json` (`dst_host_verified`).
+///
+/// For an incoming connection the destination is this machine: only the port
+/// says something.
 pub fn destination(conn: &proto::ConnectionInfo) -> String {
+    if conn.direction() == proto::Direction::Inbound {
+        return format!(":{}", conn.dst_port);
+    }
     let host = if conn.dst_host.is_empty() || !conn.dst_host_verified {
         conn.dst_ip.as_str()
     } else {
         conn.dst_host.as_str()
     };
     format!("{host}:{}", conn.dst_port)
+}
+
+/// Where a flow comes from. The port of a peer is one the other machine picked
+/// for this connection only, so it is left to `--json`.
+fn source(conn: &proto::ConnectionInfo) -> String {
+    if conn.direction() == proto::Direction::Inbound {
+        return conn.src_ip.clone();
+    }
+    format!("{}:{}", conn.src_ip, conn.src_port)
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -171,7 +187,7 @@ fn print_row(ev: &proto::ConnectionEvent, conn: &proto::ConnectionInfo) {
         .map(convert::process_display)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "?".into());
-    let src = format!("{}:{}", conn.src_ip, conn.src_port);
+    let src = source(conn);
 
     // Pad before colouring: escape sequences count towards `{:<n}` widths,
     // which is why the pre-wave-3 output drifted a column per coloured cell.
@@ -296,6 +312,7 @@ mod tests {
                 dst_port,
                 dst_host: "example.com".into(),
                 dst_host_verified: true,
+                ..Default::default()
             }),
             process: Some(proto::ProcessInfo {
                 pid,
@@ -308,10 +325,23 @@ mod tests {
                 sha256: String::new(),
                 package: String::new(),
                 provenance: proto::Provenance::Unspecified as i32,
+                ..Default::default()
             }),
             verdict: verdict as i32,
             rule_id: String::new(),
         }
+    }
+
+    #[test]
+    fn an_incoming_flow_reads_from_the_peer_to_the_port_here() {
+        let ev = event("/usr/bin/sshd", 1, Some(0), 22, proto::Action::Allow);
+        let mut conn = ev.connection.unwrap();
+        assert_eq!(source(&conn), "192.0.2.10:4242");
+        conn.direction = proto::Direction::Inbound as i32;
+        assert_eq!(
+            (source(&conn), destination(&conn)),
+            ("192.0.2.10".into(), ":22".into())
+        );
     }
 
     #[test]

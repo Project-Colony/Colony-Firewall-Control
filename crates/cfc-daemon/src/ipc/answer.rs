@@ -1,16 +1,20 @@
 //! Answering a prompt, and settling a program of the blocked list.
 //!
 //! Both end in the same place: a rule about one program, checked by the same
-//! gates and written by [`FirewallService::store_answer_rule`]. What differs
+//! gates and written by [`FirewallService::store_answer_rule`]. What an answer
+//! about an incoming connection stores is in [`super::incoming`]. What differs
 //! is what waits. Packets are parked behind a prompt, so its answer runs in a
 //! task of its own: a client that hangs up, or a rule write that hangs, must
 //! not leave them without a verdict.
 
+use super::incoming::{self, Subject};
 use super::*;
 use crate::prompts::{compute_binding, Claim, PromptBinding};
 use crate::question::{Origin, PromptOutcome};
-use cfc_core::{Action, Process, Rule, Verdict, VerdictSource};
-use cfc_proto::v1::{DecideBlockedProgramRequest, DecideBlockedProgramResponse, RuleScope};
+use cfc_core::{Action, Direction, Process, Rule, Verdict, VerdictSource};
+use cfc_proto::v1::{
+    DecideBlockedProgramRequest, DecideBlockedProgramResponse, InboundFrom, RuleScope,
+};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -21,18 +25,21 @@ const MAX_ANSWER_SECS: u32 = 30 * 86_400;
 /// How long the packets behind an answer wait for its rule to be written. An
 /// ordinary write takes milliseconds; past this the disk, or the network
 /// mount the program lives on, is stuck.
-const RULE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const RULE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A rule an answer asks for, past every gate that needs no waiting.
-struct AnswerRule {
-    rule: Rule,
+pub(super) struct AnswerRule {
+    pub(super) rule: Rule,
     /// Pinned to the digest of the image the answer was about.
     bound: bool,
+    /// What a button about an incoming connection was pressed for. Its rule
+    /// also changes earlier ones.
+    pub(super) button: Option<Subject>,
 }
 
 /// Builds the rule from what the client sent, for the program `binding`
 /// describes.
-fn answer_rule(
+pub(super) fn answer_rule(
     name: String,
     action: i32,
     duration: i32,
@@ -62,7 +69,11 @@ fn answer_rule(
     // Persist only an explicit mapped target. Checked first, so a
     // refusal here never costs the user a polkit dialog.
     let bound = bind_prompt_allow(&mut rule, binding)?;
-    Ok(AnswerRule { rule, bound })
+    Ok(AnswerRule {
+        rule,
+        bound,
+        button: None,
+    })
 }
 
 /// Checks `duration_seconds` against `duration` before anything is answered,
@@ -76,6 +87,17 @@ fn check_lifetime(duration: i32, duration_seconds: u32) -> Result<(), Status> {
         (false, _) => "duration_seconds requires timed duration".to_string(),
     };
     Err(Status::invalid_argument(problem))
+}
+
+/// Refuses an answer about an outgoing connection that says who may connect.
+/// Ignoring the field would store a rule about the wrong direction.
+fn refuse_inbound_from(from: i32) -> Result<(), Status> {
+    if from == InboundFrom::Unspecified as i32 {
+        return Ok(());
+    }
+    Err(Status::invalid_argument(
+        "inbound_from is only for an incoming connection, and this one is outgoing",
+    ))
 }
 
 /// What an Allow for a blocked program must carry. The path is judged again,
@@ -157,6 +179,18 @@ impl FirewallService {
             action,
             source: VerdictSource::UserPrompt,
         };
+        // A question that is over says nothing about its direction, and the
+        // claim below fails.
+        let incoming = match self.router.question(&req.prompt_id) {
+            Some(question) if question.program.direction == Direction::Inbound => {
+                Some(self.check_incoming(&req, action, question).await?)
+            }
+            Some(_) => {
+                refuse_inbound_from(req.inbound_from)?;
+                None
+            }
+            None => None,
+        };
 
         // The prompt is reserved FIRST, and the standing rule is only written
         // if that worked.
@@ -183,7 +217,7 @@ impl FirewallService {
             peer_pid = ?peer.pid,
             prompt_id = %req.prompt_id,
             action = ?action,
-            persist_requested = req.persist_scope.is_some(),
+            persist_requested = req.persist_scope.is_some() || matches!(incoming, Some(Some(_))),
             keep_quiet = req.keep_quiet,
             outcome = if accepted { "accepted" } else { "no-such-prompt" },
             "verdict submitted"
@@ -195,13 +229,21 @@ impl FirewallService {
             return Ok(VerdictResponse::default());
         };
         let service = self.clone();
-        tokio::spawn(async move { service.settle_prompt(peer, req, verdict, claim).await })
-            .await
-            .map_err(|error| {
-                Status::internal(format!(
-                    "the answer was not completed, and what waited was refused: {error}"
-                ))
-            })
+        let settle = async move {
+            match incoming {
+                Some(rule) => {
+                    service
+                        .settle_incoming(peer, req, verdict, rule, claim)
+                        .await
+                }
+                None => service.settle_prompt(peer, req, verdict, claim).await,
+            }
+        };
+        tokio::spawn(settle).await.map_err(|error| {
+            Status::internal(format!(
+                "the answer was not completed, and what waited was refused: {error}"
+            ))
+        })
     }
 
     /// Stores the rule the answer asked for, if any, then releases what waits
@@ -244,10 +286,10 @@ impl FirewallService {
                 // "Customize" in the app can turn the answer into a rule for
                 // every program; that needs what UpsertRule needs. The flow
                 // on screen does not wait for the password.
-                let allowed = if self.needs_password(peer, &answer.rule) {
+                let allowed = if let Some(password) = self.needs_password(peer, &answer.rule) {
                     claim.send(PromptOutcome::AnswerShown(verdict));
                     shown = None;
-                    self.password_for_prompt(peer, &mut claim).await
+                    self.password_for_prompt(peer, password, &mut claim).await
                 } else {
                     Ok(())
                 };
@@ -308,13 +350,18 @@ impl FirewallService {
         reply
     }
 
-    /// Asks polkit for a rule that opens the network to every program. What
-    /// waits behind the prompt is refused once the dialog has been open for
-    /// the length of a prompt: it may stay up for two minutes, and parked
-    /// packets hold kernel queue slots.
-    async fn password_for_prompt(&self, peer: PeerId, claim: &mut Claim) -> Result<(), String> {
+    /// Asks polkit for a rule that [`Self::needs_password`]. What waits
+    /// behind the prompt is refused once the dialog has been open for the
+    /// length of a prompt: it may stay up for two minutes, and parked packets
+    /// hold kernel queue slots.
+    pub(super) async fn password_for_prompt(
+        &self,
+        peer: PeerId,
+        action: &'static str,
+        claim: &mut Claim,
+    ) -> Result<(), String> {
         let hold = Duration::from_secs(self.policy().prompt_timeout_secs.into());
-        let mut asked = self.ask_password(peer);
+        let mut asked = self.ask_password(peer, action);
         match tokio::time::timeout(hold, &mut asked).await {
             Ok(answer) => answer,
             Err(_) => {
@@ -331,12 +378,16 @@ impl FirewallService {
     /// user, `Err` the reason no rule was stored. `about` is the prompt or
     /// blocked program it settles, for the journal. `blocked` is that program:
     /// nothing is stored when another rule has decided it in the meantime.
-    async fn store_answer_rule(
+    pub(super) async fn store_answer_rule(
         &self,
         peer: PeerId,
         rpc: &'static str,
         about: &str,
-        AnswerRule { mut rule, bound }: AnswerRule,
+        AnswerRule {
+            mut rule,
+            bound,
+            button,
+        }: AnswerRule,
         blocked: Option<Entry>,
     ) -> Result<(uuid::Uuid, String), String> {
         let id = rule.id;
@@ -356,9 +407,23 @@ impl FirewallService {
                 if blocked.is_some_and(|entry| entry.is_decided(engine)) {
                     return Err(no_such_entry());
                 }
-                store
-                    .upsert(&rule)
-                    .map_err(|e| Status::internal(e.to_string()))?;
+                let mut changed = Vec::new();
+                let superseded = button
+                    .map(|subject| subject.supersedes(&engine.snapshot().rules, &rule))
+                    .transpose()
+                    .map_err(Status::failed_precondition)?
+                    .unwrap_or_default();
+                for mut off in superseded.disabled.iter().cloned() {
+                    engine.preserve_server_owned(&mut off);
+                    changed.push(off);
+                }
+                changed.push(rule.clone());
+                let replaced = incoming::ids(&superseded.replaced);
+                let change = Change::Settle {
+                    stored: changed,
+                    deleted: replaced.clone(),
+                };
+                let Changed { note, .. } = change_rules(engine, store, change)?;
                 // Logged with the write: a client that hangs up now drops the
                 // handler, not this blocking task.
                 info!(
@@ -369,14 +434,17 @@ impl FirewallService {
                     rule_id = %rule.id,
                     action = ?rule.action,
                     duration = ?rule.duration,
+                    ?replaced,
+                    disabled = ?incoming::ids(&superseded.disabled),
                     "prompt rule stored"
                 );
-                engine.upsert_rule(rule);
-                Ok(())
+                let mut parts = superseded.note();
+                parts.extend(Some(note).filter(|note| !note.is_empty()));
+                Ok(parts)
             })
             .await
         };
-        match tokio::time::timeout(RULE_WRITE_TIMEOUT, write).await {
+        let others = match tokio::time::timeout(RULE_WRITE_TIMEOUT, write).await {
             Ok(written) => written.map_err(|status| status.message().to_string())?,
             Err(_) => {
                 let secs = RULE_WRITE_TIMEOUT.as_secs();
@@ -389,13 +457,14 @@ impl FirewallService {
                     format!("it could not be written within {secs} seconds")
                 });
             }
-        }
-        let note = if bound {
+        };
+        let mut note = if bound {
             "the allow is bound to the prompted binary's sha256; a changed file will prompt again"
                 .to_string()
         } else {
             String::new()
         };
+        incoming::push_note(&mut note, others);
         Ok((id, note))
     }
 
@@ -416,24 +485,41 @@ impl FirewallService {
     ) -> Result<DecideBlockedProgramResponse, Status> {
         let action = convert::action_from_pb(req.action).map_err(Status::invalid_argument)?;
         check_lifetime(req.duration, req.duration_seconds)?;
-        // Taken out while it is settled, so two clicks store one rule.
-        let entry = uuid::Uuid::parse_str(&req.id)
-            .ok()
-            .and_then(|id| {
-                let blocked = self.router.blocked();
-                blocked.take(id, self.viewer(peer), &self.engine)
-            })
-            .ok_or_else(no_such_entry)?;
+        let id = uuid::Uuid::parse_str(&req.id).map_err(|_| no_such_entry())?;
         // On its own task for the same reason as a prompt's answer: a client
-        // that hangs up must not lose the entry halfway.
+        // that hangs up must not leave it half done.
         let service = self.clone();
         tokio::spawn(async move {
-            let settled = service.settle_blocked(peer, &req, action, &entry).await;
-            match &settled {
-                Ok(_) => service.router.rule_stored(entry.program),
-                Err(_) => service.router.blocked().put_back(entry),
+            let before = service.engine.snapshot();
+            let blocked = service.router.blocked();
+            let entry = blocked
+                .settle(id, service.viewer(peer), &service.engine)
+                .map_err(|why| match why {
+                    Unavailable::Unknown => no_such_entry(),
+                    Unavailable::Settling => Status::failed_precondition(
+                        "somebody is answering this at the moment; look at the list again in a \
+                         minute or two",
+                    ),
+                })?;
+            let settled = match entry.program.direction {
+                Direction::Outbound => {
+                    let outgoing = service.settle_blocked(peer, &req, action, &entry).await;
+                    outgoing.map(|reply| (reply, None))
+                }
+                Direction::Inbound => {
+                    let incoming = service.settle_blocked_incoming(peer, &req, action, &entry);
+                    incoming.await
+                }
+            };
+            let (mut reply, blocked) = settled?;
+            let program = entry.program.clone();
+            entry.done();
+            service.router.rule_stored(program);
+            if let Some(subject) = blocked {
+                service.add_what_stays_open(&subject, &mut reply.note).await;
             }
-            settled
+            service.add_what_closes(&before, &mut reply.note).await;
+            Ok(reply)
         })
         .await
         .map_err(|error| Status::internal(format!("the decision was not completed: {error}")))?
@@ -446,6 +532,7 @@ impl FirewallService {
         action: Action,
         entry: &Entry,
     ) -> Result<DecideBlockedProgramResponse, Status> {
+        refuse_inbound_from(req.inbound_from)?;
         if entry.binding.cannot_block() {
             return Err(Status::failed_precondition(
                 "no rule can name this program's path",
@@ -458,13 +545,7 @@ impl FirewallService {
                      for it; block it, or allow its connections one at a time when it asks",
                 ));
             }
-            let (process, at_refusal) = (entry.process.clone(), entry.binding.clone());
-            let judging = tokio::task::spawn_blocking(move || judge_again(&process, &at_refusal));
-            tokio::time::timeout(RULE_WRITE_TIMEOUT, judging)
-                .await
-                .map_err(|_| Status::deadline_exceeded("the program's file could not be read"))?
-                .map_err(|error| Status::internal(format!("judging the file failed: {error}")))?
-                .map_err(Status::failed_precondition)?
+            self.judge_entry(entry).await?
         } else {
             entry.binding.clone()
         };
@@ -482,6 +563,28 @@ impl FirewallService {
             &binding,
         )
         .map_err(Status::invalid_argument)?;
+        self.store_for_entry(peer, req, answer, entry).await
+    }
+
+    /// [`judge_again`], off the runtime and not for ever.
+    pub(super) async fn judge_entry(&self, entry: &Entry) -> Result<PromptBinding, Status> {
+        let (process, at_refusal) = (entry.process.clone(), entry.binding.clone());
+        let judging = tokio::task::spawn_blocking(move || judge_again(&process, &at_refusal));
+        tokio::time::timeout(RULE_WRITE_TIMEOUT, judging)
+            .await
+            .map_err(|_| Status::deadline_exceeded("the program's file could not be read"))?
+            .map_err(|error| Status::internal(format!("judging the file failed: {error}")))?
+            .map_err(Status::failed_precondition)
+    }
+
+    /// Stores the rule that settles `entry`.
+    pub(super) async fn store_for_entry(
+        &self,
+        peer: PeerId,
+        req: &DecideBlockedProgramRequest,
+        answer: AnswerRule,
+        entry: &Entry,
+    ) -> Result<DecideBlockedProgramResponse, Status> {
         let (id, note) = self
             .store_answer_rule(
                 peer,

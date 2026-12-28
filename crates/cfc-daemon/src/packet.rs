@@ -77,6 +77,17 @@ pub(crate) fn upper_layer(buf: &[u8]) -> Result<(u8, usize), ParseError> {
     }
 }
 
+/// Whether a TCP packet asks for a new connection: SYN set, and neither FIN,
+/// RST nor ACK. One cut off before its flags does not.
+pub(crate) fn is_clean_syn(payload: &[u8]) -> bool {
+    const FIN_SYN_RST_ACK: u8 = 0x17;
+    const SYN: u8 = 0x02;
+    upper_layer(payload)
+        .ok()
+        .and_then(|(_, tcp)| payload.get(tcp + 13))
+        .is_some_and(|flags| flags & FIN_SYN_RST_ACK == SYN)
+}
+
 fn ipv4_upper_layer(buf: &[u8]) -> Result<(u8, usize), ParseError> {
     if buf.len() < 20 {
         return Err(ParseError::Truncated("ipv4 header"));
@@ -237,6 +248,32 @@ mod tests {
         assert_eq!(conn.src_port, 5353);
         assert_eq!(conn.dst_port, 53);
         assert_eq!(conn.protocol, Protocol::Udp);
+    }
+
+    #[test]
+    fn only_a_syn_alone_asks_for_a_connection() {
+        let packet = |flags: u8| {
+            let mut pkt = [0u8; 44];
+            // One word of options, which moves the TCP header.
+            pkt[0] = 0x46;
+            pkt[9] = IPPROTO_TCP;
+            pkt[24 + 13] = flags;
+            pkt
+        };
+        // SYN, and SYN with the congestion bits and PSH.
+        for flags in [0x02, 0xc2, 0x0a] {
+            assert!(is_clean_syn(&packet(flags)), "{flags:#x}");
+        }
+        // Nothing, ACK, SYN-ACK, PSH-ACK, FIN-ACK, RST, SYN with FIN or RST.
+        for flags in [0x00, 0x10, 0x12, 0x18, 0x11, 0x04, 0x03, 0x06] {
+            assert!(!is_clean_syn(&packet(flags)), "{flags:#x}");
+        }
+        assert!(!is_clean_syn(&packet(0x02)[..37]), "cut before the flags");
+        let mut v6 = [0u8; 60];
+        v6[0] = 0x60;
+        v6[6] = IPPROTO_TCP;
+        v6[53] = 0x02;
+        assert!(is_clean_syn(&v6));
     }
 
     #[test]

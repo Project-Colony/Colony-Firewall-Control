@@ -12,7 +12,7 @@
 //! On Wayland it is a layer surface ([`crate::layer`]); on X11 a small window
 //! that no window manager handles ([`x11`]).
 
-use cfc_client::asking::{Said, EXIT_CANNOT_SHOW, HELD_EVERY};
+use cfc_client::asking::{self, Said, EXIT_CANNOT_SHOW, HELD_EVERY};
 use futures::{channel::mpsc, StreamExt as _};
 use iced::advanced::renderer::{Headless as _, Style};
 use iced::advanced::{layout::Limits, widget::Tree};
@@ -46,6 +46,10 @@ pub const MARGIN: f32 = 16.0;
 /// A frame that took longer counts too; only the first of a card can.
 const STOPPED_MS: i64 = app::PROMPT_ARM_MS;
 
+/// How long "Details" does nothing after it was pressed. The app needs a second
+/// to appear.
+const OPENING_MS: i64 = 2_000;
+
 /// Why the window ended without being told to.
 #[derive(Debug)]
 pub enum Failure {
@@ -67,6 +71,15 @@ pub enum Message {
     TrayGone,
     /// X11: the window is on screen.
     Opened,
+}
+
+/// The token by which a Wayland compositor lets the click on "Details" bring
+/// the app forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Token {
+    No,
+    Wanted,
+    Asked,
 }
 
 /// What an answer did instead of what its button says.
@@ -93,8 +106,18 @@ pub struct PromptWindow {
     busy_at: Instant,
     /// When the first of `outcomes` came on screen.
     outcome_at: Option<Instant>,
-    /// The prompt "Details" was pressed for.
-    opened: Option<String>,
+    /// The prompt "Details" was pressed for, and when.
+    opened: Option<(String, i64)>,
+    /// The compositor gives tokens for clicks: [`Self::open_app`] is called
+    /// with one, or a tick later without.
+    pub has_tokens: bool,
+    token: Token,
+    /// Whether the app has the prompts in front of the user. Another answer in
+    /// tests.
+    app_shows: fn() -> bool,
+    /// It has, so nothing is shown here. The tray still hears which prompts
+    /// this process holds, or it would show them as notifications.
+    aside: bool,
     /// The card on screen and when its buttons are armed.
     target: Option<(String, i64)>,
     /// Counts the changes of `target`.
@@ -113,6 +136,11 @@ impl PromptWindow {
         let (mut app, first) = App::new(startup);
         // Enough for a 2x screen.
         app.icons.pixels = (2.0 * card::ICON * colony_ui::font_scale()).ceil() as u32;
+        let app_shows = if cfg!(test) {
+            || false
+        } else {
+            asking::app_shows
+        };
         let window = Self {
             app,
             out,
@@ -124,6 +152,10 @@ impl PromptWindow {
             busy_at: Instant::now(),
             outcome_at: None,
             opened: None,
+            has_tokens: false,
+            token: Token::No,
+            app_shows,
+            aside: app_shows(),
             target: None,
             turn: 0,
             awake_ms: app::now_ms(),
@@ -147,23 +179,28 @@ impl PromptWindow {
                     self.outcome_at = None;
                 }
                 self.over |= self.is_empty() && self.busy_at.elapsed() >= IDLE;
-                if self.visible {
+                if self.token == Token::Asked {
+                    self.open_app(None);
+                }
+                self.aside = (self.app_shows)();
+                if self.visible || self.aside {
                     self.say_held();
                 }
             }
             Message::Details(id) => {
-                // A double click opens one app.
-                if self.opened.as_ref() != Some(&id) {
-                    self.opened = Some(id);
-                    self.say(&Said::Open);
+                if !self.is_opening(&id, now) {
+                    self.opened = Some((id, now));
+                    self.token = Token::Wanted;
+                    if !self.has_tokens {
+                        self.open_app(None);
+                    }
                 }
             }
             Message::TrayGone => self.over = true,
             Message::Opened => self.drawn(),
         }
-        if self.is_empty() {
-            self.visible = false;
-        } else {
+        self.visible &= self.is_shown();
+        if !self.is_empty() {
             self.busy_at = Instant::now();
         }
         if !self.app.prompts.is_empty() {
@@ -202,13 +239,20 @@ impl PromptWindow {
         let about = self.card(&id).map(|card| app::prompt_label(&card.event));
         self.app.log.clear();
         let task = self.app.update(message);
-        let said = self.app.log.iter().next().map(|line| line.text.clone());
+        // Newest first.
+        let mut said: Vec<String> = self.app.log.iter().map(|l| l.text.clone()).collect();
         self.app.log.clear();
         self.failure = None;
-        match (said, about) {
-            (Some(text), Some(_)) if self.card(&id).is_some() => self.failure = Some((id, text)),
-            (Some(text), Some(about)) => self.outcomes.push_back(Outcome { about, text }),
-            _ => {}
+        if self.card(&id).is_some() {
+            self.failure = (!said.is_empty()).then(|| (id, said.swap_remove(0)));
+        } else if let Some(about) = about {
+            // One after the other: together they may need more lines than the
+            // window has.
+            let outcomes = said.into_iter().rev().map(|text| Outcome {
+                about: about.clone(),
+                text,
+            });
+            self.outcomes.extend(outcomes);
         }
         task
     }
@@ -227,9 +271,13 @@ impl PromptWindow {
         }
     }
 
-    /// Nothing to show: no window.
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.app.prompts.is_empty() && self.outcomes.is_empty()
+    }
+
+    /// Otherwise there is no window.
+    pub fn is_shown(&self) -> bool {
+        !self.is_empty() && !self.aside
     }
 
     pub fn is_over(&self) -> bool {
@@ -262,7 +310,7 @@ impl PromptWindow {
                 .as_ref()
                 .filter(|(about, _)| about == id)
                 .map(|(_, why)| why.as_str()),
-            opened: self.opened.as_ref() == Some(id),
+            opened: self.is_opening(id, self.app.now_ms),
             turn: self.turn,
             frame,
         })
@@ -306,6 +354,29 @@ impl PromptWindow {
     fn say_held(&mut self) {
         self.said = self.held();
         self.say(&Said::Held(self.said.clone()));
+    }
+
+    /// Whether the app is on its way for this prompt: a double click asks for it
+    /// once. Later it may be behind other windows again, or closed.
+    fn is_opening(&self, id: &str, now: i64) -> bool {
+        let opened = self.opened.as_ref();
+        opened.is_some_and(|(about, at)| about == id && now - at < OPENING_MS)
+    }
+
+    /// Whether to ask the compositor for a token now. True once for a click.
+    pub fn asks_for_token(&mut self) -> bool {
+        let asks = self.token == Token::Wanted;
+        if asks {
+            self.token = Token::Asked;
+        }
+        asks
+    }
+
+    /// Has the tray open the app, unless it was told to already.
+    pub fn open_app(&mut self, token: Option<String>) {
+        if std::mem::replace(&mut self.token, Token::No) != Token::No {
+            self.say(&Said::Open(token));
+        }
     }
 
     fn say(&mut self, said: &Said) {
@@ -419,7 +490,9 @@ impl Painter {
 
     /// The size of what `window` shows, in whole pixels; `None` for nothing.
     pub fn size(&mut self, window: &PromptWindow) -> Option<Size> {
-        (!window.is_empty()).then(|| self.measure(window.view(Length::Shrink)))
+        window
+            .is_shown()
+            .then(|| self.measure(window.view(Length::Shrink)))
     }
 
     /// The height of the tallest card there can be.
@@ -796,4 +869,4 @@ mod x11 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

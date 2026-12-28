@@ -20,6 +20,8 @@ tokio-stream = { workspace = true }
 
 ksni = { workspace = true }
 notify-rust = { workspace = true }
+# Decodes the embedded icon. notify-rust builds this version too.
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

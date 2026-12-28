@@ -6,6 +6,8 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+mod inbound;
+
 const IPPROTO_TCP: u8 = 6;
 
 /// A card left over from an earlier session must not name the id this
@@ -77,6 +79,10 @@ fn test_process(pid: u32, exe: &str) -> Process {
 struct StubResolver {
     pid: Option<u32>,
     process: Process,
+    /// How many of the next searches run out of time.
+    out_of_time: std::sync::atomic::AtomicUsize,
+    /// The program has closed the socket of every connection.
+    given_up: bool,
     /// How many times the packet path asked for socket attribution.
     ///
     /// Counted because "did not call it" is the property worth pinning on
@@ -98,6 +104,8 @@ impl StubResolver {
         Self {
             pid: Some(4242),
             process: fresh(),
+            out_of_time: std::sync::atomic::AtomicUsize::new(0),
+            given_up: false,
             socket_lookups: std::sync::atomic::AtomicUsize::new(0),
             tree: None,
             tree_lookups: std::sync::atomic::AtomicUsize::new(0),
@@ -116,10 +124,21 @@ impl ProcessResolver for StubResolver {
         _dst_ip: IpAddr,
         _dst_port: u16,
         _uid: Option<u32>,
-    ) -> Option<process_resolve::SocketOwner> {
+    ) -> process_resolve::Search {
         self.socket_lookups
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.pid.map(process_resolve::SocketOwner::for_test)
+        let left = &self.out_of_time;
+        if left.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            return process_resolve::Search::PutOff;
+        }
+        self.pid.map_or(process_resolve::Search::Nobody, |pid| {
+            process_resolve::Search::Found(process_resolve::SocketOwner::for_test(pid))
+        })
+    }
+
+    fn is_given_up(&self, _src_ip: IpAddr, _src_port: u16) -> bool {
+        self.given_up
     }
 
     fn resolve(
@@ -185,15 +204,17 @@ const NO_META: PacketMeta = PacketMeta {
     gid: None,
     direction: Direction::Outbound,
     loopback: false,
+    outdev: 0,
 };
 
-/// The same, for a packet the kernel queued from the input hook.
+/// The same, for a packet of a hook that is neither output nor input.
 const INBOUND_META: PacketMeta = PacketMeta {
     uid: None,
     uid_reported: false,
     gid: None,
     direction: Direction::Inbound,
     loopback: false,
+    outdev: 0,
 };
 
 struct TestEnv {
@@ -202,6 +223,7 @@ struct TestEnv {
     dns: StubDns,
     resolver: StubResolver,
     unowned: std::cell::RefCell<process_resolve::TtlCache<SocketTuple, ()>>,
+    put_off: std::cell::RefCell<process_resolve::TtlCache<SocketTuple, u8>>,
 }
 
 impl TestEnv {
@@ -220,12 +242,15 @@ impl TestEnv {
             resolver: StubResolver {
                 pid: Some(4242),
                 process: test_process(4242, "/usr/bin/curl"),
+                out_of_time: std::sync::atomic::AtomicUsize::new(0),
+                given_up: false,
                 socket_lookups: std::sync::atomic::AtomicUsize::new(0),
                 tree: None,
                 tree_lookups: std::sync::atomic::AtomicUsize::new(0),
                 unsettled: None,
             },
             unowned: unowned_cache(),
+            put_off: put_off_cache(),
         }
     }
 
@@ -235,7 +260,9 @@ impl TestEnv {
             stats: &self.stats,
             dns: &self.dns,
             resolver: &self.resolver,
+            net: &inbound::World::default(),
             unowned: &self.unowned,
+            put_off: &self.put_off,
         };
         handle_packet(payload, meta, &deps)
     }
@@ -629,6 +656,46 @@ fn an_inbound_rule_admits_an_inbound_flow() {
     }
 }
 
+/// Nobody looks for the program behind an inbound flow yet, nor says which
+/// peer is on the local network. A rule about either must refuse, never open.
+#[test]
+fn an_inbound_rule_that_cannot_be_decided_lets_nothing_in() {
+    let inbound = |action, exe: Option<&str>, src: Option<&str>| {
+        let scope = RuleScope {
+            direction: Some(Direction::Inbound),
+            exe_path: exe.map(PathBuf::from),
+            uid: exe.map(|_| 1000),
+            dst_port: Some(22),
+            src_net: src.map(|src| src.parse().unwrap()),
+            ..RuleScope::any()
+        };
+        Rule::new(format!("{exe:?} {src:?}"), action, scope)
+    };
+    let program = Some("/usr/sbin/sshd");
+    let open_port = || inbound(Action::Allow, None, None);
+    for (rules, expected) in [
+        (
+            vec![inbound(Action::Allow, program, Some("any"))],
+            Action::Deny,
+        ),
+        (
+            vec![inbound(Action::Allow, None, Some("local"))],
+            Action::Deny,
+        ),
+        (
+            vec![open_port(), inbound(Action::Deny, program, None)],
+            Action::Deny,
+        ),
+        (vec![open_port()], Action::Allow),
+    ] {
+        let env = TestEnv::new(rules, dp_allow());
+        match env.handle(&tcp_packet(22), &INBOUND_META) {
+            PacketOutcome::Deliver { verdict, .. } => assert_eq!(verdict.action, expected),
+            other => panic!("inbound must never prompt, got {other:?}"),
+        }
+    }
+}
+
 /// The direction predicate has to bite in both directions, or every
 /// pre-existing outbound rule silently becomes an inbound hole the day
 /// the input chain is enabled. `allow_port_rule` leaves direction unset -
@@ -820,7 +887,9 @@ fn decisions_do_not_start_dns_enrichment_before_delivery() {
         stats: &env.stats,
         dns: &dns,
         resolver: &env.resolver,
+        net: &inbound::World::default(),
         unowned: &env.unowned,
+        put_off: &env.put_off,
     };
     assert!(matches!(
         handle_packet(&tcp_packet(443), &NO_META, &deps),
@@ -885,7 +954,7 @@ fn kernel_uid_attached_even_without_pid() {
         ..NO_META
     };
     match env.handle(&tcp_packet(443), &meta) {
-        PacketOutcome::Prompt {
+        PacketOutcome::Deliver {
             connection,
             process,
             ..
@@ -895,7 +964,7 @@ fn kernel_uid_attached_even_without_pid() {
             assert_eq!(process.uid, Some(1000));
             assert_eq!(process.gid, None);
         }
-        other => panic!("expected Prompt, got {other:?}"),
+        other => panic!("expected a verdict, got {other:?}"),
     }
 }
 
@@ -1063,11 +1132,11 @@ fn refusal_lines_are_budgeted_and_the_rest_counted() {
         .count();
     assert_eq!(admitted, REFUSAL_LINES_PER_WINDOW as usize);
     // Still inside the window: nothing is summarised yet.
-    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW / 2), 0);
-    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW), 30);
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW / 2), LeftOut::default());
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW).outgoing, 30);
     // A new window has a fresh budget, and an empty one says nothing.
     assert!(log.admit(t0 + REFUSAL_LOG_WINDOW));
-    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW * 3), 0);
+    assert_eq!(log.roll(t0 + REFUSAL_LOG_WINDOW * 3), LeftOut::default());
 }
 
 /// Every refusal still gets its audit row when the journal budget is
@@ -1083,6 +1152,112 @@ fn a_spent_journal_budget_costs_no_audit_row() {
     }
     assert_eq!(h.audited().len(), n as usize);
     assert_eq!(h.stats.connections_denied(), u64::from(n));
+}
+
+// ---- A search that needs longer than one packet may wait ----
+
+/// The packet is dropped without a trace, and judged when it comes again and
+/// the program is found.
+#[test]
+fn a_search_that_runs_out_of_time_says_nothing_about_the_program() {
+    let rule = Rule::new("curl", Action::Allow, {
+        let mut scope = RuleScope::any();
+        scope.exe_path = Some(PathBuf::from("/usr/bin/curl"));
+        scope
+    });
+    let mut h = LoopHarness::new(vec![], vec![rule], dp_deny());
+    let resolver = StubResolver {
+        out_of_time: 2.into(),
+        ..StubResolver::just_changed(Duration::ZERO, None)
+    };
+    h.worker().resolver = Box::new(StubResolver {
+        process: test_process(4242, "/usr/bin/curl"),
+        unsettled: None,
+        ..resolver
+    });
+    for id in 0..3 {
+        let packet = FakeMsg::new(id, tcp_packet(443));
+        h.worker().handle_message(packet).unwrap();
+    }
+    let verdicts = [
+        (0, NfqVerdict::Drop),
+        (1, NfqVerdict::Drop),
+        (2, NfqVerdict::Accept),
+    ];
+    assert_eq!(h.verdicts(), verdicts);
+    assert!(h.prompt_rx.try_recv().is_err(), "nobody was asked");
+    assert!(h.audited().is_empty(), "no line in the event log");
+    assert_eq!(h.stats.connections_denied(), 0);
+    let shown = h.observed_rx.try_recv().unwrap();
+    assert_eq!(shown.process.exe.to_str(), Some("/usr/bin/curl"));
+    assert!(h.observed_rx.try_recv().is_err());
+
+    // One connection, however many packets it took.
+    let log = &mut h.worker().refusal_log;
+    let left = log.roll(Instant::now() + REFUSAL_LOG_WINDOW);
+    assert_eq!(left.put_off, 1);
+}
+
+#[test]
+fn a_connection_waits_for_its_program_a_few_times_only() {
+    let mut env = TestEnv::new(vec![], dp_allow());
+    env.resolver.out_of_time = 100.into();
+    env.resolver.pid = None;
+    let is_put_off = |port| {
+        let outcome = env.handle(&tcp_packet(port), &NO_META);
+        matches!(outcome, PacketOutcome::PutOff { .. })
+    };
+    for _ in 0..PUT_OFF_TIMES {
+        assert!(is_put_off(443));
+    }
+    assert!(!is_put_off(443), "asked about as an unknown program");
+    assert!(!is_put_off(443), "and so is the next copy");
+    assert!(is_put_off(80), "another connection has its own tries");
+}
+
+/// A browser closes the slower of two connections while it waits in the
+/// queue. There is no program to ask about then.
+#[test]
+fn nobody_is_asked_about_a_connection_that_was_given_up() {
+    let mut env = TestEnv::new(vec![], dp_deny());
+    env.resolver.pid = None;
+    let outcome = env.handle(&tcp_packet(443), &NO_META);
+    assert!(!matches!(outcome, PacketOutcome::Silent(_)), "still open");
+
+    env.resolver.given_up = true;
+    let outcome = env.handle(&tcp_packet(443), &NO_META);
+    assert!(matches!(outcome, PacketOutcome::Silent(NfqVerdict::Drop)));
+    // A datagram that was sent is still one: who sent it matters.
+    let outcome = env.handle(&udp_packet(443), &NO_META);
+    assert!(!matches!(outcome, PacketOutcome::Silent(_)));
+}
+
+/// What holds for every program needs no search.
+#[test]
+fn a_verdict_that_needs_no_program_does_not_wait_for_it() {
+    let rules = vec![deny_port_rule(25), allow_port_rule(53)];
+    let mut env = TestEnv::new(rules, dp_deny());
+    env.resolver.out_of_time = 100.into();
+    let verdict = |port, meta| match env.handle(&tcp_packet(port), meta) {
+        PacketOutcome::Deliver { verdict, .. } => Some(verdict.action),
+        _ => None,
+    };
+    assert_eq!(verdict(25, &NO_META), Some(Action::Deny));
+    assert_eq!(verdict(53, &NO_META), Some(Action::Allow));
+    let loopback = PacketMeta {
+        loopback: true,
+        ..NO_META
+    };
+    assert_eq!(verdict(443, &loopback), Some(Action::Allow));
+    assert_eq!(verdict(443, &NO_META), None);
+
+    // A socket without a file is the kernel's, which no search finds.
+    let kernel = PacketMeta {
+        uid_reported: true,
+        ..NO_META
+    };
+    let outcome = env.handle(&tcp_packet(2049), &kernel);
+    assert!(!matches!(outcome, PacketOutcome::PutOff { .. }));
 }
 
 // ---- Confined application trees ----
@@ -1300,6 +1475,8 @@ fn one_process_parks_its_parallel_connections_on_one_prompt() {
             started_at,
             ..test_process(me, "/usr/bin/curl")
         },
+        out_of_time: std::sync::atomic::AtomicUsize::new(0),
+        given_up: false,
         socket_lookups: std::sync::atomic::AtomicUsize::new(0),
         tree: None,
         tree_lookups: std::sync::atomic::AtomicUsize::new(0),
@@ -1411,60 +1588,98 @@ fn unattributed(env: &mut TestEnv) {
     env.resolver.pid = None;
 }
 
-fn expect_undecided_prompt(outcome: PacketOutcome, rule: &Rule, fallback: Action) {
+/// Nobody is asked about a program without a name. The log says which rule
+/// may have been about it.
+fn expect_unasked(outcome: PacketOutcome, rule: Option<&Rule>, action: Action) {
     match outcome {
-        PacketOutcome::Prompt {
-            undecided,
-            fallback: f,
-            ..
+        PacketOutcome::Deliver {
+            undecided, verdict, ..
         } => {
-            assert_eq!(undecided, Some(rule.id));
-            assert_eq!(f.action, fallback);
-            assert_eq!(f.source, VerdictSource::DefaultPolicy);
+            assert_eq!(undecided, rule.map(|r| r.id));
+            assert_eq!(verdict.action, action);
+            assert_eq!(verdict.source, VerdictSource::DefaultPolicy);
         }
-        other => panic!("expected an undecided prompt, got {other:?}"),
+        other => panic!("expected a verdict without a question, got {other:?}"),
     }
 }
 
 #[test]
-fn an_unattributed_flow_under_a_program_allow_is_prompted_not_dropped() {
+fn an_unattributed_flow_under_a_program_allow_follows_the_policy_unasked() {
     let rule = exe_rule(Action::Allow, "/usr/bin/firefox");
     for policy in [dp_allow(), dp_deny()] {
         let no_ui_action = policy.no_ui_action;
         let mut env = TestEnv::new(vec![rule.clone()], policy);
         unattributed(&mut env);
-        expect_undecided_prompt(env.handle(&tcp_packet(443), &NO_META), &rule, no_ui_action);
+        expect_unasked(
+            env.handle(&tcp_packet(443), &NO_META),
+            Some(&rule),
+            no_ui_action,
+        );
     }
 }
 
 #[test]
-fn an_undecided_flow_is_prompted_while_paused() {
-    // Pause means "stop asking about flows no rule is about"; a program
-    // rule may be about this one.
-    let mut rule = deny_port_rule(443);
-    rule.scope.exe_path = Some(PathBuf::from("/usr/bin/curl"));
-    let mut env = TestEnv::new(vec![rule.clone()], dp_allow());
-    unattributed(&mut env);
-    env.stats.set_paused(true);
-    expect_undecided_prompt(env.handle(&tcp_packet(443), &NO_META), &rule, Action::Allow);
+fn a_pause_lets_an_unknown_program_through_unless_a_refusal_may_be_about_it() {
+    for (action, expected) in [(Action::Allow, Action::Allow), (Action::Deny, Action::Deny)] {
+        let rule = exe_rule(action, "/usr/bin/curl");
+        let mut env = TestEnv::new(vec![rule.clone()], dp_deny());
+        unattributed(&mut env);
+        env.stats.set_paused(true);
+        let undecided = (action == Action::Deny).then_some(&rule);
+        expect_unasked(env.handle(&tcp_packet(443), &NO_META), undecided, expected);
+    }
 }
 
 #[test]
-fn ambiguous_udp_under_a_program_deny_is_prompted() {
+fn ambiguous_udp_under_a_program_deny_is_refused_unasked() {
     let rule = exe_rule(Action::Deny, "/usr/bin/x");
     let mut env = TestEnv::new(vec![rule.clone()], dp_deny());
     unattributed(&mut env);
-    expect_undecided_prompt(env.handle(&udp_packet(53), &NO_META), &rule, Action::Deny);
+    expect_unasked(
+        env.handle(&udp_packet(53), &NO_META),
+        Some(&rule),
+        Action::Deny,
+    );
+}
+
+/// The process is there, and what it runs can't be read: SELinux keeps the
+/// daemon from programs in some folders. Each try of it would fail unseen.
+#[test]
+fn a_process_without_a_readable_file_is_asked_about() {
+    let mut env = TestEnv::new(vec![], dp_deny());
+    env.resolver.pid = Some(4242);
+    env.resolver.process = Process::unknown(4242);
+    match env.handle(&tcp_packet(443), &NO_META) {
+        PacketOutcome::Prompt { process, .. } => assert_eq!(process.pid, 4242),
+        other => panic!("expected a prompt, got {other:?}"),
+    }
+    // Not when it has ended and its connection with it.
+    env.resolver.given_up = true;
+    let outcome = env.handle(&tcp_packet(443), &NO_META);
+    assert!(matches!(outcome, PacketOutcome::Silent(NfqVerdict::Drop)));
+}
+
+/// A ping has no port, so no search ever finds who sends it. Without the
+/// question it would fail and nobody would know why.
+#[test]
+fn a_ping_is_asked_about_though_its_program_is_never_known() {
+    let mut ping = tcp_packet(0);
+    ping[9] = libc::IPPROTO_ICMP as u8;
+    ping[20] = 8;
+    let mut env = TestEnv::new(vec![], dp_deny());
+    unattributed(&mut env);
+    let outcome = env.handle(&ping, &NO_META);
+    assert!(
+        matches!(outcome, PacketOutcome::Prompt { .. }),
+        "{outcome:?}"
+    );
 }
 
 #[test]
-fn ambiguous_udp_with_no_rules_is_prompted() {
+fn ambiguous_udp_with_no_rules_follows_the_policy_unasked() {
     let mut env = TestEnv::new(vec![], dp_deny());
     unattributed(&mut env);
-    match env.handle(&udp_packet(53), &NO_META) {
-        PacketOutcome::Prompt { undecided, .. } => assert_eq!(undecided, None),
-        other => panic!("expected a prompt, got {other:?}"),
-    }
+    expect_unasked(env.handle(&udp_packet(53), &NO_META), None, Action::Deny);
 }
 
 #[test]
@@ -1582,6 +1797,7 @@ struct FakeMsg {
     gid: Option<u32>,
     hook: u8,
     outdev: u32,
+    indev: u32,
     verdict: Option<NfqVerdict>,
 }
 
@@ -1594,6 +1810,7 @@ impl FakeMsg {
             gid: None,
             hook: NF_INET_LOCAL_OUT,
             outdev: 0,
+            indev: 0,
             verdict: None,
         }
     }
@@ -1602,6 +1819,10 @@ impl FakeMsg {
 impl PacketMessage for FakeMsg {
     fn outdev(&self) -> u32 {
         self.outdev
+    }
+
+    fn indev(&self) -> u32 {
+        self.indev
     }
 
     fn hook(&self) -> u8 {
@@ -1636,6 +1857,9 @@ struct QueueLog {
     modes: Vec<bool>,
     /// recv calls, so a test can tell a turning loop from a stuck one.
     recv_calls: u64,
+    /// Packets the kernel has let go of: a verdict for one is answered with
+    /// ENOENT, behind what is already queued.
+    flushed: Vec<u32>,
 }
 
 struct FakeQueue {
@@ -1661,7 +1885,12 @@ impl PacketQueue for FakeQueue {
 
     fn verdict(&mut self, msg: FakeMsg) -> std::io::Result<()> {
         let verdict = msg.verdict.expect("worker verdicted without a verdict");
-        self.log.lock().unwrap().verdicts.push((msg.id, verdict));
+        let mut log = self.log.lock().unwrap();
+        log.verdicts.push((msg.id, verdict));
+        if log.flushed.contains(&msg.id) {
+            let stale = std::io::Error::from_raw_os_error(libc::ENOENT);
+            self.script.push_back(Err(stale));
+        }
         Ok(())
     }
 }
@@ -1750,26 +1979,33 @@ impl LoopHarness {
             resolver: Box::new(StubResolver {
                 pid: Some(4242),
                 process: test_process(4242, "/usr/bin/curl"),
+                out_of_time: std::sync::atomic::AtomicUsize::new(0),
+                given_up: false,
                 socket_lookups: std::sync::atomic::AtomicUsize::new(0),
                 tree: None,
                 tree_lookups: std::sync::atomic::AtomicUsize::new(0),
                 unsettled: None,
             }),
+            net: Box::new(inbound::World::default()),
             waiters: HashMap::new(),
             pending_programs: HashMap::new(),
             settling: Vec::new(),
             counted: process_resolve::TtlCache::new(COUNTED_TTL, COUNTED_CAP),
+            refused: process_resolve::TtlCache::new(REFUSED_TTL, REFUSED_CAP),
             quiet: QuietTable::default(),
             census: router.census(),
             blocked,
-            next_prompt_id: 1,
+            next_prompt_id: Arc::new(AtomicU64::new(1)),
             verdict_channel_open: true,
             tuning: test_tuning(),
             stale_verdicts: 0,
             refusal_log: RefusalLog::new(Instant::now()),
             unowned: unowned_cache(),
+            put_off: put_off_cache(),
             stop: stop.clone(),
             last_activity: Arc::new(AtomicI64::new(unix_ms())),
+            caps: OUTBOUND_CAPS,
+            inbound: None,
         };
         Self {
             worker: Some(worker),
@@ -2101,6 +2337,8 @@ fn unattributed_harness(rules: Vec<Rule>, policy: DefaultPolicy) -> LoopHarness 
     h.worker().resolver = Box::new(StubResolver {
         pid: None,
         process: Process::unknown(0),
+        out_of_time: std::sync::atomic::AtomicUsize::new(0),
+        given_up: false,
         socket_lookups: std::sync::atomic::AtomicUsize::new(0),
         tree: None,
         tree_lookups: std::sync::atomic::AtomicUsize::new(0),
@@ -2110,16 +2348,19 @@ fn unattributed_harness(rules: Vec<Rule>, policy: DefaultPolicy) -> LoopHarness 
 }
 
 #[test]
-fn an_undecided_loopback_flow_is_prompted() {
-    let rule = exe_rule(Action::Deny, "/usr/bin/curl");
-    let mut h = unattributed_harness(vec![rule.clone()], dp_deny());
-    h.stats.set_paused(true);
-    let mut msg = FakeMsg::new(1, tcp_packet(53));
-    msg.outdev = 1;
-    h.worker().handle_message(msg).unwrap();
-    assert!(h.verdicts().is_empty(), "the packet waits for the answer");
-    let req = h.prompt_rx.try_recv().expect("prompt dispatched");
-    assert_eq!(req.undecided, Some(rule.id));
+fn a_loopback_flow_of_nobody_passes_unless_a_refusal_may_be_about_it() {
+    for (action, expected) in [
+        (Action::Allow, NfqVerdict::Accept),
+        (Action::Deny, NfqVerdict::Drop),
+    ] {
+        let rule = exe_rule(action, "/usr/bin/curl");
+        let mut h = unattributed_harness(vec![rule], dp_deny());
+        let mut msg = FakeMsg::new(1, tcp_packet(53));
+        msg.outdev = 1;
+        h.worker().handle_message(msg).unwrap();
+        assert_eq!(h.verdicts(), vec![(1, expected)]);
+        assert!(h.prompt_rx.try_recv().is_err(), "nobody was asked");
+    }
 }
 
 #[test]
@@ -2128,6 +2369,8 @@ fn resolve_prompt_applies_the_users_allow_to_an_undecided_flow() {
     // Deny whatever the user answered.
     let rule = exe_rule(Action::Deny, "/usr/bin/curl");
     let mut h = unattributed_harness(vec![rule.clone()], dp_deny());
+    // A socket of the kernel: the only one without a program that is asked about.
+    h.worker().uid_reported = true;
     h.worker()
         .handle_message(FakeMsg::new(1, tcp_packet(443)))
         .unwrap();
@@ -2150,8 +2393,10 @@ fn resolve_prompt_applies_the_users_allow_to_an_undecided_flow() {
 fn an_undecided_prompt_past_the_cap_is_refused_and_keeps_its_rule() {
     let rule = exe_rule(Action::Deny, "/usr/bin/curl");
     let mut h = unattributed_harness(vec![rule.clone()], dp_deny());
-    // An unknown process is asked about per destination, so each of these
-    // parks its own prompt until the cap for flows with no known owner.
+    // A socket of the kernel: the only one without a program that is asked about.
+    h.worker().uid_reported = true;
+    // It is asked about per destination, so each of these parks its own
+    // prompt until the cap for flows with no known owner.
     for i in 0..MAX_PARKED_PROMPTS_PER_UID {
         h.worker()
             .handle_message(FakeMsg::new(i as u32, tcp_packet(1000 + i as u16)))
@@ -2889,6 +3134,162 @@ fn an_answer_releases_the_packet_that_came_last() {
     h.assert_nothing_waits();
 }
 
+/// "Refuse once" brought the same question back a second later, at each copy of
+/// the same SYN.
+#[test]
+fn a_connection_refused_once_is_not_asked_about_again() {
+    let refuse = |action| {
+        [
+            PromptOutcome::ReleaseShown(user(action)),
+            // The rule that the answer asked for is about something else.
+            PromptOutcome::Rejudge {
+                shown: Some(user(action)),
+            },
+            // It could not be stored.
+            PromptOutcome::RefuseAll {
+                verdict: user(action),
+                quiet: false,
+            },
+            // It waits for a password.
+            PromptOutcome::AnswerShown(user(action)),
+        ]
+    };
+    for outcome in [refuse(Action::Deny), refuse(Action::Reject)].concat() {
+        let mut h = LoopHarness::new(vec![], vec![], dp_allow());
+        h.park(1, conn_host(1, 1111), firefox());
+        let id = h.only_prompt().prompt_id;
+        h.end(id, outcome);
+        h.end(id, PromptOutcome::Rejudge { shown: None });
+        assert_eq!(h.audited().len(), 1);
+        for copy in [2, 3] {
+            h.park(copy, conn_host(1, 1111), firefox());
+        }
+        assert_eq!(h.verdicts(), [1, 2, 3].map(|id| (id, NfqVerdict::Drop)));
+        h.assert_nothing_waits();
+        assert!(h.audited().is_empty(), "one connection, one line");
+        // The program connects anew, and another one has the port next.
+        h.park(4, conn_host(1, 2222), firefox());
+        let id = h.only_prompt().prompt_id;
+        h.park(5, conn_host(1, 1111), test_process(9, "/usr/bin/python3"));
+        assert_eq!(h.only_prompt().process.pid, 9);
+        // While that question is open, a copy does not count as waiting.
+        h.park(6, conn_host(1, 1111), firefox());
+        assert_eq!(h.verdicts().last(), Some(&(6, NfqVerdict::Drop)));
+        // One that was let through is no matter of this table.
+        h.end(id, PromptOutcome::ReleaseShown(user(Action::Allow)));
+        h.park(7, conn_host(1, 2222), firefox());
+        h.only_prompt();
+        // After a while it is a new connection for all anybody knows.
+        h.worker().refused = process_resolve::TtlCache::new(Duration::ZERO, 8);
+        h.park(8, conn_host(1, 1111), test_process(8, "/usr/bin/curl"));
+        let id = h.only_prompt().prompt_id;
+        h.end(id, PromptOutcome::ReleaseShown(user(Action::Deny)));
+        std::thread::sleep(Duration::from_millis(1));
+        h.park(9, conn_host(1, 1111), test_process(8, "/usr/bin/curl"));
+        h.only_prompt();
+    }
+}
+
+/// The router refuses by the policy when a password dialog stays open or is
+/// closed. The user has refused nothing, and could not try again.
+#[test]
+fn a_connection_that_only_the_policy_refused_is_asked_about_again() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    h.park(1, conn_host(1, 1111), firefox());
+    h.park(2, conn_host(2, 2222), firefox());
+    let id = h.only_prompt().prompt_id;
+    h.end(id, PromptOutcome::AnswerShown(user(Action::Allow)));
+    let verdict = Verdict::from_policy(Action::Deny);
+    h.end(
+        id,
+        PromptOutcome::RefuseAll {
+            verdict,
+            quiet: false,
+        },
+    );
+    assert_eq!(
+        h.verdicts(),
+        [(1, NfqVerdict::Accept), (2, NfqVerdict::Drop)]
+    );
+    h.park(3, conn_host(2, 2222), firefox());
+    h.only_prompt();
+}
+
+/// `ping` was started again to allow it, and nothing asked: no port tells one
+/// from the other. Nor was a program asked about that came back on its port.
+#[test]
+fn what_is_no_copy_of_a_refused_connection_is_asked_about() {
+    let refused_then = |conn: Connection, first: Process, next: Process| {
+        let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+        h.park(1, conn.clone(), first);
+        let id = h.only_prompt().prompt_id;
+        h.end(id, PromptOutcome::ReleaseShown(user(Action::Deny)));
+        h.park(2, conn, next);
+        h.only_prompt();
+    };
+    for protocol in [Protocol::Icmp, Protocol::Other(47)] {
+        let mut conn = conn_host(1, 0);
+        (conn.protocol, conn.dst_port) = (protocol, 0);
+        // Nobody can tell which program sends one.
+        let unknown = || Process {
+            uid: Some(1000),
+            ..Process::unknown(0)
+        };
+        refused_then(conn, unknown(), unknown());
+    }
+    let mut ntp = conn_host(1, 123);
+    (ntp.protocol, ntp.dst_port) = (Protocol::Udp, 123);
+    let ntpd = |pid| test_process(pid, "/usr/bin/ntpd");
+    refused_then(ntp, ntpd(7), ntpd(8));
+}
+
+/// `[prompts] quiet_secs = 0`: no period starts, and each copy asked again.
+#[test]
+fn blocked_for_now_without_a_quiet_period_is_not_asked_about_again() {
+    let policy = DefaultPolicy {
+        quiet_secs: 0,
+        ..dp_deny()
+    };
+    let mut h = LoopHarness::new(vec![], vec![], policy);
+    h.park(1, conn_host(1, 1111), firefox());
+    h.park(2, conn_host(2, 2222), firefox());
+    let id = h.only_prompt().prompt_id;
+    let verdict = user(Action::Deny);
+    h.end(
+        id,
+        PromptOutcome::RefuseAll {
+            verdict,
+            quiet: true,
+        },
+    );
+    h.park(3, conn_host(1, 1111), firefox());
+    h.park(4, conn_host(2, 2222), firefox());
+    assert_eq!(h.verdicts(), [1, 2, 3, 4].map(|id| (id, NfqVerdict::Drop)));
+    h.assert_nothing_waits();
+    h.park(5, conn_host(1, 3333), firefox());
+    h.only_prompt();
+}
+
+/// "Block for now" and a question nobody answered have a period of their own,
+/// which counts the attempts for the blocked list.
+#[test]
+fn a_quiet_period_still_counts_the_copies_of_a_connection() {
+    let mut h = LoopHarness::new(vec![], vec![], dp_deny());
+    h.park(1, conn_host(1, 1111), firefox());
+    let prompt_id = h.only_prompt().prompt_id;
+    let verdict = user(Action::Deny);
+    h.end(
+        prompt_id,
+        PromptOutcome::RefuseAll {
+            verdict,
+            quiet: true,
+        },
+    );
+    assert!(h.blocked_rx.try_recv().is_ok());
+    h.park(2, conn_host(1, 1111), firefox());
+    assert!(h.blocked_rx.try_recv().is_ok(), "the copy is reported too");
+}
+
 /// The first process is gone and another one of the same image has taken its
 /// port: the answer was not about that one.
 #[test]
@@ -3060,6 +3461,14 @@ fn miss_a_question(h: &mut LoopHarness, id: u32) {
     );
 }
 
+/// What `cfc prompts --auto-allow` says about itself.
+fn unattended() -> cfc_proto::v1::SubscribeRequest {
+    cfc_proto::v1::SubscribeRequest {
+        unattended: true,
+        ..Default::default()
+    }
+}
+
 fn quiet_left_secs(h: &mut LoopHarness) -> Option<i64> {
     let key = program(&conn_host(1, 1), &firefox());
     let quiet = h.worker().quiet.active(&key, Instant::now(), unix_ms())?;
@@ -3106,7 +3515,7 @@ fn a_missed_question_is_quiet_for_a_minute_then_for_the_full_time() {
 
     // An answer resets the count.
     h.worker().quiet.expire_all();
-    h.park(4, conn_host(1, 1), firefox());
+    h.park(4, conn_host(4, 1), firefox());
     let req = h.only_prompt();
     h.end(
         req.prompt_id,
@@ -3211,7 +3620,7 @@ fn an_unattended_answer_leaves_a_block_for_now_in_place() {
             quiet: true,
         },
     );
-    let unattended = h.router.subscribe_as(0, true, true);
+    let program = h.router.subscribe_as(0, true, unattended());
     for (id, outcome) in [
         PromptOutcome::ReleaseShown(user(Action::Allow)),
         PromptOutcome::AnswerShown(user(Action::Allow)),
@@ -3227,13 +3636,13 @@ fn an_unattended_answer_leaves_a_block_for_now_in_place() {
     .into_iter()
     .enumerate()
     {
-        h.park(10 + id as u32, conn_host(2, 1), firefox());
+        h.park(10 + id as u32, conn_host(2, 10 + id as u16), firefox());
         let req = h.only_prompt();
         h.end(req.prompt_id, outcome);
         h.end(req.prompt_id, PromptOutcome::Rejudge { shown: None });
         assert_eq!(quiet_left_secs(&mut h), Some(600), "{outcome:?}");
     }
-    drop(unattended);
+    drop(program);
     h.park(20, conn_host(2, 1), firefox());
     assert_eq!(h.verdicts().last(), Some(&(20, NfqVerdict::Drop)));
     assert!(h.prompt_rx.try_recv().is_err());
@@ -3246,23 +3655,23 @@ fn an_unattended_subscriber_is_asked_despite_a_quiet_period() {
     let mut h = LoopHarness::new(vec![], vec![], dp_deny());
     miss_a_question(&mut h, 1);
     let router = h.router.clone();
-    let read_only = router.subscribe_as(1000, false, true);
-    let stranger = router.subscribe_as(1001, true, true);
-    let attended = router.subscribe_as(1000, true, false);
+    let read_only = router.subscribe_as(1000, false, unattended());
+    let stranger = router.subscribe_as(1001, true, unattended());
+    let attended = router.subscribe(1000, true);
     h.park(2, conn_host(2, 1), firefox());
     assert!(
         h.prompt_rx.try_recv().is_err(),
         "none of these answer for it"
     );
     drop((read_only, stranger, attended));
-    let unattended = router.subscribe_as(0, true, true);
+    let program = router.subscribe_as(0, true, unattended());
     h.park(3, conn_host(3, 1), firefox());
     let req = h.only_prompt();
     h.end(
         req.prompt_id,
         PromptOutcome::ReleaseShown(user(Action::Allow)),
     );
-    drop(unattended);
+    drop(program);
     assert_eq!(h.verdicts().last(), Some(&(3, NfqVerdict::Accept)));
 }
 
@@ -3350,7 +3759,7 @@ fn refusals_no_rule_decided_are_reported_for_the_blocked_list() {
             list.file(refused);
             reports += 1;
         }
-        let mut seen = list.list(crate::blocked::Viewer::All, &engine);
+        let mut seen = list.list(crate::blocked::Viewer::All, &engine, true);
         (reports, seen.pop())
     };
     let req = restore_session(&mut h, 7);

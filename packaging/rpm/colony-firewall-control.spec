@@ -15,7 +15,7 @@ Name:           colony-firewall-control
 Version:        0.11.2
 # x-release-please-end
 Release:        1%{?dist}
-Summary:        Application-aware outbound firewall for Linux
+Summary:        Application-aware firewall for Linux
 
 License:        GPL-3.0-or-later
 URL:            %{forgeurl}
@@ -38,7 +38,9 @@ BuildRequires:  libwayland-client
 # talks netlink directly rather than linking libnetfilter_queue, and rusqlite
 # is built with the bundled feature.
 Requires:       nftables
-Requires:       (%{name}-selinux if selinux-policy-%{selinuxtype})
+# The same version: with the policy of an older one, the daemon has no right to
+# what it has learned since.
+Requires:       (%{name}-selinux = %{version}-%{release} if selinux-policy-%{selinuxtype})
 Requires(post): systemd
 Requires(preun): systemd
 Requires(postun): systemd
@@ -47,14 +49,22 @@ Requires(postun): systemd
 # why they are weak. A headless server installs none of them.
 Recommends:     libxkbcommon
 Recommends:     libwayland-client
+# On X11 it opens these as well, and nothing else on the system need have them.
+Recommends:     (libXcursor if libX11)
+Recommends:     (libXi if libX11)
+Recommends:     (libxkbcommon-x11 if libX11)
 Suggests:       libnotify
 # The app and tray ask for an administrator password through polkit before
-# they pause, resume or import rules; without it only sudo cfc can.
+# they pause, resume, import rules or let other machines in; without it only
+# sudo cfc can.
 Recommends:     polkit
 
 %description
 Colony Firewall Control asks before a program is allowed to reach the network,
 the way Windows Firewall Control does, and remembers the answer per executable.
+It asks in the same way when another machine connects to a program of yours. A
+new installation filters incoming connections from its first start on, with SSH
+kept open, and an upgrade leaves that as it is.
 
 Filtering happens in nftables via NFQUEUE; the daemon attributes each flow to
 the process that opened it and either applies a stored rule or prompts. That
@@ -84,12 +94,16 @@ Requires(postun): policycoreutils
 %description selinux
 SELinux policy module for Colony Firewall Control.
 
-Confines the daemon to what it actually needs: netlink_netfilter and raw
+Confines the daemon. It keeps netlink_netfilter and raw
 sockets, bpf() and perf_event_open(), the bpffs pin directory, other domains'
 /proc entries for attribution, read access to program images for hashing
-(executables, /opt, /tmp and home directories), a read-only rpm query for
-package provenance,
-and running nft(8) to probe the table and flush the legacy Fast Allow set. CAP_SYS_ADMIN is deliberately not granted; that it is
+(executables, /opt, /var/lib, /tmp, mounted disks and home directories), a
+read-only rpm query for package provenance,
+running nft(8) to probe the tables, write the inbound chain and flush the
+legacy Fast Allow set,
+and, in a domain of its own, systemctl(1) to switch this package's inbound
+unit. The daemon itself cannot connect to systemd.
+CAP_SYS_ADMIN is deliberately not granted; that it is
 unnecessary is covered by a test rather than assumed.
 
 %prep
@@ -178,10 +192,45 @@ install -pm 0644 man/*.1 %{buildroot}%{_mandir}/man1/
 # run here.
 cargo test --workspace --locked --no-fail-fast
 
+%pre
+if [ $1 -gt 1 ]; then
+    # The unit of 0.11 and before does not load this file, and the daemon that
+    # goes with it does not write it. One that is there is from before a return
+    # to that version, and the new unit would open the ports of rules that are
+    # gone since.
+    grep -qs inbound-open.nft /usr/lib/systemd/system/colony-firewall-nft-inbound.service ||
+        rm -f /var/lib/colony-firewall/inbound-open.nft
+fi
+
 %post
 %systemd_post colony-firewalld.service colony-firewall-nft.service
 %sysusers_create_compat %{_sysusersdir}/colony-firewall.conf
+if [ $1 -eq 1 ]; then
+    # The daemon switches the filtering of incoming connections on at its first
+    # start when it finds this file. Not where the package has been before: its
+    # rules may still be there, and nobody expects a server to close.
+    if [ ! -e /var/lib/colony-firewall ] &&
+        install -d -m 0750 /var/lib/colony-firewall &&
+        install -m 0600 /dev/null /var/lib/colony-firewall/new-install; then
+        # systemd labels this folder when it makes it, and this one is not
+        # systemd's. With another label the daemon cannot open its database.
+        [ ! -x /usr/sbin/restorecon ] || /usr/sbin/restorecon -R /var/lib/colony-firewall || :
+        echo "Incoming connections: from the first start of the daemon on, only SSH and .local names get in."
+        echo "A server on this machine stops answering until you allow it, in the app or with"
+        echo "sudo cfc inbound on --keep NAME=anywhere"
+        echo "To leave incoming connections open, delete /var/lib/colony-firewall/new-install before the first start."
+    else
+        echo "Incoming connections are not filtered. To filter them: sudo cfc inbound on"
+    fi
+fi
 if [ $1 -gt 1 ]; then
+    # Left by an installation whose daemon never used it. One has run here since
+    # when there are rules, that of 0.11 after a return to it for example, and
+    # its next start is not a first one.
+    if [ -e /var/lib/colony-firewall/new-install ] && [ -e /var/lib/colony-firewall/rules.db ]; then
+        rm -f /var/lib/colony-firewall/new-install
+        echo "Incoming connections are not filtered. To filter them: sudo cfc inbound on"
+    fi
     # Reload active nft units atomically before the daemon restart in postun.
     # Reenable only enabled nft units: the daemon's Also= would enable an nft
     # unit the admin disabled.
@@ -201,7 +250,7 @@ fi
 
 %preun
 if [ $1 -eq 0 ]; then
-    # Disable with a daemon reload before the stop. %systemd_preun stops with
+    # Disable with a daemon reload before the stop. %%systemd_preun stops with
     # --no-reload, so the network managers' Requires= on the nft units is
     # still loaded and the stop would take NetworkManager or systemd-networkd
     # down with them, with nothing to start them again.
@@ -222,6 +271,15 @@ if [ $1 -eq 0 ]; then
     nft delete table inet colony_firewall 2>/dev/null || :
     nft delete table inet colony_firewall_inbound 2>/dev/null || :
     rm -rf /sys/fs/bpf/colony-firewall 2>/dev/null || :
+    # What the installation has left to do and to say. The rules stay, and a
+    # folder that holds nothing else goes: a later installation is a first one
+    # again.
+    rm -f /var/lib/colony-firewall/new-install /var/lib/colony-firewall/inbound-off-reason
+    rmdir --ignore-fail-on-non-empty /var/lib/colony-firewall 2>/dev/null || :
+    if [ -e /var/lib/colony-firewall ]; then
+        echo "Your rules and the log of connections stay in /var/lib/colony-firewall."
+        echo "Once you delete that folder, a later installation is a first one again."
+    fi
 fi
 
 %pre selinux
@@ -233,6 +291,17 @@ fi
 %postun selinux
 if [ $1 -eq 0 ]; then
     %selinux_modules_uninstall -s %{selinuxtype} %{modulename}
+    # The types are gone, and what had them counts as unlabeled. systemd may not
+    # start such a program then, nor nft read the ports that stay open without
+    # the daemon: where the firewall stays, SSH would be closed after the next
+    # boot. Where it goes too, the rules it leaves behind get a label again.
+    if /usr/sbin/selinuxenabled 2>/dev/null; then
+        /usr/sbin/restorecon -RFi /usr/bin/colony-firewalld %{_unitdir}/colony-firewall*.service \
+            %{_sysconfdir}/colony-firewall /var/lib/colony-firewall /run/colony-firewall || :
+        # systemd remembers the label of a unit, and refuses to touch this one.
+        systemctl daemon-reload >/dev/null 2>&1 || :
+        systemctl try-restart colony-firewalld.service >/dev/null 2>&1 || :
+    fi
 fi
 
 %posttrans selinux
@@ -240,7 +309,7 @@ fi
 
 %files
 %license LICENSE
-%doc README.md docs/internals/architecture.md docs/guide/hardening.md docs/guide/troubleshooting.md docs/guide/first-run.md
+%doc README.md docs/internals/architecture.md docs/guide/hardening.md docs/guide/troubleshooting.md docs/guide/first-run.md docs/guide/incoming.md
 %{_bindir}/colony-firewalld
 %{_bindir}/colony-firewall
 %{_bindir}/colony-firewall-tray
@@ -256,7 +325,6 @@ fi
 %{_datadir}/colony-firewall/nftables-inbound.conf
 %dir %{_prefix}/lib/colony-firewall
 %attr(0755,root,root) %{_prefix}/lib/colony-firewall/inbound-lockout-guard.sh
-%dir %{_prefix}/lib/colony-firewall
 %{_datadir}/applications/colony-firewall.desktop
 %{_sysconfdir}/xdg/autostart/colony-firewall.desktop
 %{_sysconfdir}/xdg/autostart/colony-firewall-tray.desktop

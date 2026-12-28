@@ -37,7 +37,7 @@ use cfc_client::{proto as pb, Client, ClientError};
 use cfc_core::{Action, Connection, Direction, Process, Protocol, Verdict, VerdictSource};
 use cfc_daemon::blocked::{BlockedSink, Refused};
 use cfc_daemon::config::{DefaultPolicy, IpcConfig};
-use cfc_daemon::decision::{Engine, SharedPolicy};
+use cfc_daemon::decision::{Decision, Engine, SharedPolicy};
 use cfc_daemon::ipc::{self, IpcOptions};
 use cfc_daemon::nfqueue::{
     ObservedConnection, PromptOutcome, PromptRequest, PromptTx, RouterMessage,
@@ -71,9 +71,17 @@ struct TestDaemonBuilder {
     /// `Some(max_rows)` also spawns the event-persistence pipeline, the way
     /// `main` does.
     event_pipeline: Option<u32>,
+    /// Whether another program had the database open first, which the daemon
+    /// then shares.
+    has_shell: bool,
 }
 
 impl TestDaemonBuilder {
+    fn beside_a_shell(mut self) -> Self {
+        self.has_shell = true;
+        self
+    }
+
     fn policy(mut self, policy: DefaultPolicy) -> Self {
         self.policy = policy;
         self
@@ -102,6 +110,13 @@ impl TestDaemonBuilder {
         let db = dir.path().join("rules.db");
         let socket = dir.path().join("cfc.sock");
 
+        let shell = self.has_shell.then(|| {
+            drop(RuleStore::open(&db).expect("making the database"));
+            let shell = rusqlite::Connection::open(&db).expect("opening it directly");
+            let rules = shell.query_row("SELECT COUNT(*) FROM rules", [], |r| r.get::<_, i64>(0));
+            assert_eq!(rules, Ok(0));
+            shell
+        });
         let store = RuleStore::open(&db).expect("opening rule store");
         let policy: SharedPolicy = Arc::new(parking_lot::RwLock::new(self.policy));
         let engine = Engine::new(store.snapshot().expect("initial snapshot"), policy.clone());
@@ -131,6 +146,7 @@ impl TestDaemonBuilder {
                 },
                 pause_default_secs: self.pause_default_secs,
                 dry_run: false,
+                switch: None,
             },
             engine,
             store.clone(),
@@ -155,6 +171,7 @@ impl TestDaemonBuilder {
             blocked,
             verdicts,
             ipc: handle,
+            shell,
             _dir: dir,
         }
     }
@@ -171,6 +188,7 @@ struct TestDaemon {
     blocked: BlockedSink,
     verdicts: Receiver<RouterMessage>,
     ipc: JoinHandle<()>,
+    shell: Option<rusqlite::Connection>,
     /// Deleted last, when the fixture drops.
     _dir: TempDir,
 }
@@ -184,6 +202,16 @@ struct Told {
 }
 
 impl TestDaemon {
+    /// The store that a daemon would open after this one was killed. This one
+    /// lets nobody else read its files.
+    fn as_after_a_crash(&self) -> RuleStore {
+        let copy = self.db.with_file_name("copy.db");
+        std::fs::copy(&self.db, &copy).expect("copying the database");
+        let wal = |db: &Path| PathBuf::from(format!("{}-wal", db.display()));
+        std::fs::copy(wal(&self.db), wal(&copy)).expect("copying its log");
+        RuleStore::open(&copy).expect("opening the copy")
+    }
+
     fn builder() -> TestDaemonBuilder {
         TestDaemonBuilder {
             // Deny/Deny makes an accidental fallback obvious; the long
@@ -199,6 +227,7 @@ impl TestDaemon {
             require_group: false,
             pause_default_secs: 600,
             event_pipeline: None,
+            has_shell: false,
         }
     }
 
@@ -490,6 +519,7 @@ fn event_row(ts: i64, exe: &str, action: &str) -> EventRow {
         action: action.into(),
         source: "rule".into(),
         rule_id: None,
+        direction: Some("out".into()),
     }
 }
 
@@ -553,7 +583,7 @@ async fn prompt_round_trip_answers_the_worker_and_persists_the_rule() {
     assert_eq!(rules[0].action, pb::Action::Allow as i32);
     assert_eq!(rules[0].scope.as_ref().expect("scope").dst_port, 443);
     // Persisted, not just held in the engine: a reopened store sees it too.
-    let reopened = RuleStore::open(&d.db).expect("reopening the store");
+    let reopened = d.as_after_a_crash();
     assert_eq!(reopened.snapshot().expect("snapshot").rules.len(), 1);
 }
 
@@ -654,7 +684,7 @@ async fn a_persist_scope_the_boundary_refuses_degrades_to_a_one_shot_verdict() {
     d.assert_no_verdict();
     // ...and nothing was persisted, in memory or on disk.
     assert!(client.list_rules().await.expect("listing rules").is_empty());
-    let reopened = RuleStore::open(&d.db).expect("reopening the store");
+    let reopened = d.as_after_a_crash();
     assert!(reopened.snapshot().expect("snapshot").rules.is_empty());
 }
 
@@ -707,6 +737,7 @@ async fn a_client_with_updates_follows_a_question_to_its_end() {
         .stream_prompts_with(pb::SubscribeRequest {
             updates: true,
             unattended: false,
+            inbound: false,
         })
         .await
         .expect("subscribing to prompts");
@@ -744,6 +775,72 @@ async fn a_client_with_updates_follows_a_question_to_its_end() {
     assert!(end.process.is_none());
 }
 
+/// Another machine calls a program of ours: the question reaches a client that
+/// can show it, the click names no rule, and the daemon stores one that lets
+/// the caller in and nothing out. The rule outlives the daemon.
+#[tokio::test]
+async fn an_incoming_connection_is_asked_about_and_let_in_over_the_socket() {
+    let d = TestDaemon::build().await;
+    let mut client = d.client().await;
+    let mut prompts = client
+        .stream_prompts_with(pb::SubscribeRequest {
+            inbound: true,
+            ..Default::default()
+        })
+        .await
+        .expect("subscribing to prompts");
+    let mut server = own_process();
+    server.exe = PathBuf::from("/home/u/bin/server");
+    server.sha256 = Some("ab".repeat(32));
+    server.started_at = chrono::DateTime::from_timestamp(1_700_000_000, 0);
+    let mut call = connection(8000);
+    call.direction = Direction::Inbound;
+    call.src_local = true;
+    d.prompt_tx
+        .send(PromptRequest::new(46, call.clone(), server.clone(), None))
+        .await
+        .expect("prompt channel");
+    let open = next_message(&mut prompts).await;
+    let shown = open.connection.expect("connection");
+    assert_eq!(shown.direction(), pb::Direction::Inbound);
+    assert!(shown.peer_is_local);
+
+    let outcome = client
+        .answer_prompt(pb::VerdictRequest {
+            prompt_id: "46".into(),
+            action: pb::Action::Allow as i32,
+            duration: pb::Duration::Always as i32,
+            inbound_from: pb::InboundFrom::LocalNetwork as i32,
+            ..Default::default()
+        })
+        .await
+        .expect("allowing the local network");
+    assert_eq!(outcome.rule_persisted, Some(true));
+    let told = d.verdicts.recv_timeout(SETTLE).expect("an outcome");
+    let by_the_rules = RouterMessage::Outcome {
+        prompt_id: 46,
+        outcome: PromptOutcome::Rejudge { shown: None },
+    };
+    assert_eq!(told, by_the_rules);
+
+    let rules = client.list_rules().await.expect("listing rules");
+    let scope = rules[0].scope.as_ref().expect("scope");
+    assert_eq!(scope.direction(), pb::Direction::Inbound);
+    assert_eq!((scope.src_net.as_str(), scope.has_uid), ("local", true));
+    let reopened = d.as_after_a_crash();
+    let engine = Engine::new(reopened.snapshot().expect("snapshot"), d.policy.clone());
+    let gets_in = |conn: &Connection| {
+        matches!(
+            engine.peek(conn, &server),
+            Decision::Resolved(v) if v.action == Action::Allow
+        )
+    };
+    assert!(gets_in(&call));
+    call.src_local = false;
+    assert!(!gets_in(&call), "a stranger");
+    assert!(!gets_in(&connection(8000)), "nor out");
+}
+
 /// A program the worker refused without a rule is listed, and settling it
 /// stores the rule, empties the list and lifts the quiet period.
 #[tokio::test]
@@ -766,7 +863,7 @@ async fn a_blocked_program_is_listed_and_settled_over_the_socket() {
     ));
     let mut listed = Vec::new();
     for _ in 0..1000 {
-        listed = client.list_blocked_programs().await.expect("listing");
+        listed = client.list_blocked_programs(false).await.expect("listing");
         if !listed.is_empty() {
             break;
         }
@@ -784,6 +881,7 @@ async fn a_blocked_program_is_listed_and_settled_over_the_socket() {
             action: pb::Action::Allow as i32,
             duration: pb::Duration::Always as i32,
             duration_seconds: 0,
+            ..Default::default()
         })
         .await
         .expect("allowing the program");
@@ -794,7 +892,11 @@ async fn a_blocked_program_is_listed_and_settled_over_the_socket() {
         rules[0].scope.as_ref().expect("scope").exe_sha256,
         "ab".repeat(32)
     );
-    assert!(client.list_blocked_programs().await.unwrap().is_empty());
+    assert!(client
+        .list_blocked_programs(false)
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(d.verdicts.try_recv(), Ok(RouterMessage::LiftQuiet(program)));
     let again = client
         .decide_blocked_program(pb::DecideBlockedProgramRequest {
@@ -802,6 +904,7 @@ async fn a_blocked_program_is_listed_and_settled_over_the_socket() {
             action: pb::Action::Deny as i32,
             duration: pb::Duration::Always as i32,
             duration_seconds: 0,
+            ..Default::default()
         })
         .await
         .expect_err("settled already");
@@ -1055,8 +1158,15 @@ async fn the_daemons_own_uid_has_full_control() {
     let id = client
         .upsert_rule(rule_pb("blocked", pb::Action::Deny, scope_port(25)))
         .await
-        .expect("the daemon's own uid may change rules");
-    assert!(client.delete_rule(&id).await.expect("and delete them"));
+        .expect("the daemon's own uid may change rules")
+        .id;
+    assert!(
+        client
+            .delete_rule(&id)
+            .await
+            .expect("and delete them")
+            .deleted
+    );
     assert!(client.set_paused(true, 60).await.expect("and pause").paused);
     assert!(
         !client
@@ -1081,7 +1191,8 @@ async fn rules_crud_round_trip_and_deterministic_order() {
     let broad_allow = client
         .upsert_rule(rule_pb("broad-allow", pb::Action::Allow, scope_port(443)))
         .await
-        .expect("upserting broad-allow");
+        .expect("upserting broad-allow")
+        .id;
     let specific_allow = client
         .upsert_rule(rule_pb(
             "specific-allow",
@@ -1094,11 +1205,13 @@ async fn rules_crud_round_trip_and_deterministic_order() {
             },
         ))
         .await
-        .expect("upserting specific-allow");
+        .expect("upserting specific-allow")
+        .id;
     let broad_deny = client
         .upsert_rule(rule_pb("broad-deny", pb::Action::Deny, scope_port(443)))
         .await
-        .expect("upserting broad-deny");
+        .expect("upserting broad-deny")
+        .id;
 
     // specificity DESC, then Deny before Allow on ties (see
     // RuleSet::sort_deterministic).
@@ -1115,28 +1228,35 @@ async fn rules_crud_round_trip_and_deterministic_order() {
     let mut renamed = rule_pb("broad-deny-renamed", pb::Action::Deny, scope_port(443));
     renamed.id.clone_from(&broad_deny);
     let same_id = client.upsert_rule(renamed).await.expect("re-upserting");
-    assert_eq!(same_id, broad_deny);
+    assert_eq!(same_id.id, broad_deny);
     let rules = client.list_rules().await.expect("listing rules");
     assert_eq!(rules.len(), 3);
     assert!(rules.iter().any(|r| r.name == "broad-deny-renamed"));
 
     // Delete: a known id once, then not again.
-    assert!(client
-        .delete_rule(&broad_allow)
-        .await
-        .expect("deleting a known rule"));
+    assert!(
+        client
+            .delete_rule(&broad_allow)
+            .await
+            .expect("deleting a known rule")
+            .deleted
+    );
     assert!(
         !client
             .delete_rule(&broad_allow)
             .await
-            .expect("deleting twice"),
+            .expect("deleting twice")
+            .deleted,
         "a second delete reports not-found rather than failing"
     );
     // An unknown but well-formed id is simply not found.
-    assert!(!client
-        .delete_rule(&uuid::Uuid::new_v4().to_string())
-        .await
-        .expect("deleting an unknown id"));
+    assert!(
+        !client
+            .delete_rule(&uuid::Uuid::new_v4().to_string())
+            .await
+            .expect("deleting an unknown id")
+            .deleted
+    );
     // A malformed id is a client error.
     let status = status_of(
         client
@@ -1157,7 +1277,7 @@ async fn rules_crud_round_trip_and_deterministic_order() {
     assert!(left.contains(&specific_allow));
     assert!(left.contains(&broad_deny));
     // The deletion reached sqlite, not just the engine.
-    let reopened = RuleStore::open(&d.db).expect("reopening the store");
+    let reopened = d.as_after_a_crash();
     assert_eq!(reopened.snapshot().expect("snapshot").rules.len(), 2);
 }
 
@@ -1180,7 +1300,7 @@ async fn a_rejected_batch_preserves_the_complete_policy() {
         assert_eq!(status_of(err).code(), tonic::Code::InvalidArgument);
         let rules = client.list_rules().await.unwrap();
         assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].id, old);
+        assert_eq!(rules[0].id, old.id);
         assert_eq!(d.store.snapshot().unwrap().rules.len(), 1);
     }
     let response = client.apply_rules(vec![valid], true).await.unwrap();
@@ -1198,7 +1318,7 @@ async fn a_timed_rule_keeps_its_lifetime_across_toggle_and_batch_import() {
     let mut timed = rule_pb("temporary-allow", pb::Action::Allow, scope_port(443));
     timed.duration = pb::Duration::Seconds as i32;
     timed.duration_seconds = 90;
-    let id = client.upsert_rule(timed).await.unwrap();
+    let id = client.upsert_rule(timed).await.unwrap().id;
     let mut read_back = client.list_rules().await.unwrap().remove(0);
     assert_eq!(read_back.duration, pb::Duration::Seconds as i32);
     assert_eq!(read_back.duration_seconds, 90);
@@ -1541,6 +1661,7 @@ async fn observed_connections_reach_list_events_through_the_pipeline() {
 #[tokio::test]
 async fn status_reports_rules_policy_and_skipped_rows() {
     let d = TestDaemon::builder()
+        .beside_a_shell()
         .policy(DefaultPolicy {
             no_ui_action: Action::Allow,
             timeout_action: Action::Reject,
@@ -1592,8 +1713,9 @@ async fn status_reports_rules_policy_and_skipped_rows() {
 
     // A rule row that no longer deserializes must be *counted*, not hidden:
     // it means rules exist on disk that are not being enforced.
-    rusqlite::Connection::open(&d.db)
-        .expect("opening the db directly")
+    d.shell
+        .as_ref()
+        .expect("a shell")
         .execute(
             "INSERT INTO rules(id, enabled, data) VALUES('bad-row', 1, '{\"not\":\"a rule\"}')",
             [],

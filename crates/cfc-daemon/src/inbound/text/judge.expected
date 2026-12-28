@@ -1,0 +1,100 @@
+flush chain inet colony_firewall_inbound judge
+table inet colony_firewall_inbound {
+set open { type inet_proto . inet_service; }
+set open4 { type inet_proto . inet_service . ipv4_addr; flags interval; }
+set open6 { type inet_proto . inet_service . ipv6_addr; flags interval; }
+set shut4 { type inet_proto . inet_service . ipv4_addr; flags interval; }
+set shut6 { type inet_proto . inet_service . ipv6_addr; flags interval; }
+set by_source4 { type ipv4_addr; size 16384; flags dynamic,timeout; timeout 10s; }
+set by_source6 { type ipv6_addr; size 16384; flags dynamic,timeout; timeout 10s; }
+set by_port { type inet_proto . inet_service; size 4096; flags dynamic,timeout; timeout 10s; }
+set asked4 { type iface_index . ipv4_addr . inet_service; size 4096; flags dynamic,timeout; timeout 6s; }
+set asked6 { type iface_index . ipv6_addr . inet_service; size 4096; flags dynamic,timeout; timeout 6s; }
+set from4 { type iface_index . ipv4_addr . inet_service; size 4096; flags dynamic,timeout; timeout 1s; }
+set from6 { type iface_index . ipv6_addr . inet_service; size 4096; flags dynamic,timeout; timeout 1s; }
+set seen4 { type iface_index . ipv4_addr . inet_service . ipv4_addr . inet_service; size 4096; flags dynamic,timeout; timeout 30s; }
+set seen6 { type iface_index . ipv6_addr . inet_service . ipv6_addr . inet_service; size 4096; flags dynamic,timeout; timeout 30s; }
+counter closed_ports { }
+counter over_budget { }
+counter open_excess { }
+chain ask { }
+chain excess { }
+chain closed { }
+chain asking { type filter hook output priority 10; policy accept; }
+chain seen { type filter hook input priority 10; policy accept; }
+}
+flush chain inet colony_firewall_inbound ask
+flush chain inet colony_firewall_inbound excess
+flush chain inet colony_firewall_inbound closed
+flush chain inet colony_firewall_inbound asking
+flush chain inet colony_firewall_inbound seen
+flush set inet colony_firewall_inbound open
+flush set inet colony_firewall_inbound open4
+flush set inet colony_firewall_inbound open6
+flush set inet colony_firewall_inbound shut4
+flush set inet colony_firewall_inbound shut6
+flush set inet colony_firewall_inbound seen4
+flush set inet colony_firewall_inbound seen6
+table inet colony_firewall_inbound {
+chain judge {
+tcp flags & (fin | syn | rst | ack) != syn socket wildcard 0 accept
+meta l4proto tcp tcp flags & (fin | syn | rst | ack) != syn drop
+meta nfproto ipv4 udp sport 67 udp dport 68 accept
+iifname "virbr*" meta l4proto { tcp, udp } th dport 53 accept
+iifname "virbr*" udp dport { 67, 547 } accept
+iifname "lxcbr0" meta l4proto { tcp, udp } th dport 53 accept
+iifname "lxcbr0" udp dport { 67, 547 } accept
+iifname "lxdbr0" meta l4proto { tcp, udp } th dport 53 accept
+iifname "lxdbr0" udp dport { 67, 547 } accept
+iifname "incusbr0" meta l4proto { tcp, udp } th dport 53 accept
+iifname "incusbr0" udp dport { 67, 547 } accept
+iifname "waydroid0" meta l4proto { tcp, udp } th dport 53 accept
+iifname "waydroid0" udp dport { 67, 547 } accept
+iifname "podman*" meta l4proto { tcp, udp } th dport 53 accept
+ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } iif . ip daddr . udp dport @asked4 accept
+ip6 saddr { fe80::/10, fc00::/7 } iif . ip6 daddr . udp dport @asked6 accept
+iif . ip saddr . udp sport . ip daddr . udp dport @seen4 accept
+iif . ip6 saddr . udp sport . ip6 daddr . udp dport @seen6 accept
+meta l4proto { tcp, udp } socket transparent { 0, 1 } goto ask
+meta l4proto { tcp, udp } goto closed
+limit rate over 1000/second burst 2000 packets counter name over_budget drop
+queue num 3324
+}
+chain ask {
+update @by_source4 { ip saddr limit rate over 1000/second burst 2000 packets } goto excess
+update @by_source6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 1000/second burst 2000 packets } goto excess
+update @by_port { meta l4proto . th dport limit rate over 5000/second burst 5000 packets } goto excess
+limit rate over 10000/second burst 2000 packets goto excess
+meta l4proto . th dport . ip saddr @shut4 queue num 3324
+meta l4proto . th dport . ip6 saddr @shut6 queue num 3324
+meta l4proto . th dport @open queue num 3324 bypass
+meta l4proto . th dport . ip saddr @open4 queue num 3324 bypass
+meta l4proto . th dport . ip6 saddr @open6 queue num 3324 bypass
+queue num 3324
+}
+chain excess {
+meta l4proto . th dport . ip saddr @shut4 counter name over_budget drop
+meta l4proto . th dport . ip6 saddr @shut6 counter name over_budget drop
+meta l4proto . th dport @open counter name open_excess accept
+meta l4proto . th dport . ip saddr @open4 counter name open_excess accept
+meta l4proto . th dport . ip6 saddr @open6 counter name open_excess accept
+counter name over_budget drop
+}
+chain closed {
+meta l4proto . th dport @open goto ask
+meta l4proto . th dport . ip saddr @open4 goto ask
+meta l4proto . th dport . ip6 saddr @open6 goto ask
+counter name closed_ports
+drop
+}
+chain asking {
+oifname != "lo" udp sport 5355 fib daddr type { broadcast, multicast } update @asked4 { oif . ip saddr . udp sport }
+oifname != "lo" udp sport 32768-60999 fib daddr type { broadcast, multicast } update @from4 { oif . ip saddr . udp sport } oif . ip saddr . udp dport != @from4 update @asked4 { oif . ip saddr . udp sport }
+oifname != "lo" udp sport 5355 fib daddr type multicast update @asked6 { oif . ip6 saddr . udp sport }
+oifname != "lo" udp sport 32768-60999 fib daddr type multicast update @from6 { oif . ip6 saddr . udp sport } oif . ip6 saddr . udp dport != @from6 update @asked6 { oif . ip6 saddr . udp sport }
+}
+chain seen {
+iifname != "lo" ct state { new, related } meta l4proto udp add @seen4 { iif . ip saddr . udp sport . ip daddr . udp dport }
+iifname != "lo" ct state { new, related } meta l4proto udp add @seen6 { iif . ip6 saddr . udp sport . ip6 daddr . udp dport }
+}
+}

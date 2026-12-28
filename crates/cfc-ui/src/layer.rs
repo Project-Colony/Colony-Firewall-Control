@@ -17,6 +17,7 @@ use iced::{mouse, Event, Point, Size};
 use smithay_client_toolkit as sctk;
 use std::time::Instant;
 
+use sctk::activation::{ActivationHandler, ActivationState, RequestData};
 use sctk::compositor::{CompositorHandler, CompositorState, Region};
 use sctk::output::{OutputHandler, OutputState};
 use sctk::reexports::client::backend::WaylandError;
@@ -52,6 +53,11 @@ struct Shell {
     compositor: CompositorState,
     layers: LayerShell,
     shm: Shm,
+    /// `None` with a compositor that gives no tokens.
+    activation: Option<ActivationState>,
+    /// The seat of the last press or release, and its number.
+    click: Option<(wl_seat::WlSeat, u32)>,
+    token: Option<String>,
     pool: SlotPool,
     painter: Painter,
     /// The pointer of the first seat that has one, and that seat.
@@ -82,7 +88,7 @@ struct Shell {
 }
 
 /// Runs `window` until it is over.
-pub fn run(window: PromptWindow, first: iced::Task<Message>) -> Result<(), Failure> {
+pub fn run(mut window: PromptWindow, first: iced::Task<Message>) -> Result<(), Failure> {
     let setup = || -> Result<_, Error> {
         let conn = Connection::connect_to_env()?;
         let (globals, queue) = registry_queue_init::<Shell>(&conn)?;
@@ -92,6 +98,7 @@ pub fn run(window: PromptWindow, first: iced::Task<Message>) -> Result<(), Failu
     };
     let (conn, queue, mut shell) = setup().map_err(|e| Failure::CannotShow(e.to_string()))?;
     let qh = queue.handle();
+    window.has_tokens = shell.activation.is_some();
     serve(
         &conn,
         queue,
@@ -187,6 +194,9 @@ impl Shell {
             outputs: OutputState::new(globals, qh),
             compositor: CompositorState::bind(globals, qh)?,
             layers: LayerShell::bind(globals, qh)?,
+            activation: ActivationState::bind(globals, qh).ok(),
+            click: None,
+            token: None,
             pool: SlotPool::new(4096, &shm)?,
             shm,
             tallest: painter.tallest(),
@@ -217,6 +227,9 @@ impl Shell {
         if self.closed {
             return Err("the compositor closed the surface".into());
         }
+        if let Some(token) = self.token.take() {
+            window.open_app(Some(token));
+        }
         if self.redraw {
             self.follow(qh, window)?;
         }
@@ -240,6 +253,9 @@ impl Shell {
             }
             for message in messages {
                 engine.update(window, message);
+            }
+            if window.asks_for_token() {
+                self.ask_for_token(qh);
             }
             // The answer may have been the last one.
             self.follow(qh, window)?;
@@ -380,6 +396,18 @@ impl Shell {
         }
     }
 
+    /// For the click on "Details". The answer is [`Self::token`].
+    fn ask_for_token(&self, qh: &QueueHandle<Self>) {
+        if let Some(activation) = &self.activation {
+            let about = RequestData {
+                app_id: Some("colony-firewall".into()),
+                seat_and_serial: self.click.clone(),
+                surface: self.surface.as_ref().map(|s| s.wl_surface().clone()),
+            };
+            activation.request_token(qh, about);
+        }
+    }
+
     fn is_ours(&self, surface: &wl_surface::WlSurface) -> bool {
         self.surface
             .as_ref()
@@ -418,6 +446,14 @@ impl LayerShellHandler for Shell {
     }
 }
 
+impl ActivationHandler for Shell {
+    type RequestData = RequestData;
+
+    fn new_token(&mut self, token: String, _: &RequestData) {
+        self.token = Some(token);
+    }
+}
+
 impl PointerHandler for Shell {
     fn pointer_frame(
         &mut self,
@@ -430,6 +466,12 @@ impl PointerHandler for Shell {
         for event in events {
             if !self.is_ours(&event.surface) {
                 continue;
+            }
+            if let PointerEventKind::Press { serial, .. }
+            | PointerEventKind::Release { serial, .. } = event.kind
+            {
+                let seat = self.pointer.as_ref().map(|(seat, _)| seat.clone());
+                self.click = seat.map(|seat| (seat, serial));
             }
             match event.kind {
                 PointerEventKind::Enter { .. } => {
@@ -461,7 +503,7 @@ impl TouchHandler for Shell {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_touch::WlTouch,
-        _: u32,
+        serial: u32,
         _: u32,
         surface: wl_surface::WlSurface,
         id: i32,
@@ -469,6 +511,7 @@ impl TouchHandler for Shell {
     ) {
         if self.finger.is_none() && self.is_ours(&surface) {
             self.finger = Some(id);
+            self.click = self.touch.as_ref().map(|(seat, _)| (seat.clone(), serial));
             self.moved |= self.sight.refuses_press(Instant::now());
             let press = mouse::Event::ButtonPressed(mouse::Button::Left);
             self.pointer_at(position, Some(press));
@@ -658,6 +701,7 @@ impl ProvidesRegistryState for Shell {
     sctk::registry_handlers![OutputState, SeatState];
 }
 
+sctk::delegate_activation!(Shell);
 sctk::delegate_compositor!(Shell);
 sctk::delegate_output!(Shell);
 sctk::delegate_shm!(Shell);

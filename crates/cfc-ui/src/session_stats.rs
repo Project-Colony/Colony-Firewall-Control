@@ -50,7 +50,10 @@ impl SessionStats {
         };
         record_bounded(&mut self.apps, app, ev.verdict);
 
-        if let Some(c) = ev.connection.as_ref() {
+        // Of an incoming connection the destination is this computer, which
+        // would top its own list.
+        let outgoing = |c: &&proto::ConnectionInfo| c.direction() != proto::Direction::Inbound;
+        if let Some(c) = ev.connection.as_ref().filter(outgoing) {
             let mut dest = format::dest_key(&c.dst_host, &c.dst_ip);
             // A name seen only in a DNS answer can be planted.
             if !c.dst_host.is_empty() && !c.dst_host_verified {
@@ -144,6 +147,7 @@ mod tests {
                 dst_port: 443,
                 dst_host: host.into(),
                 dst_host_verified: true,
+                ..Default::default()
             }),
             process: Some(proto::ProcessInfo {
                 pid: 1,
@@ -156,6 +160,7 @@ mod tests {
                 sha256: String::new(),
                 package: String::new(),
                 provenance: 0,
+                ..Default::default()
             }),
             verdict: verdict as i32,
             rule_id: String::new(),
@@ -263,6 +268,19 @@ mod tests {
         assert!(dests
             .iter()
             .any(|(k, _)| *k == "github.com (unverified name)"));
+    }
+
+    /// Every machine that connects here goes to the same address, this one's.
+    #[test]
+    fn an_incoming_connection_counts_for_its_program_only() {
+        let mut s = SessionStats::default();
+        let mut e = ev("/usr/bin/sshd", "", "10.0.0.2", proto::Action::Allow);
+        let connection = e.connection.as_mut().unwrap();
+        connection.set_direction(proto::Direction::Inbound);
+        s.record(&e);
+        assert_eq!(s.top_apps(1)[0].0, "/usr/bin/sshd");
+        assert!(s.top_dests(1).is_empty());
+        assert_eq!(s.events(), 1);
     }
 
     #[test]

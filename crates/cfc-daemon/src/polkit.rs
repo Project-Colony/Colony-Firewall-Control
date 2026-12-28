@@ -1,19 +1,22 @@
 //! Administrator authorization through polkit.
 //!
-//! Pause, resume and rule import change the whole firewall at once, and an
-//! Allow rule that names no program opens it for every program, so even the
-//! official app and tray must have them confirmed by an administrator:
+//! Pause, resume, rule import and the switch for incoming connections change
+//! the whole firewall at once, an Allow rule that names no program opens it
+//! for every program, and an inbound one can open a program that is not the
+//! user's, so even the official app and tray must have them confirmed by an
+//! administrator:
 //! the daemon asks polkit's `CheckAuthorization` for the calling process,
 //! with user interaction allowed, and the user's polkit agent shows its
 //! password dialog. The shipped policy
 //! (`packaging/linux/org.projectcolony.firewall.policy`) asks every time for pause and
 //! resume (`auth_admin`: any same-user program can click the tray's menu
-//! over D-Bus, so a kept authorization would let it pause unseen) and for
-//! an Allow for every program (`auth_admin`: synthetic input into the app
-//! could save another one during a kept authorization). It keeps an import
-//! authorization a few minutes (`auth_admin_keep`); the app and tray never
-//! import. Root never gets here, and neither do prompt answers or edits of
-//! rules that name a program or deny.
+//! over D-Bus, so a kept authorization would let it pause unseen), for an
+//! Allow for every program and for what lets other machines in (`auth_admin`:
+//! synthetic input into the app could save another one during a kept
+//! authorization). It keeps an import authorization a few minutes
+//! (`auth_admin_keep`); the app and tray never import. Root never gets here,
+//! and neither do refusals and Allows that name a program (inbound, only one
+//! of the user's own).
 //!
 //! One fresh system-bus connection per call: these calls are rare, and a
 //! connection kept open would be one more thing to babysit across D-Bus
@@ -30,8 +33,13 @@ pub const PAUSE: &str = "org.projectcolony.firewall.pause";
 /// Import, replace or bundle-install rules (`ApplyRules`).
 pub const IMPORT_RULES: &str = "org.projectcolony.firewall.import-rules";
 /// Store an enabled Allow rule that names no program (`UpsertRule`, or a
-/// prompt answer customized into one), which lets every program through.
+/// prompt answer customized into one), which lets every program through. For
+/// an inbound rule, [`INBOUND`] is asked instead.
 pub const GENERIC_ALLOW: &str = "org.projectcolony.firewall.allow-every-program";
+/// Let other machines reach more than a program of the user's own: an enabled
+/// inbound Allow that names no program, or not the user's uid, and the switch
+/// (`SetInbound`, both directions).
+pub const INBOUND: &str = "org.projectcolony.firewall.inbound";
 /// How long the daemon waits for the user to answer the dialog. Clients wait
 /// longer (`cfc_client::INTERACTIVE_TIMEOUT`), so this answer reaches them.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
@@ -174,10 +182,11 @@ mod tests {
     }
 
     #[test]
-    fn pause_and_every_program_allows_ask_every_time_and_an_import_is_kept() {
+    fn only_an_import_is_kept() {
         assert_eq!(shipped_defaults(PAUSE), ["auth_admin"; 3]);
         assert_eq!(shipped_defaults(IMPORT_RULES), ["auth_admin_keep"; 3]);
         assert_eq!(shipped_defaults(GENERIC_ALLOW), ["auth_admin"; 3]);
+        assert_eq!(shipped_defaults(INBOUND), ["auth_admin"; 3]);
     }
 
     #[test]

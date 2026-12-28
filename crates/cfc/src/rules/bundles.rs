@@ -242,11 +242,13 @@ pub async fn bundle_add(
     }
     // One batch, as `import` does: a refused entry leaves none of the
     // others installed.
+    let mut note = String::new();
     if !dry_run && !pending.is_empty() {
-        client
+        note = client
             .apply_rules(pending.clone(), false)
             .await
-            .with_context(|| format!("bundle `{}` refused; no rules were changed", bundle.name))?;
+            .with_context(|| format!("bundle `{}` refused; no rules were changed", bundle.name))?
+            .note;
     }
 
     if format.is_json() {
@@ -257,6 +259,7 @@ pub async fn bundle_add(
             "already_present": skipped_present,
             "not_installed_here": planned.absent,
             "rules": added,
+            "note": output::opt(&note),
         }));
     }
     for rule in &pending {
@@ -291,6 +294,7 @@ pub async fn bundle_add(
         added.len(),
         planned.absent.len()
     );
+    output::print_note(&note);
     Ok(())
 }
 
@@ -319,6 +323,8 @@ pub async fn bundle_remove(
     let legacy = legacy_copies(&bundle, &existing);
     let mut removed = Vec::new();
     let mut kept = Vec::new();
+    // Of the last removal: it is about the state that all of them leave.
+    let mut note = String::new();
     for r in existing
         .iter()
         .filter(|r| owned.contains(&r.id) || legacy.contains(&r.id))
@@ -338,20 +344,23 @@ pub async fn bundle_remove(
             continue;
         }
         if !dry_run {
-            if let Err(error) = client.delete_rule(&r.id).await {
-                // There is no batch delete, so the ones before this are gone;
-                // the human output already listed each of them.
-                if format.is_json() {
-                    output::print_json(&serde_json::json!({
-                        "bundle": bundle.name,
-                        "dry_run": dry_run,
-                        "removed": removed.len(),
-                        "rules": removed,
-                        "kept": kept,
-                        "error": error.to_string(),
-                    }))?;
+            match client.delete_rule(&r.id).await {
+                Ok(done) => note = done.note,
+                Err(error) => {
+                    // There is no batch delete, so the ones before this are
+                    // gone; the human output already listed each of them.
+                    if format.is_json() {
+                        output::print_json(&serde_json::json!({
+                            "bundle": bundle.name,
+                            "dry_run": dry_run,
+                            "removed": removed.len(),
+                            "rules": removed,
+                            "kept": kept,
+                            "error": error.to_string(),
+                        }))?;
+                    }
+                    return Err(error.into());
                 }
-                return Err(error.into());
             }
         }
         if !format.is_json() {
@@ -372,6 +381,7 @@ pub async fn bundle_remove(
             "removed": removed.len(),
             "rules": removed,
             "kept": kept,
+            "note": output::opt(&note),
         }));
     }
     println!(
@@ -379,6 +389,7 @@ pub async fn bundle_remove(
         if dry_run { "dry-run" } else { "done" },
         removed.len()
     );
+    output::print_note(&note);
     Ok(())
 }
 
@@ -545,13 +556,12 @@ mod bundle_tests {
     /// from a browser. The type makes `exe_candidates` mandatory; this makes
     /// "empty list" - the way round it - impossible too.
     ///
-    /// Inbound is the one exception, and it is not a loophole. There is no
-    /// executable to name: the connection arrives before any process has
-    /// accepted it, so the thing being authorised is genuinely a port, not a
-    /// program. What replaces the exe as the narrowing predicate is the port
-    /// itself, so an inbound entry that names neither is still refused - that
-    /// would be "accept anything", which no bundle may install in either
-    /// direction.
+    /// Inbound is the one exception, and it is not a loophole. The entries are
+    /// about services, which a rule opens by their port: it keeps working when
+    /// the program is replaced, and while the daemon is down. The port is the
+    /// narrowing predicate then, so an inbound entry that names neither is
+    /// still refused - that would be "accept anything", which no bundle may
+    /// install in either direction.
     #[test]
     fn every_bundle_rule_names_an_executable_or_is_a_scoped_inbound_one() {
         for b in bundles() {
@@ -787,8 +797,8 @@ mod bundle_tests {
     /// contract, because they are what makes it idempotent across upgrades:
     /// the set may gain members, but must never silently lose or rename one.
     #[test]
-    fn the_system_bundle_still_contains_the_original_twelve() {
-        const ORIGINAL: &[&str] = &[
+    fn the_system_bundle_keeps_its_rules() {
+        const SEEDED: &[&str] = &[
             "default-systemd-resolved-dns",
             "default-systemd-timesyncd",
             "default-chrony",
@@ -801,13 +811,17 @@ mod bundle_tests {
             "default-networkmanager-dhcp6",
             "default-networkd-dhcp",
             "default-networkd-dhcp6",
+            "default-dnf-https",
+            "default-apt-https",
+            "default-apt-http",
+            "default-avahi-mdns",
         ];
         let system = bundles()
             .into_iter()
             .find(|b| b.name == "system")
             .expect("the `system` bundle must exist: bootstrap-defaults delegates to it");
         let have: std::collections::HashSet<&str> = system.rules.iter().map(|r| r.name).collect();
-        for want in ORIGINAL {
+        for want in SEEDED {
             assert!(
                 have.contains(want),
                 "{want} disappeared from the `system` bundle; an upgrade would \

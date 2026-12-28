@@ -4,8 +4,8 @@
 
 # Colony Firewall Control
 
-An outbound firewall for Linux desktops and servers that asks before a program
-reaches the network, and remembers the answer.
+A firewall for Linux desktops and servers that asks before a program reaches the
+network or another machine reaches a program, and remembers the answer.
 
 [![Latest release](https://img.shields.io/github/v/release/Project-Colony/Colony-Firewall-Control?label=release&color=6d1a2d)](https://github.com/Project-Colony/Colony-Firewall-Control/releases/latest)
 [![check](https://github.com/Project-Colony/Colony-Firewall-Control/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/Project-Colony/Colony-Firewall-Control/actions/workflows/check.yml)
@@ -27,15 +27,20 @@ name the program, and an [iced](https://iced.rs/) app, a tray icon or the
 terminal asks you about the rest.
 
 > [!NOTE]
-> The daemon, the app, the tray and the `cfc` CLI cover outbound filtering end
-> to end, and opt-in inbound filtering. CI tests real packet verdicts on a live
+> The daemon, the app, the tray and the `cfc` CLI filter outgoing and incoming
+> connections. A new install filters incoming ones from its first start, except
+> where SSH may depend on a VPN or its port is not found: `cfc status` then says
+> `NOT filtered` and why (see [New installs and
+> upgrades](docs/guide/incoming.md#new-installs-and-upgrades)). An upgrade keeps
+> the setting it finds. CI tests real packet verdicts on a live
 > NFQUEUE in a network namespace, loads the eBPF layer on several kernels and
-> installs the RPM end to end on Fedora; the app and the tray are covered by
-> unit tests only. Nothing is published on the AUR yet: use the release
-> tarball or build the PKGBUILD each release carries. The copy Colony installs
-> is a read-only monitor (see [Via Colony](#via-colony-recommended)). Explicit
-> application confinement is experimental. Releases after 0.8.0 are signed
-> with the organisation key.
+> installs the RPM end to end on Fedora. The app and the tray have unit tests
+> only there. They were used by hand on one desktop, Arch with Hyprland and an
+> NVIDIA card. Nothing is published on the AUR yet: use the release tarball or
+> build the PKGBUILD each release carries. The copy Colony installs is a
+> read-only monitor (see [Via Colony](#via-colony-recommended)). Explicit
+> application confinement is experimental. Releases after 0.8.0 are signed with
+> the organisation key.
 
 ## Why Colony Firewall Control
 
@@ -49,8 +54,9 @@ terminal asks you about the rest.
 - Headless machines get every feature: `sudo cfc prompts` answers prompts
   over SSH, and every command takes `--json`.
 - It fails closed and says so. With the daemon down, new non-loopback
-  connections drop instead of passing, and `cfc status` and the app say when
-  nothing is being enforced.
+  connections drop instead of passing, except incoming ones to a port that a
+  rule opens by its protocol and number, such as SSH. `cfc status` and the app
+  say when nothing is being enforced.
 
 ## How it works
 
@@ -89,6 +95,10 @@ flowchart TB
 - "Block for now" refuses a program without asking again for 10 minutes
   (`[prompts] quiet_secs`). Programs refused without a rule are listed, and
   can be allowed or blocked for good from the list
+- Incoming connections: one question per program of yours that another machine
+  reaches, answered for the local network or for any address. System services
+  are never asked about; those that were refused are listed, and a rule opens
+  their port. See [guide/incoming.md](docs/guide/incoming.md)
 - A real `Reject`: a TCP RST or an ICMP port-unreachable, so a blocked app
   fails at once instead of hanging on its own timeout
 - Named profiles in `daemon.toml`: relaxed, balanced and strict
@@ -99,17 +109,18 @@ flowchart TB
 
 ### The app, the tray and `cfc`
 
-- An iced app with a parchment and burgundy theme, five tabs (Prompts, Rules,
-  Live, Stats, Blocked programs) and a countdown on every prompt
+- An iced app with a parchment and burgundy theme, six tabs (Prompts, Rules,
+  Live, Stats, Blocked programs, Incoming connections) and a countdown on every
+  prompt
 - A tray companion (`colony-firewall-tray`): the status at a glance, a
   pending-prompt badge, and pause and resume. It asks about each program in a
   small window in the corner of the screen that never takes the keyboard, or in
   a desktop notification where that window cannot be shown (GNOME on Wayland)
 - `cfc` for the status, rule editing, the live feed, prompts, blocked
-  programs and the log. `sudo cfc prompts` answers prompts on a headless
-  server or over SSH
-- A persistent verdict log (`cfc log`): what an app contacted, and what the
-  firewall did with each connection
+  programs, incoming connections and the log. `sudo cfc prompts` answers prompts
+  on a headless server or over SSH
+- A persistent verdict log (`cfc log`): what an app contacted, who connected to
+  it, and what the firewall did with each connection
 - `--json` on every `cfc` command, NDJSON for the streaming ones, and a
   documented exit-code contract for scripts
 - Shell completions and man pages, generated from the binary
@@ -190,8 +201,16 @@ cd colony-firewall-control-<V>-linux-x86_64
 sudo ./install.sh      # then First run
 ```
 
-`sudo ./uninstall.sh` from the same directory removes it again. What the
-tarball contains and how its scripts are generated:
+On a computer that never had Colony Firewall, only SSH and `.local` names get in
+from the first start on. A web server, Samba and any other server stop answering
+other machines until you allow them, in the app or with a command such as
+`sudo cfc inbound on --keep nginx=anywhere`. To keep incoming connections open,
+run `sudo rm /var/lib/colony-firewall/new-install` between `install.sh` and the
+first start.
+
+`sudo ./uninstall.sh` from the same directory removes it again. Your rules and the
+log of connections stay in `/var/lib/colony-firewall`; delete that folder if you do
+not want them. What the tarball contains and how its scripts are generated:
 [docs/internals/packaging.md](docs/internals/packaging.md#release-tarball).
 
 ### Build from source
@@ -261,11 +280,12 @@ stays on this machine:
 | Data | Stored or sent | Where, and why |
 |---|---|---|
 | Rules | stored | `/var/lib/colony-firewall/rules.db`, readable by root only: what you allowed or blocked, with program paths, and a hash for rules pinned to a binary |
-| Connection log | stored | the same database. For every decided flow: the time, protocol, source and destination address and port, confirmed destination host name, program path, pid, uid, verdict and deciding rule. `cfc log` reads it. Capped at `[events] max_rows` rows (100000 by default), oldest first; set it to 0 in `/etc/colony-firewall/daemon.toml` and restart the daemon to keep none |
-| System journal | stored | blocked connections (program, pid, uid, destination) and every accepted or refused change (who asked, which program, the polkit answer), through systemd-journald like any service log |
-| Blocked programs | stored in memory | programs refused without a rule: path, pid, uid, command line, working directory, digest, package and the last 5 destinations. At most 256 programs, 64 per user; gone when the daemon stops |
+| Connection log | stored | the same database. For every decided flow: the time, direction, protocol, source and destination address and port, confirmed destination host name, program path, pid, uid, verdict and deciding rule. `cfc log` reads it. Capped at `[events] max_rows` rows (100000 by default), oldest first, a quarter of them at most about incoming connections; set it to 0 in `/etc/colony-firewall/daemon.toml` and restart the daemon to keep none |
+| Incoming connections | stored | `/var/lib/colony-firewall/inbound-open.nft`, readable by root only: the ports your rules open by protocol and number, the networks they are open or closed to, the local networks of the computer, those a VPN has a part of, and the user ids that hold these ports, for a boot in which the daemon does not start. When the first start left incoming connections unfiltered, `inbound-off-reason` beside it says why |
+| System journal | stored | blocked connections (program, pid, uid, destination, or the address that connected) and every accepted or refused change (who asked, which program, the polkit answer), through systemd-journald like any service log |
+| Blocked programs | stored in memory | programs refused without a rule: path, pid, uid, command line, working directory, digest, package and the last 5 destinations. At most 256 programs, 64 per user. Beside them, at most 64 entries about other machines that were refused, with their last 5 addresses. Gone when the daemon stops |
 | Host names | stored in memory; sent only if you opt in | with the eBPF layer on, DNS answers this machine receives are read in the kernel to label flows; they stay in the daemon's memory, and the event log keeps only confirmed names. With `[dns] reverse_lookups = true` (off by default) the daemon also names a newly allowed destination by a reverse (PTR) lookup, confirmed by a forward lookup, through the system resolver, so your DNS server sees those lookups |
-| App and tray | stored | `$XDG_CONFIG_HOME/Colony/Colony Firewall Control/preferences.json` (`~/.config` when unset): the choices made in Preferences (language, theme, accent, text size, accessibility, prompt and notification options) and nothing else. The app writes it, the tray only reads it. The tray also writes its icon to `$XDG_RUNTIME_DIR/cfc-tray/icons`, which lives in memory until you log out, only when the icon theme lacks it, and keeps an empty file, `$XDG_RUNTIME_DIR/cfc-tray/asking`, locked while it asks about prompts |
+| App and tray | stored | `$XDG_CONFIG_HOME/Colony/Colony Firewall Control/preferences.json` (`~/.config` when unset): the choices made in Preferences (language, theme, accent, text size, accessibility, prompt and notification options) and nothing else. The app writes it, the tray only reads it. The tray also writes its icon to `$XDG_RUNTIME_DIR/cfc-tray/icons`, which lives in memory until you log out, only when the icon theme lacks it, and keeps an empty file, `$XDG_RUNTIME_DIR/cfc-tray/asking`, locked while it asks about prompts. The app has a socket in `$XDG_RUNTIME_DIR/cfc-app`, by which a second start tells the open app to show itself, and an empty file there, `showing`, locked while you have its prompts in front |
 | Rule exports | stored | only where `cfc rules export --out` is told to write |
 
 The app, the tray and `cfc` talk to the daemon only through the local socket

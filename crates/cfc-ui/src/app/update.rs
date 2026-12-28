@@ -2,20 +2,24 @@
 
 use cfc_client::{asking::AskWith, proto};
 use iced::{keyboard, Task};
-use tracing::info;
+use tracing::{debug, info};
 
 use super::{
-    asks_for_admin, decide_blocked, delete_rule, fetch_blocked, fetch_rules, fetch_status, now_ms,
-    prompt_label, raise_window, set_paused, should_raise, submit_verdict, upsert_rule, App,
-    DaemonState, KeyPress, Message, PromptCard, Tab, CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS,
+    asks_for_admin, decide_blocked, delete_rule, fetch_blocked, fetch_rules, fetch_status,
+    list_inbound, now_ms, prompt_label, raise_window, reopen_window, set_inbound, set_paused,
+    should_raise, submit_verdict, upsert_rule, App, DaemonState, KeyPress, Message, NotSwitched,
+    OnceDecided, PromptCard, Tab, COMES_FORWARD, CONFIRM_MS, LIVE_CAP, PROMPT_ARM_MS,
     RULES_REFRESH_EVERY_TICKS, STATUS_FAILURES_BEFORE_DEAD,
 };
 use crate::editor::{
-    build_rule_from_editor, prompt_answer, scope_covers_prompt, toggled_rule, RuleEditor,
+    build_rule_from_editor, prompt_answer, saved_rule_summary, scope_covers_prompt, toggled_rule,
+    RuleEditor, Source,
 };
 use crate::format;
 use crate::i18n::{t, t_fmt};
-use crate::views::{self, prompts::PromptAction};
+use crate::incoming::{self, Setup};
+use crate::one_app;
+use crate::views::{self, blocked::Section, prompts::PromptAction, rule_table};
 use colony_ui::preferences::Change;
 
 impl App {
@@ -40,6 +44,11 @@ impl App {
         if self.surroundings() != before {
             self.disarm_buttons();
         }
+        if !self.shows_prompts() {
+            self.shown = None;
+        } else if self.shown.is_none() {
+            self.shown = (self.say_shown)();
+        }
         task
     }
 
@@ -52,6 +61,11 @@ impl App {
                     // Read again, in the daemon's order.
                     self.blocked = None;
                     return self.fetch_blocked_task();
+                }
+                self.inbound_confirm_off = None;
+                if tab == Tab::Incoming && self.inbound_setup.is_none() {
+                    self.inbound_list = None;
+                    return self.read_inbound();
                 }
                 Task::none()
             }
@@ -71,6 +85,10 @@ impl App {
                 self.stream_trouble = false;
                 self.log.prune(self.now_ms);
                 info!("connected to daemon");
+                if self.tab == Tab::Incoming || self.inbound_setup.is_some() {
+                    // The ids of the list ended with the last daemon.
+                    return self.read_inbound();
+                }
                 Task::none()
             }
             Message::HandshakeDone(Err(e)) => {
@@ -102,13 +120,16 @@ impl App {
                 let socket = self.socket_path.clone();
                 Task::perform(delete_rule(socket, id), Message::RuleDeleted)
             }
-            Message::RuleDeleted(Ok((id, true))) => {
+            Message::RuleDeleted(Ok((id, done))) if done.deleted => {
                 self.read_only = None;
                 self.rules.retain(|r| r.id != id);
                 self.log.info(t("log_rule_deleted"), self.now_ms);
+                if !done.note.is_empty() {
+                    self.log.warn(done.note, self.now_ms);
+                }
                 Task::none()
             }
-            Message::RuleDeleted(Ok((_, false))) => {
+            Message::RuleDeleted(Ok(_)) => {
                 self.log.warn(t("log_rule_already_gone"), self.now_ms);
                 Task::none()
             }
@@ -309,6 +330,7 @@ impl App {
                 action,
                 scope,
                 duration,
+                inbound_from,
                 keep_quiet,
             } => {
                 // One verdict per card at a time. The card stays, disabled,
@@ -321,7 +343,13 @@ impl App {
                     return Task::none();
                 };
                 card.submitting = true;
+                let asks_for_admin = inbound_from != proto::InboundFrom::Unspecified
+                    && action == proto::Action::Allow
+                    && views::prompts::is_by_port(PromptAction::AllowLocal, &card.event);
                 self.sync_key_target();
+                if asks_for_admin {
+                    self.log.info(t("log_waiting_for_admin"), self.now_ms);
+                }
                 let socket = self.socket_path.clone();
                 let request = proto::VerdictRequest {
                     prompt_id,
@@ -330,6 +358,7 @@ impl App {
                     persist_scope: scope,
                     duration_seconds: 0,
                     keep_quiet,
+                    inbound_from: inbound_from as i32,
                 };
                 Task::perform(
                     submit_verdict(socket, request, false),
@@ -338,6 +367,11 @@ impl App {
             }
             Message::VerdictSubmitted(Ok(done)) if done.accepted => {
                 self.read_only = None;
+                let incoming = |card: &PromptCard| {
+                    card.event.prompt_id == done.prompt_id
+                        && views::prompts::is_inbound(&card.event)
+                };
+                let let_in = done.allowed && self.prompts.iter().any(incoming);
                 self.settle_card(&done.prompt_id, true);
                 // The daemon telling the user something true about the rule
                 // it stored - today, that a user-writable binary was
@@ -346,6 +380,11 @@ impl App {
                 // leave "always" quietly meaning less than it reads.
                 if let Some(note) = done.note {
                     self.log.info(note, self.now_ms);
+                }
+                if let_in {
+                    for line in self.other_firewalls() {
+                        self.log.warn(line, self.now_ms);
+                    }
                 }
                 if !done.wanted_rule {
                     return Task::none();
@@ -389,13 +428,42 @@ impl App {
                 Task::none()
             }
             Message::ToggleRuleEnabled(id) => {
+                // Not from the last tick, which can be two seconds old.
+                self.now_ms = now_ms();
+                let pending = self.pending_enable.take().filter(|(pending, at)| {
+                    *pending == id && self.now_ms.saturating_sub(*at) <= CONFIRM_MS
+                });
                 let Some(rule) = self.rules.iter_mut().find(|r| r.id == id) else {
                     return Task::none();
                 };
                 let updated = toggled_rule(rule);
+                // The rows move when the list is read again, and a click meant
+                // for another rule must not let other machines in.
+                if RuleEditor::from_existing(&updated).lets_a_machine_in() {
+                    match pending {
+                        Some((_, armed_at)) if self.now_ms >= armed_at => {}
+                        // The second click of a double click: the button has
+                        // not moved, and nobody has read what it asks.
+                        Some(early) => {
+                            self.pending_enable = Some(early);
+                            return Task::none();
+                        }
+                        None => {
+                            let summary = saved_rule_summary(&updated);
+                            let line = t_fmt("log_in_confirm_enable", &[("summary", &summary)]);
+                            self.log.info(line, self.now_ms);
+                            let armed_at = self.now_ms.saturating_add(PROMPT_ARM_MS);
+                            self.pending_enable = Some((id, armed_at));
+                            return Task::none();
+                        }
+                    }
+                }
                 // Optimistic: the row flips now, the next RulesLoaded (or
                 // the RuleToggled result) re-reads the daemon's truth.
                 rule.enabled = updated.enabled;
+                if asks_for_admin(&updated, cfc_client::own_uid()) {
+                    self.log.info(t("log_waiting_for_admin"), self.now_ms);
+                }
                 let socket = self.socket_path.clone();
                 Task::perform(upsert_rule(socket, updated), Message::RuleToggled)
             }
@@ -405,6 +473,13 @@ impl App {
             }
             Message::RulesSortBy(sort) => {
                 self.rules_sort = sort;
+                Task::none()
+            }
+            Message::ResizeRuleColumn(resize) => {
+                let widths = &mut self.config.rule_columns;
+                if rule_table::resize(widths, &mut self.rules_dragged, resize) {
+                    self.save_preferences();
+                }
                 Task::none()
             }
             Message::LiveFilterChanged(s) => {
@@ -427,6 +502,7 @@ impl App {
             }
             Message::MakeRuleFromEvent {
                 exe,
+                uid,
                 src_ip,
                 dst_ip,
                 dst_port,
@@ -434,7 +510,7 @@ impl App {
                 direction,
             } => {
                 self.editor = Some(RuleEditor::from_observed(
-                    &exe, &src_ip, &dst_ip, dst_port, protocol, direction,
+                    &exe, uid, &src_ip, &dst_ip, dst_port, protocol, direction,
                 ));
                 self.tab = Tab::Rules;
                 Task::none()
@@ -457,9 +533,49 @@ impl App {
                 // typing in (a first prompt raises this one).
                 self.now_ms = now_ms();
                 self.focus_count = self.focus_count.wrapping_add(1);
+                self.focused = true;
                 self.pending_always = None;
                 self.hold_keys();
                 Task::none()
+            }
+            Message::WindowUnfocused => {
+                self.focused = false;
+                Task::none()
+            }
+            Message::Requested(request, waiting) => {
+                waiting.is_shown();
+                debug!(
+                    ?request,
+                    focused = self.focused,
+                    "the app was started again"
+                );
+                let show = match request.tab() {
+                    Some(tab) => self.update(Message::TabSelected(tab)),
+                    None => Task::none(),
+                };
+                let activate = request.token().map(|token| {
+                    let token = token.to_string();
+                    iced::window::latest().and_then(move |id| {
+                        let token = token.clone();
+                        iced::window::run(id, move |window| one_app::activate(window, &token))
+                    })
+                });
+                let time = async { tokio::time::sleep(COMES_FORWARD).await };
+                // The click that asked for this may be a double one.
+                self.disarm_buttons();
+                Task::batch([
+                    show,
+                    raise_window(),
+                    activate.map_or_else(Task::none, Task::discard),
+                    Task::perform(time, |()| Message::HasComeForward),
+                ])
+            }
+            Message::HasComeForward => {
+                if self.focused {
+                    Task::none()
+                } else {
+                    reopen_window()
+                }
             }
             Message::TogglePaused => {
                 let current = self.status.as_ref().map(|s| s.paused).unwrap_or(false);
@@ -542,6 +658,19 @@ impl App {
                 }
                 Task::none()
             }
+            Message::EditorSource(source) => {
+                if let Some(ed) = &mut self.editor {
+                    ed.source = source;
+                }
+                Task::none()
+            }
+            Message::EditorSrcNet(s) => {
+                if let Some(ed) = &mut self.editor {
+                    ed.source = Source::Net;
+                    ed.src_net = s;
+                }
+                Task::none()
+            }
             Message::EditorDstPort(s) => {
                 if let Some(ed) = &mut self.editor {
                     ed.dst_port = s;
@@ -578,7 +707,8 @@ impl App {
                     Ok(rule) => {
                         editor.validation = None;
                         // Said only once a request is on its way.
-                        let admin_line = asks_for_admin(&rule).then(|| t("log_waiting_for_admin"));
+                        let admin_line = asks_for_admin(&rule, cfc_client::own_uid())
+                            .then(|| t("log_waiting_for_admin"));
                         let socket = self.socket_path.clone();
                         if let Some(prompt_id) = editor.prompt_id.clone() {
                             let request = prompt_answer(editor, prompt_id.clone(), rule.scope);
@@ -690,32 +820,24 @@ impl App {
                 );
                 Task::none()
             }
-            Message::DecideBlocked { id, action } => {
-                let Some(exe) = self
-                    .blocked
-                    .iter()
-                    .flatten()
-                    .find(|p| p.id == id)
-                    .map(views::blocked::path_label)
-                else {
+            Message::DecideBlocked {
+                id,
+                action,
+                inbound_from,
+            } => {
+                let Some(program) = self.blocked.iter().flatten().find(|p| p.id == id) else {
                     return Task::none();
                 };
                 if !self.blocked_deciding.insert(id.clone()) {
                     return Task::none();
                 }
-                let saved = t_fmt(
-                    "log_rule_saved",
-                    &[
-                        (
-                            "summary",
-                            &format!("{} {exe}", format::action_label(action as i32)),
-                        ),
-                        ("duration", t("duration_always")),
-                    ],
-                );
+                if action == proto::Action::Allow && views::blocked::asks_for_admin(program) {
+                    self.log.info(t("log_waiting_for_admin"), self.now_ms);
+                }
+                let said = self.said_once_decided(program, action, inbound_from);
                 let socket = self.socket_path.clone();
                 Task::perform(
-                    decide_blocked(socket, id.clone(), action, saved),
+                    decide_blocked(socket, id.clone(), action, inbound_from, said),
                     move |result| Message::BlockedDecided(id.clone(), result),
                 )
             }
@@ -747,6 +869,124 @@ impl App {
                     Task::perform(fetch_rules(socket), Message::RulesLoaded),
                     self.fetch_blocked_task(),
                 ])
+            }
+            Message::ReadInbound => self.read_inbound(),
+            Message::InboundListed(result) => {
+                self.now_ms = now_ms();
+                self.inbound_reading = false;
+                match result {
+                    Ok(list) => {
+                        let before = self.inbound_list.take();
+                        let before = before.map(|(list, _)| list.listeners).unwrap_or_default();
+                        if let Some(setup) = &mut self.inbound_setup {
+                            setup.follow(&before, &list.listeners, &self.rules);
+                            setup.hold(self.now_ms);
+                        }
+                        self.inbound_list_error = None;
+                        self.inbound_list = Some((list, self.now_ms));
+                    }
+                    Err(e) => self.inbound_list_error = Some(e),
+                }
+                Task::none()
+            }
+            Message::OpenInboundSetup => {
+                if !self.can_switch_inbound() {
+                    return Task::none();
+                }
+                self.now_ms = now_ms();
+                self.inbound_confirm_off = None;
+                let mut setup = Setup::default();
+                setup.was_on = incoming::is_on(self.inbound());
+                setup.hold(self.now_ms);
+                self.inbound_setup = Some(setup);
+                // The choices start from what listens now.
+                self.inbound_list = None;
+                self.read_inbound()
+            }
+            Message::CloseInboundSetup => {
+                if self.inbound_switching {
+                    return Task::none();
+                }
+                self.inbound_setup = None;
+                Task::none()
+            }
+            Message::KeepInboundOpen(id, from) => {
+                if let Some(setup) = self.open_inbound_setup() {
+                    setup.choose(id, from);
+                }
+                Task::none()
+            }
+            Message::KeepInboundForGood(id) => {
+                if let Some(setup) = self.open_inbound_setup() {
+                    setup.toggle_for_good(id);
+                }
+                Task::none()
+            }
+            Message::AcceptInboundLoss(id) => {
+                if let Some(setup) = self.open_inbound_setup() {
+                    setup.toggle_loss(id);
+                }
+                Task::none()
+            }
+            Message::SwitchInboundOn => {
+                let list = self.inbound_list.clone();
+                let can = self.switches_are_armed() && self.inbound_list_error.is_none();
+                let request = self
+                    .open_inbound_setup()
+                    .zip(list.filter(|_| can))
+                    .filter(|(setup, (list, _))| setup.is_ready(list))
+                    .map(|(setup, (list, _))| {
+                        setup.error = None;
+                        setup.request(&list)
+                    });
+                match request {
+                    Some(request) => self.switch_inbound(request),
+                    None => Task::none(),
+                }
+            }
+            Message::AskSwitchInboundOff(ask) => {
+                let ask = ask && self.can_switch_inbound();
+                self.now_ms = now_ms();
+                self.inbound_confirm_off = ask.then(|| self.now_ms.saturating_add(PROMPT_ARM_MS));
+                Task::none()
+            }
+            Message::SwitchInboundOff => {
+                let confirmed = self.inbound_confirm_off.is_some_and(|at| self.now_ms >= at);
+                if !confirmed || !self.switches_are_armed() {
+                    return Task::none();
+                }
+                self.inbound_confirm_off = None;
+                self.switch_inbound(proto::SetInboundRequest::default())
+            }
+            Message::InboundSwitched(on, result) => {
+                self.now_ms = now_ms();
+                self.inbound_switching = false;
+                match result {
+                    Ok(done) => {
+                        self.read_only = None;
+                        self.inbound_switched(on, done)
+                    }
+                    Err(NotSwitched::OffUntilBoot(why)) => {
+                        self.read_only = None;
+                        let line = t_fmt("log_in_off_until_boot", &[("error", &why)]);
+                        self.log.warn(line, self.now_ms);
+                        // The page says "Blocked" until the next status.
+                        let status = fetch_status(self.socket_path.clone());
+                        Task::perform(status, Message::StatusLoaded)
+                    }
+                    Err(NotSwitched::Failed(e)) => {
+                        self.note_denial(&e);
+                        let line = t_fmt("log_in_failed", &[("error", &e)]);
+                        self.log.error(line, self.now_ms);
+                        let Some(setup) = self.inbound_setup.as_mut().filter(|_| on) else {
+                            return Task::none();
+                        };
+                        // The choices stay. What listens may have changed, which
+                        // is one of the reasons.
+                        setup.error = Some(e);
+                        Task::batch([self.read_inbound(), panel_to_top()])
+                    }
+                }
             }
             Message::TogglePreferences => {
                 self.prefs_open = !self.prefs_open;
@@ -825,6 +1065,142 @@ impl App {
         }
     }
 
+    /// Reads what listens, unless a reading is on its way: the daemon refuses
+    /// a second one of the same user.
+    fn read_inbound(&mut self) -> Task<Message> {
+        if self.inbound_reading || self.inbound().is_none() || !self.connected() {
+            return Task::none();
+        }
+        self.inbound_reading = true;
+        Task::perform(
+            list_inbound(self.socket_path.clone()),
+            Message::InboundListed,
+        )
+    }
+
+    /// Whether a click may switch anything: the buttons have stood still.
+    fn switches_are_armed(&self) -> bool {
+        self.can_switch_inbound() && self.now_ms >= self.buttons_armed_at_ms
+    }
+
+    /// Whether the daemon has the switch, knows its state, and is not busy
+    /// with it.
+    fn can_switch_inbound(&self) -> bool {
+        let buttons = incoming::buttons(self.connected(), self.inbound());
+        buttons.usable && !self.inbound_switching
+    }
+
+    /// The panel, when something in it may be changed: not while the daemon
+    /// switches, nor just after its rows came.
+    fn open_inbound_setup(&mut self) -> Option<&mut Setup> {
+        let held = self.inbound_switching || self.inbound_reading;
+        let now = self.now_ms;
+        let setup = self.inbound_setup.as_mut().filter(|_| !held);
+        setup.filter(|setup| now >= setup.armed_at_ms)
+    }
+
+    fn switch_inbound(&mut self, request: proto::SetInboundRequest) -> Task<Message> {
+        self.inbound_switching = true;
+        self.log.info(t("log_waiting_for_admin"), self.now_ms);
+        let on = request.on;
+        Task::perform(
+            set_inbound(self.socket_path.clone(), request),
+            move |result| Message::InboundSwitched(on, result),
+        )
+    }
+
+    /// Says what the kernel does now, whatever was asked.
+    fn inbound_switched(&mut self, on: bool, done: proto::SetInboundResponse) -> Task<Message> {
+        if let (Some(status), Some(inbound)) = (&mut self.status, done.inbound) {
+            status.inbound = Some(inbound);
+        }
+        if !done.losses.is_empty() {
+            self.log.warn(t("log_in_losses"), self.now_ms);
+            let setup = self.inbound_setup.get_or_insert_default();
+            setup.refused_for(done.losses);
+            setup.hold(self.now_ms);
+            // sshd may have been started since, and is not in the list then.
+            return Task::batch([self.read_inbound(), panel_to_top()]);
+        }
+        let state = self.inbound().map(|inbound| inbound.state());
+        match (on, state) {
+            (true, Some(proto::InboundState::On)) => {
+                self.log.info(t("log_in_on"), self.now_ms);
+                for line in self.other_firewalls() {
+                    self.log.warn(line, self.now_ms);
+                }
+            }
+            (false, Some(proto::InboundState::Off)) => {
+                self.log.info(t("log_in_off"), self.now_ms);
+            }
+            _ => self.log.warn(self.incoming_state(), self.now_ms),
+        }
+        if on {
+            self.inbound_setup = None;
+        }
+        let rules = Task::perform(fetch_rules(self.socket_path.clone()), Message::RulesLoaded);
+        Task::batch([rules, self.read_inbound()])
+    }
+
+    /// What to say about a blocked program once its rule is stored.
+    pub(super) fn said_once_decided(
+        &self,
+        program: &proto::BlockedProgram,
+        action: proto::Action,
+        inbound_from: proto::InboundFrom,
+    ) -> OnceDecided {
+        use views::blocked::{path_label, receiver_label, section};
+        if section(program) == Section::Outgoing {
+            let action = format::action_label(action as i32);
+            let summary = format!("{action} {}", path_label(program));
+            let duration = t("duration_always");
+            let vars = [("summary", &*summary), ("duration", duration)];
+            return OnceDecided {
+                saved: t_fmt("log_rule_saved", &vars),
+                ..Default::default()
+            };
+        }
+        let allows = action == proto::Action::Allow;
+        let inbound = self.inbound();
+        let filtered = inbound.is_some_and(cfc_client::incoming::filters);
+        let key = match (allows, inbound_from) {
+            (true, proto::InboundFrom::LocalNetwork) => "log_in_allowed_local",
+            (true, _) => "log_in_allowed_anywhere",
+            (false, _) if filtered => "log_in_blocked",
+            (false, _) => "log_in_blocked_later",
+        };
+        let mut after = Vec::new();
+        if allows {
+            after.extend(self.other_firewalls());
+        }
+        // Everybody still gets in, or fewer than the rule says.
+        if inbound.is_some_and(|i| i.state() != proto::InboundState::On) {
+            after.push(self.incoming_state());
+        }
+        OnceDecided {
+            saved: t_fmt(key, &[("name", &receiver_label(program, action))]),
+            after,
+        }
+    }
+
+    /// What the kernel does with incoming connections, for the status log.
+    fn incoming_state(&self) -> String {
+        let said = incoming::headline(self.connected(), self.inbound());
+        t_fmt("log_in_state", &[("state", said.title)])
+    }
+
+    /// Said after an Allow about an incoming connection: another firewall may
+    /// still refuse what the user was just told is allowed.
+    fn other_firewalls(&self) -> Vec<String> {
+        let inbound = self.status.as_ref().and_then(|s| s.inbound.as_ref());
+        let names = inbound.into_iter().flat_map(|i| &i.other_input_filters);
+        let say = |name: &String| {
+            let name = cfc_client::convert::display_safe(name);
+            t_fmt("incoming_other_firewall", &[("name", &name)])
+        };
+        names.map(say).collect()
+    }
+
     fn fetch_blocked_task(&self) -> Task<Message> {
         Task::perform(
             fetch_blocked(self.socket_path.clone()),
@@ -890,12 +1266,23 @@ impl App {
             let armed = self.now_ms >= editor.armed_at_ms;
             return match kp.key {
                 keyboard::Key::Named(Named::Escape) => self.update(Message::CloseEditor),
+                keyboard::Key::Named(Named::Enter) if editor.lets_a_machine_in() => {
+                    self.log.info(t("log_in_keys_cannot_save"), self.now_ms);
+                    Task::none()
+                }
                 keyboard::Key::Named(Named::Enter) if armed => self.update(Message::SaveRule),
                 _ => Task::none(),
             };
         }
 
         match kp.key {
+            keyboard::Key::Named(Named::Escape)
+                if self.tab == Tab::Incoming
+                    && (self.inbound_setup.is_some() || self.inbound_confirm_off.is_some()) =>
+            {
+                self.inbound_confirm_off = None;
+                self.update(Message::CloseInboundSetup)
+            }
             keyboard::Key::Named(Named::Escape) => {
                 // Nothing to close: clear whatever is nagging in the footer.
                 self.pending_delete = None;
@@ -919,11 +1306,16 @@ impl App {
                     return self.answer_key_target(choice, confirming);
                 }
                 match letter.as_str() {
-                    "1" => self.update(Message::TabSelected(Tab::Prompts)),
-                    "2" => self.update(Message::TabSelected(Tab::Rules)),
-                    "3" => self.update(Message::TabSelected(Tab::Live)),
-                    "4" => self.update(Message::TabSelected(Tab::Stats)),
-                    "5" if self.groups_prompts() => self.update(Message::TabSelected(Tab::Blocked)),
+                    "1" | "2" | "3" | "4" | "5" | "6" => {
+                        let place = usize::from(letter.as_bytes()[0] - b'1');
+                        match self.tabs().get(place) {
+                            Some(tab) => self.update(Message::TabSelected(*tab)),
+                            None => {
+                                self.hold_keys();
+                                Task::none()
+                            }
+                        }
+                    }
                     _ => {
                         self.hold_keys();
                         Task::none()
@@ -997,20 +1389,30 @@ impl App {
             return None;
         }
         let card = self.key_target_card()?;
+        let inbound = views::prompts::is_inbound(&card.event);
+        if inbound && choice.allows() {
+            // The other machine picks the moment its card appears. A letter of
+            // a sentence must not let it in, whatever has the focus.
+            self.log.info(t("log_in_keys_cannot_allow"), self.now_ms);
+            return None;
+        }
         let ev = &card.event;
         let focused_on_arrival = card.focus_count == self.focus_count;
-        let fallback = match choice {
-            PromptAction::AllowProgram
-            | PromptAction::AllowOnce
-            | PromptAction::AllowConnection => PromptAction::AllowOnce,
-            PromptAction::BlockProgram
-            | PromptAction::BlockOnce
-            | PromptAction::BlockForNow { .. } => PromptAction::BlockOnce,
+        let choice = match choice {
+            PromptAction::BlockOnce if inbound => PromptAction::BlockForNow {
+                quiet_secs: self.status.as_ref().map_or(0, |s| s.quiet_seconds),
+            },
+            choice => choice,
+        };
+        let fallback = if choice.allows() {
+            PromptAction::AllowOnce
+        } else {
+            PromptAction::BlockOnce
         };
         let verdict = views::prompts::verdict_for(choice, ev)
             .or_else(|| views::prompts::verdict_for(fallback, ev))?;
         let prompt_id = ev.prompt_id.clone();
-        if verdict.scope.is_some() {
+        if verdict.stores_rule() {
             if !focused_on_arrival {
                 let line = t_fmt(
                     "log_always_needs_button",
@@ -1048,14 +1450,23 @@ impl App {
             action: verdict.action,
             scope: verdict.scope,
             duration: verdict.duration,
+            inbound_from: verdict.inbound_from,
             keep_quiet: verdict.keep_quiet,
         })
     }
 }
 
+/// What there is to say about a try to switch on stands at the top of the
+/// panel, and the button that sent it below every row.
+fn panel_to_top() -> Task<Message> {
+    use iced::widget::{operation::snap_to, scrollable::RelativeOffset};
+    snap_to(views::incoming::scrolled(), RelativeOffset::START)
+}
+
 /// The answer a verdict key gives: for the shown connection alone, for the
 /// program with Shift. Never "block for now", which refuses more than what is
-/// on screen without a second press to confirm it.
+/// on screen without a second press to confirm it. An incoming connection has
+/// answers of its own (see `App::key_answer`): D is "not now" there.
 pub(super) fn verdict_key(letter: &str, shift: bool) -> Option<PromptAction> {
     match (letter, shift) {
         ("a", false) => Some(PromptAction::AllowOnce),

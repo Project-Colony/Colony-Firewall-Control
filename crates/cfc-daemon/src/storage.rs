@@ -9,7 +9,7 @@
 use anyhow::Context;
 use cfc_core::{Duration as RuleDuration, Rule, RuleSet};
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,6 +49,8 @@ pub struct EventRow {
     pub action: String,
     pub source: String,
     pub rule_id: Option<String>,
+    /// `crate::convert::direction_db_str`. `None` in a row written before 0.12.
+    pub direction: Option<String>,
 }
 
 /// Optional filters for [`RuleStore::query_events`]. All fields are ANDed.
@@ -62,6 +64,22 @@ pub struct EventFilter {
     pub since_ts_unix_ms: Option<i64>,
     /// Keep events of processes owned by this uid.
     pub uid: Option<u32>,
+}
+
+/// What the `enabled` column of a rule holds. This daemon never reads it: the
+/// JSON says whether the rule is enabled. Its one reader is the lockout guard
+/// of 0.11, which runs on this file after a downgrade and takes an enabled
+/// inbound Allow as proof that SSH stays reachable. So the column says 0 for
+/// the rules 0.11 drops: an inbound one that names a program or a uid, and one
+/// whose source is a word.
+fn enabled_for_0_11(rule: &Rule) -> bool {
+    let scope = &rule.scope;
+    let inbound = scope.direction == Some(cfc_core::Direction::Inbound);
+    let word = matches!(
+        scope.src_net,
+        Some(cfc_core::SrcNet::Local | cfc_core::SrcNet::Any)
+    );
+    rule.enabled && !word && !(inbound && scope.names_owner())
 }
 
 /// Drops an unsupported legacy protocol only from restrictive rules.
@@ -178,13 +196,13 @@ fn unknown_fields(json: &str, rule: &Rule) -> Vec<String> {
 ///
 /// Quarantining a Deny or Reject removes a refusal, yet the gates apply to
 /// every action. Loaded, the shapes they catch refuse nothing (an
-/// executable path or digest no process can have, a program scope on
-/// inbound flows, which are never attributed), refuse every connection (an
-/// unscoped rule; the kernel layer would hold that for every process), or
+/// executable path or digest no process can have), refuse every connection
+/// (an unscoped rule; the kernel layer would hold that for every process), or
 /// refuse more than written and cannot be edited through the API (a
 /// `parent_exe` refusal that names no program, an inbound destination
-/// scope). The one refusal kept is the program-scoped `parent_exe` one,
-/// which [`heal_stored_rule`] corrects; run it first.
+/// scope, an inbound program refusal without a uid, which holds up the rules
+/// of every other program). The one refusal kept is the program-scoped
+/// `parent_exe` one, which [`heal_stored_rule`] corrects; run it first.
 fn quarantine_reason(rule: &Rule) -> Option<String> {
     // A legacy hostname never authorizes a flow. Retain its complete scope
     // and original priority as uncertainty instead of removing its guard.
@@ -211,7 +229,7 @@ fn quarantine_reason(rule: &Rule) -> Option<String> {
         .and_then(|()| rule.scope.reject_unmatchable_exe())
         .and_then(|()| rule.scope.reject_unmatchable_parent())
         .and_then(|()| rule.scope.reject_inbound_destination_scope())
-        .and_then(|()| rule.scope.reject_unattributable_inbound_scope())
+        .and_then(|()| rule.reject_invalid_inbound())
         .err()
 }
 
@@ -238,13 +256,39 @@ fn quarantine_reason(rule: &Rule) -> Option<String> {
 ///
 /// Production storage requires WAL and FULL before the datapath can start.
 /// Only the test-only in-memory store may keep its memory journal.
+///
+/// The daemon has the database for itself (`locking_mode = EXCLUSIVE`), and
+/// SQLite then keeps the index of the WAL in its own memory. Otherwise it is in
+/// `rules.db-shm`, which every connection maps. btrfs gives a mapped page new
+/// room each time it is written, and when the disk is full the write ends the
+/// process with SIGBUS. Whoever wants the rules besides asks the daemon, as the
+/// guard of the inbound rules does.
 fn tune(conn: &Connection, durable: bool) -> anyhow::Result<()> {
+    if durable {
+        conn.busy_timeout(std::time::Duration::from_secs(1))?;
+        conn.pragma_update(None, "locking_mode", "EXCLUSIVE")
+            .context("asking sqlite for the database alone")?;
+    }
     // `query_row`, not `execute`: journal_mode returns the mode it settled on,
     // and rusqlite treats a row-returning statement passed to `execute` as an
     // error - which would turn a successful tuning into a logged failure.
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
-        .context("requiring sqlite WAL journal")?;
+    let wal = || -> anyhow::Result<String> {
+        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .context("requiring sqlite WAL journal")
+    };
+    let mode = match wal() {
+        // An sqlite3 shell somebody left open. No daemon is worse.
+        Err(e) if durable && is_locked(&e) => {
+            conn.pragma_update(None, "locking_mode", "NORMAL")?;
+            let mode = wal()?;
+            tracing::warn!(
+                "another program has the rule database open; on a full btrfs disk the daemon \
+                 can crash until it is restarted without that program"
+            );
+            mode
+        }
+        mode => mode?,
+    };
     if durable && !mode.eq_ignore_ascii_case("wal") {
         anyhow::bail!("durable storage requires WAL; sqlite selected {mode}");
     }
@@ -257,6 +301,14 @@ fn tune(conn: &Connection, durable: bool) -> anyhow::Result<()> {
     );
     conn.busy_timeout(std::time::Duration::from_millis(250))?;
     Ok(())
+}
+
+/// Whether the database could not be read because somebody has it locked.
+pub(crate) fn is_locked(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    let code = error.downcast_ref::<rusqlite::Error>();
+    let code = code.and_then(rusqlite::Error::sqlite_error_code);
+    matches!(code, Some(DatabaseBusy | DatabaseLocked))
 }
 
 impl RuleStore {
@@ -310,11 +362,41 @@ impl RuleStore {
     fn from_conn(conn: Connection, durable: bool) -> anyhow::Result<Self> {
         tune(&conn, durable)?;
         migrate(&conn)?;
-        Ok(Self {
+        Ok(Self::over(conn))
+    }
+
+    fn over(conn: Connection) -> Self {
+        Self {
             conn: Arc::new(Mutex::new(conn)),
             skipped: Arc::new(AtomicUsize::new(0)),
             unmerged_hits: Arc::default(),
-        })
+        }
+    }
+
+    /// The rules in the database at `path`, for a program that is not the
+    /// daemon: the guard of the inbound rules runs before the daemon and
+    /// beside it. Neither makes the file nor changes it, so an older one stays
+    /// as it is; the rules that [`add_event_direction`] would switch off are
+    /// left out. Gives up when somebody has the database locked, as a daemon
+    /// that runs does.
+    pub fn read_rules(path: &Path) -> anyhow::Result<RuleSet> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).context("opening sqlite")?;
+        conn.busy_timeout(std::time::Duration::from_millis(250))?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        anyhow::ensure!(
+            version <= SCHEMA_VERSION,
+            "database schema version {version} is newer than this program supports"
+        );
+        let is_older = !has_event_direction(&conn)?;
+        let mut rules = Self::over(conn).snapshot()?;
+        rules.rules.retain(|rule| {
+            let scope = &rule.scope;
+            let inbound = scope.direction == Some(cfc_core::Direction::Inbound);
+            !(is_older && inbound && scope.names_owner())
+        });
+        rules.sort_deterministic();
+        Ok(rules)
     }
 
     pub fn snapshot(&self) -> anyhow::Result<RuleSet> {
@@ -469,31 +551,17 @@ impl RuleStore {
         self.skipped.load(Ordering::Relaxed)
     }
 
+    /// Stores one rule. Everything but a test changes rules through
+    /// [`crate::rule_change`].
+    #[cfg(test)]
     pub fn upsert(&self, rule: &Rule) -> anyhow::Result<()> {
-        rule.scope
-            .reject_hostname_policy()
-            .map_err(anyhow::Error::msg)?;
-        let json = serde_json::to_string(rule)?;
-        self.conn.lock().execute(
-            "INSERT INTO rules(id, enabled, data) VALUES(?1, ?2, ?3) \
-             ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, data = excluded.data",
-            rusqlite::params![rule.id.to_string(), rule.enabled as i64, json],
-        )?;
+        put_rules(&self.conn.lock(), std::slice::from_ref(rule))?;
         self.settle_owed_hits([&rule.id]);
         Ok(())
     }
 
     /// Apply an import in one SQLite transaction; failure restores the old set.
     pub fn apply_rules(&self, rules: &[Rule], replace: bool) -> anyhow::Result<usize> {
-        for rule in rules {
-            rule.scope
-                .reject_hostname_policy()
-                .map_err(anyhow::Error::msg)?;
-        }
-        let serialized: Vec<_> = rules
-            .iter()
-            .map(|rule| Ok((rule, serde_json::to_string(rule)?)))
-            .collect::<anyhow::Result<_>>()?;
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
         let removed = if replace {
@@ -510,16 +578,29 @@ impl RuleStore {
         } else {
             0
         };
-        for (rule, json) in serialized {
-            tx.execute(
-                "INSERT INTO rules(id, enabled, data) VALUES(?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, data = excluded.data",
-                rusqlite::params![rule.id.to_string(), rule.enabled as i64, json],
-            )?;
-        }
+        put_rules(&tx, rules)?;
         tx.commit()?;
         drop(conn);
         self.settle_owed_hits(rules.iter().map(|rule| &rule.id));
         Ok(removed)
+    }
+
+    /// Stores `rules`, new or not, and deletes those with the ids `gone`, in
+    /// one transaction: a failure leaves every rule as it was.
+    pub fn change_rules(&self, rules: &[Rule], gone: &[uuid::Uuid]) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        for id in gone {
+            tx.execute(
+                "DELETE FROM rules WHERE id = ?1",
+                rusqlite::params![id.to_string()],
+            )?;
+        }
+        put_rules(&tx, rules)?;
+        tx.commit()?;
+        drop(conn);
+        self.settle_owed_hits(rules.iter().map(|rule| &rule.id));
+        Ok(())
     }
 
     pub fn delete(&self, id: uuid::Uuid) -> anyhow::Result<bool> {
@@ -660,8 +741,8 @@ impl RuleStore {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO events(ts_unix_ms, proto, src_ip, src_port, dst_ip, dst_port, \
-                 dst_host, exe, pid, uid, action, source, rule_id) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 dst_host, exe, pid, uid, action, source, rule_id, direction) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
             for e in batch {
                 stmt.execute(rusqlite::params![
@@ -678,6 +759,7 @@ impl RuleStore {
                     e.action,
                     e.source,
                     e.rule_id,
+                    e.direction,
                 ])?;
             }
         }
@@ -719,6 +801,7 @@ impl RuleStore {
                     action: row.get(11)?,
                     source: row.get(12)?,
                     rule_id: row.get(13)?,
+                    direction: row.get(14)?,
                 })
             },
         )?;
@@ -729,19 +812,59 @@ impl RuleStore {
         Ok(out)
     }
 
-    /// Deletes the oldest events beyond `max_rows`, keeping the newest.
-    /// Returns the number deleted.
+    /// Deletes the oldest events beyond `max_rows`, keeping the newest. First
+    /// those about incoming connections beyond a quarter of it: other machines
+    /// choose how many of them there are, and a scan at the recording budget
+    /// would otherwise replace the whole log in 83 minutes. Refused ones get
+    /// half of that quarter, or somebody who got in could have the row about
+    /// it pushed out within 21 minutes by knocking on another port. Returns
+    /// the number deleted.
     pub fn prune_events(&self, max_rows: u32) -> anyhow::Result<usize> {
         let conn = self.conn.lock();
-        let n = conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        let inbound = crate::convert::direction_db_str(cfc_core::Direction::Inbound);
+        let allowed = crate::convert::action_db_str(cfc_core::Action::Allow);
+        let refused = tx.execute(
+            "DELETE FROM events WHERE id IN ( \
+                 SELECT id FROM events WHERE direction = ?2 AND action <> ?3 \
+                 ORDER BY ts_unix_ms DESC, id DESC LIMIT -1 OFFSET ?1 \
+             )",
+            rusqlite::params![max_rows / 8, inbound, allowed],
+        )?;
+        let incoming = tx.execute(
+            "DELETE FROM events WHERE id IN ( \
+                 SELECT id FROM events WHERE direction = ?2 \
+                 ORDER BY ts_unix_ms DESC, id DESC LIMIT -1 OFFSET ?1 \
+             )",
+            rusqlite::params![max_rows / 4, inbound],
+        )?;
+        let oldest = tx.execute(
             "DELETE FROM events WHERE id IN ( \
                  SELECT id FROM events ORDER BY ts_unix_ms DESC, id DESC \
                  LIMIT -1 OFFSET ?1 \
              )",
             rusqlite::params![max_rows],
         )?;
-        Ok(n)
+        tx.commit()?;
+        Ok(refused + incoming + oldest)
     }
+}
+
+/// Writes `rules` into their rows, new or not. An error part of the way leaves
+/// the first ones written, so several need a transaction.
+fn put_rules(conn: &Connection, rules: &[Rule]) -> anyhow::Result<()> {
+    for rule in rules {
+        rule.scope
+            .reject_hostname_policy()
+            .map_err(anyhow::Error::msg)?;
+        let json = serde_json::to_string(rule)?;
+        conn.execute(
+            "INSERT INTO rules(id, enabled, data) VALUES(?1, ?2, ?3) \
+             ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, data = excluded.data",
+            rusqlite::params![rule.id.to_string(), enabled_for_0_11(rule), json],
+        )?;
+    }
+    Ok(())
 }
 
 /// The `query_events` statement, with or without an action filter.
@@ -758,7 +881,7 @@ fn events_query(by_action: bool) -> String {
     };
     format!(
         "SELECT id, ts_unix_ms, proto, src_ip, src_port, dst_ip, dst_port, dst_host, \
-         exe, pid, uid, action, source, rule_id \
+         exe, pid, uid, action, source, rule_id, direction \
          FROM events \
          WHERE (?1 IS NULL OR instr(exe, ?1) > 0) \
            AND {action} \
@@ -790,13 +913,80 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
             // a version bump that would lock older daemons out.
             SCHEMA_VERSION => {
                 conn.execute_batch(SCHEMA_V1).context("applying schema v1")?;
-                return Ok(());
+                return add_event_direction(conn).context("adding the direction column");
             }
             v => anyhow::bail!(
                 "database schema version {v} is newer than this daemon supports (max {SCHEMA_VERSION})"
             ),
         }
     }
+}
+
+/// Whether [`add_event_direction`] has been here.
+fn has_event_direction(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name = 'direction')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Adds the `direction` column of the event log, and switches off the inbound
+/// rules that name a program or a uid, once: in the same transaction.
+///
+/// No version before 0.12 applied such a rule. 0.2.x stored them all the same,
+/// every later one set them aside at load, and some would come alive now. So
+/// they are disabled, and their owner decides. The column tells that it was
+/// done; from then on the rows belong to 0.12. A legacy hostname rule stays as
+/// it is: those were always loaded, and only ever refuse.
+///
+/// Not a schema version: 0.11 names the columns it writes, so it still works
+/// on this file, and a higher version would stop it from starting. The column
+/// is not in [`SCHEMA_V1`] either, or a file too old to have an event log
+/// would skip the second half.
+fn add_event_direction(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if has_event_direction(&tx)? {
+        return Ok(());
+    }
+    tx.execute("ALTER TABLE events ADD COLUMN direction TEXT", [])?;
+    let rows: Vec<(String, String)> = tx
+        .prepare("SELECT id, data FROM rules")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, json) in rows {
+        // As in `merge_hit_counts`: a round trip through `Rule` would drop
+        // the fields it does not know.
+        let Ok(mut rule) = serde_json::from_str::<serde_json::Value>(&json) else {
+            continue;
+        };
+        let scope = &rule["scope"];
+        let names_owner = ["exe_path", "exe_sha256", "uid"]
+            .iter()
+            .any(|field| !scope[field].is_null());
+        if scope["direction"] != "Inbound"
+            || !names_owner
+            || !scope["dst_host"].is_null()
+            || rule["enabled"] == false
+        {
+            continue;
+        }
+        rule["enabled"] = false.into();
+        tx.execute(
+            "UPDATE rules SET enabled = 0, data = ?2 WHERE id = ?1",
+            rusqlite::params![id, rule.to_string()],
+        )?;
+        tracing::warn!(
+            rule_id = %id,
+            rule_name = %rule["name"],
+            "disabled a stored inbound rule that names a program or a user: no \
+             version so far applied it, and this one would. If it is still \
+             wanted, delete it with `cfc rules remove {id}` and write it \
+             again; a rule for a program needs --uid, and to allow, --src-net"
+        );
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 const SCHEMA_V1: &str = r#"
@@ -848,7 +1038,7 @@ impl RuleStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn production_storage_requires_a_file_and_bounded_sqlite_contention() {
@@ -879,12 +1069,51 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
     }
 
+    /// A store whose database somebody else had open before it, and that one.
+    pub(crate) fn beside_a_shell(path: &Path) -> (RuleStore, Connection) {
+        drop(RuleStore::open(path).unwrap());
+        let shell = Connection::open(path).unwrap();
+        let version = shell.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
+        assert_eq!(version.unwrap(), SCHEMA_VERSION);
+        (RuleStore::open(path).unwrap(), shell)
+    }
+
+    /// The index of the WAL in a file that is mapped ended the daemon with
+    /// SIGBUS on a full btrfs, at the next write to the database.
+    #[test]
+    fn the_index_of_the_wal_is_in_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let store = RuleStore::open(&path).unwrap();
+        store.upsert(&sample_rule("one")).unwrap();
+        let exists = |ending: &str| dir.path().join(format!("rules.db{ending}")).exists();
+        assert!(exists("-wal") && !exists("-shm"));
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        assert!(!maps.contains(dir.path().to_str().unwrap()), "{maps}");
+        // Nobody else gets at it, and is told so soon.
+        let started = std::time::Instant::now();
+        assert!(is_locked(&RuleStore::read_rules(&path).unwrap_err()));
+        assert!(is_locked(&RuleStore::open(&path).map(drop).unwrap_err()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        drop(store);
+        assert_eq!(RuleStore::read_rules(&path).unwrap().rules.len(), 1);
+    }
+
+    /// `sqlite3 rules.db` in a forgotten terminal must not keep the network
+    /// down.
+    #[test]
+    fn a_shell_that_has_the_database_open_does_not_keep_the_daemon_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, shell) = beside_a_shell(&dir.path().join("rules.db"));
+        store.upsert(&sample_rule("one")).unwrap();
+        let rules = shell.query_row("SELECT COUNT(*) FROM rules", [], |row| row.get::<_, i64>(0));
+        assert_eq!(rules.unwrap(), 1);
+    }
+
     #[test]
     fn event_commit_bounds_contention_from_another_sqlite_writer() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit.db");
-        let store = RuleStore::open(&path).unwrap();
-        let writer = Connection::open(&path).unwrap();
+        let (store, writer) = beside_a_shell(&dir.path().join("audit.db"));
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         let started = std::time::Instant::now();
         let result = store.insert_events(&[sample_event(1, "test", "Reject")]);
@@ -977,6 +1206,7 @@ mod tests {
             .unwrap();
 
         // Reopen: this is the load path a daemon restart takes.
+        drop(store);
         let reopened = RuleStore::open(&dir.path().join("rules.db")).unwrap();
         let names: Vec<String> = reopened
             .snapshot()
@@ -1061,6 +1291,7 @@ mod tests {
             .unwrap();
 
         // Reopen: the load path a daemon restart takes.
+        drop(store);
         let reopened = RuleStore::open(&dir.path().join("rules.db")).unwrap();
         let names: Vec<String> = reopened
             .snapshot()
@@ -1107,6 +1338,7 @@ mod tests {
             .upsert(&Rule::new("allow-nc-from-bash", Action::Allow, deny_scope))
             .unwrap();
 
+        drop(store);
         let reopened = RuleStore::open(&path).unwrap();
         let mut set = reopened.snapshot().unwrap();
         assert_eq!(reopened.skipped_rules(), 1, "only the Allow is quarantined");
@@ -1235,13 +1467,12 @@ mod tests {
     fn hit_counts_persist_and_a_failed_merge_is_retried_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rules.db");
-        let store = RuleStore::open(&path).unwrap();
+        let (store, writer) = beside_a_shell(&path);
         let rule = sample_rule("counted");
         let gone = sample_rule("deleted");
         store.upsert(&rule).unwrap();
         let hits = |n: u64| [(rule.id, n), (gone.id, 1)].into_iter().collect();
-        let stored_count =
-            || RuleStore::open(&path).unwrap().snapshot().unwrap().rules[0].hit_count;
+        let stored_count = || RuleStore::read_rules(&path).unwrap().rules[0].hit_count;
 
         // A deleted rule is skipped, not an error.
         store.merge_hit_counts(&hits(2)).unwrap();
@@ -1249,7 +1480,6 @@ mod tests {
         assert_eq!(stored_count(), 5);
 
         // Another writer holds the database past the busy timeout.
-        let writer = Connection::open(&path).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         assert!(store.merge_hit_counts(&hits(4)).is_err());
         writer.execute_batch("ROLLBACK").unwrap();
@@ -1323,6 +1553,7 @@ mod tests {
             .upsert(&with_digest("not-hex", Action::Allow, &"zz".repeat(32)))
             .unwrap();
 
+        drop(store);
         let reopened = RuleStore::open(&path).unwrap();
         let set = reopened.snapshot().unwrap();
         assert_eq!(reopened.skipped_rules(), 2);
@@ -1332,27 +1563,28 @@ mod tests {
     }
 
     #[test]
-    fn an_inbound_program_scoped_rule_is_quarantined_at_load() {
-        // Inbound flows are never attributed to a process, so this rule
-        // lists, ranks, and never fires - the boundary refuses it now, and
-        // the load path must not resurrect the ones written before it did.
+    fn an_inbound_rule_is_held_to_the_same_checks_at_load() {
+        // What 0.2.x wrote: a program, and nothing about who may connect.
         let mut scope = cfc_core::RuleScope::any();
         scope.direction = Some(cfc_core::Direction::Inbound);
         scope.exe_path = Some("/usr/sbin/sshd".into());
-        let rule = Rule::new("inbound-sshd", Action::Allow, scope);
-        assert!(super::quarantine_reason(&rule)
-            .expect("an inbound program scope must be quarantined")
-            .contains("cannot be attributed"));
+        let reason = |action, scope: &cfc_core::RuleScope| {
+            super::quarantine_reason(&Rule::new("inbound", action, scope.clone()))
+        };
+        assert!(reason(Action::Allow, &scope).unwrap().contains("uid"));
+        assert!(reason(Action::Deny, &scope).unwrap().contains("uid"));
+        scope.uid = Some(0);
+        assert!(reason(Action::Allow, &scope).unwrap().contains("src_net"));
+        assert_eq!(reason(Action::Deny, &scope), None);
+        scope.src_net = Some(cfc_core::SrcNet::Any);
+        assert_eq!(reason(Action::Allow, &scope), None);
 
-        // The legitimate inbound shape still loads.
+        // A rule about a port needs neither.
         let mut ok = cfc_core::RuleScope::any();
         ok.direction = Some(cfc_core::Direction::Inbound);
         ok.src_net = Some("192.168.0.0/16".parse().unwrap());
         ok.dst_port = Some(22);
-        assert_eq!(
-            super::quarantine_reason(&Rule::new("inbound-ssh-lan", Action::Allow, ok)),
-            None
-        );
+        assert_eq!(reason(Action::Allow, &ok), None);
     }
 
     #[test]
@@ -1428,6 +1660,319 @@ mod tests {
             action: action.into(),
             source: "rule".into(),
             rule_id: None,
+            direction: Some("out".into()),
+        }
+    }
+
+    /// A database as 0.11 leaves it: no direction column.
+    fn database_of_0_11(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(super::SCHEMA_V1).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn
+    }
+
+    #[test]
+    fn inbound_program_rules_from_before_0_12_are_disabled_once() {
+        use cfc_core::Direction;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let old = database_of_0_11(&path);
+        let inbound = RuleScope {
+            direction: Some(Direction::Inbound),
+            ..RuleScope::any()
+        };
+        let program = RuleScope {
+            exe_path: Some("/usr/bin/x".into()),
+            uid: Some(1000),
+            ..inbound.clone()
+        };
+        let put = |conn: &Connection, name: &str, action: Action, scope: RuleScope| {
+            let rule = Rule::new(name, action, scope);
+            let mut json = serde_json::to_value(&rule).unwrap();
+            json["from_the_future"] = "kept".into();
+            conn.execute(
+                "INSERT INTO rules(id, enabled, data) VALUES(?1, 1, ?2)",
+                rusqlite::params![rule.id.to_string(), json.to_string()],
+            )
+            .unwrap();
+        };
+        let from_lan = RuleScope {
+            src_net: Some("192.168.0.0/16".parse().unwrap()),
+            ..program.clone()
+        };
+        put(&old, "off: allow", Action::Allow, from_lan.clone());
+        put(&old, "off: deny", Action::Deny, program.clone());
+        for (name, scope) in [
+            (
+                "off: path only",
+                RuleScope {
+                    uid: None,
+                    ..program.clone()
+                },
+            ),
+            (
+                "off: user only",
+                RuleScope {
+                    exe_path: None,
+                    ..program.clone()
+                },
+            ),
+            (
+                "off: digest",
+                RuleScope {
+                    exe_sha256: Some("ab".repeat(32)),
+                    ..inbound.clone()
+                },
+            ),
+            (
+                "on: port",
+                RuleScope {
+                    dst_port: Some(22),
+                    ..inbound.clone()
+                },
+            ),
+            (
+                "on: hostname",
+                RuleScope {
+                    dst_host: Some("me.example".into()),
+                    ..program.clone()
+                },
+            ),
+            (
+                "on: outbound",
+                RuleScope {
+                    direction: None,
+                    ..program.clone()
+                },
+            ),
+        ] {
+            put(&old, name, Action::Allow, scope);
+        }
+        old.execute(
+            "INSERT INTO rules(id, enabled, data) VALUES('broken', 1, 'not json')",
+            [],
+        )
+        .unwrap();
+        drop(old);
+
+        let rows = |path: &Path| -> Vec<(String, bool, String)> {
+            let conn = Connection::open(path).unwrap();
+            let mut stmt = conn.prepare("SELECT id, enabled, data FROM rules").unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        drop(RuleStore::open(&path).unwrap());
+        let after = rows(&path);
+        assert_eq!(after.len(), 9);
+        for (id, enabled, data) in after {
+            if id == "broken" {
+                assert!(enabled && data == "not json");
+                continue;
+            }
+            let json: serde_json::Value = serde_json::from_str(&data).unwrap();
+            let name = json["name"].as_str().unwrap();
+            assert_eq!(enabled, name.starts_with("on:"), "{name}");
+            assert_eq!(json["enabled"], enabled, "{name}");
+            assert_eq!(json["from_the_future"], "kept", "{name}");
+        }
+
+        // Written by 0.12: no later start touches it.
+        let store = RuleStore::open(&path).unwrap();
+        let new = Rule::new("new", Action::Allow, from_lan);
+        store.upsert(&new).unwrap();
+        drop(store);
+        let set = RuleStore::open(&path).unwrap().snapshot().unwrap();
+        assert!(set.rules.iter().find(|r| r.id == new.id).unwrap().enabled);
+    }
+
+    /// The column is the only trace of the switch-off, so neither may reach
+    /// the disk without the other.
+    #[test]
+    fn the_direction_column_waits_for_the_old_rules_to_be_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let old = database_of_0_11(&path);
+        let scope = RuleScope {
+            direction: Some(cfc_core::Direction::Inbound),
+            exe_path: Some("/usr/bin/x".into()),
+            uid: Some(1000),
+            src_net: Some("192.168.0.0/16".parse().unwrap()),
+            ..RuleScope::any()
+        };
+        let rule = Rule::new("old", Action::Allow, scope);
+        old.execute(
+            "INSERT INTO rules(id, enabled, data) VALUES(?1, 1, ?2)",
+            rusqlite::params![rule.id.to_string(), serde_json::to_string(&rule).unwrap()],
+        )
+        .unwrap();
+        old.execute_batch(
+            "CREATE TRIGGER full BEFORE UPDATE ON rules \
+             BEGIN SELECT RAISE(ABORT, 'no room'); END",
+        )
+        .unwrap();
+        let Err(error) = RuleStore::open(&path) else {
+            panic!("the start must fail");
+        };
+        assert!(format!("{error:#}").contains("no room"), "{error:#}");
+        let columns: i64 = old
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('events') WHERE name = 'direction'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 0, "the next start would take the rules for done");
+
+        old.execute_batch("DROP TRIGGER full").unwrap();
+        drop(old);
+        let set = RuleStore::open(&path).unwrap().snapshot().unwrap();
+        assert_eq!(set.rules.len(), 1);
+        assert!(!set.rules[0].enabled);
+    }
+
+    /// A file that predates the event log has old rules too.
+    #[test]
+    fn a_file_without_an_event_log_loses_its_old_inbound_rules_as_well() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let old = database_of_0_11(&path);
+        old.execute_batch("DROP TABLE events; PRAGMA user_version = 0")
+            .unwrap();
+        let scope = cfc_core::RuleScope {
+            direction: Some(cfc_core::Direction::Inbound),
+            uid: Some(1000),
+            ..cfc_core::RuleScope::any()
+        };
+        let rule = Rule::new("old", Action::Deny, scope);
+        old.execute(
+            "INSERT INTO rules(id, enabled, data) VALUES(?1, 1, ?2)",
+            rusqlite::params![rule.id.to_string(), serde_json::to_string(&rule).unwrap()],
+        )
+        .unwrap();
+        drop(old);
+        let set = RuleStore::open(&path).unwrap().snapshot().unwrap();
+        assert_eq!(set.rules.len(), 1);
+        assert!(!set.rules[0].enabled);
+    }
+
+    #[test]
+    fn a_0_11_daemon_still_writes_to_the_event_log_of_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let store = RuleStore::open(&path).unwrap();
+        let inbound = EventRow {
+            direction: Some("in".into()),
+            ..sample_event(2, "/usr/bin/sshd", "Allow")
+        };
+        store.insert_events(std::slice::from_ref(&inbound)).unwrap();
+        // The statement 0.11 inserts with.
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO events(ts_unix_ms, proto, src_ip, src_port, dst_ip, dst_port, \
+                 dst_host, exe, pid, uid, action, source, rule_id) \
+                 VALUES(1, 'tcp', '', 1, '', 2, NULL, '/usr/bin/curl', 3, 4, 'Allow', 'rule', NULL)",
+                [],
+            )
+            .unwrap();
+        let seen = store.query_events(10, 0, EventFilter::default()).unwrap();
+        let directions: Vec<_> = seen.iter().map(|e| e.direction.as_deref()).collect();
+        assert_eq!(directions, [Some("in"), None]);
+    }
+
+    /// The lockout guard of 0.11 reads this file after a downgrade and takes
+    /// the word of every row whose column says enabled.
+    #[test]
+    fn a_rule_0_11_cannot_apply_is_off_in_the_column_its_guard_reads() {
+        use cfc_core::{Direction, SrcNet};
+        let inbound = RuleScope {
+            direction: Some(Direction::Inbound),
+            ..RuleScope::any()
+        };
+        let port = RuleScope {
+            dst_port: Some(22),
+            ..inbound.clone()
+        };
+        let program = RuleScope {
+            exe_path: Some("/usr/bin/x".into()),
+            uid: Some(1000),
+            src_net: Some("10.0.0.0/8".parse().unwrap()),
+            ..inbound.clone()
+        };
+        let cases = [
+            ("program", program.clone(), 0),
+            (
+                "digest",
+                RuleScope {
+                    exe_sha256: Some("ab".repeat(32)),
+                    ..inbound.clone()
+                },
+                0,
+            ),
+            (
+                "user",
+                RuleScope {
+                    uid: Some(1000),
+                    ..port.clone()
+                },
+                0,
+            ),
+            (
+                "local",
+                RuleScope {
+                    src_net: Some(SrcNet::Local),
+                    ..port.clone()
+                },
+                0,
+            ),
+            (
+                "any",
+                RuleScope {
+                    src_net: Some(SrcNet::Any),
+                    ..port.clone()
+                },
+                0,
+            ),
+            ("port", port, 1),
+            (
+                "outbound",
+                RuleScope {
+                    direction: None,
+                    ..program
+                },
+                1,
+            ),
+        ];
+        let rules: Vec<Rule> = cases
+            .iter()
+            .map(|(name, scope, _)| Rule::new(*name, Action::Allow, scope.clone()))
+            .collect();
+        let one_by_one = RuleStore::open_in_memory().unwrap();
+        for rule in &rules {
+            one_by_one.upsert(rule).unwrap();
+        }
+        let imported = RuleStore::open_in_memory().unwrap();
+        imported.apply_rules(&rules, true).unwrap();
+        for store in [one_by_one, imported] {
+            for (rule, (name, _, column)) in rules.iter().zip(&cases) {
+                let (enabled, data): (i64, String) = store
+                    .conn
+                    .lock()
+                    .query_row(
+                        "SELECT enabled, data FROM rules WHERE id = ?1",
+                        [rule.id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(enabled, *column, "{name}");
+                assert_eq!(serde_json::from_str::<Rule>(&data).unwrap(), *rule);
+            }
+            // This daemon goes by the rule, not by the column.
+            assert!(store.snapshot().unwrap().rules.iter().all(|r| r.enabled));
         }
     }
 
@@ -1843,6 +2388,121 @@ mod tests {
 
         // Pruning below the cap is a no-op.
         assert_eq!(store.prune_events(10).unwrap(), 0);
+    }
+
+    /// A crash or a full disk between two of the writes: all of it or nothing.
+    #[test]
+    fn a_change_of_several_rules_is_never_half_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.db");
+        let store = RuleStore::open(&path).unwrap();
+        let [replaced, open, block] = ["replaced", "open", "block"].map(sample_rule);
+        store.upsert(&replaced).unwrap();
+        store.upsert(&open).unwrap();
+        let before = store.snapshot().unwrap().rules;
+        let off = Rule {
+            enabled: false,
+            ..open.clone()
+        };
+        let change =
+            |store: &RuleStore| store.change_rules(&[off.clone(), block.clone()], &[replaced.id]);
+        // The last write fails, after the deletion and the first one.
+        store
+            .conn
+            .lock()
+            .execute_batch(&format!(
+                "CREATE TRIGGER full BEFORE INSERT ON rules WHEN NEW.id = '{}' \
+                 BEGIN SELECT RAISE(FAIL, 'disk full'); END",
+                block.id
+            ))
+            .unwrap();
+        assert!(change(&store).is_err());
+        assert_eq!(store.snapshot().unwrap().rules, before);
+        // Killed before the commit: the next start reads the old rules.
+        {
+            let conn = store.conn.lock();
+            conn.execute_batch("DROP TRIGGER full; BEGIN").unwrap();
+            conn.execute("DELETE FROM rules", []).unwrap();
+        }
+        let dead = tempfile::tempdir().unwrap();
+        for name in ["rules.db", "rules.db-wal"] {
+            std::fs::copy(path.with_file_name(name), dead.path().join(name)).unwrap();
+        }
+        let next = RuleStore::open(&dead.path().join("rules.db")).unwrap();
+        assert_eq!(next.snapshot().unwrap().rules, before);
+        store.conn.lock().execute_batch("ROLLBACK").unwrap();
+
+        change(&store).unwrap();
+        let mut names: Vec<_> = store
+            .snapshot()
+            .unwrap()
+            .rules
+            .into_iter()
+            .map(|r| (r.name, r.enabled))
+            .collect();
+        names.sort();
+        assert_eq!(names, [("block".into(), true), ("open".into(), false)]);
+    }
+
+    #[test]
+    fn incoming_events_take_a_quarter_of_the_log_at_most() {
+        let store = RuleStore::open_in_memory().unwrap();
+        let event = |at, direction: Option<&str>| EventRow {
+            direction: direction.map(str::to_string),
+            ..sample_event(at, "/usr/bin/curl", "Allow")
+        };
+        // Six old ones of ours, one of them from before the column, and a
+        // flood after them.
+        let mut batch: Vec<EventRow> = (1..=5).map(|at| event(at, Some("out"))).collect();
+        batch.push(event(6, None));
+        batch.extend((100..150).map(|at| event(at, Some("in"))));
+        store.insert_events(&batch).unwrap();
+        assert_eq!(store.prune_events(8).unwrap(), 48);
+        let left = store.query_events(100, 0, EventFilter::default()).unwrap();
+        let times: Vec<i64> = left.iter().map(|e| e.ts_unix_ms).collect();
+        assert_eq!(times, [149, 148, 6, 5, 4, 3, 2, 1]);
+        // Outgoing ones may fill the rest, and the log as a whole is capped.
+        store
+            .insert_events(
+                &(200..210)
+                    .map(|at| event(at, Some("out")))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        store.prune_events(8).unwrap();
+        let left = store.query_events(100, 0, EventFilter::default()).unwrap();
+        assert_eq!(left.len(), 8);
+        assert_eq!(left[7].ts_unix_ms, 202);
+    }
+
+    /// Whoever got in must not be able to have the row about it pushed out by
+    /// connections that are refused.
+    #[test]
+    fn refused_connections_do_not_push_out_who_got_in() {
+        let store = RuleStore::open_in_memory().unwrap();
+        let event = |at, action: &str| EventRow {
+            direction: Some("in".into()),
+            ..sample_event(at, "/usr/bin/sshd", action)
+        };
+        let actions_left = |max_rows| {
+            store.prune_events(max_rows).unwrap();
+            let left = store.query_events(1000, 0, EventFilter::default());
+            let left = left.unwrap().into_iter();
+            left.fold((0, 0), |(allowed, refused), event| {
+                match event.action.as_str() {
+                    "Allow" => (allowed + 1, refused),
+                    _ => (allowed, refused + 1),
+                }
+            })
+        };
+        let mut batch = vec![event(1, "Allow")];
+        batch.extend((2..500).map(|at| event(at, if at % 2 == 0 { "Deny" } else { "Reject" })));
+        store.insert_events(&batch).unwrap();
+        assert_eq!(actions_left(80), (1, 10));
+        // Both kinds together keep to the quarter.
+        let batch: Vec<EventRow> = (500..600).map(|at| event(at, "Allow")).collect();
+        store.insert_events(&batch).unwrap();
+        assert_eq!(actions_left(80), (20, 0));
     }
 
     #[test]

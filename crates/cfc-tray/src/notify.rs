@@ -118,19 +118,6 @@ pub fn notify_pending(count: u64) {
     });
 }
 
-/// Appends the daemon's persist note to a confirmation, when there is one.
-///
-/// The note is a fact about the stored rule (today: it was bound to the
-/// binary's hash, or a promised binding fell through) - never a failure,
-/// which takes the rule_not_saved branch instead.
-pub fn with_note(mut msg: String, note: &Option<String>) -> String {
-    if let Some(n) = note.as_deref() {
-        msg.push('\n');
-        msg.push_str(n);
-    }
-    msg
-}
-
 /// A short, non-actionable follow-up ("rule created", "too late"). 5s,
 /// normal urgency. The body is escaped like a prompt's (see
 /// [`model::body_markup`]).
@@ -143,6 +130,22 @@ pub fn notify_brief(body: String) {
             .timeout(notify_rust::Timeout::Milliseconds(5000))
             .show();
     });
+}
+
+/// The last thing the tray says. It stays longer than a follow-up, and the
+/// server has it when this returns, or does not answer.
+pub async fn notify_last(body: &'static str) {
+    let (shown, is_shown) = tokio::sync::oneshot::channel();
+    on_notification_thread(move || {
+        let mut n = notify_rust::Notification::new();
+        let _ = brand(&mut n)
+            .summary("Colony Firewall")
+            .body(&model::body_markup(body))
+            .timeout(notify_rust::Timeout::Milliseconds(15_000))
+            .show();
+        let _ = shown.send(());
+    });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), is_shown).await;
 }
 
 /// Live actionable-notification bookkeeping, owned by the main loop.
@@ -310,11 +313,7 @@ impl PromptNotifier {
                 shown,
             },
         );
-        let exe = ev
-            .process
-            .as_ref()
-            .map(|p| p.exe.clone())
-            .unwrap_or_default();
+        let asked = model::Asked::by(ev);
         let vouched = app_icon::vouched_exe(ev).map(PathBuf::from);
         let tx = self.tx.clone();
         let bus = self.bus.clone();
@@ -343,7 +342,7 @@ impl PromptNotifier {
             let _ = tx.send(Cmd::PromptResult {
                 prompt_id,
                 serial,
-                exe,
+                asked,
                 answer,
             });
         });
