@@ -22,7 +22,7 @@ iced = { workspace = true }
 # cannot be. These two are what iced itself runs on: its loop, and the Wayland
 # toolkit of its clipboard.
 iced_runtime = "0.14.0"
-smithay-client-toolkit = { version = "0.20.0", default-features = false }
+smithay-client-toolkit = { version = "0.21.1", default-features = false }
 # Decodes and shrinks the icons of applications. iced builds this version too.
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 tokio = { workspace = true }
