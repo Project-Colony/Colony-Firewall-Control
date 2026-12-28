@@ -1642,6 +1642,23 @@ fn ambiguous_udp_under_a_program_deny_is_refused_unasked() {
     );
 }
 
+/// The process is there, and what it runs can't be read: SELinux keeps the
+/// daemon from programs in some folders. Each try of it would fail unseen.
+#[test]
+fn a_process_without_a_readable_file_is_asked_about() {
+    let mut env = TestEnv::new(vec![], dp_deny());
+    env.resolver.pid = Some(4242);
+    env.resolver.process = Process::unknown(4242);
+    match env.handle(&tcp_packet(443), &NO_META) {
+        PacketOutcome::Prompt { process, .. } => assert_eq!(process.pid, 4242),
+        other => panic!("expected a prompt, got {other:?}"),
+    }
+    // Not when it has ended and its connection with it.
+    env.resolver.given_up = true;
+    let outcome = env.handle(&tcp_packet(443), &NO_META);
+    assert!(matches!(outcome, PacketOutcome::Silent(NfqVerdict::Drop)));
+}
+
 /// A ping has no port, so no search ever finds who sends it. Without the
 /// question it would fail and nobody would know why.
 #[test]

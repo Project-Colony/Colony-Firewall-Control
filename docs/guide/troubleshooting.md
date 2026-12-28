@@ -1138,12 +1138,13 @@ rule naming a program may apply to it, instead of being refused in silence.
 The prompt names that rule and says the program could not be fully identified.
 An answer without a rule covers the connection shown. When the program's path
 is known, a lasting Block can still be stored, and it covers the whole program.
-When the process is not known at all, nobody is asked: the flow takes
-`no_ui_action` (deny by default), as it does with no app, tray or
-`sudo cfc prompts` connected, and the event log shows it with that rule's id and
-source `default`. A ping and a socket of the kernel itself (WireGuard, NFS) are
-the exceptions. Their prompt stands for one destination, "Block for now" covers
-that destination, and `cfc blocked` does not list it.
+When no process was found, nobody is asked: the flow takes `no_ui_action` (deny by
+default), as it does with no app, tray or `sudo cfc prompts` connected, and the
+event log shows it with that rule's id and source `default`. A process whose file
+the daemon may not read, a ping and a socket of the kernel itself (WireGuard, NFS)
+have no name either and are still asked about. Such a prompt stands for one
+destination, "Block for now" covers that destination, and `cfc blocked` does not
+list it.
 
 The usual rule named is a program Deny or Reject (`deny --exe X`, often one
 an earlier "Block this program" answer created): since 0.8.0 it beats every

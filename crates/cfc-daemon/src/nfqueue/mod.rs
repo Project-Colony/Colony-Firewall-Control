@@ -2229,18 +2229,32 @@ enum PacketOutcome {
 /// I/O and no channel sends; the worker loop translates the outcome.
 fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> PacketOutcome {
     match judge_or_put_off(payload, meta, deps) {
-        // The question would name nobody, and its answer could be about one
-        // address only: a browser that was not found in time brought one for
-        // each. Decided as a question that nobody answers. Where no search can
-        // find a program, a question is all there is: a ping has no port, and
-        // a socket of the kernel (WireGuard, NFS) no process.
+        // The process was found and has ended since, with its connection.
+        PacketOutcome::Prompt {
+            connection: c,
+            process,
+            ..
+        } if !process.exe_is_known()
+            && c.pid.is_some()
+            && c.protocol == Protocol::Tcp
+            && deps.resolver.is_given_up(c.src_ip, c.src_port) =>
+        {
+            PacketOutcome::Silent(NfqVerdict::Drop)
+        }
+        // No process was found. The question would name nobody, and its answer
+        // could be about one address only: a browser that was missed brought
+        // one for each. Decided as a question that nobody answers. Where no
+        // search can find a process, a question is all there is: a ping has no
+        // port, and a socket of the kernel (WireGuard, NFS) no process. So it
+        // is for a process whose file can't be read, as SELinux has it on
+        // Fedora for an AppImage.
         PacketOutcome::Prompt {
             connection,
             process,
             fallback,
             undecided,
             ..
-        } if !process.exe_is_known()
+        } if connection.pid.is_none()
             && !is_fileless(meta)
             && matches!(connection.protocol, Protocol::Tcp | Protocol::Udp) =>
         {
@@ -2260,7 +2274,7 @@ fn is_fileless(meta: &PacketMeta) -> bool {
     meta.uid_reported && meta.uid.is_none()
 }
 
-/// [`handle_packet`] for a program that may be unknown.
+/// [`handle_packet`] for a process that may not be found.
 fn judge_or_put_off(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> PacketOutcome {
     let mut missed = None;
     let outcome = judge_packet(payload, meta, deps, &mut missed);

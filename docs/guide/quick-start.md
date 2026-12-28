@@ -47,11 +47,13 @@ lasting Allow can be stored then; Customize opens on "This connection only" for
 the same reason. An answer for one connection covers that process and that
 destination; the program's other connections are asked about next.
 
-When the daemon cannot tell which program asks, it asks nothing: the connection
-is refused, as if nobody had answered, and Live shows it as `<unknown>`. This is
-rare with the eBPF object (`in-kernel` in `cfc status`). Two things never have a
-program to find and are still asked about, for one destination at a time: a ping,
-and a socket of the kernel itself, such as a WireGuard tunnel or an NFS mount.
+When the daemon finds no process for a connection, it asks nothing: the
+connection is refused, as if nobody had answered, and Live shows it as
+`<unknown>`. This is rare with the eBPF object (`in-kernel` in `cfc status`).
+Three things without a name are still asked about, for one destination at a
+time: a process whose file the daemon may not read (SELinux on Fedora, for an
+AppImage or a program in `~/.config`), a ping, and a socket of the kernel itself,
+such as a WireGuard tunnel or an NFS mount.
 
 A program whose file changed less than 2 seconds ago (just built, copied or
 updated) waits until those 2 seconds are over, unless a rule already decides
