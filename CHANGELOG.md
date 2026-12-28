@@ -6,6 +6,53 @@ After 0.8.0, release-please writes each section from the conventional
 commits merged since the previous release; 0.8.0 and earlier were written by
 hand in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
+## [0.12.0](https://github.com/Project-Colony/Colony-Firewall-Control/compare/v0.11.2...v0.12.0) (2026-12-28)
+
+
+### Features
+
+* ask about incoming connections, once per program ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **cli:** add rules for dnf, apt and avahi to bootstrap-defaults ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **daemon:** ask nothing about a connection without a program ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* filter incoming connections from the first start of a new installation ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* keep a port that a rule opens by number reachable while the daemon is down ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* let rules about incoming connections name a program, a user and the local network ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* list what other machines were refused, in the app and with cfc blocked ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* show who connected in the Live tab, cfc live and cfc log ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* switch the filtering of incoming connections in the app and with cfc inbound ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **tray:** say what Quit does before the questions stop ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **ui:** keep one app open for each session ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **ui:** let the columns of the Rules list be resized ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **ui:** say when the eBPF programs are not running ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **ui:** step back with the prompt window while the app shows the prompts ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+
+
+### Fixes
+
+* **cli:** end quietly when the output is cut off ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **cli:** refuse a runtime folder that the confined application cannot enter ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **daemon:** do not ask about a connection its program gave up ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **daemon:** do not ask again about a connection that was just refused ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **daemon:** do not call a program unknown when the computer is busy ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **daemon:** find the program of an old service on a busy desktop ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **daemon:** go on with a search for a program that ran out of time ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **daemon:** keep running when a btrfs disk is full ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **daemon:** keep waiting connections when the nft files are reloaded ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **daemon:** name the package of a program on Fedora and RHEL ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **daemon:** reload the policy with systemctl reload colony-firewalld ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **daemon:** take answers from the app on computers with an NVIDIA card ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **packaging:** find nft on Debian, Ubuntu and RHEL ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **selinux:** let the daemon start on Fedora ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **tray:** show the real icon, also in a panel that started before the installation ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **ui:** keep the switches of Preferences whole beside a long text ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **ui:** stop the window from getting darker on the software renderer ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+* **ui:** write the line under a rule in the language of the app ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+
+
+### Documentation
+
+* add a guide about incoming connections ([a14ff83](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a14ff83310c56922ffac3ae78f1c9f67eaa3e5e0))
+
 ## [0.11.2](https://github.com/Project-Colony/Colony-Firewall-Control/compare/v0.11.1...v0.11.2) (2026-12-25)
 
 
