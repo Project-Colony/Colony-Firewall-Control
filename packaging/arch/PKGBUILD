@@ -21,7 +21,8 @@ license=('GPL-3.0-or-later')
 # - No 'libnetfilter_queue'/'libnfnetlink': the nfq crate speaks netlink
 #   directly in pure Rust.
 depends=('glibc' 'libgcc' 'nftables' 'libxkbcommon' 'wayland' 'hicolor-icon-theme')
-makedepends=('cargo' 'protobuf' 'pkgconf')
+# rust-src and bpf-linker are for the kernel part, see _build_ebpf.
+makedepends=('cargo' 'rust-src' 'bpf-linker' 'protobuf' 'pkgconf')
 # !lto is required for this recipe to link at all in a clean chroot, which is
 # where the AUR and every rebuilder actually build it. Arch's makepkg.conf turns
 # LTO on globally, so -flto=auto lands in CFLAGS; rusqlite is built `bundled`, so
@@ -61,11 +62,52 @@ _require_checksum() {
     fi
 }
 
+# The kernel part, from source with the stable compiler. RUSTC_BOOTSTRAP unlocks
+# `-Z build-std`, which the crate's own configuration asks for because no `core`
+# is shipped for its target. The crate names a dated nightly for rustup: that
+# file goes, or rustup would download it.
+_ebpf=crates/cfc-ebpf/target/bpfel-unknown-none/release/cfc-ebpf
+
+_prepare_ebpf() {
+    rm -f crates/cfc-ebpf/rust-toolchain.toml
+    # rustup keeps the sources of the standard library per toolchain.
+    if [[ ! -e "$(rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.lock" ]] && command -v rustup >/dev/null; then
+        rustup component add rust-src
+    fi
+    (cd crates/cfc-ebpf && RUSTC_BOOTSTRAP=1 cargo fetch --locked)
+}
+
+_build_ebpf() {
+    # rustc hands bpf-linker raw LLVM bitcode. A linker with an older LLVM fails,
+    # or links an object whose type information is wrong without a word.
+    local _rustc _linker
+    _rustc="$(rustc -vV | sed -n 's/^LLVM version: \([0-9]*\).*/\1/p')"
+    _linker="$(ldd "$(command -v bpf-linker)" | sed -n 's/.*libLLVM\.so\.\([0-9]*\).*/\1/p' | head -n1)"
+    if [[ -z $_rustc || -z $_linker || $_rustc -gt $_linker ]]; then
+        printf '%s\n' "rustc uses LLVM ${_rustc:-?} and bpf-linker LLVM ${_linker:-?}. Update both; with rustup, choose a toolchain whose LLVM is not newer." >&2
+        return 1
+    fi
+    # RUSTFLAGS of the environment would replace those of the crate, and with
+    # them the flag that writes the type information (.BTF).
+    (
+        cd crates/cfc-ebpf
+        unset CARGO_TARGET_DIR
+        env -u CARGO_ENCODED_RUSTFLAGS RUSTC_BOOTSTRAP=1 \
+            RUSTFLAGS="-C link-arg=--btf -C link-arg=--disable-expand-memcpy-in-order --remap-path-prefix=$srcdir=/usr/src/debug/$pkgname" \
+            cargo build --release --locked
+    )
+    if ! readelf -S --wide "$_ebpf" | grep -q '\.BTF'; then
+        printf '%s\n' 'The eBPF object has no .BTF section; the daemon could not read the kernel with it.' >&2
+        return 1
+    fi
+}
+
 prepare() {
     _require_checksum
     cd "$srcdir/$_srcname"
     export RUSTUP_TOOLCHAIN=stable
     cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+    _prepare_ebpf
 }
 
 build() {
@@ -74,6 +116,7 @@ build() {
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
     cargo build --workspace --profile release --locked
+    _build_ebpf
 }
 
 check() {
@@ -92,6 +135,10 @@ package() {
     install -Dm755 target/release/colony-firewall      "$pkgdir/usr/bin/colony-firewall"
     install -Dm755 target/release/colony-firewall-tray "$pkgdir/usr/bin/colony-firewall-tray"
     install -Dm755 target/release/cfc                  "$pkgdir/usr/bin/cfc"
+
+    # Kernel part. Read only, because makepkg strips every writable file and
+    # would take the type information away.
+    install -Dm444 "$_ebpf" "$pkgdir/usr/lib/colony-firewall/cfc-ebpf.o"
 
     # systemd units
     install -Dm644 packaging/systemd/colony-firewalld.service \

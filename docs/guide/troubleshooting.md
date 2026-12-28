@@ -1192,8 +1192,9 @@ journalctl -u colony-firewalld -g 'started late'
 The first connection of a program can take a few seconds this way, and the next
 ones are quick. A program with more than 6000 open files is the exception: it is
 looked at after all the others each time. From about 100,000 open files on, the
-search can still end without an answer. Install the eBPF object to have neither
-wait, or write the rule about the port or the user instead of the program.
+search can still end without an answer. The release tarball and, since
+0.12.1, the Arch package install the eBPF object, which has neither wait.
+Without it, write the rule about the port or the user instead of the program.
 
 Since 0.12 the daemon also asks nothing about a TCP connection whose program has
 closed the socket before it was found. Browsers do that with the slower of two

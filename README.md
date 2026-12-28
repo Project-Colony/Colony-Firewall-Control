@@ -174,16 +174,15 @@ cp packaging/arch/colony-firewall-control.install "$build"/
 cd "$build" && makepkg -si
 ```
 
-Either package installs everything except the eBPF object (the three
-units, the sysusers fragment, both nftables rulesets and the inbound
-lockout guard, the polkit policy, the desktop entries and icon,
-completions and man pages) and prints the first-run steps on install.
-Without the object the daemon runs on `sock_diag` + `/proc`; the release
-tarball ships it, see [docs/internals/packaging.md](docs/internals/packaging.md#release-tarball).
+Either package installs everything, the eBPF object included since 0.12.1, and
+prints the first-run steps. If you copied an object to
+`/usr/lib/colony-firewall/cfc-ebpf.o` yourself, delete it first: pacman does not
+replace a file that no package owns.
 
 ### Direct binary download
 
-Grab the assets from the [latest release](../../releases/latest):
+The programs start on systems with glibc 2.39 or newer, such as Ubuntu 24.04,
+Debian 13 and Fedora 40. Grab the assets from the [latest release](../../releases/latest):
 
 | Asset | What it is |
 |---|---|

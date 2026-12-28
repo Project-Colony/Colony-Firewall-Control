@@ -69,9 +69,9 @@ target/release/cfc completions fish | sudo install -Dm644 /dev/stdin \
      /usr/share/fish/vendor_completions.d/cfc.fish
 sudo target/release/cfc man --dir /usr/share/man/man1
 
-# Optional: the eBPF object. Building it needs the pinned nightly and
-# bpf-linker (see docs/internals/architecture.md); without it the daemon runs on
-# sock_diag + /proc.
+# Optional: the eBPF object, which the release tarball and the Arch package
+# have. Building it here needs the pinned nightly and bpf-linker (see
+# docs/internals/architecture.md); without it the daemon runs on sock_diag + /proc.
 cargo xtask build-ebpf
 sudo install -Dm644 "$(cargo xtask ebpf-path)" \
      /usr/lib/colony-firewall/cfc-ebpf.o

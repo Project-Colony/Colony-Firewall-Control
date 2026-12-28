@@ -138,11 +138,9 @@ use crate::dns::DnsCache;
 /// `crates/cfc-ebpf/rust-toolchain.toml` at **build** time only - the object
 /// itself has no runtime dependencies.
 ///
-/// The AUR package deliberately does *not* build it: on Arch `rustup`
-/// conflicts with `rust`, which the packaging containers install, so
-/// `rust-toolchain.toml` would be inert and `-Z build-std` would fail on
-/// stable. An AUR install therefore has no object, `Degrade::ObjectMissing`,
-/// and the firewall runs on `sock_diag` + `/proc` exactly as it always has.
+/// The Arch recipes build it with the stable compiler and `RUSTC_BOOTSTRAP`, and
+/// with the `bpf-linker` of Arch. The RPM does not have it: `Degrade::ObjectMissing`,
+/// and the firewall runs on `sock_diag` + `/proc`.
 ///
 /// This string is duplicated by `packaging/tarball-manifest.json`, both PKGBUILDs and
 /// `packaging/systemd/daemon.toml.sample`; `default_object_path_matches_the_packaging`
@@ -1005,13 +1003,9 @@ mod tests {
             .expect("crates/cfc-daemon is two levels below the repo root")
             .to_path_buf();
 
-        // packaging/arch/PKGBUILD is deliberately absent from this list: the AUR package
-        // does not ship the object at all (on Arch `rustup` conflicts with
-        // `rust`, so the pinned nightly is unavailable inside makepkg). An AUR
-        // install gets Degrade::ObjectMissing and runs on sock_diag + /proc,
-        // which is a supported configuration - so requiring the path to appear
-        // there would assert a promise the package does not make.
         for rel in [
+            "packaging/arch/PKGBUILD",
+            "packaging/arch/PKGBUILD-git",
             "packaging/tarball-manifest.json",
             "packaging/systemd/daemon.toml.sample",
         ] {
