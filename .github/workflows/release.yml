@@ -103,7 +103,10 @@ jobs:
     if: ${{ !cancelled() && !failure() && (needs.release-please.outputs.release_created || github.event_name == 'workflow_dispatch') }}
     # GitHub-hosted runners only: SignPath rejects a signing request if any
     # job leading to it ran on a self-hosted runner.
-    runs-on: ubuntu-latest
+    # The oldest Ubuntu that the downloads support. The programs ask for the
+    # glibc of the system they are built on: from a newer one, the app did not
+    # start on 24.04 (issue #138).
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     outputs:
@@ -158,6 +161,17 @@ jobs:
 
       - name: Build (release profile)
         run: cargo build --workspace --profile release --locked
+
+      - name: Check that the programs start with glibc 2.39
+        run: |
+          for bin in cfc colony-firewalld colony-firewall colony-firewall-tray; do
+            newest="$(objdump -T "target/release/${bin}" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n1)"
+            echo "${bin}: ${newest}"
+            if [ -z "${newest}" ] || [ "$(printf '%s\nGLIBC_2.39\n' "${newest}" | sort -V | tail -n1)" != GLIBC_2.39 ]; then
+              echo "::error::${bin} needs ${newest:-an unknown glibc}, Ubuntu 24.04 has 2.39"
+              exit 1
+            fi
+          done
 
       # The kernel-side BPF object. Built here rather than in makepkg because
       # on Arch `rustup` conflicts with `rust`, which the packaging containers
