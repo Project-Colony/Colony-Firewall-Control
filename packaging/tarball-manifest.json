@@ -50,8 +50,8 @@
       ],
       "preRemove": [
         "systemctl disable --now colony-firewall-nft-inbound.service colony-firewall-nft.service colony-firewalld.service || true",
-        "nft delete table inet colony_firewall || true",
-        "nft delete table inet colony_firewall_inbound || true",
+        "nft delete table inet colony_firewall 2>/dev/null || true",
+        "nft delete table inet colony_firewall_inbound 2>/dev/null || true",
         "rm -rf /sys/fs/bpf/colony-firewall",
         "rm -f /var/lib/colony-firewall/new-install /var/lib/colony-firewall/inbound-off-reason",
         "rmdir --ignore-fail-on-non-empty /var/lib/colony-firewall 2>/dev/null || true",
