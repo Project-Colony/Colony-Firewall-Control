@@ -1642,6 +1642,22 @@ fn ambiguous_udp_under_a_program_deny_is_refused_unasked() {
     );
 }
 
+/// A ping has no port, so no search ever finds who sends it. Without the
+/// question it would fail and nobody would know why.
+#[test]
+fn a_ping_is_asked_about_though_its_program_is_never_known() {
+    let mut ping = tcp_packet(0);
+    ping[9] = libc::IPPROTO_ICMP as u8;
+    ping[20] = 8;
+    let mut env = TestEnv::new(vec![], dp_deny());
+    unattributed(&mut env);
+    let outcome = env.handle(&ping, &NO_META);
+    assert!(
+        matches!(outcome, PacketOutcome::Prompt { .. }),
+        "{outcome:?}"
+    );
+}
+
 #[test]
 fn ambiguous_udp_with_no_rules_follows_the_policy_unasked() {
     let mut env = TestEnv::new(vec![], dp_deny());

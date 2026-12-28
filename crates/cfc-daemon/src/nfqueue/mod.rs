@@ -2231,20 +2231,26 @@ fn handle_packet(payload: &[u8], meta: &PacketMeta, deps: &PipelineDeps) -> Pack
     match judge_or_put_off(payload, meta, deps) {
         // The question would name nobody, and its answer could be about one
         // address only: a browser that was not found in time brought one for
-        // each. Decided as a question that nobody answers. A socket of the
-        // kernel (WireGuard, NFS) has no program to find, so it is asked about.
+        // each. Decided as a question that nobody answers. Where no search can
+        // find a program, a question is all there is: a ping has no port, and
+        // a socket of the kernel (WireGuard, NFS) no process.
         PacketOutcome::Prompt {
             connection,
             process,
             fallback,
             undecided,
             ..
-        } if !process.exe_is_known() && !is_fileless(meta) => PacketOutcome::Deliver {
-            connection,
-            process,
-            verdict: fallback,
-            undecided,
-        },
+        } if !process.exe_is_known()
+            && !is_fileless(meta)
+            && matches!(connection.protocol, Protocol::Tcp | Protocol::Udp) =>
+        {
+            PacketOutcome::Deliver {
+                connection,
+                process,
+                verdict: fallback,
+                undecided,
+            }
+        }
         outcome => outcome,
     }
 }

@@ -49,9 +49,9 @@ destination; the program's other connections are asked about next.
 
 When the daemon cannot tell which program asks, it asks nothing: the connection
 is refused, as if nobody had answered, and Live shows it as `<unknown>`. This is
-rare with the eBPF object (`in-kernel` in `cfc status`). A socket of the kernel
-itself, such as a WireGuard tunnel or an NFS mount, has no program and is still
-asked about, for one destination at a time.
+rare with the eBPF object (`in-kernel` in `cfc status`). Two things never have a
+program to find and are still asked about, for one destination at a time: a ping,
+and a socket of the kernel itself, such as a WireGuard tunnel or an NFS mount.
 
 A program whose file changed less than 2 seconds ago (just built, copied or
 updated) waits until those 2 seconds are over, unless a rule already decides

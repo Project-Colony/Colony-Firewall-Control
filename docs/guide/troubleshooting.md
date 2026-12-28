@@ -1141,9 +1141,9 @@ is known, a lasting Block can still be stored, and it covers the whole program.
 When the process is not known at all, nobody is asked: the flow takes
 `no_ui_action` (deny by default), as it does with no app, tray or
 `sudo cfc prompts` connected, and the event log shows it with that rule's id and
-source `default`. A socket of the kernel itself (WireGuard, NFS) is the
-exception. Its prompt stands for one destination, "Block for now" covers that
-destination, and `cfc blocked` does not list it.
+source `default`. A ping and a socket of the kernel itself (WireGuard, NFS) are
+the exceptions. Their prompt stands for one destination, "Block for now" covers
+that destination, and `cfc blocked` does not list it.
 
 The usual rule named is a program Deny or Reject (`deny --exe X`, often one
 an earlier "Block this program" answer created): since 0.8.0 it beats every

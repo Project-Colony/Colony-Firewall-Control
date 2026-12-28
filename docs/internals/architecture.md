@@ -712,7 +712,7 @@ first rule that could not be decided (`PromptEvent.undecided_rule_id`), and
 the UIs show the identity as unknown. An answer without a rule covers the
 connection shown. When the program's path is known, a lasting Block can still
 be stored. For an unknown program no rule can, so nobody is asked and the flow
-takes `no_ui_action`, unless its socket belongs to the kernel (WireGuard, NFS).
+takes `no_ui_action`, unless it is a ping or its socket belongs to the kernel (WireGuard, NFS).
 With no answering UI connected the flow takes `no_ui_action` too; a packet that cannot park on a prompt is refused
 (see [bounded parking](#the-datapath-is-non-blocking)). A path-only Allow for a
 process whose path is not confirmed (`Process::exe_confirmed`) is undecidable
