@@ -163,15 +163,7 @@ jobs:
         run: cargo build --workspace --profile release --locked
 
       - name: Check that the programs start with glibc 2.39
-        run: |
-          for bin in cfc colony-firewalld colony-firewall colony-firewall-tray; do
-            newest="$(objdump -T "target/release/${bin}" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n1)"
-            echo "${bin}: ${newest}"
-            if [ -z "${newest}" ] || [ "$(printf '%s\nGLIBC_2.39\n' "${newest}" | sort -V | tail -n1)" != GLIBC_2.39 ]; then
-              echo "::error::${bin} needs ${newest:-an unknown glibc}, Ubuntu 24.04 has 2.39"
-              exit 1
-            fi
-          done
+        run: ./scripts/check-glibc.sh target/release
 
       # The kernel-side BPF object. Built here rather than in makepkg because
       # on Arch `rustup` conflicts with `rust`, which the packaging containers
@@ -217,7 +209,7 @@ jobs:
           sudo apt-get install -y lsb-release wget gnupg
           # apt.llvm.org documents this primary key fingerprint. Trust only
           # this key for this repository; never execute a downloaded installer.
-          wget -qO /tmp/llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+          wget -q --tries=5 --waitretry=20 --retry-connrefused -O /tmp/llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key
           FINGERPRINT="$(gpg --batch --show-keys --with-colons /tmp/llvm.asc | awk -F: '$1 == "pub" { primary = 1; next } primary && $1 == "fpr" { print $10; primary = 0 }')"
           test "${FINGERPRINT}" = "6084F3CF814B57C1CF12EFD515CF4D18AF4F7421"
           sudo install -m 0644 /tmp/llvm.asc /usr/share/keyrings/llvm.asc
@@ -444,7 +436,7 @@ jobs:
           # hand-kept copies of one list: when one learns something, the other
           # must be taught too.
           pacman -Syu --noconfirm --needed \
-            rust protobuf pkgconf git \
+            rust rust-src bpf-linker protobuf pkgconf git \
             nftables libxkbcommon wayland hicolor-icon-theme \
             namcap pacman-contrib
 

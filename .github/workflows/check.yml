@@ -117,7 +117,8 @@ jobs:
   # Compile the true release profile (thin LTO, codegen-units=1, panic=abort)
   # so breakage specific to it is caught before tagging a release.
   release-profile:
-    runs-on: ubuntu-latest
+    # As in release.yml: the downloads have to start on 24.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -129,6 +130,7 @@ jobs:
           sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --workspace --profile release --locked
+      - run: ./scripts/check-glibc.sh target/release
 
   # Verify the declared MSRV (rust-version in Cargo.toml). The workspace
   # follows the current stable release, 1.100; build and test the whole
@@ -266,7 +268,7 @@ jobs:
           # depends= there and not here fails the job with "Could not resolve all
           # dependencies" - which is how hicolor-icon-theme announced itself.
           pacman -Syu --noconfirm --needed \
-            rust protobuf pkgconf git \
+            rust rust-src bpf-linker protobuf pkgconf git \
             nftables libxkbcommon wayland hicolor-icon-theme
 
       - name: Prepare the -git recipe against the local checkout
@@ -337,5 +339,7 @@ jobs:
           pkg=$(find /build -maxdepth 1 -name '*.pkg.tar.*' ! -name '*-debug-*' | head -n1)
           pacman -U --noconfirm "${pkg}"
           test -f /var/lib/colony-firewall/new-install
+          # makepkg strips what it can, and .BTF is what the daemon needs.
+          readelf -S --wide /usr/lib/colony-firewall/cfc-ebpf.o | grep -q '\.BTF'
           pacman -R --noconfirm colony-firewall-control-git
           test ! -e /var/lib/colony-firewall

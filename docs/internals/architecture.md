@@ -1299,7 +1299,8 @@ candidates wait; past that the oldest leaves its entries to exec or the next
 reconciliation.
 
 **Loaded from a path, not embedded.** The kernel-side crate needs a dated
-nightly, `-Z build-std=core` and a matching `bpf-linker`, and is deliberately
+nightly (or `RUSTC_BOOTSTRAP`, as in the Arch recipes), `-Z build-std=core` and
+a matching `bpf-linker`, and is deliberately
 excluded from this workspace so a plain stable build never touches any of that.
 `aya::include_bytes_aligned!` would hand that dependency straight back - so the
 object is installed to `[ebpf] object_path` (default
