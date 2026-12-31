@@ -272,12 +272,12 @@ impl
 }
 
 impl sctk::activation::ActivationHandler for Guest {
-    type RequestData = sctk::activation::RequestData;
+    type RequestUdata = ();
 
-    fn new_token(&mut self, _: String, _: &Self::RequestData) {}
+    fn new_token(&mut self, _: String, _: &sctk::activation::RequestData<()>) {}
 }
 
-sctk::delegate_activation!(Guest);
+sctk::delegate_dispatch2!(Guest);
 
 #[cfg(test)]
 mod tests {
