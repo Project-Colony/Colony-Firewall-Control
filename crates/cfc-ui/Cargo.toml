@@ -19,10 +19,10 @@ cfc-client = { workspace = true }
 
 iced = { workspace = true }
 # The prompt window on Wayland is a layer surface, which iced's own windows
-# cannot be. These two are what iced itself runs on: its loop, and the Wayland
-# toolkit of its clipboard.
+# cannot be. The first is iced's own loop. The Wayland toolkit need not be the
+# version iced has for its clipboard: no value of it passes between the two.
 iced_runtime = "0.14.0"
-smithay-client-toolkit = { version = "0.20.0", default-features = false }
+smithay-client-toolkit = { version = "0.21.1", default-features = false }
 # Decodes and shrinks the icons of applications. iced builds this version too.
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 tokio = { workspace = true }

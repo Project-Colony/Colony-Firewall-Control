@@ -65,8 +65,7 @@ app and tray. The tray starts it when a prompt arrives, from the directory the
 tray itself runs from, and it leaves 30 seconds after its last card.
 
 On Wayland it is a `wlr-layer-shell` surface on the overlay layer (`layer.rs`),
-made with `smithay-client-toolkit`, which iced's clipboard already brings in;
-winit has no layer surfaces. The surface always has the height of the tallest
+made with `smithay-client-toolkit`; winit has no layer surfaces. The surface always has the height of the tallest
 card, with the card at its bottom and clicks beside the card passed through.
 Were it to change height, every button would get another place on it, and a
 compositor does not tell that to a pointer at rest: the next click would land on

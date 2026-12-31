@@ -18,7 +18,7 @@ use smithay_client_toolkit as sctk;
 use std::time::Instant;
 
 use sctk::activation::{ActivationHandler, ActivationState, RequestData};
-use sctk::compositor::{CompositorHandler, CompositorState, Region};
+use sctk::compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region};
 use sctk::output::{OutputHandler, OutputState};
 use sctk::reexports::client::backend::WaylandError;
 use sctk::reexports::client::globals::{registry_queue_init, GlobalList};
@@ -350,7 +350,7 @@ impl Shell {
         surface.wl_surface().damage(0, 0, i32::MAX, i32::MAX);
         if self.sight.drawn(Instant::now()) {
             let about = surface.wl_surface().clone();
-            surface.wl_surface().frame(qh, about);
+            surface.wl_surface().frame(qh, FrameCallbackData(about));
         }
         surface.commit();
         Ok(())
@@ -369,7 +369,7 @@ impl Shell {
                 let theme = ThemeSpec::default();
                 let pointer = self
                     .seats
-                    .get_pointer_with_theme(qh, &seat, &shm, surface, theme);
+                    .get_pointer_with_theme::<_, ()>(qh, &seat, &shm, surface, theme);
                 self.pointer = pointer.ok().map(|pointer| (seat.clone(), pointer));
             }
             if has.has_touch && self.touch.is_none() {
@@ -403,6 +403,7 @@ impl Shell {
                 app_id: Some("colony-firewall".into()),
                 seat_and_serial: self.click.clone(),
                 surface: self.surface.as_ref().map(|s| s.wl_surface().clone()),
+                udata: (),
             };
             activation.request_token(qh, about);
         }
@@ -447,9 +448,9 @@ impl LayerShellHandler for Shell {
 }
 
 impl ActivationHandler for Shell {
-    type RequestData = RequestData;
+    type RequestUdata = ();
 
-    fn new_token(&mut self, token: String, _: &RequestData) {
+    fn new_token(&mut self, token: String, _: &RequestData<()>) {
         self.token = Some(token);
     }
 }
@@ -701,14 +702,7 @@ impl ProvidesRegistryState for Shell {
     sctk::registry_handlers![OutputState, SeatState];
 }
 
-sctk::delegate_activation!(Shell);
-sctk::delegate_compositor!(Shell);
-sctk::delegate_output!(Shell);
-sctk::delegate_shm!(Shell);
-sctk::delegate_seat!(Shell);
-sctk::delegate_pointer!(Shell);
-sctk::delegate_touch!(Shell);
-sctk::delegate_layer!(Shell);
+sctk::delegate_dispatch2!(Shell);
 sctk::delegate_registry!(Shell);
 
 #[cfg(test)]
