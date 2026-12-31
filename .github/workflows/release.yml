@@ -76,7 +76,7 @@ jobs:
           permission-issues: write
 
       # No `release-type` input: when it is set, the action ignores both files.
-      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
+      - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         id: release
         with:
           token: ${{ steps.app.outputs.token }}
