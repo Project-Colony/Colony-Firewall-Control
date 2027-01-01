@@ -1,7 +1,7 @@
 //! The tray item itself: what the StatusNotifierItem shows and what its
 //! menu offers. Clicks only send a [`Cmd`] to the main loop in [`crate::app`].
 
-use ksni::menu::{StandardItem, SubMenu};
+use ksni::menu::{StandardItem, Submenu};
 use ksni::MenuItem;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -123,7 +123,7 @@ impl ksni::Tray for TrayApp {
         }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         self.send(Cmd::OpenGui);
     }
 
@@ -144,7 +144,7 @@ impl ksni::Tray for TrayApp {
             items.extend(line.map(|line| {
                 StandardItem {
                     label: line,
-                    activate: Box::new(move |t: &mut Self| t.send(cmd.clone())),
+                    activate: Box::new(move |t: &mut Self, _| t.send(cmd.clone())),
                     ..Default::default()
                 }
                 .into()
@@ -155,7 +155,7 @@ impl ksni::Tray for TrayApp {
             items.push(
                 StandardItem {
                     label: line,
-                    activate: Box::new(|t: &mut Self| t.send(Cmd::OpenIncoming)),
+                    activate: Box::new(|t: &mut Self, _| t.send(Cmd::OpenIncoming)),
                     ..Default::default()
                 }
                 .into(),
@@ -164,14 +164,14 @@ impl ksni::Tray for TrayApp {
 
         match m.pause {
             Some(PauseControl::Offer) => items.push(
-                SubMenu {
+                Submenu {
                     label: t("menu_pause").into(),
                     submenu: model::PAUSE_CHOICES
                         .iter()
                         .map(|&(key, secs)| {
                             StandardItem {
                                 label: t(key).into(),
-                                activate: Box::new(move |t: &mut Self| t.send(Cmd::Pause(secs))),
+                                activate: Box::new(move |t: &mut Self, _| t.send(Cmd::Pause(secs))),
                                 ..Default::default()
                             }
                             .into()
@@ -184,7 +184,7 @@ impl ksni::Tray for TrayApp {
             Some(PauseControl::ResumeNow) => items.push(
                 StandardItem {
                     label: t("menu_resume_now").into(),
-                    activate: Box::new(|t: &mut Self| t.send(Cmd::Resume)),
+                    activate: Box::new(|t: &mut Self, _| t.send(Cmd::Resume)),
                     ..Default::default()
                 }
                 .into(),
@@ -196,7 +196,7 @@ impl ksni::Tray for TrayApp {
         items.push(
             StandardItem {
                 label: t("menu_open").into(),
-                activate: Box::new(|t: &mut Self| t.send(Cmd::OpenGui)),
+                activate: Box::new(|t: &mut Self, _| t.send(Cmd::OpenGui)),
                 ..Default::default()
             }
             .into(),
@@ -210,7 +210,7 @@ impl ksni::Tray for TrayApp {
                     "menu_quit"
                 })
                 .into(),
-                activate: Box::new(|t: &mut Self| t.send(Cmd::Quit)),
+                activate: Box::new(|t: &mut Self, _| t.send(Cmd::Quit)),
                 ..Default::default()
             }
             .into(),
@@ -218,15 +218,15 @@ impl ksni::Tray for TrayApp {
         items
     }
 
-    fn watcher_online(&self) {
-        info!("StatusNotifierWatcher online, tray registered");
+    fn tray_available(&self) {
+        info!("tray registered with the StatusNotifierWatcher");
     }
 
-    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+    fn tray_unavailable(&self, reason: ksni::Error) -> bool {
         // Keep waiting: at login the tray often starts before the desktop
         // finishes bringing its SNI host up.
         warn!(
-            "StatusNotifierWatcher offline ({reason:?}) - waiting for it to return \
+            "tray not shown ({reason}) - waiting for the desktop to show it \
              (GNOME needs the AppIndicator extension for SNI trays)"
         );
         true
@@ -255,7 +255,7 @@ mod tests {
             .iter()
             .flat_map(|item| match item {
                 MenuItem::Standard(s) => vec![s.label.clone()],
-                MenuItem::SubMenu(s) => std::iter::once(s.label.clone())
+                MenuItem::Submenu(s) => std::iter::once(s.label.clone())
                     .chain(labels(&s.submenu))
                     .collect(),
                 _ => Vec::new(),
@@ -370,7 +370,7 @@ mod tests {
         for item in tray.menu() {
             if let MenuItem::Standard(item) = item {
                 if item.enabled {
-                    (item.activate)(&mut tray);
+                    (item.activate)(&mut tray, None);
                     sent.push((item.label, format!("{:?}", clicks.try_recv().unwrap())));
                 }
             }
