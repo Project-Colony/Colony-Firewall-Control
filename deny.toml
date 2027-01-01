@@ -21,12 +21,12 @@ ignore = [
     # this entry when chrono goes.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fixed release; replacing it is a separate code migration" },
     # Any peer on the bus can cut a program off from D-Bus. The daemon, which is
-    # on the system bus, has the repaired zbus 6.9.0. What is left is zbus 5, for
-    # which there is no repair: iced's mundy (the desktop's light or dark mode)
-    # and the tray's ksni 0.3. Both are on the session bus, where only programs
-    # of the same user can send to them, and those can end the app and the tray
-    # anyway. Remove this entry when iced and ksni are on zbus 6.
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5 has no fixed release; only the app and the tray use it, on the session bus" },
+    # on the system bus, has the repaired zbus 6.9.0. So has the tray, through
+    # ksni 0.4. What is left is zbus 5, for which there is no repair: iced's
+    # mundy (the desktop's light or dark mode) in the app. It is on the session
+    # bus, where only programs of the same user can send to it. Those can end
+    # the app anyway. Remove this entry when iced is on zbus 6.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5 has no fixed release; only the app uses it, on the session bus" },
     # The fixed zbus 5.19.3 and 6.12.0 came out on 2026-12-31. Dependencies wait
     # seven days: update both and remove this line from 2027-01-07.
     { id = "RUSTSEC-2026-0752", reason = "zbus deadlock while a service waits: the fixed releases are one day old" },

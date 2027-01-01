@@ -325,7 +325,7 @@ pub async fn run(sealed: std::io::Result<()>) -> anyhow::Result<()> {
     };
 
     // assume_sni_available: at login this process may beat the desktop's
-    // SNI host; wait for it (watcher_offline logs) instead of dying. The
+    // SNI host; wait for it (tray_unavailable logs) instead of dying. The
     // trade-off is that on a desktop with no SNI support at all the tray
     // waits forever - preferable for an autostarted helper.
     let handle = tray.assume_sni_available(true).spawn().await.context(
