@@ -27,6 +27,9 @@ ignore = [
     # of the same user can send to them, and those can end the app and the tray
     # anyway. Remove this entry when iced and ksni are on zbus 6.
     { id = "RUSTSEC-2026-0724", reason = "zbus 5 has no fixed release; only the app and the tray use it, on the session bus" },
+    # The fixed zbus 5.19.3 and 6.12.0 came out on 2026-12-31. Dependencies wait
+    # seven days: update both and remove this line from 2027-01-07.
+    { id = "RUSTSEC-2026-0752", reason = "zbus deadlock while a service waits: the fixed releases are one day old" },
 ]
 
 [licenses]
