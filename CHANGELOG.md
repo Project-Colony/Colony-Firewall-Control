@@ -6,6 +6,19 @@ After 0.8.0, release-please writes each section from the conventional
 commits merged since the previous release; 0.8.0 and earlier were written by
 hand in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
+## [0.12.2](https://github.com/Project-Colony/Colony-Firewall-Control/compare/v0.12.1...v0.12.2) (2027-01-01)
+
+
+### Fixes
+
+* **deps:** bump itertools from 0.14.0 to 0.15.0 ([#135](https://github.com/Project-Colony/Colony-Firewall-Control/issues/135)) ([7e70027](https://github.com/Project-Colony/Colony-Firewall-Control/commit/7e700278334d061f3f9b0e568ff17ff8a850df9f))
+* **deps:** bump ksni from 0.3.9 to 0.4.0 ([#156](https://github.com/Project-Colony/Colony-Firewall-Control/issues/156)) ([0024263](https://github.com/Project-Colony/Colony-Firewall-Control/commit/0024263e559fff3e30f74a092fa73b5e606bfac2))
+* **deps:** bump smithay-client-toolkit from 0.20.0 to 0.21.1 ([#145](https://github.com/Project-Colony/Colony-Firewall-Control/issues/145)) ([eea28cf](https://github.com/Project-Colony/Colony-Firewall-Control/commit/eea28cf11116d0e5138be6f414e2d89090163e06))
+* **deps:** bump the cargo-minor group in /crates/cfc-ebpf with 3 updates ([#155](https://github.com/Project-Colony/Colony-Firewall-Control/issues/155)) ([a1caf56](https://github.com/Project-Colony/Colony-Firewall-Control/commit/a1caf5636f81b8a316cdc1c0644acf93bb0a05d3))
+* **deps:** bump the cargo-minor group with 13 updates ([#154](https://github.com/Project-Colony/Colony-Firewall-Control/issues/154)) ([5949d9b](https://github.com/Project-Colony/Colony-Firewall-Control/commit/5949d9bb0cb5358486bb3e524d58785a3fdbfd33))
+* **deps:** bump windows-sys from 0.52.0 to 0.59.0 ([#149](https://github.com/Project-Colony/Colony-Firewall-Control/issues/149)) ([1919d7d](https://github.com/Project-Colony/Colony-Firewall-Control/commit/1919d7d0ecead07ecf5077baf5a6414282864754))
+* **deps:** update zbus and zvariant for three security advisories ([#143](https://github.com/Project-Colony/Colony-Firewall-Control/issues/143)) ([23fd5d0](https://github.com/Project-Colony/Colony-Firewall-Control/commit/23fd5d0a81c70339cb59ff48979af626d63082ab))
+
 ## [0.12.1](https://github.com/Project-Colony/Colony-Firewall-Control/compare/v0.12.0...v0.12.1) (2026-12-28)
 
 
